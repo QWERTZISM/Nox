@@ -108,12 +108,14 @@ fragments remain trusted, and the trusted base is enumerated in
 
 ## Benchmarks
 
-The [performance work log](docs/PERFORMANCE.md) describes the clean and cached build checks and reproducible workloads.
-- `nx compile` checks cached bytes during delivery and verifies the staged file before replacing the output.
-- `Bytes.is_ascii_digit` checks eight bytes at a time on long inputs.
-- Prefix and suffix checks now borrow legacy strings without copying the input.
-- The compiler omits the signed division overflow guard for proven small i64 numerators while preserving zero checks.
+The [performance work log](docs/PERFORMANCE.md) includes reproducible workloads,
+local measurements and proof limits. These changes preserve existing Nox syntax.
 
+- The compiler skips an impossible overflow check for small signed 64-bit numerators. Division by zero still traps.
+- Prefix and suffix checks borrow legacy strings without copying the input.
+- `Bytes.is_ascii_digit` checks eight bytes at a time on long inputs.
+- `nx compile` verifies the staged cache result before replacing the output.
+- `find_text` can reject a repeated prefix by checking the last byte first.
 
 Historical measurements follow. The original benchmark log was unavailable.
 Lower is faster; Nox runs with checked arithmetic and bounds **on**.

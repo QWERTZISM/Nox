@@ -51,3 +51,16 @@ Proof.
   - apply Bool.andb_true_iff in Hboth. rewrite !Z.eqb_eq in Hboth. tauto.
   - contradiction.
 Qed.
+
+(* find_text checks the final byte before comparing the prefix. *)
+Theorem anchored_match : forall (s p : Z -> Z) i m,
+  0 < m ->
+  ((forall j, 0 <= j < m -> s (i+j) = p j) <->
+   (s (i+(m-1)) = p (m-1) /\ forall j, 0 <= j < m-1 -> s (i+j) = p j)).
+Proof.
+  intros s p i m Hm. split.
+  - intro H. split. apply H. lia. intros. apply H. lia.
+  - intros [Hlast Hprefix] j Hj.
+    destruct (Z.eq_dec j (m-1)) as [->|Hne]. exact Hlast.
+    apply Hprefix. lia.
+Qed.
