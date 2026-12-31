@@ -50,7 +50,7 @@ for needle in [
         "20.1 is the\n  measured fallback",
         "LLVM_VERSION=19.1",
         # Troubleshooting for the exact failures the owner hit.
-        "plain `make` builds only the first Makefile target",
+        "Plain `make` here builds nxc-self",
         "std/host.o: No such file or directory",
         "make std/host.o std/nx_host.o",
         "`ld.lld` is the LLVM linker",
@@ -58,7 +58,7 @@ for needle in [
         "sudo apt install clang lld",
         "NIX_CLANG",
         "NIX_LLD",
-        "is not stable/1.0 yet",
+        "The cross-built drivers have passed native checks",
 ]:
     check(needle in building, f"BUILDING.md missing {needle!r}")
 
@@ -67,11 +67,7 @@ for target in ["nxc-self", "std/host.o", "std/nx_host.o",
                "nx-tools", "selfhost-check", "upgrade", "test"]:
     check(re.search(rf"^{re.escape(target)}:", makefile, re.M),
           f"Makefile missing documented target {target}")
-# Plain `make` really does build only the seed first: nixc is the
-# first target, which BUILDING.md explains instead of hiding.
-first = re.search(r"^([A-Za-z0-9_./-]+):", makefile, re.M)
-check(first is not None and first.group(1) == "nixc",
-      "first Makefile target is not nixc; BUILDING.md is stale")
+check(".DEFAULT_GOAL := nxc-self" in makefile, "split build default changed")
 
 # README quickstart is at the top, above the release history,
 # and points at BUILDING.md for the full chain.
@@ -81,14 +77,10 @@ check(quick != -1, "README missing Quickstart")
 check(history == -1 or quick < history,
       "README Quickstart is below the release history")
 for needle in [
-        "make nxc-self std/host.o std/nx_host.o nx-tools",
-        "./nxc-self --version",
-        'print("hello from Nox");',
-        "./nxc-self build app.nx -o app && ./app",
-        "make selfhost-check",
-        "[BUILDING.md](BUILDING.md)",
-        "Plain `make` builds only the C seed",
-        f"Version {version}",
+        "sh ./install.sh --with-tools", "install.ps1 -WithTools",
+        "nox --version", 'print("hello from Nox");',
+        "nox build hello.nx -o hello.exe",
+        "[BUILDING.md](BUILDING.md)", "[KIT.md](KIT.md)", f"Version {version}",
 ]:
     check(needle in readme, f"README missing {needle!r}")
 

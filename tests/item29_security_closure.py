@@ -275,7 +275,7 @@ print(checkpoint_depth());
 def ci():
     workflows = sorted(
         (ROOT / ".github" / "workflows").glob("*.yml"))
-    check("ci", "workflows-present", len(workflows) >= 2,
+    check("ci", "workflows-present", any(w.name == "selfhost.yml" for w in workflows),
           str(workflows))
     uses = []
     text_all = ""
@@ -291,8 +291,8 @@ def ci():
           f"uses={len(uses)} unpinned={unpinned}")
     check("ci", "apt-https-and-key-fingerprint",
           "deb http://" not in text_all
-          and "6084F3CF814B57C1CF12EFD515CF4D18AF4F7421"
-          in text_all,
+          and ("apt.llvm.org" not in text_all or
+               "6084F3CF814B57C1CF12EFD515CF4D18AF4F7421" in text_all),
           "http apt repo or missing key fingerprint pin")
 
 

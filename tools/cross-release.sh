@@ -8,7 +8,8 @@ make -o nxc-self std/host.o std/nx_host.o nx-tools
 for target in linux-x86_64 windows-x86_64 macos-arm64 macos-x86_64; do
   dir="nox-$target"
   mkdir -p "$dir/std"
-  cp LICENSE NOTICE NUI.md STDLIB.md LANGUAGE.md nx kit-demo.nx KIT.md "$dir/"
+  cp LICENSE NOTICE NUI.md STDLIB.md LANGUAGE.md nx KIT.md "$dir/"
+  cp tests/fixtures/libc/nui_app.nx "$dir/kit-demo.nx"
   cp -R tools/desktop "$dir/"
   cp projects/nui-hello/window.nx "$dir/desktop/x11.nx"
   git archive HEAD libc | tar -x -C "$dir"

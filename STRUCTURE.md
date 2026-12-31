@@ -1,5 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Repository structure
+This document describes the original full development tree. The public self-hosted distribution excludes the C seed directory (`src/`) and historical audit records (`evidence/`). See BUILDING.md for public build instructions.
+
 
 This file is the layout contract for the tree. It documents where
 code, documentation, tests and evidence live, how files are named,

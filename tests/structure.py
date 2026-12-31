@@ -48,9 +48,8 @@ for rel in ("std/web/http2_types.nx", "std/web/http2_connection.nx",
             "std/web/http2_client.nx", "std/web/http2_frames.nx", "tools/tooling/lex.py",
             "tools/tooling/format.py", "tools/tooling/lint.py",
             "tools/tooling/doc.py", "tools/tooling/lsp_analysis.py",
-            "tools/tooling/lsp_server.py", "src/emit_state.h",
-            "src/emit_value.h", "src/emit_stmt.h",
-            "src/emit_module.h", "std/nx_host/common.inc",
+            "tools/tooling/lsp_server.py",
+            "std/nx_host/common.inc",
             "project_package.nx",
             "collections_demo.nx"):
     check((ROOT / rel).is_file(), f"missing {rel}")
@@ -58,13 +57,13 @@ for rel in ("std/web/http2_types.nx", "std/web/http2_connection.nx",
 # ------------------------------------------------- STRUCTURE.md contract
 check((ROOT / "STRUCTURE.md").is_file(), "STRUCTURE.md missing")
 
-for rel in ("bootstrap", "src", "std", "std/nx", "std/web",
+for rel in ("bootstrap", "std", "std/nx", "std/web",
             "std/nui", "std/host", "std/nx_host", "tools",
             "tools/tooling", "tests", "examples", "formal",
             "formal/rocq", "docs", "docs/handbook",
             "docs/developer", "docs/reference", "website",
             "projects", "embedded", "baremetal", "libc",
-            "editors/vscode", "assets", "evidence", ".github"):
+            "editors/vscode", "assets", ".github"):
     check((ROOT / rel).is_dir(), f"documented directory missing: {rel}")
 
 std_counts = {

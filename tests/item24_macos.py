@@ -98,10 +98,10 @@ check("nx separate link darwin crypto",
 # ENOSYS capability limits named.
 building = read("BUILDING.md")
 for phrase in ("macOS compiler build (item 24)",
-               "owed a real Mac", "unsigned",
+               "Intel and Apple Silicon GitHub runners", "unsigned",
                "no notarization is claimed",
                "return ENOSYS (-38) on macOS",
-               "make macos-driver"):
+               "make -o nxc-self macos-driver"):
     check(f"BUILDING label {phrase!r}", phrase in building)
 
 # --- Cross-compile + link both architectures.

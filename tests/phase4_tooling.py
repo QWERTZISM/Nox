@@ -348,8 +348,12 @@ with tempfile.TemporaryDirectory() as td:
     r = run([NX, "init", proj])
     check(r.returncode == 0, r.stderr)
     # networking-disabled equivalent: fresh net namespace
-    if shutil.which("unshare"):
+    if shutil.which("unshare") and run(["unshare", "-n", "true"]).returncode == 0:
         r = run(["unshare", "-n", NX, "build"], cwd=proj)
+        check(r.returncode == 0,
+              f"offline build: {r.stdout} {r.stderr}")
+    elif sys.platform == "linux":
+        r = run([sys.executable, ROOT / "tests/offline_build.py", NX, "build"], cwd=proj)
         check(r.returncode == 0,
               f"offline build: {r.stdout} {r.stderr}")
     else:
