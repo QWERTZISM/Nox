@@ -9,6 +9,8 @@ for target in linux-x86_64 windows-x86_64 macos-arm64 macos-x86_64; do
   dir="nox-$target"
   mkdir -p "$dir/std"
   cp LICENSE NOTICE NUI.md STDLIB.md LANGUAGE.md nx kit-demo.nx KIT.md "$dir/"
+  cp -R tools/desktop "$dir/"
+  cp projects/nui-hello/window.nx "$dir/desktop/x11.nx"
   git archive HEAD libc | tar -x -C "$dir"
   git archive HEAD std | tar -x -C "$dir"
   if [[ $target == windows-* ]]; then cp tools/install-kit.ps1 "$dir/install.ps1"; else cp tools/install-kit.sh "$dir/install.sh"; chmod +x "$dir/install.sh"; fi
