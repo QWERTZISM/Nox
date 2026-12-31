@@ -446,7 +446,7 @@ nx-native: nxc-self project_native.nx project_metadata.nx bootstrap/lexer.nx std
 	$(CC) bootstrap/native.o std/host.o $(HOST_CRYPTO_LIBS) -lm -o $@
 
 # Item 23: native Windows compiler build (mingw cross-compile).
-# Produces dist-windows/ with nxc-self.exe + nixc.exe + Windows
+# Produces dist-windows/ with nxc-self.exe + Windows
 # runtime objects. The driver loads libLLVM.dll at runtime
 # (place it beside the exe or set NIX_LLVM_LIB); check/ir work
 # without it, build/obj need it. MSVC is not claimed.

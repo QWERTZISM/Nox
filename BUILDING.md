@@ -233,11 +233,11 @@ The compiler itself cross-builds for Windows with mingw-w64
 (MSVC is not claimed):
 
 ```bash
-make nxc-self std/host.o std/nx_host.o nx-tools   # Linux driver first
-make windows-driver MINGW_CC=x86_64-w64-mingw32-gcc
+bash tools/bootstrap-ci.sh ./nxc-linux-x86_64
+make -o nxc-self windows-driver MINGW_CC=x86_64-w64-mingw32-gcc
 ```
 
-This produces `dist-windows/nxc-self.exe` and `nixc.exe`
+This produces `dist-windows/nxc-self.exe`
 (PE32+ x86-64) plus Windows runtime objects in
 `dist-windows/std/`. Verified under Wine 9.0: `--version`,
 `check` (hello and collections_demo) and `ir` run; `build`/`obj`
@@ -294,8 +294,8 @@ CommonCrypto).
 ### Cross-compile from Linux (verified here, unsigned, unexecuted)
 
 ```bash
-make nxc-self std/host.o std/nx_host.o nx-tools   # Linux driver first
-make macos-driver MACOS_CLANG=clang MACOS_LLD=ld.lld
+bash tools/bootstrap-ci.sh ./nxc-linux-x86_64
+make -o nxc-self macos-driver MACOS_CLANG=clang MACOS_LLD=ld.lld
 file dist-macos/x86_64/nxc-self dist-macos/arm64/nxc-self
 ```
 
@@ -306,7 +306,7 @@ are compiled with `clang --target=<arch>-apple-darwin
 -mmacosx-version-min=13.0` against the bundled headers in
 `libc/include/`, and `ld.lld -flavor darwin` links against
 the bundled abilists in `libc/abilists/macos/`. Output:
-`dist-macos/{x86_64,arm64}/nxc-self` + `nixc` (Mach-O 64-bit)
+`dist-macos/{x86_64,arm64}/nxc-self` (Mach-O 64-bit)
 plus runtime objects in `dist-macos/<arch>/std/`. The
 binaries are **unsigned**; Gatekeeper will quarantine
 downloaded copies and no notarization is claimed. On the Mac

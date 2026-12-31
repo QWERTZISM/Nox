@@ -1,83 +1,52 @@
-# Self-hosted Nox on GitHub
+# Build and release Nox
 
-Only this directory goes into Git. The C frontend is absent. The native bridge, runtime and shared LLVM adapter still require a C compiler. Linux x86-64 is the only supported runner for this workflow. The bootstrap executable is a self-hosted Nox driver. It becomes a publicly downloadable release asset if you publish the repository. It stays outside Git.
+## Bootstrap on Linux x86-64
 
-## First setup
+Install GNU Make, GCC, binutils, Python 3, GitHub CLI and the LLVM 19.1 shared library. From the repository root run
 
-Use Bash and a current GitHub CLI. Put the supplied nxc-linux-x86_64 in the parent directory. Review the binary provenance before trusting it. A checksum verifies file consistency only. To establish your own trust anchor, use a privately built self-hosted nxc-self from the audited source instead, rename it and update bootstrap.sha256 before committing. Keep private seed files and Git history elsewhere.
+```bash
+gh release download "$(cat bootstrap.tag)" -R QWERTZISM/Nox -p nxc-linux-x86_64
+bash tools/bootstrap-ci.sh ./nxc-linux-x86_64
+```
 
-Run from the extracted nox-self-hosted folder. Choose your actual repository. The example creates a new private repository for review. The initial commit skips CI because its bootstrap asset does not exist yet.
+The script verifies the pinned SHA-256 before running the downloaded driver, builds three generations, compares stage 2 and 3 compiler objects, runs a sample and tests bounds. It creates nxc-self and dist/nxc-linux-x86_64. The private C frontend is unnecessary.
 
-~~~bash
-set -euo pipefail
-gh auth login
-gh auth setup-git
-repo="$(gh api user --jq .login)/Nox"
-(cd .. && sha256sum -c nox-self-hosted/bootstrap.sha256)
-git init -b main
-git add .
-git diff --cached --stat
-git ls-files --error-unmatch bootstrap.sha256 .github/workflows/selfhost.yml
-git commit -m 'Import Nox self-hosted sources [skip ci]'
-gh repo create "$repo" --private --source=. --remote=origin --push
-git tag bootstrap-0.122.0
-git push origin bootstrap-0.122.0
-gh release create bootstrap-0.122.0 ../nxc-linux-x86_64 bootstrap.sha256 \
-  --verify-tag --prerelease --latest=false --title 'Nox bootstrap 0.122.0' \
-  --notes 'Unsigned Linux x86-64 bootstrap driver. Requires LLVM 19.1. Development use only.'
-gh workflow run selfhost.yml --ref main
-gh run list --workflow selfhost.yml --limit 5
-~~~
+## Automated publication
 
-Watch the dispatch with `gh run watch RUN_ID --exit-status`. If GitHub has not indexed the workflow yet, retry dispatch after it appears in `gh workflow list`. Review the repository, release assets, security contact and Actions logs before making it public. Update repository-specific links if using a different owner. Protect main, release tags and changes to bootstrap.tag, bootstrap.sha256 and workflows.
+Pull requests, main pushes and manual runs test the build without publishing. For a release, update the compiler version, nx, locks and notes together. Merge to main and wait for the self-host workflow to pass. Use the actual version in the following example.
 
-## Local build without C frontend
-
-Install GNU Make, GCC, binutils, Python 3 and LLVM 19.1 shared libraries. From the project root run the same script CI uses.
-
-~~~bash
-bash tools/bootstrap-ci.sh ../nxc-linux-x86_64
-~~~
-
-This runs make upgrade, compares the second and third compiler objects, executes a sample and runs bounds tests. It produces nxc-self locally and a stripped compiler plus checksums in dist. The ordinary make nxc-self path in the split-source documentation still expects the separate seed. Use this script instead.
-
-## Subsequent release candidates
-
-Update version constants, locks and notes first. Merge reviewed changes to main. Use a fresh release commit without a skip directive. Set the example version to match both nx and the built driver. Keep bootstrap.tag pinned to the previous working driver.
-
-~~~bash
+```bash
 git switch main
 git pull --ff-only
 tag=v0.123.0
 git tag -a "$tag" -m "Nox $tag"
 git push origin "$tag"
-gh run list --workflow selfhost.yml --event push --commit "$(git rev-parse "$tag^{commit}")"
-~~~
+gh run list -w selfhost.yml
+```
 
-Select the run for the tag, not a branch build at the same commit. Check the URL and workflow before downloading. In the same Bash session run the following with the actual run ID.
+Pushing a matching vMAJOR.MINOR.PATCH tag publishes a public GitHub prerelease automatically after checks pass. Only the publish job has write permission. Protect v* tags and review workflow and bootstrap pin changes. Never reuse a published version. Check the result with `gh release view "$tag"`.
 
-~~~bash
-read -rp 'Tag run ID: ' run
-gh run watch "$run" --exit-status
-test "$(gh run view "$run" --json headSha --jq .headSha)" = "$(git rev-parse "$tag^{commit}")"
-test "$(gh run view "$run" --json headBranch --jq .headBranch)" = "$tag"
-out=$(mktemp -d)
-gh run download "$run" -n nox-linux-x86_64 -D "$out"
-(cd "$out" && sha256sum -c SHA256SUMS)
-gh release create "$tag" "$out/nxc-linux-x86_64" "$out/SHA256SUMS" \
-  --verify-tag --draft --prerelease --generate-notes
-gh release view "$tag" --web
-~~~
+The Linux job cross-compiles Windows x64 with MinGW and macOS 13+ Intel and Apple Silicon with Clang and LLD. Separate Windows and Mac runners test version output, type checking and IR emission. These checks do not cover native linking or the full regression suite. See [known limitations](docs/verification/SNAPSHOT.md).
 
-GitHub attaches tagged source automatically. This is a focused bootstrap test, independent of the original full release checks. Keep the draft unpublished until review and the outstanding checks in docs/verification/SNAPSHOT.md are resolved. To publish an approved prerelease use `gh release edit "$tag" --draft=false --prerelease`.
+## Downloads
 
-After publication, promote a compatible driver in a separate reviewed commit. Keep old assets available for older commits.
+```bash
+gh release download v0.122.0 -R QWERTZISM/Nox -D downloads
+(cd downloads && sha256sum -c SHA256SUMS)
+```
 
-~~~bash
-printf '%s\n' "$tag" > bootstrap.tag
-cp "$out/SHA256SUMS" bootstrap.sha256
+On macOS use `shasum -a 256 -c SHA256SUMS`. On Windows use PowerShell Get-FileHash with SHA256. These are unsigned development binaries. Linux users should make nxc-linux-x86_64 executable and use it in the matching source tree. Extract the Windows ZIP or matching Mac archive and run nxc-self.exe or ./nxc-self inside the extracted folder. For native object generation set NIX_LLVM_LIB to the absolute path of the matching LLVM 19.1 DLL, dylib or shared object. Linking also needs a platform toolchain. macOS binaries are not notarized.
+
+## Promote a new bootstrap compiler
+
+Keep bootstrap.tag pinned until the release is available. To adopt a new version, download and verify all assets, then update both pins on a reviewed branch.
+
+```bash
+printf '%s\\n' "$tag" > bootstrap.tag
+grep '  nxc-linux-x86_64$' downloads/SHA256SUMS > bootstrap.sha256
+(cd downloads && sha256sum -c ../bootstrap.sha256)
 git add bootstrap.tag bootstrap.sha256
 git commit -m "Pin bootstrap driver to $tag"
-~~~
+```
 
-Run CI before merging. For incompatible syntax changes, release a compiler that accepts both forms before switching the compiler source to the new syntax.
+Keep previous release assets available for older commits.
