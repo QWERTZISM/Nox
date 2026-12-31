@@ -1,0 +1,1081 @@
+// SPDX-License-Identifier: MIT
+// CLI spec layer (split from std/cli.nx for the
+// 1,200-line file cap; import "std/cli.nx" for the
+// full surface): exit codes, name helpers, CliArg /
+// CliCommand / CliResult values, and CliSpec, the
+// internal spec object CliApp delegates to (command
+// arena, builders, validate_spec, help/usage text,
+// shell completions). CliSpec is not a standalone
+// entry point; its fields/methods are public only so
+// CliApp (std/cli.nx) can delegate and run the parse
+// state machine over the same spec.
+import "nx/argparse.nx"; import "nx/os.nx";
+ function cli_exit_ok():int {return 0;}
+function cli_exit_error():int {return 2;}
+function cli_exit_help():int {return 1007;}
+function cli_exit_version():int {return 1008;}
+function cli_exit_spec():int {return 22;}
+ function cli_cat2(a:string,b:string):string {
+    let out=String.from(a); out.append(b); return out.to_string();
+}
+function cli_dest_of(name:string):string {
+    let body=name;
+    while len(body)>0 && body[0]==45 {
+        body=substr(body,1,(long long)len(body));
+    }
+    let out=String();
+    for i in range(0,(long long)len(body)) {
+        if body[i]==45 {out.append_byte(95);}
+        else {out.append_byte(body[i]);}
+    }
+    return out.to_string();
+}
+function cli_is_negative_number(token:string):bool {
+    if len(token)<2 || token[0]!=45 {return false;}
+    if token[1]>=48 && token[1]<=57 {return true;}
+    return token[1]==46 && len(token)>2 && token[2]>=48 && token[2]<=57;
+}
+function cli_is_option_like(token:string):bool {
+    return len(token)>1 && token[0]==45 && !cli_is_negative_number(token);
+}
+function cli_metavar_of(dest:string):string {
+    let out=String();
+    for i in range(0,(long long)len(dest)) {
+        let b=dest[i];
+        if b>=97 && b<=122 {out.append_byte(b-32);}
+        else {out.append_byte(b);}
+    }
+    return out.to_string();
+}
+function cli_fn_name(prog:string):string {
+    let out=String();
+    for i in range(0,(long long)len(prog)) {
+        let b=prog[i];
+        if (b>=97 && b<=122) || (b>=65 && b<=90) || (b>=48 && b<=57) || b==95 {
+            out.append_byte(b);
+        }else {out.append_byte(95);}
+    }
+    if out.length()==0 {out.append("cli");}
+    return out.to_string();
+}
+// Single-quote escape for fish/zsh/bash literals.
+function cli_sq(text:string):string {
+    let out=String.from("'");
+    for i in range(0,(long long)len(text)) {
+        if text[i]==39 {out.append("'\\''");}
+        else {out.append_byte(text[i]);}
+    }
+    out.append("'"); return out.to_string();
+}
+function cli_name_ok(name:string):bool {
+    if len(name)==0 {return false;}
+    for i in range(0,(long long)len(name)) {
+        let b=name[i];
+        if b==32 || b==47 || b==61 || b==10 || b==39 || b==34 || b==58 {return false;}
+    }
+    return name[0]!=45;
+}
+function cli_env_name_ok(name:string):bool {
+    if len(name)==0 {return false;}
+    let first=name[0];
+    if !((first>=65 && first<=90) || (first>=97 && first<=122) || first==95) {
+        return false;
+    }
+    for i in range(0,(long long)len(name)) {
+        let b=name[i];
+        if !((b>=65 && b<=90) || (b>=97 && b<=122) || (b>=48 && b<=57) || b==95) {return false;}
+    }
+    return true;
+}
+function cli_bool_text(value:string):long long {
+    if value=="true" || value=="1" || value=="yes" || value=="on" {return 1;}
+    if value=="false" || value=="0" || value=="no" || value=="off" {return 0;}
+    return -1;
+}
+ class CliArg {
+    public let name:String; public let short_name:String; public let dest:String; public let kind:String;
+    public let value_type:String; public let required:bool; public let has_default:bool;
+    public let default_value:String; public let env_var:String; public let nargs:String;
+    public let const_value:String; public let metavar:String; public let global_arg:bool;
+    public let help_text:String; public let choices:Vector<string>;
+    public constructor(name:string,short_name:string, kind:string,value_type:string, help_text:string) {
+        self.name=String.from(name); self.short_name=String.from(short_name);
+        self.dest=String.from(cli_dest_of(name)); self.kind=String.from(kind);
+        self.value_type=String.from(value_type); self.required=false; self.has_default=false;
+        self.default_value=String(); self.env_var=String(); self.nargs=String.from("1");
+        self.const_value=String(); self.metavar=String(); self.global_arg=false;
+        self.help_text=String.from(help_text); self.choices=Vector<string>();
+    }
+    public const function is_positional():bool {
+        return self.kind.equals_text("positional");
+    }
+    public const function takes_value():bool {
+        return self.kind.equals_text("option") || self.kind.equals_text("append");
+    }
+    public const function display_metavar():string {
+        if self.metavar.length()>0 {
+            return self.metavar.to_string();
+        }
+        return cli_metavar_of(self.dest.to_string());
+    }
+    public const function clone():CliArg {
+        let out=CliArg(self.name.to_string(), self.short_name.to_string(),
+            self.kind.to_string(),self.value_type.to_string(), self.help_text.to_string());
+        out.dest.clear(); out.dest.append(self.dest.to_string()); out.required=self.required;
+        out.has_default=self.has_default;
+        out.default_value.clear(); out.default_value.append(self.default_value.to_string());
+        out.env_var.clear(); out.env_var.append(self.env_var.to_string());
+        out.nargs.clear(); out.nargs.append(self.nargs.to_string());
+        out.const_value.clear(); out.const_value.append(self.const_value.to_string());
+        out.metavar.clear(); out.metavar.append(self.metavar.to_string()); out.global_arg=self.global_arg;
+        for i in range(0,self.choices.length()) {
+            out.choices.push(self.choices.at(i));
+        }
+        return move out;
+    }
+}
+ class CliCommand {
+    public let name:String; public let help_text:String; public let parent:long long;
+    public let sub_required:bool; public let aliases:Vector<string>; public let args:Vector<CliArg>;
+    public constructor(name:string,help_text:string, parent:long long) {
+        self.name=String.from(name); self.help_text=String.from(help_text); self.parent=parent;
+        self.sub_required=false; self.aliases=Vector<string>(); self.args=Vector<CliArg>();
+    }
+    public function arg_clone(index:long long):CliArg {
+        for i in range(0,index) {
+            let a=self.args.remove(0); self.args.push(move a);
+        }
+        let head=self.args.remove(0); let copy=head.clone(); self.args.push(move head);
+        for i in range(0,self.args.length()-index-1) {
+            let a=self.args.remove(0); self.args.push(move a);
+        }
+        return move copy;
+    }
+    public function replace_arg(index:long long, value:CliArg):void {
+        for i in range(0,index) {
+            let a=self.args.remove(0); self.args.push(move a);
+        }
+        let old=self.args.remove(0); self.args.push(move value);
+        for i in range(0,self.args.length()-index-1) {
+            let a=self.args.remove(0); self.args.push(move a);
+        }
+    }
+    public function clone():CliCommand {
+        let out=CliCommand(self.name.to_string(), self.help_text.to_string(),self.parent);
+        out.sub_required=self.sub_required;
+        for i in range(0,self.aliases.length()) {
+            out.aliases.push(self.aliases.at(i));
+        }
+        // Rotate through args, cloning each.
+        let total=self.args.length();
+        for i in range(0,total) {
+            let a=self.args.remove(0); out.args.push(a.clone()); self.args.push(move a);
+        }
+        return move out;
+    }
+}
+ class CliResult {
+    public let command_path:String; public let command_index:long long; public let namespace:PyNamespace;
+    public let sources:PyNamespace; public let extras:Vector<String>;
+    public constructor(path:String,index:long long, namespace:PyNamespace, sources:PyNamespace,
+                       extras:Vector<String>) {
+        self.command_path=move path; self.command_index=index; self.namespace=move namespace;
+        self.sources=move sources; self.extras=move extras;
+    }
+    public const function get_string_or(name:string, fallback:string):String {
+        return self.namespace.get_string_or(name,fallback);
+    }
+    public const function get_all(name:string):Vector<String> {
+        return self.namespace.get_all(name);
+    }
+    public const function get_int(name:string):Result<long long,int> {
+        return self.namespace.get_int(name);
+    }
+    public const function get_double(name:string):Result<double,int> {
+        return self.namespace.get_double(name);
+    }
+    public const function get_bool(name:string):bool {
+        return self.namespace.get_bool(name);
+    }
+    public const function has(name:string):bool {
+        return self.namespace.has(name);
+    }
+    // "argv", "env:NAME", "default", or "" if unset.
+    public const function source(name:string):String {
+        return self.sources.get_string_or(name,"");
+    }
+    public function clone():CliResult {
+        let extras_copy=Vector<String>(); let total=self.extras.length();
+        for i in range(0,total) {
+            let e=self.extras.remove(0); extras_copy.push(e.clone()); self.extras.push(move e);
+        }
+        return CliResult(self.command_path.clone(), self.command_index,self.namespace.clone(),
+            self.sources.clone(),move extras_copy);
+    }
+}
+ function cli_root_commands(prog:string, description:string):Vector<CliCommand> {
+    let out=Vector<CliCommand>(); out.push(CliCommand(prog,description,-1)); return move out;
+}
+class CliSpec {
+    public let prog:String; public let version:String;
+    public let description:String;
+    public let commands:Vector<CliCommand>;
+    public let error_text:String;
+    public constructor(prog:string,version:string,
+            description:string) {
+        self.prog=String.from(prog);
+        self.version=String.from(version);
+        self.description=String.from(description);
+        self.commands=cli_root_commands(prog,description);
+        self.error_text=String();
+    }
+    public const function prog_name():String {
+        return self.prog.clone();
+    }
+    public const function version_text():String {
+        return self.version.clone();
+    }
+    public const function command_count():long long {
+        return self.commands.length();
+    }
+    public const function last_error():String {
+        return self.error_text.clone();
+    }
+    public function cmd_at(index:long long):CliCommand {
+        for i in range(0,index) {
+            let c=self.commands.remove(0); self.commands.push(move c);
+        }
+        let head=self.commands.remove(0); let copy=head.clone(); self.commands.push(move head);
+        for i in range(0,self.commands.length()-index-1) {
+            let c=self.commands.remove(0); self.commands.push(move c);
+        }
+        return move copy;
+    }
+    public function cmd_replace(index:long long, value:CliCommand):void {
+        for i in range(0,index) {
+            let c=self.commands.remove(0); self.commands.push(move c);
+        }
+        let old=self.commands.remove(0); self.commands.push(move value);
+        for i in range(0,self.commands.length()-index-1) {
+            let c=self.commands.remove(0); self.commands.push(move c);
+        }
+    }
+    public function valid_cmd(index:long long):bool {
+        return index>=0 && index<self.commands.length();
+    }
+    // Returns the new command index, or -1 for a bad
+    // parent (validate_spec reports name clashes).
+    public function add_command(parent:long long, name:string, help_text:string):long long {
+        if !self.valid_cmd(parent) {return -1;}
+        self.commands.push(CliCommand(name,help_text,parent)); return self.commands.length()-1;
+    }
+    public function add_alias(cmd:long long, alias:string):bool {
+        if !self.valid_cmd(cmd) || cmd==0 {return false;}
+        let c=self.cmd_at(cmd); c.aliases.push(alias); self.cmd_replace(cmd,move c); return true;
+    }
+    public function set_subcommand_required( cmd:long long,required:bool):bool {
+        if !self.valid_cmd(cmd) {return false;}
+        let c=self.cmd_at(cmd); c.sub_required=required; self.cmd_replace(cmd,move c); return true;
+    }
+    public function push_arg(cmd:long long, spec_arg:CliArg):long long {
+        if !self.valid_cmd(cmd) {return -1;}
+        let c=self.cmd_at(cmd); c.args.push(move spec_arg); let index=c.args.length()-1;
+        self.cmd_replace(cmd,move c); return index;
+    }
+    public function add_option(cmd:long long,name:string, short_name:string,value_type:string,
+            help_text:string):long long {
+        return self.push_arg(cmd,CliArg(name,short_name, "option",value_type,help_text));
+    }
+    public function add_flag(cmd:long long,name:string, short_name:string,help_text:string):long long {
+        let index=self.push_arg(cmd,CliArg(name,short_name, "flag","bool",help_text));
+        if index>=0 {
+            let ok=self.arg_default(cmd,index,"false");
+        }
+        return index;
+    }
+    public function add_flag_false(cmd:long long, name:string,short_name:string, help_text:string):long long {
+        let index=self.push_arg(cmd,CliArg(name,short_name, "flag_false","bool",help_text));
+        if index>=0 {
+            let ok=self.arg_default(cmd,index,"true");
+        }
+        return index;
+    }
+    public function add_count(cmd:long long,name:string, short_name:string,help_text:string):long long {
+        let index=self.push_arg(cmd,CliArg(name,short_name, "count","int",help_text));
+        if index>=0 {
+            let ok=self.arg_default(cmd,index,"0");
+        }
+        return index;
+    }
+    public function add_append(cmd:long long,name:string, short_name:string,value_type:string,
+            help_text:string):long long {
+        return self.push_arg(cmd,CliArg(name,short_name, "append",value_type,help_text));
+    }
+    public function add_positional(cmd:long long, name:string,value_type:string, help_text:string):long long {
+        let index=self.push_arg(cmd,CliArg(name,"", "positional",value_type,help_text));
+        if index>=0 {
+            let ok=self.arg_required(cmd,index,true);
+        }
+        return index;
+    }
+    public function add_positional_optional(cmd:long long, name:string,value_type:string,
+            help_text:string):long long {
+        let index=self.push_arg(cmd,CliArg(name,"", "positional",value_type,help_text));
+        if index>=0 {
+            let ok=self.arg_nargs(cmd,index,"?","");
+        }
+        return index;
+    }
+    // Variadic positional: required=true is nargs +,
+    // false is nargs *.
+    public function add_variadic(cmd:long long, name:string,value_type:string,required:bool,
+            help_text:string):long long {
+        let index=self.push_arg(cmd,CliArg(name,"", "positional",value_type,help_text));
+        if index>=0 {
+            let nargs="*";
+            if required {nargs="+";}
+            let ok=self.arg_nargs(cmd,index,nargs,""); let ok2=self.arg_required(cmd,index,required);
+        }
+        return index;
+    }
+    public function mutate_arg(cmd:long long, index:long long,field:string, value:string,flag:bool):bool {
+        if !self.valid_cmd(cmd) {return false;}
+        let c=self.cmd_at(cmd);
+        if index<0 || index>=c.args.length() {return false;}
+        let a=c.arg_clone(index);
+        if field=="required" {a.required=flag;}
+        if field=="default" {
+            a.has_default=true; a.default_value.clear(); a.default_value.append(value);
+        }
+        if field=="env" {a.env_var.clear(); a.env_var.append(value);}
+        if field=="global" {a.global_arg=flag;}
+        if field=="metavar" {a.metavar.clear(); a.metavar.append(value);}
+        if field=="dest" {a.dest.clear(); a.dest.append(value);}
+        c.replace_arg(index,move a); self.cmd_replace(cmd,move c); return true;
+    }
+    public function arg_required(cmd:long long, index:long long,required:bool):bool {
+        return self.mutate_arg(cmd,index,"required","", required);
+    }
+    public function arg_default(cmd:long long, index:long long,value:string):bool {
+        return self.mutate_arg(cmd,index,"default",value, false);
+    }
+    public function arg_env(cmd:long long,index:long long, var_name:string):bool {
+        return self.mutate_arg(cmd,index,"env",var_name, false);
+    }
+    public function arg_global(cmd:long long, index:long long,global_arg:bool):bool {
+        return self.mutate_arg(cmd,index,"global","", global_arg);
+    }
+    public function arg_metavar(cmd:long long, index:long long,metavar:string):bool {
+        return self.mutate_arg(cmd,index,"metavar",metavar, false);
+    }
+    public function arg_dest(cmd:long long,index:long long, dest:string):bool {
+        return self.mutate_arg(cmd,index,"dest",dest,false);
+    }
+    public function arg_nargs(cmd:long long, index:long long,nargs:string, const_value:string):bool {
+        if !self.valid_cmd(cmd) {return false;}
+        let c=self.cmd_at(cmd);
+        if index<0 || index>=c.args.length() {return false;}
+        let a=c.arg_clone(index); a.nargs.clear(); a.nargs.append(nargs);
+        a.const_value.clear(); a.const_value.append(const_value); c.replace_arg(index,move a);
+        self.cmd_replace(cmd,move c); return true;
+    }
+    public function arg_choices(cmd:long long, index:long long, choices:Vector<string>):bool {
+        if !self.valid_cmd(cmd) {return false;}
+        let c=self.cmd_at(cmd);
+        if index<0 || index>=c.args.length() {return false;}
+        let a=c.arg_clone(index); a.choices.clear();
+        for i in range(0,choices.length()) {
+            a.choices.push(choices.at(i));
+        }
+        c.replace_arg(index,move a); self.cmd_replace(cmd,move c); return true;
+    }
+    public function children_of(cmd:long long):Vector<long long> {
+        let out=Vector<long long>();
+        for i in range(0,self.commands.length()) {
+            let candidate=self.cmd_at(i);
+            if candidate.parent==cmd {out.push(i);}
+        }
+        return move out;
+    }
+    public function find_child(cmd:long long, token:string):long long {
+        let kids=self.children_of(cmd);
+        for k in range(0,kids.length()) {
+            let child=self.cmd_at(kids.at(k));
+            if child.name.equals_text(token) {
+                return kids.at(k);
+            }
+            for a in range(0,child.aliases.length()) {
+                if child.aliases.at(a)==token {
+                    return kids.at(k);
+                }
+            }
+        }
+        return -1;
+    }
+    // Canonical path below the root: "remote add", or
+    // "" for the root itself.
+    public function command_path(cmd:long long):String {
+        let parts=Vector<string>(); let at=cmd; let guard:long long=0;
+        while at>0 && guard<=self.commands.length() {
+            let c=self.cmd_at(at); parts.push(c.name.to_string()); at=c.parent; guard=guard+1;
+        }
+        let out=String(); let i=parts.length()-1;
+        while i>=0 {
+            if out.length()>0 {out.append(" ");}
+            out.append(parts.at(i)); i=i-1;
+        }
+        return move out;
+    }
+    public function spec_fail(message:string):Result<long long,int> {
+        self.error_text.clear(); self.error_text.append("cli spec error: "); self.error_text.append(message);
+        self.error_text.append("\n"); return Result<long long,int>.err(22);
+    }
+    public function validate_spec():Result<long long,int> {
+        if len(self.prog.to_string())==0 || !cli_name_ok(self.prog.to_string()) {
+            return self.spec_fail("prog must be one word");
+        }
+        for i in range(0,self.commands.length()) {
+            let c=self.cmd_at(i);
+            if i==0 {
+                if c.parent!=-1 {
+                    return self.spec_fail("root parent");
+                }
+            }else {
+                if !cli_name_ok(c.name.to_string()) {
+                    return self.spec_fail( cli_cat2(cli_cat2("bad command name '",c.name.to_string()),"'"));
+                }
+                if !self.valid_cmd(c.parent) || c.parent==i {
+                    return self.spec_fail( cli_cat2(cli_cat2("bad parent for '",c.name.to_string()),"'"));
+                }
+                // Cycle walk.
+                let at=i; let steps:long long=0;
+                while at>0 {
+                    let up=self.cmd_at(at); at=up.parent; steps=steps+1;
+                    if steps>self.commands.length() {
+                        return self.spec_fail( "command parent cycle");
+                    }
+                }
+                for a in range(0,c.aliases.length()) {
+                    let alias=c.aliases.at(a);
+                    if !cli_name_ok(alias) || alias==c.name.to_string() {
+                        return self.spec_fail( cli_cat2(cli_cat2("bad alias '",alias),"'"));
+                    }
+                }
+                // Sibling name/alias uniqueness.
+                for j in range(0,self.commands.length()) {
+                    if j==i {continue;}
+                    let other=self.cmd_at(j);
+                    if other.parent!=c.parent {continue;}
+                    if other.name.equals_text( c.name.to_string()) {
+                        return self.spec_fail(
+                            cli_cat2(cli_cat2("duplicate command '",c.name.to_string()),"'"));
+                    }
+                    for a in range(0,c.aliases.length()) {
+                        if other.name.equals_text( c.aliases.at(a)) {
+                            return self.spec_fail(
+                                cli_cat2(cli_cat2("alias collides with command '",c.aliases.at(a)),"'"));
+                        }
+                        for b in range(0, other.aliases.length()) {
+                            if other.aliases.at(b) ==c.aliases.at(a) {
+                                return self.spec_fail(
+                                    cli_cat2(cli_cat2("duplicate alias '",c.aliases.at(a)),"'"));
+                            }
+                        }
+                    }
+                }
+            }
+            // Per-command spec_arg checks.
+            let seen_variadic=false; let seen_optional_pos=false;
+            for a in range(0,c.args.length()) {
+                let spec_arg=c.arg_clone(a);
+                let arg_type_ok=spec_arg.value_type.equals_text("string")
+                    || spec_arg.value_type.equals_text("int") || spec_arg.value_type.equals_text("double")
+                    || spec_arg.value_type.equals_text("float") || spec_arg.value_type.equals_text("bool");
+                if !arg_type_ok {
+                    return self.spec_fail(cli_cat2(cli_cat2("bad type '",spec_arg.value_type.to_string()),cli_cat2("' for '",cli_cat2(spec_arg.name.to_string(),"'"))));
+                }
+                let nargs_ok=spec_arg.nargs.equals_text("1") || spec_arg.nargs.equals_text("?")
+                    || spec_arg.nargs.equals_text("*") || spec_arg.nargs.equals_text("+");
+                if !nargs_ok {
+                    return self.spec_fail(cli_cat2(cli_cat2("bad nargs '",spec_arg.nargs.to_string()),cli_cat2("' for '",cli_cat2(spec_arg.name.to_string(),"'"))));
+                }
+                if (spec_arg.kind.equals_text("flag") || spec_arg.kind.equals_text("flag_false")
+                    || spec_arg.kind.equals_text("count")) && !spec_arg.nargs.equals_text("1") {
+                    return self.spec_fail(
+                        cli_cat2(cli_cat2("flag/count nargs must be 1: '",spec_arg.name.to_string()),"'"));
+                }
+                if spec_arg.is_positional() {
+                    if !cli_name_ok(spec_arg.name.to_string()) {
+                        return self.spec_fail(
+                            cli_cat2(cli_cat2("bad positional name '",spec_arg.name.to_string()),"'"));
+                    }
+                    if seen_variadic {
+                        return self.spec_fail(
+                            cli_cat2(cli_cat2("positional after variadic: '",spec_arg.name.to_string()),"'"));
+                    }
+                    if spec_arg.nargs.equals_text("*") || spec_arg.nargs.equals_text("+") {
+                        seen_variadic=true;
+                    }
+                    if spec_arg.nargs.equals_text("?") {
+                        seen_optional_pos=true;
+                    }
+                    if spec_arg.required && spec_arg.nargs.equals_text("1") && seen_optional_pos {
+                        return self.spec_fail(
+                            cli_cat2(cli_cat2("required positional after ","optional: '"),cli_cat2(spec_arg.name.to_string(),"'")));
+                    }
+                }else {
+                    let name=spec_arg.name.to_string();
+                    if len(name)<3 || name[0]!=45 || name[1]!=45 || !cli_name_ok(substr(name,2,
+                            (long long)len(name))) {
+                        return self.spec_fail( cli_cat2(cli_cat2("bad option name '",name),"'"));
+                    }
+                    if spec_arg.short_name.length()>0 {
+                        let s=spec_arg.short_name.to_string();
+                        if len(s)!=2 || s[0]!=45 {
+                            return self.spec_fail( cli_cat2(cli_cat2("bad short name '",s),"'"));
+                        }
+                    }
+                }
+                if spec_arg.env_var.length()>0 && !cli_env_name_ok( spec_arg.env_var.to_string()) {
+                    return self.spec_fail(cli_cat2(cli_cat2("bad env var '",spec_arg.env_var.to_string()),"'"));
+                }
+                for x in range(0,spec_arg.choices.length()) {
+                    for y in range(x+1, spec_arg.choices.length()) {
+                        if spec_arg.choices.at(x) ==spec_arg.choices.at(y) {
+                            return self.spec_fail(
+                                cli_cat2(cli_cat2("duplicate choice '",spec_arg.choices.at(x)),"'"));
+                        }
+                    }
+                }
+                for b in range(a+1,c.args.length()) {
+                    let other=c.arg_clone(b);
+                    if other.name.equals_text( spec_arg.name.to_string()) {
+                        return self.spec_fail(
+                            cli_cat2(cli_cat2("duplicate argument '",spec_arg.name.to_string()),"'"));
+                    }
+                    if spec_arg.short_name.length()>0 && other.short_name.equals_text(
+                            spec_arg.short_name.to_string()) {
+                        return self.spec_fail(
+                            cli_cat2(cli_cat2("duplicate short '",spec_arg.short_name.to_string()),"'"));
+                    }
+                    if other.dest.equals_text( spec_arg.dest.to_string()) {
+                        return self.spec_fail(
+                            cli_cat2(cli_cat2("duplicate dest '",spec_arg.dest.to_string()),"'"));
+                    }
+                }
+            }
+        }
+        return Result<long long,int>.ok( self.commands.length());
+    }
+
+    // Packed visible-option lookup: cmd*4096+spec_arg, or
+    // -1 unknown, -2 help, -3 version, -4 ambiguous
+    // (error_text holds the bare message then).
+    public function visible_packed(cmd:long long):Vector<long long> {
+        let out=Vector<long long>();
+        // Ancestors from the root down (globals only),
+        // then the command's own args.
+        let chain=Vector<long long>(); let at=cmd; let guard:long long=0;
+        while at>=0 && guard<=self.commands.length() {
+            chain.push(at);
+            if at==0 {break;}
+            let up=self.cmd_at(at); at=up.parent; guard=guard+1;
+        }
+        let i=chain.length()-1;
+        while i>=0 {
+            let owner=chain.at(i); let c=self.cmd_at(owner);
+            for a in range(0,c.args.length()) {
+                let spec_arg=c.arg_clone(a);
+                if spec_arg.is_positional() {continue;}
+                if owner!=cmd && !spec_arg.global_arg {continue;}
+                out.push(owner*4096+a);
+            }
+            i=i-1;
+        }
+        return move out;
+    }
+    public function packed_arg(packed:long long):CliArg {
+        let owner=packed/4096; let index=packed-owner*4096; let c=self.cmd_at(owner);
+        return c.arg_clone(index);
+    }
+    public function find_option(cmd:long long, token:string):long long {
+        let visible=self.visible_packed(cmd);
+        for v in range(0,visible.length()) {
+            let spec_arg=self.packed_arg(visible.at(v));
+            if spec_arg.name.equals_text(token) || (spec_arg.short_name.length()>0
+                    && spec_arg.short_name.equals_text(token)) {
+                return visible.at(v);
+            }
+        }
+        if len(token)>2 && token[0]==45 && token[1]==45 {
+            // Unambiguous long abbreviation (Python).
+            let found:long long=-1; let matches=Vector<string>();
+            for v in range(0,visible.length()) {
+                let spec_arg=self.packed_arg(visible.at(v));
+                if pyi_starts_with(spec_arg.name.to_string(), token) {
+                    matches.push(spec_arg.name.to_string()); found=visible.at(v);
+                }
+            }
+            if pyi_starts_with("--help",token) {
+                matches.push("--help"); found=-2;
+            }
+            if cmd==0 && self.version.length()>0 && pyi_starts_with("--version",token) {
+                matches.push("--version"); found=-3;
+            }
+            if matches.length()==1 {return found;}
+            if matches.length()>1 {
+                let msg=String.from("ambiguous option: "); msg.append(token); msg.append(" could match ");
+                for m in range(0,matches.length()) {
+                    if m>0 {msg.append(", ");}
+                    msg.append(matches.at(m));
+                }
+                self.error_text.clear(); self.error_text.append(msg.to_string()); return -4;
+            }
+        }
+        return -1;
+    }
+    public function usage_line(cmd:long long):String {
+        let out=String.from("usage: "); out.append(self.prog.to_string()); let path=self.command_path(cmd);
+        if path.length()>0 {
+            out.append(" "); out.append(path.to_string());
+        }
+        out.append(" [-h]");
+        if cmd==0 && self.version.length()>0 {
+            out.append(" [-V]");
+        }
+        let visible=self.visible_packed(cmd);
+        for v in range(0,visible.length()) {
+            let spec_arg=self.packed_arg(visible.at(v)); out.append(" [");
+            out.append(spec_arg.name.to_string());
+            if spec_arg.takes_value() {
+                out.append(" "); out.append(spec_arg.display_metavar());
+                if spec_arg.nargs.equals_text("*") {
+                    out.append(" ...");
+                }
+                if spec_arg.nargs.equals_text("+") {
+                    out.append(" ["); out.append(spec_arg.display_metavar()); out.append(" ...]");
+                }
+                if spec_arg.nargs.equals_text("?") {
+                    out.append("?");
+                }
+            }
+            out.append("]");
+        }
+        let c=self.cmd_at(cmd);
+        for a in range(0,c.args.length()) {
+            let spec_arg=c.arg_clone(a);
+            if !spec_arg.is_positional() {continue;}
+            out.append(" ");
+            if spec_arg.nargs.equals_text("?") {
+                out.append("["); out.append(spec_arg.name.to_string()); out.append("]");
+            }
+            if spec_arg.nargs.equals_text("*") {
+                out.append("["); out.append(spec_arg.name.to_string()); out.append(" ...]");
+            }
+            if spec_arg.nargs.equals_text("+") {
+                out.append(spec_arg.name.to_string()); out.append(" [");
+                out.append(spec_arg.name.to_string()); out.append(" ...]");
+            }
+            if spec_arg.nargs.equals_text("1") {
+                out.append(spec_arg.name.to_string());
+            }
+        }
+        let kids=self.children_of(cmd);
+        if kids.length()>0 {
+            out.append(" ");
+            if c.sub_required {out.append("{");}
+            else {out.append("[{");}
+            for k in range(0,kids.length()) {
+                if k>0 {out.append(",");}
+                let kid=self.cmd_at(kids.at(k)); out.append(kid.name.to_string());
+            }
+            if c.sub_required {out.append("} ...");}
+            else {out.append("} ...]");}
+        }
+        out.append("\n"); return move out;
+    }
+    public function arg_help_suffix(spec_arg:CliArg):String {
+        let out=String();
+        if spec_arg.help_text.length()>0 {
+            out.append(spec_arg.help_text.to_string());
+        }
+        if spec_arg.choices.length()>0 {
+            out.append(" [choices: ");
+            for i in range(0,spec_arg.choices.length()) {
+                if i>0 {out.append("|");}
+                out.append(spec_arg.choices.at(i));
+            }
+            out.append("]");
+        }
+        if spec_arg.env_var.length()>0 {
+            out.append(" [env: "); out.append(spec_arg.env_var.to_string()); out.append("]");
+        }
+        if spec_arg.has_default && !spec_arg.kind.equals_text("flag")
+            && !spec_arg.kind.equals_text("flag_false") && !spec_arg.kind.equals_text("count")
+            && spec_arg.default_value.length()>0 {
+            out.append(" [default: "); out.append(spec_arg.default_value.to_string()); out.append("]");
+        }
+        if spec_arg.required && !spec_arg.is_positional() {
+            out.append(" (required)");
+        }
+        return move out;
+    }
+    public function format_usage(cmd:long long):String {
+        if !self.valid_cmd(cmd) {
+            return String.from(cli_cat2(cli_cat2("usage: ",self.prog.to_string()),"\n"));
+        }
+        return self.usage_line(cmd);
+    }
+    public function format_help(cmd:long long):String {
+        if !self.valid_cmd(cmd) {cmd=0;}
+        let out=self.usage_line(cmd); let c=self.cmd_at(cmd); let blurb=c.help_text.to_string();
+        if cmd==0 {blurb=self.description.to_string();}
+        if len(blurb)>0 {
+            out.append("\n"); out.append(blurb); out.append("\n");
+        }
+        let kids=self.children_of(cmd);
+        if kids.length()>0 {
+            out.append("\ncommands:\n");
+            for k in range(0,kids.length()) {
+                let child=self.cmd_at(kids.at(k)); out.append("  "); out.append(child.name.to_string());
+                if child.aliases.length()>0 {
+                    out.append(" (");
+                    for a in range(0,child.aliases.length()) {
+                        if a>0 {out.append(", ");}
+                        out.append(child.aliases.at(a));
+                    }
+                    out.append(")");
+                }
+                if child.help_text.length()>0 {
+                    out.append("  "); out.append(child.help_text.to_string());
+                }
+                out.append("\n");
+            }
+        }
+        let has_pos=false;
+        for a in range(0,c.args.length()) {
+            let probe=c.arg_clone(a);
+            if probe.is_positional() {has_pos=true;}
+        }
+        if has_pos {
+            out.append("\npositional arguments:\n");
+            for a in range(0,c.args.length()) {
+                let spec_arg=c.arg_clone(a);
+                if !spec_arg.is_positional() {continue;}
+                out.append("  "); out.append(spec_arg.name.to_string());
+                let suffix=self.arg_help_suffix(spec_arg.clone());
+                if suffix.length()>0 {
+                    out.append("  "); out.append(suffix.to_string());
+                }
+                out.append("\n");
+            }
+        }
+        out.append("\noptions:\n"); out.append("  -h, --help  show this help message and exit\n");
+        if cmd==0 && self.version.length()>0 {
+            out.append("  -V, --version  show version and exit\n");
+        }
+        let visible=self.visible_packed(cmd);
+        for v in range(0,visible.length()) {
+            let spec_arg=self.packed_arg(visible.at(v)); out.append("  ");
+            if spec_arg.short_name.length()>0 {
+                out.append(spec_arg.short_name.to_string()); out.append(", ");
+            }
+            out.append(spec_arg.name.to_string());
+            if spec_arg.takes_value() {
+                out.append(" "); out.append(spec_arg.display_metavar());
+            }
+            let suffix=self.arg_help_suffix(spec_arg.clone());
+            if suffix.length()>0 {
+                out.append("  "); out.append(suffix.to_string());
+            }
+            out.append("\n");
+        }
+        return move out;
+    }
+ public function prog_path(cmd:long long):String {
+        let out=String.from(self.prog.to_string()); let path=self.command_path(cmd);
+        if path.length()>0 {
+            out.append(" "); out.append(path.to_string());
+        }
+        return move out;
+    }
+ public function command_words( cmd:long long):Vector<string> {
+        let out=Vector<string>(); out.push("-h"); out.push("--help");
+        if cmd==0 && self.version.length()>0 {
+            out.push("-V"); out.push("--version");
+        }
+        let visible=self.visible_packed(cmd);
+        for v in range(0,visible.length()) {
+            let spec_arg=self.packed_arg(visible.at(v));
+            if spec_arg.short_name.length()>0 {
+                out.push(spec_arg.short_name.to_string());
+            }
+            out.push(spec_arg.name.to_string());
+        }
+        let kids=self.children_of(cmd);
+        for k in range(0,kids.length()) {
+            let kid=self.cmd_at(kids.at(k)); out.push(kid.name.to_string());
+            for a in range(0,kid.aliases.length()) {
+                out.push(kid.aliases.at(a));
+            }
+        }
+        return move out;
+    }
+    // Packed value-taking options across all commands,
+    // first definition of a name wins.
+    public function value_options():Vector<long long> {
+        let out=Vector<long long>(); let names=Vector<string>();
+        for i in range(0,self.commands.length()) {
+            let c=self.cmd_at(i);
+            for a in range(0,c.args.length()) {
+                let spec_arg=c.arg_clone(a);
+                if !spec_arg.takes_value() {continue;}
+                let dup=false;
+                for n in range(0,names.length()) {
+                    if names.at(n)==spec_arg.name.to_string() {
+                        dup=true;
+                    }
+                }
+                if !dup {
+                    names.push(spec_arg.name.to_string()); out.push(i*4096+a);
+                }
+            }
+        }
+        return move out;
+    }
+    public function joined_words( words:Vector<string>):String {
+        let out=String();
+        for i in range(0,words.length()) {
+            if i>0 {out.append(" ");}
+            out.append(words.at(i));
+        }
+        return move out;
+    }
+    public function completion_bash():String {
+        let fn=cli_fn_name(self.prog.to_string()); let out=String.from("# bash completion for ");
+        out.append(self.prog.to_string()); out.append(" (generated by std/cli.nx; do not edit)\n");
+        out.append("_"); out.append(fn);
+        out.append("() {\n");
+        out.append("    local cur prev cmd i\n");
+        out.append("    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n");
+        out.append("    prev=\"\"\n");
+        out.append("    if (( COMP_CWORD > 0 )); then prev=\"${COMP_WORDS[COMP_CWORD-1]}\"; fi\n");
+        out.append("    cmd=\"\"\n"); out.append("    for ((i=1; i<COMP_CWORD; i++)); do\n");
+        out.append("        case \"$cmd:${COMP_WORDS[i]}\" in\n");
+        for i in range(1,self.commands.length()) {
+            let c=self.cmd_at(i); let parent_path=self.command_path(c.parent); let path=self.command_path(i);
+            out.append("            ");
+            out.append(cli_sq(cli_cat2(parent_path.to_string(), cli_cat2(":",c.name.to_string()))));
+            for a in range(0,c.aliases.length()) {
+                out.append("|");
+                out.append(cli_sq(cli_cat2(parent_path.to_string(), cli_cat2(":",c.aliases.at(a)))));
+            }
+            out.append(") cmd="); out.append(cli_sq(path.to_string())); out.append(" ;;\n");
+        }
+        out.append("        esac\n    done\n"); let value_opts=self.value_options();
+        if value_opts.length()>0 {
+            out.append("    case \"$prev\" in\n");
+            for v in range(0,value_opts.length()) {
+                let spec_arg=self.packed_arg(value_opts.at(v)); out.append("        ");
+                out.append(spec_arg.name.to_string());
+                if spec_arg.short_name.length()>0 {
+                    out.append("|"); out.append(spec_arg.short_name.to_string());
+                }
+                out.append(") ");
+                if spec_arg.choices.length()>0 {
+                    let joined=self.joined_words( spec_arg.choices.clone());
+                    out.append("COMPREPLY=( $(compgen -W "); out.append(cli_sq(joined.to_string()));
+                    out.append(" -- \"$cur\") )");
+                }else {
+                    out.append( "COMPREPLY=( $(compgen -f -- \"$cur\") )");
+                }
+                out.append("; return ;;\n");
+            }
+            out.append("    esac\n");
+        }
+        out.append("    case \"$cmd\" in\n");
+        for i in range(0,self.commands.length()) {
+            let path=self.command_path(i); let words=self.command_words(i);
+            let joined=self.joined_words(move words); out.append("        ");
+            out.append(cli_sq(path.to_string())); out.append(") COMPREPLY=( $(compgen -W ");
+            out.append(cli_sq(joined.to_string())); out.append(" -- \"$cur\") ) ;;\n");
+        }
+        out.append("    esac\n}\n");
+        out.append("complete -F _"); out.append(fn); out.append(" ");
+        out.append(cli_sq(self.prog.to_string())); out.append("\n"); return move out;
+    }
+    public function zsh_desc(text:string):string {
+        let out=String();
+        for i in range(0,(long long)len(text)) {
+            if text[i]==58 || text[i]==92 {
+                out.append_byte(92);
+            }
+            if text[i]!=10 {out.append_byte(text[i]);}
+        }
+        return out.to_string();
+    }
+    public function completion_zsh():String {
+        let fn=cli_fn_name(self.prog.to_string()); let out=String.from("#compdef ");
+        out.append(self.prog.to_string()); out.append("\n# zsh completion for ");
+        out.append(self.prog.to_string()); out.append(" (generated by std/cli.nx; do not edit)\n");
+        out.append("_"); out.append(fn);
+        out.append("() {\n");
+        out.append("    local cmd=\"\" i\n"); out.append("    local -a candidates\n");
+        out.append("    for ((i=2; i<CURRENT; i++)); do\n");
+        out.append("        case \"$cmd:${words[i]}\" in\n");
+        for i in range(1,self.commands.length()) {
+            let c=self.cmd_at(i); let parent_path=self.command_path(c.parent); let path=self.command_path(i);
+            out.append("            ");
+            out.append(cli_sq(cli_cat2(parent_path.to_string(), cli_cat2(":",c.name.to_string()))));
+            for a in range(0,c.aliases.length()) {
+                out.append("|");
+                out.append(cli_sq(cli_cat2(parent_path.to_string(), cli_cat2(":",c.aliases.at(a)))));
+            }
+            out.append(") cmd="); out.append(cli_sq(path.to_string())); out.append(" ;;\n");
+        }
+        out.append("        esac\n    done\n"); let value_opts=self.value_options();
+        if value_opts.length()>0 {
+            out.append("    case \"${words[CURRENT-1]}\" in\n");
+            for v in range(0,value_opts.length()) {
+                let spec_arg=self.packed_arg(value_opts.at(v)); out.append("        ");
+                out.append(spec_arg.name.to_string());
+                if spec_arg.short_name.length()>0 {
+                    out.append("|"); out.append(spec_arg.short_name.to_string());
+                }
+                out.append(") ");
+                if spec_arg.choices.length()>0 {
+                    out.append("compadd --");
+                    for ch in range(0, spec_arg.choices.length()) {
+                        out.append(" "); out.append(cli_sq( spec_arg.choices.at(ch)));
+                    }
+                }else {
+                    out.append("_files");
+                }
+                out.append("; return ;;\n");
+            }
+            out.append("    esac\n");
+        }
+        out.append("    case \"$cmd\" in\n");
+        for i in range(0,self.commands.length()) {
+            let path=self.command_path(i); out.append("        "); out.append(cli_sq(path.to_string()));
+            out.append(") candidates=(\n"); let kids=self.children_of(i);
+            for k in range(0,kids.length()) {
+                let kid=self.cmd_at(kids.at(k)); out.append("            ");
+                out.append(cli_sq(cli_cat2(kid.name.to_string(), cli_cat2(":",self.zsh_desc(
+                        kid.help_text.to_string())))));
+                out.append("\n");
+                for a in range(0,kid.aliases.length()) {
+                    out.append("            ");
+                    out.append(cli_sq(cli_cat2(kid.aliases.at(a), cli_cat2(":",self.zsh_desc(
+                            kid.help_text.to_string())))));
+                    out.append("\n");
+                }
+            }
+            out.append("            "); out.append(cli_sq( "-h:show this help message and exit"));
+            out.append("\n            "); out.append(cli_sq( "--help:show this help message and exit"));
+            out.append("\n");
+            if i==0 && self.version.length()>0 {
+                out.append("            "); out.append(cli_sq("-V:show version and exit"));
+                out.append("\n            "); out.append(cli_sq( "--version:show version and exit"));
+                out.append("\n");
+            }
+            let visible=self.visible_packed(i);
+            for v in range(0,visible.length()) {
+                let spec_arg=self.packed_arg(visible.at(v));
+                if spec_arg.short_name.length()>0 {
+                    out.append("            ");
+                    out.append(cli_sq( cli_cat2(spec_arg.short_name.to_string(),cli_cat2(":",self.zsh_desc(
+                            spec_arg.help_text.to_string())))));
+                    out.append("\n");
+                }
+                out.append("            ");
+                out.append(cli_sq(cli_cat2(spec_arg.name.to_string(),cli_cat2(":",self.zsh_desc(
+                        spec_arg.help_text.to_string())))));
+                out.append("\n");
+            }
+            out.append("        ) ;;\n");
+        }
+        out.append("    esac\n"); out.append("    _describe '"); out.append(self.prog.to_string());
+        out.append("' candidates\n}\n");
+        return move out;
+    }
+    public function completion_fish():String {
+        let fn=cli_fn_name(self.prog.to_string()); let out=String.from("# fish completion for ");
+        out.append(self.prog.to_string()); out.append(" (generated by std/cli.nx; do not edit)\n");
+        out.append("# Path condition matches the non-option\n");
+        out.append("# tokens typed so far; positional values\n");
+        out.append("# therefore also count (approximation).\n"); out.append("function __"); out.append(fn);
+        out.append("_path_is\n"); out.append("    set -l want $argv\n"); out.append("    set -l seen\n");
+        out.append("    for tok in (commandline -opc)[2..-1]\n");
+        out.append("        if not string match -q -- '-*' $tok\n");
+        out.append("            set seen $seen $tok\n"); out.append("        end\n    end\n");
+        out.append("    test \"$seen\" = \"$want\"\nend\n"); out.append("complete -c ");
+        out.append(cli_sq(self.prog.to_string())); out.append(" -f\n");
+        for i in range(0,self.commands.length()) {
+            let path=self.command_path(i); let cond=String.from("__"); cond.append(fn);
+            cond.append("_path_is");
+            if path.length()>0 {
+                cond.append(" "); cond.append(path.to_string());
+            }
+            let prefix=String.from("complete -c "); prefix.append(cli_sq(self.prog.to_string()));
+            prefix.append(" -n "); prefix.append(cli_sq(cond.to_string())); let kids=self.children_of(i);
+            for k in range(0,kids.length()) {
+                let kid=self.cmd_at(kids.at(k)); out.append(prefix.to_string()); out.append(" -a ");
+                out.append(cli_sq(kid.name.to_string()));
+                if kid.help_text.length()>0 {
+                    out.append(" -d "); out.append(cli_sq( kid.help_text.to_string()));
+                }
+                out.append("\n");
+                for a in range(0,kid.aliases.length()) {
+                    out.append(prefix.to_string()); out.append(" -a "); out.append(cli_sq(kid.aliases.at(a)));
+                    if kid.help_text.length()>0 {
+                        out.append(" -d "); out.append(cli_sq( kid.help_text.to_string()));
+                    }
+                    out.append("\n");
+                }
+            }
+            out.append(prefix.to_string());
+            out.append(" -s h -l help -d 'show this help message and exit'\n");
+            if i==0 && self.version.length()>0 {
+                out.append(prefix.to_string()); out.append(" -s V -l version -d 'show version and exit'\n");
+            }
+            let visible=self.visible_packed(i);
+            for v in range(0,visible.length()) {
+                let spec_arg=self.packed_arg(visible.at(v)); out.append(prefix.to_string());
+                if spec_arg.short_name.length()>0 {
+                    out.append(" -s "); out.append(substr( spec_arg.short_name.to_string(),1,2));
+                }
+                out.append(" -l ");
+                out.append(substr(spec_arg.name.to_string(),2, (long long)len(spec_arg.name.to_string())));
+                if spec_arg.takes_value() {
+                    if spec_arg.choices.length()>0 {
+                        let joined=self.joined_words( spec_arg.choices.clone()); out.append(" -xa ");
+                        out.append(cli_sq( joined.to_string()));
+                    }else {
+                        out.append(" -r");
+                    }
+                }
+                if spec_arg.help_text.length()>0 {
+                    out.append(" -d "); out.append(cli_sq( spec_arg.help_text.to_string()));
+                }
+                out.append("\n");
+            }
+        }
+        return move out;
+    }
+    public function completion( shell:string):Result<String,int> {
+        if shell=="bash" {
+            return Result<String,int>.ok( self.completion_bash());
+        }
+        if shell=="zsh" {
+            return Result<String,int>.ok( self.completion_zsh());
+        }
+        if shell=="fish" {
+            return Result<String,int>.ok( self.completion_fish());
+        }
+        self.error_text.clear(); self.error_text.append(cli_cat2("cli spec error: unknown ","shell '"));
+        self.error_text.append(shell);
+        self.error_text.append(cli_cat2("' (choose from 'bash', ","'zsh', 'fish')\n"));
+        return Result<String,int>.err(22);
+    }
+}

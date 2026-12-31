@@ -1,0 +1,1199 @@
+// SPDX-License-Identifier: MIT
+import "outcome.nx";
+import "slice.nx";
+import "string.nx";
+import "vector.nx";
+
+// Bytes: an owned byte buffer with byte/text
+// codecs (item 13 tranche B, bytes/text row;
+// clean-room Nox design, Blood not executed or
+// copied). This module does not edit or replace
+// String (std/string.nx, the owned byte string),
+// text.nx or string_ops.nx; Bytes is the distinct
+// bytes-typed value beside them, with explicit
+// conversions in both directions, so a byte buffer
+// and a text string are never silently confused.
+//
+// Semantics: bytes, not codepoints. length() and
+// at() count/index bytes, embedded NUL is ordinary
+// content, and every operation below is defined on
+// the byte sequence. Text enters only through the
+// named conversions/codecs: from_text/to_text use
+// the legacy NUL-terminated string type (to_text
+// traps on embedded NUL, try_to_text returns err
+// instead), decode_utf8 validates strictly before
+// producing a String, and the ascii_* operations
+// touch only bytes below 128 (bytes >=128 pass
+// through unchanged; there is no locale and no
+// Unicode case mapping here -- std/unicode.nx is
+// that module). Where Python's bytes type has an
+// unambiguous meaning it is followed: count of an
+// empty needle is length+1, find of an empty
+// needle is 0, split keeps empty fields including
+// a trailing one, hex decoding ignores ASCII
+// whitespace between byte pairs, like
+// bytes.fromhex, and the
+// is_ascii_* predicates match the bytes methods
+// (empty input is false for all of them).
+//
+// UTF-8 is strict RFC 3629 / Unicode conformance,
+// matching Python bytes.decode("utf-8"): overlong
+// forms, UTF-16 surrogate codepoints, values above
+// U+10FFFF, stray continuation bytes, lead bytes
+// 0xC0/0xC1/0xF5..0xFF and truncated sequences are
+// all invalid. Validation reports the byte offset
+// of the first invalid sequence. There is no
+// lossy/replacement decoding in this module.
+//
+// Base64 decoding is strict (Python
+// b64decode(validate=True) shape): total length a
+// multiple of 4, alphabet characters only, '='
+// padding only as the final one or two characters.
+// Non-zero pad bits are accepted, as Python
+// accepts them. The urlsafe form uses '-'/'_'
+// instead of '+'/'/' and rejects the standard
+// alphabet's '+'/'/'. Hex decoding accepts upper
+// and lower case and ignores ASCII whitespace;
+// an odd digit count or a non-hex, non-whitespace
+// byte is an error.
+//
+// Errors: must-use Result<_,int> with err 1 =
+// argument/range error (negative count or width,
+// out-of-range slice, empty split separator,
+// invalid codepoint, NUL in try_to_text), err 2 =
+// encoding format error (hex/base64), err 3 =
+// result would exceed bytes_max_length() (checked
+// before allocating, never a checked-arithmetic
+// trap). UTF-8 failures use Result<_,long long>
+// whose err is the byte offset of the first
+// invalid sequence (or, for
+// bytes_from_codepoints, the index of the first
+// invalid scalar). at()/set() trap out of range
+// like Vector.at; get()/pop_byte() return none.
+// Parameters are owned (the Nox collection idiom):
+// append(other), equals(other), split(sep) and
+// friends consume their argument; clone it first
+// to keep it. Not thread-safe; share via
+// std/sync.nx.
+//
+// Labelled remainder: no borrowed byte view type
+// of its own (to_slice() snapshots into
+// Slice<unsigned char>, String/BorrowedView cover
+// the borrowed text surface), no lossy UTF-8
+// decoding, no UTF-16/32 codecs, no base32/85, no
+// streaming/incremental codec state (whole-buffer
+// only), and no constant-time guarantees for
+// equals/compare/find.
+function bytes_max_length():long long {
+    return 268435456;
+}
+
+class Bytes {
+    private let data:Vector<unsigned char>;
+    public constructor() {
+        self.data=Vector<unsigned char>();
+    }
+    public static function empty():Bytes {
+        return Bytes();
+    }
+    public static function from_vector(
+            items:Vector<unsigned char>):Bytes {
+        let out=Bytes();
+        out.data.extend(move items);
+        return move out;
+    }
+    public static function from_slice(
+            items:Slice<unsigned char>):Bytes {
+        return Bytes.from_vector(items.to_vector());
+    }
+    public static function from_string(text:String)
+            :Bytes {
+        let out=Bytes();
+        out.data.reserve(text.length());
+        // Bulk memmove (item 15), not a push per byte.
+        out.data.extend_from(text,0,text.length());
+        return move out;
+    }
+    public static function from_text(text:string)
+            :Bytes {
+        let out=Bytes();
+        out.append_text(text);
+        return move out;
+    }
+    // count copies of one byte; err 1 negative,
+    // err 3 past bytes_max_length().
+    public static function repeat_byte(
+            value:unsigned char,count:long long)
+            :Result<Bytes,int> {
+        if count<0 {return Result<Bytes,int>.err(1);}
+        if count>bytes_max_length() {
+            return Result<Bytes,int>.err(3);
+        }
+        let out=Bytes();
+        out.data.reserve(count);
+        // Chunked bulk fill (item 15): <=1 MiB filled
+        // String source, repeated memmoves, instead of
+        // a checked push per byte.
+        let chunk=count;
+        if chunk>1048576 {chunk=1048576;}
+        let src=String();
+        src.resize(chunk,value);
+        let left=count;
+        while left>0 {
+            let take=chunk;
+            if take>left {take=left;}
+            out.data.extend_from(src,0,take);
+            left=left-take;
+        }
+        return Result<Bytes,int>.ok(move out);
+    }
+    public const function length():long long {
+        return self.data.length();
+    }
+    public const function is_empty():bool {
+        return self.data.is_empty();
+    }
+    public const function capacity():long long {
+        return self.data.capacity();
+    }
+    public function reserve(total:long long):void {
+        self.data.reserve(total);
+    }
+    public function clear():void {self.data.clear();}
+    // Trapping byte read, like Vector.at.
+    public const function at(i:long long)
+            :unsigned char {
+        return self.data.at(i);
+    }
+    public const function get(i:long long)
+            :Option<unsigned char> {
+        return self.data.get(i);
+    }
+    public function set(i:long long,
+            value:unsigned char):void {
+        self.data.set(i,value);
+    }
+    public function try_set(i:long long,
+            value:unsigned char):Result<long long,int> {
+        if i<0 || i>=self.data.length() {
+            return Result<long long,int>.err(1);
+        }
+        self.data.set(i,value);
+        return Result<long long,int>.ok(i);
+    }
+    public function push_byte(value:unsigned char)
+            :void {
+        self.data.push(value);
+    }
+    public function pop_byte():Option<unsigned char> {
+        return self.data.try_pop();
+    }
+    // Consumes other; self-append is impossible
+    // because the argument is moved.
+    public function append(other:Bytes):void {
+        self.data.reserve(
+            self.data.length()+other.length());
+        for i in range(0,other.length()) {
+            self.data.push(other.at(i));
+        }
+    }
+    public function append_byte(value:unsigned char)
+            :void {
+        self.data.push(value);
+    }
+    public function append_text(text:string):void {
+        let n=(long long)len(text);
+        self.data.extend_bytes(text,n);
+    }
+    public const function clone():Bytes {
+        return Bytes.from_vector(self.data.clone());
+    }
+    public const function to_vector()
+            :Vector<unsigned char> {
+        return self.data.clone();
+    }
+    // Transfer the bytes out, leaving this empty.
+    public function take_vector()
+            :Vector<unsigned char> {
+        let out=Vector<unsigned char>();
+        out.reserve(self.data.length());
+        self.data.reverse();
+        while self.data.length()>0 {
+            out.push(self.data.pop());
+        }
+        return move out;
+    }
+    public const function to_slice()
+            :Slice<unsigned char> {
+        return Slice<unsigned char>(self.data.clone());
+    }
+    public const function to_string_owned():String {
+        let out=String();
+        out.reserve(self.data.length());
+        for i in range(0,self.data.length()) {
+            out.append_byte(self.data.at(i));
+        }
+        return move out;
+    }
+    // Legacy string form; err 1 when the content
+    // contains a NUL byte a C string cannot hold.
+    public const function try_to_text()
+            :Result<string,int> {
+        if self.index_of_byte(0)>=0 {
+            return Result<string,int>.err(1);
+        }
+        let owned=self.to_string_owned();
+        return Result<string,int>.ok(
+            owned.to_string());
+    }
+    // Trapping form of try_to_text.
+    public const function to_text():string {
+        let made=self.try_to_text();
+        if made.is_err() {
+            panic("Bytes.to_text on embedded NUL");
+        }
+        return made.unwrap();
+    }
+    // Copy of [lo:hi]; err 1 out of range.
+    public const function slice_bytes(lo:long long,
+            hi:long long):Result<Bytes,int> {
+        if lo<0 || hi<lo || hi>self.data.length() {
+            return Result<Bytes,int>.err(1);
+        }
+        let out=Bytes();
+        out.data.reserve(hi-lo);
+        for i in range(lo,hi) {
+            out.data.push(self.data.at(i));
+        }
+        return Result<Bytes,int>.ok(move out);
+    }
+    public function reverse_in_place():void {
+        self.data.reverse();
+    }
+    public const function reversed():Bytes {
+        let out=self.clone();
+        out.reverse_in_place();
+        return move out;
+    }
+    // ---- comparison (other consumed) ----
+    public const function equals(other:Bytes):bool {
+        if self.data.length()!=other.length() {
+            return false;
+        }
+        for i in range(0,self.data.length()) {
+            if self.data.at(i)!=other.at(i) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Lexicographic by unsigned byte: -1, 0 or 1.
+    public const function compare(other:Bytes)
+            :long long {
+        let shared=self.data.length();
+        if other.length()<shared {
+            shared=other.length();
+        }
+        for i in range(0,shared) {
+            if self.data.at(i)<other.at(i) {
+                return -1;
+            }
+            if self.data.at(i)>other.at(i) {
+                return 1;
+            }
+        }
+        if self.data.length()<other.length() {
+            return -1;
+        }
+        if self.data.length()>other.length() {
+            return 1;
+        }
+        return 0;
+    }
+    public const function starts_with(other:Bytes)
+            :bool {
+        if other.length()>self.data.length() {
+            return false;
+        }
+        for i in range(0,other.length()) {
+            if self.data.at(i)!=other.at(i) {
+                return false;
+            }
+        }
+        return true;
+    }
+    public const function ends_with(other:Bytes)
+            :bool {
+        let n=self.data.length();
+        let m=other.length();
+        if m>n {return false;}
+        for i in range(0,m) {
+            if self.data.at(n-m+i)!=other.at(i) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // ---- search ----
+    public const function contains_byte(
+            value:unsigned char):bool {
+        return self.index_of_byte(value)>=0;
+    }
+    public const function index_of_byte(
+            value:unsigned char):long long {
+        for i in range(0,self.data.length()) {
+            if self.data.at(i)==value {return i;}
+        }
+        return -1;
+    }
+    public const function rindex_of_byte(
+            value:unsigned char):long long {
+        let i=self.data.length()-1;
+        while i>=0 {
+            if self.data.at(i)==value {return i;}
+            i=i-1;
+        }
+        return -1;
+    }
+    public const function count_byte(
+            value:unsigned char):long long {
+        let count:long long=0;
+        for i in range(0,self.data.length()) {
+            if self.data.at(i)==value {
+                count=count+1;
+            }
+        }
+        return count;
+    }
+    // First index of needle, or -1. Empty needle
+    // matches at 0. Knuth-Morris-Pratt, so the
+    // scan is O(length+needle) even on adversarial
+    // self-overlapping needles.
+    public const function find(needle:Bytes)
+            :long long {
+        let n=self.data.length();
+        let m=needle.length();
+        if m==0 {return 0;}
+        if m>n {return -1;}
+        let fail=Vector<long long>();
+        fail.reserve(m);
+        for i in range(0,m) {fail.push(0);}
+        let k:long long=0;
+        for i in range(1,m) {
+            while k>0 && needle.at(i)!=needle.at(k) {
+                k=fail.at(k-1);
+            }
+            if needle.at(i)==needle.at(k) {
+                k=k+1;
+            }
+            fail.set(i,k);
+        }
+        let matched:long long=0;
+        for i in range(0,n) {
+            while matched>0 && self.data.at(i)!=
+                    needle.at(matched) {
+                matched=fail.at(matched-1);
+            }
+            if self.data.at(i)==needle.at(matched) {
+                matched=matched+1;
+            }
+            if matched==m {return i-m+1;}
+        }
+        return -1;
+    }
+    public const function contains(needle:Bytes)
+            :bool {
+        return self.find(move needle)>=0;
+    }
+    // Non-overlapping occurrences; empty needle
+    // counts length+1, like Python bytes.count.
+    public const function count(needle:Bytes)
+            :long long {
+        let n=self.data.length();
+        let m=needle.length();
+        if m==0 {return n+1;}
+        if m>n {return 0;}
+        let total:long long=0;
+        let pos:long long=0;
+        while pos<=n-m {
+            let rest_r=self.slice_bytes(pos,n);
+            let rest=rest_r.take();
+            let at=rest.find(needle.clone());
+            if at<0 {break;}
+            total=total+1;
+            pos=pos+at+m;
+        }
+        return total;
+    }
+    // Split on every non-overlapping occurrence
+    // of sep, keeping empty fields (a trailing
+    // separator yields a trailing empty field, an
+    // empty input yields one empty field). err 1
+    // when sep is empty.
+    public const function split(sep:Bytes)
+            :Result<Vector<Bytes>,int> {
+        if sep.is_empty() {
+            return Result<Vector<Bytes>,int>.err(1);
+        }
+        let out=Vector<Bytes>();
+        let n=self.data.length();
+        let m=sep.length();
+        let start:long long=0;
+        while start<=n {
+            let rest_r=self.slice_bytes(start,n);
+            let rest=rest_r.take();
+            let at=rest.find(sep.clone());
+            if at<0 {
+                let tail_r=self.slice_bytes(start,n);
+                let tail=tail_r.take();
+                out.push(move tail);
+                break;
+            }
+            let field_r=self.slice_bytes(
+                start,start+at);
+            let field=field_r.take();
+            out.push(move field);
+            start=start+at+m;
+            if start>n {
+                // Separator ended exactly at the
+                // end: trailing empty field.
+                let empty_field=Bytes();
+                out.push(move empty_field);
+                break;
+            }
+        }
+        return Result<Vector<Bytes>,int>.ok(move out);
+    }
+    public const function split_byte(
+            separator:unsigned char):Vector<Bytes> {
+        let sep=Bytes();
+        sep.push_byte(separator);
+        let made=self.split(move sep);
+        return made.take();
+    }
+    // Join parts with this as separator. err 3
+    // when the result would exceed the cap
+    // (checked as parts are consumed, before the
+    // oversized result is built). Parts are
+    // transferred out of the vector (Bytes is
+    // move-only, so at() cannot copy them out):
+    // reverse + pop yields them in original order.
+    public const function join(parts:Vector<Bytes>)
+            :Result<Bytes,int> {
+        let out=Bytes();
+        parts.reverse();
+        let first=true;
+        while parts.length()>0 {
+            let part=parts.pop();
+            if !first {
+                if self.data.length()>
+                        bytes_max_length()-
+                        out.length() {
+                    return Result<Bytes,int>.err(3);
+                }
+                out.append(self.clone());
+            }
+            first=false;
+            if part.length()>bytes_max_length()-
+                    out.length() {
+                return Result<Bytes,int>.err(3);
+            }
+            out.append(move part);
+        }
+        return Result<Bytes,int>.ok(move out);
+    }
+    // count concatenated copies; err 1 negative,
+    // err 3 past the cap.
+    public const function repeat(count:long long)
+            :Result<Bytes,int> {
+        if count<0 {return Result<Bytes,int>.err(1);}
+        let n=self.data.length();
+        if n>0 && count>bytes_max_length()/n {
+            return Result<Bytes,int>.err(3);
+        }
+        let out=Bytes();
+        out.data.reserve(n*count);
+        for i in range(0,count) {
+            out.append(self.clone());
+        }
+        return Result<Bytes,int>.ok(move out);
+    }
+    // Pad with fill to width; already at or past
+    // width returns a copy unchanged. err 1
+    // negative width, err 3 width past the cap.
+    public const function pad_left(width:long long,
+            fill:unsigned char):Result<Bytes,int> {
+        if width<0 {return Result<Bytes,int>.err(1);}
+        if width>bytes_max_length() {
+            return Result<Bytes,int>.err(3);
+        }
+        if width<=self.data.length() {
+            return Result<Bytes,int>.ok(self.clone());
+        }
+        let pad_r=Bytes.repeat_byte(fill,
+            width-self.data.length());
+        let out=pad_r.take();
+        out.append(self.clone());
+        return Result<Bytes,int>.ok(move out);
+    }
+    public const function pad_right(width:long long,
+            fill:unsigned char):Result<Bytes,int> {
+        if width<0 {return Result<Bytes,int>.err(1);}
+        if width>bytes_max_length() {
+            return Result<Bytes,int>.err(3);
+        }
+        if width<=self.data.length() {
+            return Result<Bytes,int>.ok(self.clone());
+        }
+        let out=self.clone();
+        let pad_r=Bytes.repeat_byte(fill,
+            width-self.data.length());
+        out.append(pad_r.take());
+        return Result<Bytes,int>.ok(move out);
+    }
+    // Python bytes.center placement: the extra
+    // pad byte goes left when both the margin and
+    // the width are odd.
+    public const function center(width:long long,
+            fill:unsigned char):Result<Bytes,int> {
+        if width<0 {return Result<Bytes,int>.err(1);}
+        if width>bytes_max_length() {
+            return Result<Bytes,int>.err(3);
+        }
+        if width<=self.data.length() {
+            return Result<Bytes,int>.ok(self.clone());
+        }
+        let margin=width-self.data.length();
+        let left=margin/2;
+        if margin%2==1 && width%2==1 {
+            left=left+1;
+        }
+        let pad_r=Bytes.repeat_byte(fill,left);
+        let out=pad_r.take();
+        out.append(self.clone());
+        let right_r=Bytes.repeat_byte(fill,
+            margin-left);
+        out.append(right_r.take());
+        return Result<Bytes,int>.ok(move out);
+    }
+    // ---- ASCII ----
+    public const function ascii_upper():Bytes {
+        // SWAR case map (item 15), same 32-byte step
+        // as String.upper/lower; bytes >=128 unchanged.
+        let out=self.clone();
+        let n=out.length();let i:long long=0;
+        while i+32<=n {
+            let x0=(unsigned long long)out.data.at(i+0)|((unsigned long long)out.data.at(i+1)<<8)|((unsigned long long)out.data.at(i+2)<<16)|((unsigned long long)out.data.at(i+3)<<24)|((unsigned long long)out.data.at(i+4)<<32)|((unsigned long long)out.data.at(i+5)<<40)|((unsigned long long)out.data.at(i+6)<<48)|((unsigned long long)out.data.at(i+7)<<56);
+            let x7_0=x0&0x7f7f7f7f7f7f7f7f; let m0=((x7_0+0x1f1f1f1f1f1f1f1f)&~(x7_0+0x0505050505050505)&~x0)&0x8080808080808080; let y0=wrapping_sub(x0,m0>>2); out.data.set(i+0,(unsigned char)(y0&255)); out.data.set(i+1,(unsigned char)((y0>>8)&255)); out.data.set(i+2,(unsigned char)((y0>>16)&255)); out.data.set(i+3,(unsigned char)((y0>>24)&255)); out.data.set(i+4,(unsigned char)((y0>>32)&255)); out.data.set(i+5,(unsigned char)((y0>>40)&255)); out.data.set(i+6,(unsigned char)((y0>>48)&255)); out.data.set(i+7,(unsigned char)((y0>>56)&255));
+            let x1=(unsigned long long)out.data.at(i+8)|((unsigned long long)out.data.at(i+9)<<8)|((unsigned long long)out.data.at(i+10)<<16)|((unsigned long long)out.data.at(i+11)<<24)|((unsigned long long)out.data.at(i+12)<<32)|((unsigned long long)out.data.at(i+13)<<40)|((unsigned long long)out.data.at(i+14)<<48)|((unsigned long long)out.data.at(i+15)<<56);
+            let x7_1=x1&0x7f7f7f7f7f7f7f7f; let m1=((x7_1+0x1f1f1f1f1f1f1f1f)&~(x7_1+0x0505050505050505)&~x1)&0x8080808080808080; let y1=wrapping_sub(x1,m1>>2); out.data.set(i+8,(unsigned char)(y1&255)); out.data.set(i+9,(unsigned char)((y1>>8)&255)); out.data.set(i+10,(unsigned char)((y1>>16)&255)); out.data.set(i+11,(unsigned char)((y1>>24)&255)); out.data.set(i+12,(unsigned char)((y1>>32)&255)); out.data.set(i+13,(unsigned char)((y1>>40)&255)); out.data.set(i+14,(unsigned char)((y1>>48)&255)); out.data.set(i+15,(unsigned char)((y1>>56)&255));
+            let x2=(unsigned long long)out.data.at(i+16)|((unsigned long long)out.data.at(i+17)<<8)|((unsigned long long)out.data.at(i+18)<<16)|((unsigned long long)out.data.at(i+19)<<24)|((unsigned long long)out.data.at(i+20)<<32)|((unsigned long long)out.data.at(i+21)<<40)|((unsigned long long)out.data.at(i+22)<<48)|((unsigned long long)out.data.at(i+23)<<56);
+            let x7_2=x2&0x7f7f7f7f7f7f7f7f; let m2=((x7_2+0x1f1f1f1f1f1f1f1f)&~(x7_2+0x0505050505050505)&~x2)&0x8080808080808080; let y2=wrapping_sub(x2,m2>>2); out.data.set(i+16,(unsigned char)(y2&255)); out.data.set(i+17,(unsigned char)((y2>>8)&255)); out.data.set(i+18,(unsigned char)((y2>>16)&255)); out.data.set(i+19,(unsigned char)((y2>>24)&255)); out.data.set(i+20,(unsigned char)((y2>>32)&255)); out.data.set(i+21,(unsigned char)((y2>>40)&255)); out.data.set(i+22,(unsigned char)((y2>>48)&255)); out.data.set(i+23,(unsigned char)((y2>>56)&255));
+            let x3=(unsigned long long)out.data.at(i+24)|((unsigned long long)out.data.at(i+25)<<8)|((unsigned long long)out.data.at(i+26)<<16)|((unsigned long long)out.data.at(i+27)<<24)|((unsigned long long)out.data.at(i+28)<<32)|((unsigned long long)out.data.at(i+29)<<40)|((unsigned long long)out.data.at(i+30)<<48)|((unsigned long long)out.data.at(i+31)<<56);
+            let x7_3=x3&0x7f7f7f7f7f7f7f7f; let m3=((x7_3+0x1f1f1f1f1f1f1f1f)&~(x7_3+0x0505050505050505)&~x3)&0x8080808080808080; let y3=wrapping_sub(x3,m3>>2); out.data.set(i+24,(unsigned char)(y3&255)); out.data.set(i+25,(unsigned char)((y3>>8)&255)); out.data.set(i+26,(unsigned char)((y3>>16)&255)); out.data.set(i+27,(unsigned char)((y3>>24)&255)); out.data.set(i+28,(unsigned char)((y3>>32)&255)); out.data.set(i+29,(unsigned char)((y3>>40)&255)); out.data.set(i+30,(unsigned char)((y3>>48)&255)); out.data.set(i+31,(unsigned char)((y3>>56)&255));
+            i=i+32; }
+        while i<n {
+            let b=(long long)out.at(i);
+            if b>=97 && b<=122 {
+                out.set(i,(unsigned char)(b-32)); }
+            i=i+1; }
+        return move out;
+    }
+    public const function ascii_lower():Bytes {
+        // SWAR case map (item 15), same 32-byte step
+        // as String.upper/lower; bytes >=128 unchanged.
+        let out=self.clone();
+        let n=out.length();let i:long long=0;
+        while i+32<=n {
+            let x0=(unsigned long long)out.data.at(i+0)|((unsigned long long)out.data.at(i+1)<<8)|((unsigned long long)out.data.at(i+2)<<16)|((unsigned long long)out.data.at(i+3)<<24)|((unsigned long long)out.data.at(i+4)<<32)|((unsigned long long)out.data.at(i+5)<<40)|((unsigned long long)out.data.at(i+6)<<48)|((unsigned long long)out.data.at(i+7)<<56);
+            let x7_0=x0&0x7f7f7f7f7f7f7f7f; let m0=((x7_0+0x3f3f3f3f3f3f3f3f)&~(x7_0+0x2525252525252525)&~x0)&0x8080808080808080; let y0=wrapping_add(x0,m0>>2); out.data.set(i+0,(unsigned char)(y0&255)); out.data.set(i+1,(unsigned char)((y0>>8)&255)); out.data.set(i+2,(unsigned char)((y0>>16)&255)); out.data.set(i+3,(unsigned char)((y0>>24)&255)); out.data.set(i+4,(unsigned char)((y0>>32)&255)); out.data.set(i+5,(unsigned char)((y0>>40)&255)); out.data.set(i+6,(unsigned char)((y0>>48)&255)); out.data.set(i+7,(unsigned char)((y0>>56)&255));
+            let x1=(unsigned long long)out.data.at(i+8)|((unsigned long long)out.data.at(i+9)<<8)|((unsigned long long)out.data.at(i+10)<<16)|((unsigned long long)out.data.at(i+11)<<24)|((unsigned long long)out.data.at(i+12)<<32)|((unsigned long long)out.data.at(i+13)<<40)|((unsigned long long)out.data.at(i+14)<<48)|((unsigned long long)out.data.at(i+15)<<56);
+            let x7_1=x1&0x7f7f7f7f7f7f7f7f; let m1=((x7_1+0x3f3f3f3f3f3f3f3f)&~(x7_1+0x2525252525252525)&~x1)&0x8080808080808080; let y1=wrapping_add(x1,m1>>2); out.data.set(i+8,(unsigned char)(y1&255)); out.data.set(i+9,(unsigned char)((y1>>8)&255)); out.data.set(i+10,(unsigned char)((y1>>16)&255)); out.data.set(i+11,(unsigned char)((y1>>24)&255)); out.data.set(i+12,(unsigned char)((y1>>32)&255)); out.data.set(i+13,(unsigned char)((y1>>40)&255)); out.data.set(i+14,(unsigned char)((y1>>48)&255)); out.data.set(i+15,(unsigned char)((y1>>56)&255));
+            let x2=(unsigned long long)out.data.at(i+16)|((unsigned long long)out.data.at(i+17)<<8)|((unsigned long long)out.data.at(i+18)<<16)|((unsigned long long)out.data.at(i+19)<<24)|((unsigned long long)out.data.at(i+20)<<32)|((unsigned long long)out.data.at(i+21)<<40)|((unsigned long long)out.data.at(i+22)<<48)|((unsigned long long)out.data.at(i+23)<<56);
+            let x7_2=x2&0x7f7f7f7f7f7f7f7f; let m2=((x7_2+0x3f3f3f3f3f3f3f3f)&~(x7_2+0x2525252525252525)&~x2)&0x8080808080808080; let y2=wrapping_add(x2,m2>>2); out.data.set(i+16,(unsigned char)(y2&255)); out.data.set(i+17,(unsigned char)((y2>>8)&255)); out.data.set(i+18,(unsigned char)((y2>>16)&255)); out.data.set(i+19,(unsigned char)((y2>>24)&255)); out.data.set(i+20,(unsigned char)((y2>>32)&255)); out.data.set(i+21,(unsigned char)((y2>>40)&255)); out.data.set(i+22,(unsigned char)((y2>>48)&255)); out.data.set(i+23,(unsigned char)((y2>>56)&255));
+            let x3=(unsigned long long)out.data.at(i+24)|((unsigned long long)out.data.at(i+25)<<8)|((unsigned long long)out.data.at(i+26)<<16)|((unsigned long long)out.data.at(i+27)<<24)|((unsigned long long)out.data.at(i+28)<<32)|((unsigned long long)out.data.at(i+29)<<40)|((unsigned long long)out.data.at(i+30)<<48)|((unsigned long long)out.data.at(i+31)<<56);
+            let x7_3=x3&0x7f7f7f7f7f7f7f7f; let m3=((x7_3+0x3f3f3f3f3f3f3f3f)&~(x7_3+0x2525252525252525)&~x3)&0x8080808080808080; let y3=wrapping_add(x3,m3>>2); out.data.set(i+24,(unsigned char)(y3&255)); out.data.set(i+25,(unsigned char)((y3>>8)&255)); out.data.set(i+26,(unsigned char)((y3>>16)&255)); out.data.set(i+27,(unsigned char)((y3>>24)&255)); out.data.set(i+28,(unsigned char)((y3>>32)&255)); out.data.set(i+29,(unsigned char)((y3>>40)&255)); out.data.set(i+30,(unsigned char)((y3>>48)&255)); out.data.set(i+31,(unsigned char)((y3>>56)&255));
+            i=i+32; }
+        while i<n {
+            let b=(long long)out.at(i);
+            if b>=65 && b<=90 {
+                out.set(i,(unsigned char)(b+32)); }
+            i=i+1; }
+        return move out;
+    }
+    private const function is_space_byte(
+            b:long long):bool {
+        return b==32 || b==9 || b==10 || b==13
+            || b==11 || b==12;
+    }
+    public const function trim_ascii():Bytes {
+        let lo:long long=0;
+        let hi=self.data.length();
+        while lo<hi && self.is_space_byte(
+                (long long)self.data.at(lo)) {
+            lo=lo+1;
+        }
+        while hi>lo && self.is_space_byte(
+                (long long)self.data.at(hi-1)) {
+            hi=hi-1;
+        }
+        let made=self.slice_bytes(lo,hi);
+        return made.take();
+    }
+    public const function ltrim_ascii():Bytes {
+        let lo:long long=0;
+        while lo<self.data.length() &&
+                self.is_space_byte(
+                    (long long)self.data.at(lo)) {
+            lo=lo+1;
+        }
+        let made=self.slice_bytes(
+            lo,self.data.length());
+        return made.take();
+    }
+    public const function rtrim_ascii():Bytes {
+        let hi=self.data.length();
+        while hi>0 && self.is_space_byte(
+                (long long)self.data.at(hi-1)) {
+            hi=hi-1;
+        }
+        let made=self.slice_bytes(0,hi);
+        return made.take();
+    }
+    public const function is_ascii():bool {
+        // SWAR high-bit scan (item 15), 8 bytes/step.
+        let n=self.data.length();let i:long long=0;
+        while i+8<=n {
+            let x=(unsigned long long)self.data.at(i)|((unsigned long long)self.data.at(i+1)<<8)|((unsigned long long)self.data.at(i+2)<<16)|((unsigned long long)self.data.at(i+3)<<24)|((unsigned long long)self.data.at(i+4)<<32)|((unsigned long long)self.data.at(i+5)<<40)|((unsigned long long)self.data.at(i+6)<<48)|((unsigned long long)self.data.at(i+7)<<56);
+            if (x&0x8080808080808080)!=0 {return false;}
+            i=i+8; }
+        while i<n {
+            if (long long)self.data.at(i)>=128 {return false;}
+            i=i+1; }
+        return true;
+    }
+    public const function is_ascii_alpha():bool {
+        if self.is_empty() {return false;}
+        for i in range(0,self.data.length()) {
+            let b=(long long)self.data.at(i);
+            if !((b>=65 && b<=90) ||
+                    (b>=97 && b<=122)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    public const function is_ascii_digit():bool {
+        if self.is_empty() {return false;}
+        for i in range(0,self.data.length()) {
+            let b=(long long)self.data.at(i);
+            if b<48 || b>57 {return false;}
+        }
+        return true;
+    }
+    public const function is_ascii_alnum():bool {
+        if self.is_empty() {return false;}
+        for i in range(0,self.data.length()) {
+            let b=(long long)self.data.at(i);
+            if !((b>=65 && b<=90) ||
+                    (b>=97 && b<=122) ||
+                    (b>=48 && b<=57)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    public const function is_ascii_space():bool {
+        if self.is_empty() {return false;}
+        for i in range(0,self.data.length()) {
+            if !self.is_space_byte(
+                    (long long)self.data.at(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Python bytes.islower: at least one cased
+    // byte, and every cased byte is lower case.
+    public const function is_ascii_lower():bool {
+        let cased=false;
+        for i in range(0,self.data.length()) {
+            let b=(long long)self.data.at(i);
+            if b>=65 && b<=90 {return false;}
+            if b>=97 && b<=122 {cased=true;}
+        }
+        return cased;
+    }
+    public const function is_ascii_upper():bool {
+        let cased=false;
+        for i in range(0,self.data.length()) {
+            let b=(long long)self.data.at(i);
+            if b>=97 && b<=122 {return false;}
+            if b>=65 && b<=90 {cased=true;}
+        }
+        return cased;
+    }
+    // ---- hex ----
+    private const function hex_digit(value:long long,
+            upper:bool):unsigned char {
+        if value<10 {
+            return (unsigned char)(48+value);
+        }
+        if upper {
+            return (unsigned char)(55+value);
+        }
+        return (unsigned char)(87+value);
+    }
+    public const function hex_encode():String {
+        return self.hex_encode_case(false);
+    }
+    public const function hex_encode_upper():String {
+        return self.hex_encode_case(true);
+    }
+    private const function hex_encode_case(
+            upper:bool):String {
+        let out=String();
+        out.reserve(2*self.data.length());
+        for i in range(0,self.data.length()) {
+            let b=(long long)self.data.at(i);
+            out.append_byte(
+                self.hex_digit(b/16,upper));
+            out.append_byte(
+                self.hex_digit(b%16,upper));
+        }
+        return move out;
+    }
+    // Python bytes.fromhex shape: ASCII whitespace
+    // ignored anywhere, case-insensitive; err 2
+    // on an odd digit count or a bad byte.
+    public static function from_hex(text:string)
+            :Result<Bytes,int> {
+        let digits=Vector<long long>();
+        let n=(long long)len(text);
+        for i in range(0,n) {
+            let b=(long long)text_byte(text,i,n);
+            if b==32 || b==9 || b==10 || b==13 ||
+                    b==11 || b==12 {
+                // Python fromhex allows whitespace
+                // only between byte pairs, not
+                // between the digits of a pair.
+                if digits.length()%2==1 {
+                    return Result<Bytes,int>.err(2);
+                }
+                continue;
+            }
+            let value:long long=-1;
+            if b>=48 && b<=57 {value=b-48;}
+            if b>=97 && b<=102 {value=b-87;}
+            if b>=65 && b<=70 {value=b-55;}
+            if value<0 {
+                return Result<Bytes,int>.err(2);
+            }
+            digits.push(value);
+        }
+        if digits.length()%2==1 {
+            return Result<Bytes,int>.err(2);
+        }
+        let out=Bytes();
+        out.data.reserve(digits.length()/2);
+        let i:long long=0;
+        while i<digits.length() {
+            out.data.push((unsigned char)(
+                digits.at(i)*16+digits.at(i+1)));
+            i=i+2;
+        }
+        return Result<Bytes,int>.ok(move out);
+    }
+    // ---- base64 ----
+    private const function b64_char(value:long long,
+            urlsafe:bool):unsigned char {
+        if value<26 {
+            return (unsigned char)(65+value);
+        }
+        if value<52 {
+            return (unsigned char)(71+value);
+        }
+        if value<62 {
+            return (unsigned char)(value-4);
+        }
+        if value==62 {
+            if urlsafe {return 45;}
+            return 43;
+        }
+        if urlsafe {return 95;}
+        return 47;
+    }
+    public const function base64_encode():String {
+        return self.base64_encode_case(false);
+    }
+    public const function base64_encode_urlsafe()
+            :String {
+        return self.base64_encode_case(true);
+    }
+    private const function base64_encode_case(
+            urlsafe:bool):String {
+        let out=String();
+        let n=self.data.length();
+        out.reserve(4*((n+2)/3));
+        let i:long long=0;
+        while i<n {
+            let remaining=n-i;
+            let b0=(long long)self.data.at(i);
+            let b1:long long=0;
+            let b2:long long=0;
+            if remaining>1 {
+                b1=(long long)self.data.at(i+1);
+            }
+            if remaining>2 {
+                b2=(long long)self.data.at(i+2);
+            }
+            out.append_byte(self.b64_char(
+                b0/4,urlsafe));
+            out.append_byte(self.b64_char(
+                (b0%4)*16+b1/16,urlsafe));
+            if remaining>1 {
+                out.append_byte(self.b64_char(
+                    (b1%16)*4+b2/64,urlsafe));
+            }else {
+                out.append_byte(61);
+            }
+            if remaining>2 {
+                out.append_byte(self.b64_char(
+                    b2%64,urlsafe));
+            }else {
+                out.append_byte(61);
+            }
+            i=i+3;
+        }
+        return move out;
+    }
+    public static function from_base64(text:string)
+            :Result<Bytes,int> {
+        return Bytes.from_base64_case(text,false);
+    }
+    public static function from_base64_urlsafe(
+            text:string):Result<Bytes,int> {
+        return Bytes.from_base64_case(text,true);
+    }
+    private static function from_base64_case(
+            text:string,urlsafe:bool)
+            :Result<Bytes,int> {
+        let n=(long long)len(text);
+        if n%4!=0 {return Result<Bytes,int>.err(2);}
+        let values=Vector<long long>();
+        values.reserve(n);
+        let padding:long long=0;
+        for i in range(0,n) {
+            let b=(long long)text_byte(text,i,n);
+            if b==61 {
+                padding=padding+1;
+                values.push(0);
+                continue;
+            }
+            if padding>0 {
+                return Result<Bytes,int>.err(2);
+            }
+            let value:long long=-1;
+            if b>=65 && b<=90 {value=b-65;}
+            if b>=97 && b<=122 {value=b-71;}
+            if b>=48 && b<=57 {value=b+4;}
+            if urlsafe {
+                if b==45 {value=62;}
+                if b==95 {value=63;}
+            }else {
+                if b==43 {value=62;}
+                if b==47 {value=63;}
+            }
+            if value<0 {
+                return Result<Bytes,int>.err(2);
+            }
+            values.push(value);
+        }
+        if padding>2 {
+            return Result<Bytes,int>.err(2);
+        }
+        if padding>0 && n==0 {
+            return Result<Bytes,int>.err(2);
+        }
+        let out=Bytes();
+        out.data.reserve(3*(n/4));
+        let i:long long=0;
+        while i<n {
+            let v0=values.at(i);
+            let v1=values.at(i+1);
+            let v2=values.at(i+2);
+            let v3=values.at(i+3);
+            out.data.push((unsigned char)(
+                v0*4+v1/16));
+            if !(i+4==n && padding>=2) {
+                out.data.push((unsigned char)(
+                    (v1%16)*16+v2/4));
+            }
+            if !(i+4==n && padding>=1) {
+                out.data.push((unsigned char)(
+                    (v2%4)*64+v3));
+            }
+            i=i+4;
+        }
+        return Result<Bytes,int>.ok(move out);
+    }
+    // ---- UTF-8 ----
+    // Iteration: Utf8Cursor(b.clone()) -- there is
+    // no cursor() method because Utf8Cursor is
+    // declared after Bytes and a forward class
+    // reference in a return type is rejected.
+    // The validate/count/codepoints scans below no
+    // longer clone the whole buffer into a cursor
+    // (item 15): they decode in place with the same
+    // strict acceptance, ASCII runs skipping eight
+    // bytes per SWAR word. utf8_packed is
+    // cp*4+(width-1), or -1 invalid/out of range,
+    // matching String.utf8_decode_at.
+    private const function utf8_packed(at:long long)
+            :long long {
+        let n=self.data.length();
+        if at<0 || at>=n {return -1;}
+        let b0=(long long)self.data.at(at);
+        if b0<128 {return b0*4;}
+        let width:long long=0;let cp:long long=0;
+        let lo2:long long=128;let hi2:long long=191;
+        if b0>=194 && b0<=223 {width=2;cp=b0-192;}
+        else {if b0>=224 && b0<=239 {
+            width=3;cp=b0-224;
+            if b0==224 {lo2=160;} if b0==237 {hi2=159;}
+        }else {if b0>=240 && b0<=244 {
+            width=4;cp=b0-240;
+            if b0==240 {lo2=144;} if b0==244 {hi2=143;}
+        }else {return -1;}}}
+        if at+width>n {return -1;}
+        let b1=(long long)self.data.at(at+1);
+        if b1<lo2 || b1>hi2 {return -1;}
+        cp=cp*64+(b1-128);for i in range(2,width) {
+            let b=(long long)self.data.at(at+i);
+            if b<128 || b>191 {return -1;}
+            cp=cp*64+(b-128); }
+        return cp*4+(width-1); }
+    private const function utf8_ascii_skip(i0:long long)
+            :long long {
+        let n=self.data.length();let i=i0;
+        while i+64<=n {
+            let a0=self.data.at(i+0); let a1=self.data.at(i+1); let a2=self.data.at(i+2); let a3=self.data.at(i+3); let a4=self.data.at(i+4); let a5=self.data.at(i+5); let a6=self.data.at(i+6); let a7=self.data.at(i+7);
+            let a8=self.data.at(i+8); let a9=self.data.at(i+9); let a10=self.data.at(i+10); let a11=self.data.at(i+11); let a12=self.data.at(i+12); let a13=self.data.at(i+13); let a14=self.data.at(i+14); let a15=self.data.at(i+15);
+            let a16=self.data.at(i+16); let a17=self.data.at(i+17); let a18=self.data.at(i+18); let a19=self.data.at(i+19); let a20=self.data.at(i+20); let a21=self.data.at(i+21); let a22=self.data.at(i+22); let a23=self.data.at(i+23);
+            let a24=self.data.at(i+24); let a25=self.data.at(i+25); let a26=self.data.at(i+26); let a27=self.data.at(i+27); let a28=self.data.at(i+28); let a29=self.data.at(i+29); let a30=self.data.at(i+30); let a31=self.data.at(i+31);
+            let a32=self.data.at(i+32); let a33=self.data.at(i+33); let a34=self.data.at(i+34); let a35=self.data.at(i+35); let a36=self.data.at(i+36); let a37=self.data.at(i+37); let a38=self.data.at(i+38); let a39=self.data.at(i+39);
+            let a40=self.data.at(i+40); let a41=self.data.at(i+41); let a42=self.data.at(i+42); let a43=self.data.at(i+43); let a44=self.data.at(i+44); let a45=self.data.at(i+45); let a46=self.data.at(i+46); let a47=self.data.at(i+47);
+            let a48=self.data.at(i+48); let a49=self.data.at(i+49); let a50=self.data.at(i+50); let a51=self.data.at(i+51); let a52=self.data.at(i+52); let a53=self.data.at(i+53); let a54=self.data.at(i+54); let a55=self.data.at(i+55);
+            let a56=self.data.at(i+56); let a57=self.data.at(i+57); let a58=self.data.at(i+58); let a59=self.data.at(i+59); let a60=self.data.at(i+60); let a61=self.data.at(i+61); let a62=self.data.at(i+62); let a63=self.data.at(i+63);
+            let hit0=(a0>=128 || a1>=128 || a2>=128 || a3>=128 || a4>=128 || a5>=128 || a6>=128 || a7>=128 || a8>=128 || a9>=128 || a10>=128 || a11>=128 || a12>=128 || a13>=128 || a14>=128 || a15>=128);
+            let hit1=(a16>=128 || a17>=128 || a18>=128 || a19>=128 || a20>=128 || a21>=128 || a22>=128 || a23>=128 || a24>=128 || a25>=128 || a26>=128 || a27>=128 || a28>=128 || a29>=128 || a30>=128 || a31>=128);
+            let hit2=(a32>=128 || a33>=128 || a34>=128 || a35>=128 || a36>=128 || a37>=128 || a38>=128 || a39>=128 || a40>=128 || a41>=128 || a42>=128 || a43>=128 || a44>=128 || a45>=128 || a46>=128 || a47>=128);
+            let hit3=(a48>=128 || a49>=128 || a50>=128 || a51>=128 || a52>=128 || a53>=128 || a54>=128 || a55>=128 || a56>=128 || a57>=128 || a58>=128 || a59>=128 || a60>=128 || a61>=128 || a62>=128 || a63>=128);
+            if hit0 || hit1 || hit2 || hit3 {break;}
+            i=i+64; }
+        return i; }
+    public const function utf8_validate():bool {
+        return self.utf8_first_invalid()<0;
+    }
+    // Byte offset of the first invalid sequence,
+    // or -1 when the whole buffer is valid UTF-8.
+    public const function utf8_first_invalid()
+            :long long {
+        let n=self.data.length();let i:long long=0;
+        while i<n {
+            i=self.utf8_ascii_skip(i);if i>=n {break;}
+            let end=i+32;if end>n {end=n;}
+            while i<end {
+                let d=self.utf8_packed(i);
+                if d<0 {return i;} i=i+d%4+1; } }
+        return -1;
+    }
+    public const function utf8_codepoint_count()
+            :Result<long long,long long> {
+        let n=self.data.length();let i:long long=0;let count:long long=0;
+        while i<n {
+            let j=self.utf8_ascii_skip(i);
+            count=count+(j-i);i=j;if i>=n {break;}
+            let end=i+32;if end>n {end=n;}
+            while i<end {
+                let d=self.utf8_packed(i);
+                if d<0 {
+                    return Result<long long,long long>
+                        .err(i); }
+                i=i+d%4+1;count=count+1; } }
+        return Result<long long,long long>.ok(count);
+    }
+    public const function utf8_codepoints()
+            :Result<Vector<long long>,long long> {
+        let n=self.data.length();let i:long long=0;
+        let out=Vector<long long>();
+        out.reserve(n);
+        while i<n {
+            let d=self.utf8_packed(i);
+            if d<0 {
+                return Result<Vector<long long>,
+                    long long>.err(i); }
+            out.push(d/4);i=i+d%4+1; }
+        return Result<Vector<long long>,long long>
+            .ok(move out);
+    }
+    // Validate, then hand back the text as a
+    // String; err is the first invalid offset.
+    public const function decode_utf8()
+            :Result<String,long long> {
+        let bad=self.utf8_first_invalid();
+        if bad>=0 {
+            return Result<String,long long>.err(bad);
+        }
+        return Result<String,long long>.ok(
+            self.to_string_owned());
+    }
+    // Append one Unicode scalar value encoded as
+    // UTF-8; err 1 when cp is negative, a UTF-16
+    // surrogate, or above U+10FFFF. Returns the
+    // number of bytes appended.
+    public function append_codepoint(cp:long long)
+            :Result<long long,int> {
+        if cp<0 || cp>1114111 ||
+                (cp>=55296 && cp<=57343) {
+            return Result<long long,int>.err(1);
+        }
+        if cp<128 {
+            self.data.push((unsigned char)cp);
+            return Result<long long,int>.ok(1);
+        }
+        if cp<2048 {
+            self.data.push(
+                (unsigned char)(192+cp/64));
+            self.data.push(
+                (unsigned char)(128+cp%64));
+            return Result<long long,int>.ok(2);
+        }
+        if cp<65536 {
+            self.data.push(
+                (unsigned char)(224+cp/4096));
+            self.data.push((unsigned char)(
+                128+(cp/64)%64));
+            self.data.push(
+                (unsigned char)(128+cp%64));
+            return Result<long long,int>.ok(3);
+        }
+        self.data.push(
+            (unsigned char)(240+cp/262144));
+        self.data.push((unsigned char)(
+            128+(cp/4096)%64));
+        self.data.push((unsigned char)(
+            128+(cp/64)%64));
+        self.data.push((unsigned char)(128+cp%64));
+        return Result<long long,int>.ok(4);
+    }
+}
+
+// Codepoint iterator over an owned Bytes copy.
+// next_codepoint returns ok(cp), err(0) at end of
+// input, err(1) on invalid UTF-8 (position() then
+// points at the invalid sequence start and does
+// not advance). Strict: overlong forms,
+// surrogates, values above U+10FFFF, stray
+// continuation bytes and truncated sequences are
+// all invalid, matching Python's UTF-8 decoder.
+class Utf8Cursor {
+    private let data:Bytes;
+    private let pos:long long;
+    public constructor(data:Bytes) {
+        self.data=move data;
+        self.pos=0;
+    }
+    public const function length():long long {
+        return self.data.length();
+    }
+    public const function position():long long {
+        return self.pos;
+    }
+    public const function remaining():long long {
+        return self.data.length()-self.pos;
+    }
+    public function seek_byte(offset:long long)
+            :bool {
+        if offset<0 || offset>self.data.length() {
+            return false;
+        }
+        self.pos=offset;
+        return true;
+    }
+    public function next_codepoint()
+            :Result<long long,int> {
+        let n=self.data.length();
+        if self.pos>=n {
+            return Result<long long,int>.err(0);
+        }
+        let b0=(long long)self.data.at(self.pos);
+        if b0<128 {
+            self.pos=self.pos+1;
+            return Result<long long,int>.ok(b0);
+        }
+        let width:long long=0;
+        let cp:long long=0;
+        let lo2:long long=128;
+        let hi2:long long=191;
+        if b0>=194 && b0<=223 {
+            width=2;
+            cp=b0-192;
+        }else {if b0>=224 && b0<=239 {
+            width=3;
+            cp=b0-224;
+            if b0==224 {lo2=160;}
+            if b0==237 {hi2=159;}
+        }else {if b0>=240 && b0<=244 {
+            width=4;
+            cp=b0-240;
+            if b0==240 {lo2=144;}
+            if b0==244 {hi2=143;}
+        }else {
+            return Result<long long,int>.err(1);
+        }}}
+        if self.pos+width>n {
+            return Result<long long,int>.err(1);
+        }
+        let b1=(long long)self.data.at(self.pos+1);
+        if b1<lo2 || b1>hi2 {
+            return Result<long long,int>.err(1);
+        }
+        cp=cp*64+(b1-128);
+        for i in range(2,width) {
+            let b=(long long)self.data.at(
+                self.pos+i);
+            if b<128 || b>191 {
+                return Result<long long,int>.err(1);
+            }
+            cp=cp*64+(b-128);
+        }
+        self.pos=self.pos+width;
+        return Result<long long,int>.ok(cp);
+    }
+    public function peek_codepoint()
+            :Result<long long,int> {
+        let saved=self.pos;
+        let result=self.next_codepoint();
+        self.pos=saved;
+        return move result;
+    }
+}
+
+// Encode a vector of Unicode scalar values as
+// UTF-8 bytes; err is the index of the first
+// invalid scalar (negative, surrogate, or above
+// U+10FFFF).
+function bytes_from_codepoints(
+        codepoints:Vector<long long>)
+        :Result<Bytes,long long> {
+    let out=Bytes();
+    for i in range(0,codepoints.length()) {
+        let made=out.append_codepoint(
+            codepoints.at(i));
+        if made.is_err() {
+            return Result<Bytes,long long>.err(i);
+        }
+    }
+    return Result<Bytes,long long>.ok(move out);
+}

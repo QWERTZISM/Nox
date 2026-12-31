@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MIT
+// tui-demo: genuinely interactive terminal app on
+// std/tui.nx + std/terminal.nx (item 13 tranche C).
+// No mock controls: the list, input, progress bar,
+// status line and help text are all wired.
+//
+//   Up/Down or j/k   move in the list
+//   Enter (list)     select item (status + progress)
+//   Tab              switch list <-> input
+//   type, Backspace  edit the input
+//   Enter (input)    add the text as a new list item
+//   mouse click      focus / select a list row
+//   q (list focus)   quit        Ctrl+C  quit anywhere
+//
+// Build (std: imports are staged, as with the
+// other projects/ apps): copy this file to the
+// repository root, rewrite the import to
+// "std/tui.nx", then
+//   ./nxc-self build tui-demo.nx -O2 -o /tmp/tui-demo
+// tests/item13c_terminal.py does exactly this.
+// Run it in a real terminal (it refuses non-tty
+// stdin/stdout). Raw mode is restored on exit via
+// the RawTerminal destructor, the alternate screen
+// is left, and a one-line summary is printed.
+import "std:tui";
+
+if argc()>1 && arg(1)=="--help" {
+    print("usage: tui-demo (interactive; q quits)");
+    set_exit_code(0);
+}else {
+    if !term_is_tty(0) || !term_is_tty(1) {
+        print("tui-demo: needs a terminal on stdin/stdout");
+        set_exit_code(1);
+    }else {
+        let size_result=term_size(1);
+        let rows:long long=24;
+        let cols:long long=80;
+        if size_result.is_ok() {
+            let size=size_result.take();
+            if size.rows>0 {rows=size.rows;}
+            if size.cols>0 {cols=size.cols;}
+        }else {
+            let dropped=size_result.take_err();
+        }
+        let raw_result=term_raw_enter(0);
+        if raw_result.is_err() {
+            print("tui-demo: cannot enter raw mode");
+            set_exit_code(1);
+        }else {
+            let raw=raw_result.take();
+            let app=tui_new();
+            let root=app.root_index();
+            let sized=app.set_size(cols,rows);
+            let header=app.add_text(root,
+                String.from(
+                    "Nox tui-demo -- terminal stack"));
+            app.set_fixed(header,1);
+            let header_color=ansi_color_ansi16(14);
+            if header_color.is_ok() {
+                app.set_style(header,AnsiStyle(
+                    header_color.take(),0,
+                    ansi_attr_bold()));
+            }else {
+                let dropped=header_color.take_err();
+            }
+            let middle=app.add_row(root);
+            let list_box=app.add_box(middle,
+                String.from("Items"));
+            app.set_flex(list_box,2);
+            let list=app.add_list(list_box);
+            let items=Vector<String>();
+            items.push(String.from("alpha"));
+            items.push(String.from("beta"));
+            items.push(String.from("gamma"));
+            items.push(String.from("delta"));
+            items.push(String.from("epsilon"));
+            while items.length()>0 {
+                let item=items.remove(0);
+                let count=app.list_add_item(list,
+                    move item);
+            }
+            let side=app.add_col(middle);
+            app.set_flex(side,1);
+            let help=app.add_text(side,String.from(
+                "Tab switches focus. Enter on the list selects; Enter in the input adds an item. q quits from the list, Ctrl+C anywhere."));
+            let progress=app.add_progress(side);
+            app.set_fixed(progress,1);
+            let input=app.add_input(root,
+                String.from("type a new item, Enter adds it"));
+            app.set_fixed(input,1);
+            let status=app.add_text(root,
+                String.from("ready"));
+            app.set_fixed(status,1);
+
+            let enter=ansi_alt_screen_enter();
+            enter.append_owned(ansi_bracketed_paste(true));
+            enter.append_owned(ansi_mouse_sgr(true));
+            enter.append_owned(ansi_cursor_hide());
+            let wrote=term_write(1,move enter);
+            let wrote_ok=wrote.take();
+
+            let parser=TermInputParser();
+            let last_cursor_x:long long=-1;
+            let last_cursor_y:long long=-1;
+            let last_cursor_visible=false;
+            let prev_made=term_screen_new(cols,rows);
+            let prev=prev_made.take();
+            let running=true;
+            while running {
+                app.render_frame();
+                let current=app.screen_clone();
+                let diff=current.diff_encode(
+                    prev.clone());
+                let frame=move diff;
+                let cursor_changed=
+                    app.app_cursor_x()!=last_cursor_x
+                    || app.app_cursor_y()!=last_cursor_y
+                    || app.app_cursor_visible()
+                        !=last_cursor_visible;
+                if frame.length()==0
+                        && !cursor_changed {
+                    let dropped_frame=move frame;
+                }else {
+                last_cursor_x=app.app_cursor_x();
+                last_cursor_y=app.app_cursor_y();
+                last_cursor_visible=
+                    app.app_cursor_visible();
+                if app.app_cursor_visible() {
+                    frame.append_owned(ansi_cursor_to(
+                        app.app_cursor_y()+1,
+                        app.app_cursor_x()+1));
+                    frame.append_owned(
+                        ansi_cursor_show());
+                }else {
+                    frame.append_owned(
+                        ansi_cursor_hide());
+                }
+                let written=term_write(1,move frame);
+                let written_ok=written.take();
+                }
+                prev.copy_from(app.screen_clone());
+
+                let read_result=term_read(0,100);
+                if read_result.is_err() {
+                    running=false;
+                    let dropped=read_result.take_err();
+                }else {
+                    let chunk=read_result.take();
+                    if chunk.eof {running=false;}
+                    let events=parser.feed(
+                        chunk.data.clone());
+                    if events.length()==0 {
+                        let flushed=parser.flush();
+                        events.extend(move flushed);
+                    }
+                    while events.length()>0 {
+                        let event=events.remove(0);
+                        if event.kind==1
+                                && event.code==113
+                                && event.mods==0
+                                && app.focus_index()
+                                    ==list {
+                            app.request_quit();
+                        }else {
+                            let consumed=
+                                app.handle_event(
+                                    event.clone());
+                            let action=
+                                app.last_action_text();
+                            app.clear_action();
+                            if action.length()>0 {
+                                if action.starts_with_text(
+                                        "submit:") {
+                                    let text=
+                                        app.text_of(input);
+                                    if text.length()>0 {
+                                        let count=app
+                                            .list_add_item(
+                                                list,
+                                                text.clone());
+                                        app.set_text(
+                                            input,
+                                            String());
+                                        let note=
+                                            String.from(
+                                                "added: ");
+                                        note.append_owned(
+                                            move text);
+                                        app.set_text(
+                                            status,
+                                            move note);
+                                    }else {
+                                        let dropped_text=
+                                            move text;
+                                    }
+                                }
+                                if action.starts_with_text(
+                                        "activate:") {
+                                    let selected=app
+                                        .list_selected(
+                                            list);
+                                    let item=app
+                                        .list_item_text(
+                                            list,
+                                            selected);
+                                    let note=
+                                        String.from(
+                                            "selected: ");
+                                    note.append_owned(
+                                        move item);
+                                    app.set_text(status,
+                                        move note);
+                                }
+                            }
+                        }
+                        if app.quit_requested() {
+                            running=false;
+                        }
+                    }
+                    // Progress tracks selection.
+                    let selected=app.list_selected(list);
+                    let item_count=app.list_count(list);
+                    if item_count>0 {
+                        app.set_progress(progress,
+                            (selected+1)*1000
+                            /item_count);
+                    }
+                    // Resize poll (no SIGWINCH in the
+                    // stack yet; labelled in
+                    // std/terminal.nx).
+                    let size_now=term_size(1);
+                    if size_now.is_ok() {
+                        let size=size_now.take();
+                        if size.rows>0 && size.cols>0
+                                && (size.rows!=rows
+                                    || size.cols
+                                        !=cols) {
+                            rows=size.rows;
+                            cols=size.cols;
+                            let resized=app.set_size(
+                                cols,rows);
+                            let blank=term_screen_new(
+                                cols,rows);
+                            prev.copy_from(
+                                blank.take());
+                        }
+                    }else {
+                        let dropped=size_now.take_err();
+                    }
+                }
+            }
+            let leave=ansi_mouse_sgr(false);
+            leave.append_owned(
+                ansi_bracketed_paste(false));
+            leave.append_owned(ansi_cursor_show());
+            leave.append_owned(ansi_alt_screen_leave());
+            let wrote_leave=term_write(1,move leave);
+            let leave_ok=wrote_leave.take();
+            let restored=raw.restore();
+            let restored_ok=restored.take();
+            let selected=app.list_selected(list);
+            let item=app.list_item_text(list,selected);
+            let summary=String.from(
+                "tui-demo: selected=");
+            summary.append_owned(move item);
+            summary.append(" input=");
+            let input_text=app.text_of(input);
+            summary.append_owned(move input_text);
+            print(summary.to_string());
+        }
+    }
+}

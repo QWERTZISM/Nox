@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: MIT
+// pprof endpoints (0.91 shape, 0.110 full profiler): Go
+// net/http/pprof layout. Opt-in via app.pprof_enabled
+// (default off); the server's auth and rate limit apply
+// before this runs and user middleware wraps it.
+// /debug/pprof/ index, goroutine (fiber dump + OS threads;
+// ?format=folded), heap/allocs (allocation-site profile +
+// process stats + web counters; ?format=proto|folded),
+// heap/start+stop, block/mutex (contention profiles),
+// block/start+stop, cmdline, symbol?pc=, flamegraph (SVG of
+// the last CPU profile), and profile?seconds=N /
+// profile/start+stop (SIGPROF CPU sampling at 100 Hz with
+// symbolised stacks; ?format=proto|folded|text, default
+// text for 0.91 compatibility — Go clients pass
+// format=proto). Heap/block tracking must be started before
+// the work to be measured. PROFILE.md is the contract.
+// Platform: Linux executed; other POSIX labelled partial,
+// Windows -ENOSYS.
+import "router.nx";
+import "../profile.nx";
+
+function web_pprof_respond_profile(ctx:WebContext,
+        format:String,text:String,folded:String,
+        proto:String):WebContext {
+    if format.equals_text("proto") {
+        ctx.respond(200,"application/octet-stream",move proto);
+        return move ctx;
+    }
+    if format.equals_text("folded") {
+        ctx.respond(200,"text/plain; charset=utf-8",
+                    move folded);
+        return move ctx;
+    }
+    ctx.respond(200,"text/plain; charset=utf-8",move text);
+    return move ctx;
+}
+
+function web_pprof_dispatch(ctx:WebContext,dispatched:long long,
+        status_2xx:long long,status_3xx:long long,
+        status_4xx:long long,status_5xx:long long,
+        connections:long long,uptime_ms:long long):WebContext {
+    let path=ctx.path.clone();
+    if path.equals_text("/debug/pprof/")
+            || path.equals_text("/debug/pprof") {
+        ctx.html(200,String.from("<html><head><title>/debug/pprof/</title></head><body>/debug/pprof/<br><a href=\"goroutine\">goroutine</a><br><a href=\"heap\">heap</a><br><a href=\"allocs\">allocs</a><br><a href=\"block\">block</a><br><a href=\"mutex\">mutex</a><br><a href=\"cmdline\">cmdline</a><br><a href=\"profile?seconds=1\">profile</a><br><a href=\"flamegraph\">flamegraph</a></body></html>"));
+        return move ctx;
+    }
+    if path.equals_text("/debug/pprof/goroutine") {
+        let format=ctx.query_or("format","text");
+        if format.equals_text("folded") {
+            let body=profile_fibers_folded();
+            body.append_owned(profile_threads_folded());
+            ctx.respond(200,"text/plain; charset=utf-8",
+                        move body);
+            return move ctx;
+        }
+        let body=String.from("goroutine profile: Nox fibers and OS threads (no goroutines; handler code runs on reactor workers)\n");
+        body.append_owned(profile_fibers());
+        body.append_owned(profile_threads());
+        ctx.respond(200,"text/plain; charset=utf-8",move body);
+        return move ctx;
+    }
+    if path.equals_text("/debug/pprof/heap/start") {
+        let rate_text=ctx.query_or("rate","1");
+        let parsed=pyi_parse_i64(rate_text.to_string());
+        let rate:long long=1;
+        if parsed.is_ok() {rate=parsed.unwrap();}
+        let r=profile_heap_start(rate);
+        if r<0 {
+            ctx.text(503,"heap profile unavailable or already running");
+            return move ctx;
+        }
+        ctx.text(200,"heap profile started");
+        return move ctx;
+    }
+    if path.equals_text("/debug/pprof/heap/stop") {
+        let text=profile_heap_stop();
+        if text.length()==0 {
+            ctx.text(503,"heap profile not running");
+            return move ctx;
+        }
+        ctx.respond(200,"text/plain; charset=utf-8",move text);
+        return move ctx;
+    }
+    if path.equals_text("/debug/pprof/heap")
+            || path.equals_text("/debug/pprof/allocs") {
+        let format=ctx.query_or("format","text");
+        if format.equals_text("proto")
+                || format.equals_text("folded") {
+            return web_pprof_respond_profile(
+                move ctx,move format,String(),
+                profile_heap_folded(),profile_heap_proto());
+        }
+        let body=profile_heap_text();
+        if body.length()==0 {
+            body.append("heap profile: unavailable on this platform\n");
+        }
+        body.append_owned(profile_stats());
+        body.append("web_dispatched=");
+        body.append_owned(pyi_i64_text(dispatched));
+        body.append("\nweb_status_2xx=");
+        body.append_owned(pyi_i64_text(status_2xx));
+        body.append("\nweb_status_3xx=");
+        body.append_owned(pyi_i64_text(status_3xx));
+        body.append("\nweb_status_4xx=");
+        body.append_owned(pyi_i64_text(status_4xx));
+        body.append("\nweb_status_5xx=");
+        body.append_owned(pyi_i64_text(status_5xx));
+        body.append("\nweb_connections=");
+        body.append_owned(pyi_i64_text(connections));
+        body.append("\nweb_uptime_ms=");
+        body.append_owned(pyi_i64_text(uptime_ms));
+        body.append("\n");
+        ctx.respond(200,"text/plain; charset=utf-8",move body);
+        return move ctx;
+    }
+    if path.equals_text("/debug/pprof/block/start") {
+        let min_text=ctx.query_or("min_ns","1000");
+        let parsed=pyi_parse_i64(min_text.to_string());
+        let min_ns:long long=1000;
+        if parsed.is_ok() {min_ns=parsed.unwrap();}
+        let r=profile_block_start(min_ns);
+        if r<0 {
+            ctx.text(503,"block profile already running");
+            return move ctx;
+        }
+        ctx.text(200,"block profile started");
+        return move ctx;
+    }
+    if path.equals_text("/debug/pprof/block/stop") {
+        let text=profile_block_stop();
+        if text.length()==0 {
+            ctx.text(503,"block profile not running");
+            return move ctx;
+        }
+        ctx.respond(200,"text/plain; charset=utf-8",move text);
+        return move ctx;
+    }
+    if path.equals_text("/debug/pprof/block") {
+        let format=ctx.query_or("format","text");
+        return web_pprof_respond_profile(
+            move ctx,move format,profile_block_text(),
+            profile_block_folded(),profile_block_proto());
+    }
+    if path.equals_text("/debug/pprof/mutex") {
+        let format=ctx.query_or("format","text");
+        return web_pprof_respond_profile(
+            move ctx,move format,profile_mutex_text(),
+            profile_mutex_folded(),profile_mutex_proto());
+    }
+    if path.equals_text("/debug/pprof/cmdline") {
+        let body=String();
+        for i in range(0,argc()) {
+            if i>0 {body.append_byte(0);}
+            body.append(arg(i));
+        }
+        ctx.respond(200,"text/plain; charset=utf-8",move body);
+        return move ctx;
+    }
+    if path.equals_text("/debug/pprof/symbol") {
+        let pc_text=ctx.query_or("pc","0");
+        let parsed=pyi_parse_i64(pc_text.to_string());
+        let pc:long long=0;
+        if parsed.is_ok() {pc=parsed.unwrap();}
+        ctx.respond(200,"text/plain; charset=utf-8",
+                    profile_symbol(pc));
+        return move ctx;
+    }
+    if path.equals_text("/debug/pprof/flamegraph") {
+        let folded=profile_cpu_folded();
+        if profile_cpu_samples()<=0 {
+            ctx.text(409,"no cpu profile yet; run profile first");
+            return move ctx;
+        }
+        ctx.respond(200,"image/svg+xml",
+                    profile_flame_svg(move folded,
+                                      "cpu flamegraph"));
+        return move ctx;
+    }
+    if path.equals_text("/debug/pprof/profile/start") {
+        let r=profile_cpu_start(100);
+        if r<0 {
+            ctx.text(503,"cpu profile unavailable or already running");
+            return move ctx;
+        }
+        ctx.text(200,"cpu profile started");
+        return move ctx;
+    }
+    if path.equals_text("/debug/pprof/profile/stop") {
+        let format=ctx.query_or("format","text");
+        let text=profile_cpu_stop();
+        if text.length()==0 {
+            ctx.text(503,"cpu profile not running");
+            return move ctx;
+        }
+        return web_pprof_respond_profile(
+            move ctx,move format,move text,
+            profile_cpu_folded(),profile_cpu_proto());
+    }
+    if path.equals_text("/debug/pprof/profile") {
+        let seconds_text=ctx.query_or("seconds","1");
+        let parsed=pyi_parse_i64(seconds_text.to_string());
+        let seconds:long long=1;
+        if parsed.is_ok() {seconds=parsed.unwrap();}
+        if seconds<1 {seconds=1;}
+        if seconds>30 {seconds=30;}
+        let format=ctx.query_or("format","text");
+        let r=profile_cpu_start(100);
+        if r<0 {
+            ctx.text(503,"cpu profile unavailable (SIGPROF owned or platform unsupported)");
+            return move ctx;
+        }
+        let _slept=time_sleep((double)seconds);
+        let text=profile_cpu_stop();
+        if text.length()==0 {
+            ctx.text(503,"cpu profile stop failed");
+            return move ctx;
+        }
+        return web_pprof_respond_profile(
+            move ctx,move format,move text,
+            profile_cpu_folded(),profile_cpu_proto());
+    }
+    ctx.json_error(404,"unknown pprof endpoint");
+    return move ctx;
+}

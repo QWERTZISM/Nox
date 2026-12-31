@@ -1,0 +1,652 @@
+// SPDX-License-Identifier: MIT
+// net/http depth (0.91): HTTP/2 over TLS with ALPN plus
+// HTTP/1.1 fallback, one WebApp handler for both (the Go
+// ListenAndServeTLS shape). Import "std:web/http_depth".
+//
+// Server: HttpsServer<T> accepts TLS connections, negotiates
+// ALPN "h2,http/1.1" (server preference), and dispatches
+// either protocol through the same WebServer.dispatch path
+// as the cleartext reactor, so routing, middleware, CORS,
+// rate limit, auth, sessions, static files and pprof behave
+// identically; ctx.protocol is "h2" or "HTTP/1.1". A client
+// offering only http/1.1, or no ALPN at all, gets HTTP/1.1
+// (Go behaviour). Labelled limits: this accept loop is
+// synchronous, one connection at a time (like H2Server and
+// the tier-2 ssl accept loop) — TLS termination inside the
+// epoll reactor / multi-worker reuseport is not claimed;
+// use the supervisor with one process per port or a proxy
+// for concurrent TLS load. WebSocket/SSE upgrades over TLS
+// are not claimed (dispatch answers them as plain responses
+// only if the handler also responds; upgrade==1/2 returns
+// 501 here). Timeouts from WebServerConfig apply as socket
+// deadlines per phase (header/read/write/idle).
+//
+// Client: https_connect offers ALPN (default
+// "h2,http/1.1") and returns an HttpsClient whose get/post
+// speak whichever protocol was negotiated; h2_connect_tls
+// requires h2 (err 2009 on ALPN mismatch). Certificate
+// verification is on: cafile "" uses the default CA paths,
+// otherwise cafile is the CA bundle to verify against, and
+// the hostname is always checked.
+import "supervisor.nx";
+import "http2.nx";
+
+class HttpsResponse {
+    public let status:long long;
+    public let headers:PyHeaders;
+    public let body:String;
+    public let protocol:String;
+    public constructor(status:long long,headers:PyHeaders,
+                       body:String,protocol:String) {
+        self.status=status;
+        self.headers=move headers;
+        self.body=move body;
+        self.protocol=move protocol;
+    }
+}
+
+function https_dummy_socket():PySocket {
+    let dummy=PySocket(-1,2,1);
+    let detached=dummy.detach_fd();
+    return move dummy;
+}
+function https_h2_connection(tls:PyTlsSocket,is_server:bool)
+        :H2Connection {
+    let conn=H2Connection(https_dummy_socket(),is_server);
+    conn.attach_tls(move tls);
+    return move conn;
+}
+function https_client_context(cafile:string)
+        :Result<PySslContext,int> {
+    if cafile=="" {
+        return ssl_create_default_context();
+    }
+    let ctx_r=ssl_client_context(ssl_CERT_REQUIRED());
+    if ctx_r.is_err() {return move ctx_r;}
+    let ctx=ctx_r.take();
+    let loaded=ctx.load_verify_locations(cafile);
+    if loaded.is_err() {
+        return Result<PySslContext,int>.err(
+            loaded.unwrap_err());
+    }
+    return Result<PySslContext,int>.ok(move ctx);
+}
+
+class HttpsClient {
+    public let alpn:String;
+    public let host:String;
+    public let port:long long;
+    public let h2:Option<H2Connection>;
+    public let tls:Option<PyTlsSocket>;
+    public constructor(alpn:String,host:string,port:long long) {
+        self.alpn=move alpn;
+        self.host=String.from(host);
+        self.port=port;
+        self.h2=none<H2Connection>();
+        self.tls=none<PyTlsSocket>();
+    }
+    public const function protocol():String {
+        if self.alpn.equals_text("h2") {
+            return String.from("h2");
+        }
+        return String.from("HTTP/1.1");
+    }
+    public function close():void {
+        if self.h2.is_some() {
+            let conn=self.h2.take();
+            conn.close();
+        }
+        if self.tls.is_some() {
+            let sock=self.tls.take();
+            sock.close();
+        }
+    }
+    public function get(path:string)
+            :Result<HttpsResponse,int> {
+        return self.request("GET",path,String());
+    }
+    public function post(path:string,body:String)
+            :Result<HttpsResponse,int> {
+        return self.request("POST",path,move body);
+    }
+    public function request(method:string,path:string,
+                            body:String)
+            :Result<HttpsResponse,int> {
+        if self.h2.is_some() {
+            return self.request_h2(method,path,move body);
+        }
+        return self.request_http1(method,path,move body);
+    }
+    private function request_h2(method:string,path:string,
+                                body:String)
+            :Result<HttpsResponse,int> {
+        let conn=self.h2.take();
+        let headers=H2HeaderList();
+        headers.add(":method",method);
+        headers.add(":scheme","https");
+        headers.add(":path",path);
+        let authority=self.host.clone();
+        authority.append(":");
+        authority.append_owned(pyi_i64_text(self.port));
+        headers.add_owned(String.from(":authority"),
+                          move authority);
+        if body.length()>0 {
+            headers.add_owned(
+                String.from("content-length"),
+                pyi_i64_text(body.length()));
+        }
+        let result=conn.request(move headers,move body);
+        self.h2.replace(move conn);
+        if result.is_err() {
+            return Result<HttpsResponse,int>.err(
+                result.unwrap_err());
+        }
+        let stream=result.take();
+        let response_headers=PyHeaders();
+        for i in range(0,stream.headers.length()) {
+            let name=stream.headers.name_at(i);
+            if name.length()>0 && name.byte_at(0)==58 {
+                continue;
+            }
+            let value=stream.headers.value_at(i);
+            response_headers.add(name.to_string(),
+                                 value.to_string());
+        }
+        return Result<HttpsResponse,int>.ok(HttpsResponse(
+            stream.status(),move response_headers,
+            stream.body.clone(),String.from("h2")));
+    }
+    private function request_http1(method:string,path:string,
+                                   body:String)
+            :Result<HttpsResponse,int> {
+        if self.tls.is_none() {
+            return Result<HttpsResponse,int>.err(9);
+        }
+        let sock=self.tls.take();
+        let head=String.from(method);
+        head.append(" ");
+        head.append(path);
+        head.append(" HTTP/1.1\r\nHost: ");
+        head.append_owned(self.host.clone());
+        head.append(":");
+        head.append_owned(pyi_i64_text(self.port));
+        head.append("\r\nConnection: close\r\n");
+        if body.length()>0 {
+            head.append("Content-Length: ");
+            head.append_owned(pyi_i64_text(body.length()));
+            head.append("\r\n");
+        }
+        head.append("\r\n");
+        head.append_owned(body.clone());
+        let sent=sock.sendall(move head);
+        if sent.is_err() {
+            let code=sent.unwrap_err();
+            self.tls.replace(move sock);
+            return Result<HttpsResponse,int>.err(code);
+        }
+        let raw=String();
+        let reading=true;
+        let recv_error:long long=0;
+        while reading {
+            let chunk_r=sock.recv(65536);
+            if chunk_r.is_err() {
+                recv_error=(long long)chunk_r.unwrap_err();
+                reading=false;
+            }else {
+                let chunk=chunk_r.take();
+                if chunk.length()==0 {reading=false;drop(chunk);}
+                else {raw.append_owned(move chunk);}
+            }
+        }
+        self.tls.replace(move sock);
+        if recv_error!=0 && raw.length()==0 {
+            return Result<HttpsResponse,int>.err(
+                (int)recv_error);
+        }
+        // Parse the response head directly (status line,
+        // headers, then Content-Length / chunked / close-
+        // delimited body). Connection: close was requested,
+        // so raw holds the whole response.
+        let head_end=web_find(raw.clone(),
+                              String.from("\r\n\r\n"),0);
+        if head_end<0 {
+            return Result<HttpsResponse,int>.err(2001);
+        }
+        let response_head=raw.substring(0,head_end);
+        let head_lines=web_split_lines(response_head.clone());
+        if head_lines.length()==0 {
+            return Result<HttpsResponse,int>.err(2001);
+        }
+        let parts=pyi2_split(head_lines.at(0),32);
+        if parts.length()<2
+                || !pyi_starts_with(parts.at(0),"HTTP/") {
+            return Result<HttpsResponse,int>.err(2001);
+        }
+        let status_parsed=pyi_parse_i64(parts.at(1));
+        if status_parsed.is_err() {
+            return Result<HttpsResponse,int>.err(2001);
+        }
+        let status=status_parsed.unwrap();
+        let response_headers=PyHeaders();
+        for i in range(1,head_lines.length()) {
+            let line=String.from(head_lines.at(i));
+            let colon=line.find_byte(58);
+            if colon<=0 {continue;}
+            let name=line.substring(0,colon);
+            let value=line.substring(colon+1,line.length());
+            let trimmed=pyi_trim(value.to_string());
+            response_headers.add(name.to_string(),trimmed);
+        }
+        let body_start=head_end+4;
+        let response_body=String();
+        let transfer=response_headers.get_or(
+            "Transfer-Encoding","");
+        if pyi_ascii_lower(transfer.to_string())=="chunked" {
+            response_body.append_owned(web_decode_chunked(
+                raw.clone(),body_start,10485760));
+        }else {
+            if response_headers.contains("Content-Length") {
+                let length_text=response_headers.get_or(
+                    "Content-Length","0");
+                let length_parsed=pyi_parse_i64(
+                    length_text.to_string());
+                let length:long long=0;
+                if length_parsed.is_ok() {
+                    length=length_parsed.unwrap();
+                }
+                if length<0
+                        || body_start+length>raw.length() {
+                    return Result<HttpsResponse,int>.err(2001);
+                }
+                response_body.append_owned(raw.substring(
+                    body_start,body_start+length));
+            }else {
+                response_body.append_owned(raw.substring(
+                    body_start,raw.length()));
+            }
+        }
+        return Result<HttpsResponse,int>.ok(HttpsResponse(
+            status,move response_headers,move response_body,
+            String.from("HTTP/1.1")));
+    }
+}
+
+function https_connect(host:string,port:long long,
+                       timeout_ms:long long,cafile:string,
+                       protocols:string)
+        :Result<HttpsClient,int> {
+    let ctx_r=https_client_context(cafile);
+    if ctx_r.is_err() {
+        return Result<HttpsClient,int>.err(ctx_r.unwrap_err());
+    }
+    let ctx=ctx_r.take();
+    let offered=protocols;
+    if offered=="" {offered="h2,http/1.1";}
+    let alpn_set=ctx.set_alpn_protocols(offered);
+    if alpn_set.is_err() {
+        return Result<HttpsClient,int>.err(
+            alpn_set.unwrap_err());
+    }
+    let connected=socket_create_connection(host,port,
+                                           timeout_ms);
+    if connected.is_err() {
+        return Result<HttpsClient,int>.err(
+            connected.unwrap_err());
+    }
+    let wrapped=ctx.wrap_socket(connected.take(),host);
+    if wrapped.is_err() {
+        return Result<HttpsClient,int>.err(
+            wrapped.unwrap_err());
+    }
+    let tls=wrapped.take();
+    let negotiated=tls.alpn();
+    let client=HttpsClient(negotiated.clone(),host,port);
+    if negotiated.equals_text("h2") {
+        let conn=https_h2_connection(move tls,false);
+        let handshake=conn.client_handshake();
+        if handshake.is_err() {
+            return Result<HttpsClient,int>.err(
+                handshake.unwrap_err());
+        }
+        client.h2.replace(move conn);
+    }else {
+        client.tls.replace(move tls);
+    }
+    return Result<HttpsClient,int>.ok(move client);
+}
+// Require HTTP/2: err 2009 when ALPN selects anything else.
+function h2_connect_tls(host:string,port:long long,
+                        timeout_ms:long long,cafile:string)
+        :Result<H2Connection,int> {
+    let client_r=https_connect(host,port,timeout_ms,cafile,
+                               "h2");
+    if client_r.is_err() {
+        return Result<H2Connection,int>.err(
+            client_r.unwrap_err());
+    }
+    let client=client_r.take();
+    if client.h2.is_none() {
+        client.close();
+        return Result<H2Connection,int>.err(2009);
+    }
+    return Result<H2Connection,int>.ok(client.h2.take());
+}
+
+class HttpsServer<T> {
+    public let web:WebServer<T>;
+    public let certfile:String;
+    public let keyfile:String;
+    public let protocols:String;
+    public let max_requests_per_conn:long long;
+    public let h2_connections:long long;
+    public let http1_connections:long long;
+    public constructor(app:T,config:WebServerConfig,
+                       certfile:string,keyfile:string) {
+        self.web=WebServer<T>(move app,move config);
+        self.certfile=String.from(certfile);
+        self.keyfile=String.from(keyfile);
+        self.protocols=String.from("h2,http/1.1");
+        self.max_requests_per_conn=0;
+        self.h2_connections=0;
+        self.http1_connections=0;
+    }
+    // Accept loop: max_connections 0 = serve until
+    // SIGINT/SIGTERM (checked between connections; the
+    // in-flight connection drains under its timeouts).
+    // Returns connections served, negative errno/1002 on
+    // setup failure.
+    public function serve(max_connections:long long):long long {
+        let ctx_r=ssl_server_context(
+            self.certfile.to_string(),self.keyfile.to_string());
+        if ctx_r.is_err() {
+            return -(long long)ctx_r.unwrap_err();
+        }
+        let ctx=ctx_r.take();
+        let alpn_set=ctx.set_alpn_protocols(
+            self.protocols.to_string());
+        if alpn_set.is_err() {
+            return -(long long)alpn_set.unwrap_err();
+        }
+        let listener_r=h2_listen(
+            self.web.config.host.to_string(),
+            self.web.config.port);
+        if listener_r.is_err() {
+            return -(long long)listener_r.unwrap_err();
+        }
+        let listener=listener_r.take();
+        let installed:int=0;
+        unsafe {
+            installed=nx2_signal_install(2);
+            installed=nx2_signal_install(15);
+        }
+        let connections:long long=0;
+        while max_connections==0
+                || connections<max_connections {
+            let signal:int=0;
+            unsafe {signal=nx2_signal_pending();}
+            if signal!=0 {break;}
+            let accepted=listener.accept();
+            if accepted.is_err() {
+                if connections>0 {return connections;}
+                return -(long long)accepted.unwrap_err();
+            }
+            let peer=accepted.take();
+            let handshake_timeout=
+                self.web.config.read_header_timeout_ms;
+            if handshake_timeout<=0 {
+                handshake_timeout=
+                    self.web.config.read_timeout_ms;
+            }
+            if handshake_timeout>0 {
+                let _ =peer.settimeout_ms(handshake_timeout);
+            }
+            let remote=String.from("unknown");
+            let peer_name=peer.getpeername();
+            if peer_name.is_ok() {
+                let addr=peer_name.take();
+                remote.clear();
+                remote.append_owned(addr.host.clone());
+            }
+            let wrapped=ctx.wrap_socket(move peer,"");
+            if wrapped.is_err() {
+                connections=connections+1;
+                continue;
+            }
+            let tls=wrapped.take();
+            let negotiated=tls.alpn();
+            if negotiated.equals_text("h2") {
+                self.h2_connections=self.h2_connections+1;
+                let conn=https_h2_connection(move tls,true);
+                let handled=self.serve_h2(move conn,
+                                          move remote);
+            }else {
+                self.http1_connections=
+                    self.http1_connections+1;
+                let handled=self.serve_http1(move tls,
+                                             move remote);
+            }
+            connections=connections+1;
+        }
+        listener.close();
+        return connections;
+    }
+    private function ctx_from_h2(request:H2Request,
+                                 remote:String):WebContext {
+        let target=request.path();
+        let qmark=target.find_byte(63);
+        let path=target.clone();
+        let query=String();
+        if qmark>=0 {
+            path.clear();
+            path.append_owned(target.substring(0,qmark));
+            query.clear();
+            query.append_owned(
+                target.substring(qmark+1,target.length()));
+        }
+        let headers=PyHeaders();
+        for i in range(0,request.headers.length()) {
+            let name=request.headers.name_at(i);
+            if name.length()>0 && name.byte_at(0)==58 {
+                continue;
+            }
+            let value=request.headers.value_at(i);
+            headers.add(name.to_string(),value.to_string());
+        }
+        if !headers.contains("Host") {
+            let authority=request.authority();
+            if authority.length()>0 {
+                headers.add("Host",authority.to_string());
+            }
+        }
+        let ctx=WebContext(request.method(),
+            web_url_decode(path.to_string(),false),
+            move query,move headers,request.body.clone(),
+            move remote);
+        ctx.protocol.clear();
+        ctx.protocol.append("h2");
+        return move ctx;
+    }
+    private function serve_h2(conn:H2Connection,
+                              remote:String):long long {
+        let timeout=self.web.config.read_timeout_ms;
+        if timeout>0 {
+            let _ =conn.set_timeout_ms(timeout);
+        }
+        let handshake=conn.server_handshake();
+        if handshake.is_err() {return -1;}
+        let handled:long long=0;
+        while true {
+            let done=conn.take_any_completed();
+            if done.is_some() {
+                let stream=done.take();
+                let request=H2Request(stream.stream_id,
+                    stream.headers.clone(),stream.body.clone(),
+                    stream.trailers.clone());
+                let method=request.method();
+                let ctx=self.ctx_from_h2(move request,
+                                         remote.clone());
+                let ctx2=self.web.dispatch(move ctx);
+                let response=H2Response(ctx2.status,
+                                        ctx2.response_body.clone());
+                for i in range(0,ctx2.response_headers.length()) {
+                    let name=ctx2.response_headers.name_at(i);
+                    let lower=pyi_ascii_lower(name);
+                    if lower=="connection"
+                            || lower=="content-length"
+                            || lower=="transfer-encoding"
+                            || lower=="keep-alive" {
+                        continue;
+                    }
+                    response.headers.add(
+                        lower,
+                        ctx2.response_headers.value_at(i));
+                }
+                if ctx2.upgrade!=0 {
+                    response.status=501;
+                    response.body.clear();
+                    response.body.append(
+                        "upgrade over TLS not claimed");
+                }
+                let dispatched=conn.respond(
+                    stream.stream_id,move response,
+                    method.equals_text("HEAD"));
+                if dispatched<0 {return handled;}
+                handled=handled+1;
+                if self.max_requests_per_conn>0
+                        && handled>=self.max_requests_per_conn {
+                    let _ =conn.send_goaway(0,"done");
+                    return handled;
+                }
+                continue;
+            }
+            if conn.goaway_received
+                    && conn.open_peer_streams()==0 {
+                return handled;
+            }
+            let pumped=conn.pump_once();
+            if pumped.is_err() {return handled;}
+            if pumped.unwrap()==0 {return handled;}
+        }
+        return handled;
+    }
+    private function serve_http1(tls:PyTlsSocket,
+                                 remote:String):long long {
+        return self.serve_http1_loop(move tls,String(),
+                                     move remote,0);
+    }
+    private function serve_http1_loop(tls:PyTlsSocket,
+            buffer:String,remote:String,
+            handled:long long):long long {
+        if self.max_requests_per_conn>0
+                && handled>=self.max_requests_per_conn {
+            tls.close();
+            return handled;
+        }
+        let header_timeout=
+            self.web.config.read_header_timeout_ms;
+        if header_timeout>0 && buffer.length()==0 {
+            let _ =tls.settimeout_ms(header_timeout);
+        }
+        let result=self.read_http1_request(
+            move tls,move buffer,remote.clone());
+        let tls2=result.tls.take();
+        if result.ctx.is_none() {
+            tls2.close();
+            return handled;
+        }
+        let ctx=result.ctx.take();
+        let rest=result.buffer.clone();
+        let keep_alive=pyi2_http_keep_alive(
+            "HTTP/1.1",ctx.headers.clone())
+            && handled+1<self.web.config
+                .max_keepalive_requests;
+        let ctx2=self.web.dispatch(move ctx);
+        if ctx2.upgrade!=0 {
+            ctx2.json_error(501,
+                "upgrade over TLS not claimed");
+        }
+        let ctx3=web_maybe_gzip(move ctx2);
+        let write_timeout=self.web.config.write_timeout_ms;
+        if write_timeout>0 {
+            let _ =tls2.settimeout_ms(write_timeout);
+        }
+        let bytes=web_response_bytes(move ctx3,keep_alive);
+        let sent=tls2.sendall(move bytes);
+        if sent.is_err() || !keep_alive {
+            tls2.close();
+            return handled+1;
+        }
+        let idle=self.web.config.idle_timeout_ms;
+        if idle>0 {
+            let _ =tls2.settimeout_ms(idle);
+        }
+        return self.serve_http1_loop(move tls2,move rest,
+                                     move remote,handled+1);
+    }
+    private function read_http1_request(tls:PyTlsSocket,
+            buffer:String,remote:String):HttpsReadResult {
+        while true {
+            let blank=WebContext(String(),String(),String(),
+                                 PyHeaders(),String(),
+                                 remote.clone());
+            let ctx=web_parse_request(
+                buffer.take(),
+                self.web.config.max_header_bytes,
+                self.web.config.max_body_bytes,
+                remote.clone(),move blank);
+            let consumed=ctx.status;
+            ctx.status=200;
+            buffer.append_owned(ctx.leftover.take());
+            if consumed>0 {
+                let rest=buffer.take();
+                let out=HttpsReadResult(move tls,move rest);
+                out.ctx.replace(move ctx);
+                return move out;
+            }
+            if consumed<0 {
+                let body=web_error_bytes(-consumed,
+                                         "bad request");
+                let _ =tls.sendall(move body);
+                return HttpsReadResult(move tls,String());
+            }
+            if buffer.length()
+                    >self.web.config.max_header_bytes
+                    +self.web.config.max_body_bytes+65536 {
+                let body=web_error_bytes(413,"too large");
+                let _ =tls.sendall(move body);
+                return HttpsReadResult(move tls,String());
+            }
+            let read_timeout=self.web.config.read_timeout_ms;
+            if read_timeout>0 && buffer.length()>0 {
+                let _ =tls.settimeout_ms(read_timeout);
+            }
+            let chunk_r=tls.recv(65536);
+            if chunk_r.is_err() {
+                return HttpsReadResult(move tls,String());
+            }
+            let chunk=chunk_r.take();
+            if chunk.length()==0 {
+                return HttpsReadResult(move tls,String());
+            }
+            buffer.append_owned(move chunk);
+        }
+        return HttpsReadResult(move tls,String());
+    }
+}
+class HttpsReadResult {
+    public let tls:Option<PyTlsSocket>;
+    public let buffer:String;
+    public let ctx:Option<WebContext>;
+    public constructor(tls:PyTlsSocket,buffer:String) {
+        self.tls=some<PyTlsSocket>(move tls);
+        self.buffer=move buffer;
+        self.ctx=none<WebContext>();
+    }
+}
+function web_serve_tls<T>(app:T,config:WebServerConfig,
+                          certfile:string,keyfile:string,
+                          max_connections:long long):long long {
+    let server=HttpsServer<T>(move app,move config,
+                              certfile,keyfile);
+    return server.serve(max_connections);
+}

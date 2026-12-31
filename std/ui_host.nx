@@ -1,0 +1,968 @@
+// SPDX-License-Identifier: MIT
+import "nx/subprocess.nx";
+import "nx/os.nx";
+
+// Host-integration depth for Linux desktops (item 13
+// tranche D, group 4). Clean-room Nox design; Blood
+// not executed/copied. Every external tool is run
+// argv-only through std/nx/subprocess.nx -- never a
+// shell -- so titles, bodies, URLs and paths with
+// quotes, semicolons or $(...) are single inert argv
+// entries (tested with PATH stubs recording argv).
+//
+// What is real:
+// - Clipboard over X11: UiHostSession owns the
+//   CLIPBOARD and PRIMARY selections (ICCCM
+//   UTF8_STRING, TARGETS answered) from an unmapped
+//   1x1 owner window and reads other owners'
+//   selections. Ownership is the X11 reality: the
+//   owner must keep pumping (pump()) to serve
+//   requests, and the selection dies with the
+//   session. Programs using the session link -lX11
+//   (nxc obj + cc obj std/host.c std/nx_host.c
+//   std/audit.c -lX11 -lm -lcrypto -lssl -lsqlite3
+//   -lz -lbz2 -llzma -pthread, the tests/nui_os.py
+//   shape; non-session programs build plain and
+//   need no X11 at run time). Display
+//   "" means $DISPLAY, else :0 (labelled fallback).
+// - Clipboard through external tools when there is
+//   no session: wl-copy/wl-paste (only when
+//   WAYLAND_DISPLAY is set), then xclip, then xsel,
+//   text on stdin/stdout. First tool present wins;
+//   all absent is err 2.
+// - Notifications: notify-send argv, falling back
+//   to dbus-send org.freedesktop.Notifications.Notify
+//   argv only when notify-send is absent (spawn err
+//   2). A present-but-failing tool is err 10000+exit,
+//   no silent fallback. Direct D-Bus wire protocol
+//   is NOT implemented (labelled): dbus-send is the
+//   transport, so no session bus means err.
+// - Open URL/file: xdg-open argv. URLs are scheme-
+//   allowlisted (http, https, mailto) with no
+//   whitespace/control bytes; file paths and URLs
+//   starting with '-' are rejected err 22 (option
+//   injection; write ./-name for such a file).
+// - Dark mode: $GTK_THEME :dark suffix forces dark;
+//   else gsettings color-scheme (prefer-dark /
+//   prefer-light; 'default' is unknown, not light),
+//   else gtk-theme name. gsettings absent is err 2,
+//   present-but-no-schema is ok(0) unknown.
+//
+// What is missing, labelled, not faked:
+// - System tray / StatusNotifierItem: not
+//   implemented. ui_tray_supported() is false and
+//   the setters return err 95 (EOPNOTSUPP).
+// - Wayland-native clipboard/data-control, portal
+//   APIs (xdg-desktop-portal), notification actions
+//   /replies, clipboard images or rich targets
+//   (UTF8_STRING/STRING/text/plain only), PRIMARY
+//   through external tools, macOS/Windows host
+//   integration. Clipboard get caps at 256 KiB
+//   (XGetWindowProperty length), labelled.
+//
+// Composition note: the X11 externs duplicate
+// std/nui/platform_x11.nx declarations, so ui_host
+// session + platform_x11 in one program is a
+// duplicate-extern error today; use one X11 seam.
+// The non-session functions need no X11 at run time
+// but the module still declares the externs.
+//
+// Unsafe/FFI, narrow and counted: 17 externs
+// declared here (XOpenDisplay, XDefaultRootWindow,
+// XCreateSimpleWindow, XDestroyWindow, XInternAtom,
+// XSetSelectionOwner, XGetSelectionOwner,
+// XConvertSelection, XChangeProperty,
+// XGetWindowProperty, XSendEvent, XFlush, XPending,
+// XNextEvent, XFree, XCloseDisplay, usleep) and 27
+// unsafe blocks, each wrapping one extern call or
+// one bounds-checked raw buffer access. Event and
+// property buffers are legacy strings sized before
+// the call, the platform_x11.nx contract.
+extern function XOpenDisplay(name:string):long long;
+extern function XDefaultRootWindow(dpy:long long)
+    :long long;
+extern function XCreateSimpleWindow(dpy:long long,
+    parent:long long,x:int,y:int,w:unsigned int,
+    h:unsigned int,border_w:unsigned int,
+    border:long long,background:long long):long long;
+extern function XDestroyWindow(dpy:long long,
+    win:long long):int;
+extern function XInternAtom(dpy:long long,
+    name:string,only_if_exists:int):long long;
+extern function XSetSelectionOwner(dpy:long long,
+    selection:long long,owner:long long,
+    time:long long):int;
+extern function XGetSelectionOwner(dpy:long long,
+    selection:long long):long long;
+extern function XConvertSelection(dpy:long long,
+    selection:long long,target:long long,
+    property:long long,requestor:long long,
+    time:long long):int;
+extern function XChangeProperty(dpy:long long,
+    win:long long,property:long long,
+    kind:long long,format:int,mode:int,data:string,
+    nelements:int):int;
+extern function XGetWindowProperty(dpy:long long,
+    win:long long,property:long long,
+    offset:long long,length:long long,delete:int,
+    req_type:long long,actual_type:string,
+    actual_format:string,nitems:string,
+    bytes_after:string,prop:string):int;
+extern function XSendEvent(dpy:long long,
+    win:long long,propagate:int,mask:long long,
+    event:string):int;
+extern function XFlush(dpy:long long):int;
+extern function XPending(dpy:long long):int;
+extern function XNextEvent(dpy:long long,
+    event:string):int;
+extern function XFree(ptr:long long):int;
+extern function XCloseDisplay(dpy:long long):int;
+extern function usleep(usec:unsigned int):int;
+
+// ---- capability labels ----
+function ui_host_capabilities():String {
+    let out=String.from(
+        "clipboard-x11=real (session, pump to serve)\n");
+    out.append(
+        "clipboard-external=wl-copy/xclip/xsel argv\n");
+    out.append(
+        "notifications=notify-send, dbus-send fallback\n");
+    out.append("dbus-direct=missing (dbus-send only)\n");
+    out.append("open=xdg-open argv, scheme allowlist\n");
+    out.append(
+        "dark-mode=GTK_THEME, gsettings color-scheme\n");
+    out.append(
+        "tray=missing (StatusNotifierItem not done)\n");
+    out.append("wayland-native=missing\n");
+    out.append("portal=missing\n");
+    return move out;
+}
+function ui_tray_supported():bool {return false;}
+function ui_tray_status():String {
+    let out=String.from(
+        "missing: StatusNotifierItem D-Bus host ");
+    out.append("not implemented");
+    return move out;
+}
+function ui_tray_set_tooltip(text:string)
+        :Result<long long,int> {
+    return Result<long long,int>.err(95);
+}
+function ui_tray_set_icon(path:string)
+        :Result<long long,int> {
+    return Result<long long,int>.err(95);
+}
+
+// ---- pure validation / parsing ----
+function uihi_has_control(text:string,
+        allow_newline:bool):bool {
+    let n=(long long)len(text);
+    for i in range(0,n) {
+        let b=(int)text_byte(text,i,n);
+        if b==0 {return true;}
+        if b<32 && !(allow_newline && (b==10 || b==9)) {
+            return true;
+        }
+        if b==127 {return true;}
+    }
+    return false;
+}
+function uihi_contains(text:String,
+        needle:string):bool {
+    let hay=text.to_string();
+    let n=(long long)len(hay);
+    let m=(long long)len(needle);
+    if m==0 {return true;}
+    if m>n {return false;}
+    for i in range(0,n-m+1) {
+        let matched=true;
+        for j in range(0,m) {
+            if text_byte(hay,i+j,n)
+                    !=text_byte(needle,j,m) {
+                matched=false;
+                break;
+            }
+        }
+        if matched {return true;}
+    }
+    return false;
+}
+// Scheme of an absolute URL, "" when there is no
+// scheme colon before any '/', '?' or '#'.
+function ui_url_scheme(url:string):String {
+    let n=(long long)len(url);
+    for i in range(0,n) {
+        let b=(int)text_byte(url,i,n);
+        if b==58 {
+            if i==0 {return String();}
+            let out=String();
+            out.append(substr(url,0,i));
+            return out.lower();
+        }
+        if b==47 || b==63 || b==35 {return String();}
+    }
+    return String();
+}
+// Allowlist: http, https, mailto. Rejects relative
+// references, other schemes (javascript:, file:,
+// data:, ...), whitespace/control bytes anywhere,
+// and a leading '-' (xdg-open option injection).
+function ui_url_allowed(url:string):bool {
+    let n=(long long)len(url);
+    if n==0 || n>8192 {return false;}
+    if text_byte(url,0,n)==45 {return false;}
+    for i in range(0,n) {
+        let b=(int)text_byte(url,i,n);
+        if b<=32 || b==127 {return false;}
+    }
+    let scheme=ui_url_scheme(url);
+    if scheme.equals_text("http")
+            || scheme.equals_text("https") {
+        // Require an authority: scheme://...
+        let rest=substr(url,scheme.length()+1,n);
+        return len(rest)>2
+            && text_byte(rest,0,(long long)len(rest))==47
+            && text_byte(rest,1,(long long)len(rest))==47;
+    }
+    if scheme.equals_text("mailto") {
+        return n>scheme.length()+1;
+    }
+    return false;
+}
+// gsettings color-scheme output: 2 dark, 1 light,
+// 0 unknown ('default' included: the system, not
+// this module, decides what default means).
+function ui_parse_color_scheme(text:String):long long {
+    if uihi_contains(text.clone(),"prefer-dark") {
+        return 2;
+    }
+    if uihi_contains(text.clone(),"prefer-light") {
+        return 1;
+    }
+    return 0;
+}
+function ui_parse_gtk_theme_dark(text:String):bool {
+    return uihi_contains(text.clone(),"-dark")
+        || uihi_contains(text.clone(),":dark")
+        || uihi_contains(text.clone(),"-Dark");
+}
+
+// ---- argv-only tool runner ----
+function uihi_run(argv:Vector<String>,input:String)
+        :Result<PyCompletedProcess,int> {
+    return subprocess_run(move argv,move input,10000,
+        "",Vector<Vector<String>>());
+}
+// Ok(0) on exit 0, err(10000+exit) on nonzero exit,
+// err(errno) when the tool cannot be spawned.
+function uihi_run_checked(argv:Vector<String>,
+        input:String):Result<long long,int> {
+    let result=uihi_run(move argv,move input);
+    if result.is_err() {
+        return Result<long long,int>.err(
+            result.take_err());
+    }
+    let done=result.take();
+    if done.returncode!=0 {
+        return Result<long long,int>.err(
+            (int)(10000+done.returncode));
+    }
+    return Result<long long,int>.ok(0);
+}
+function uihi_argv1(tool:string,a:string)
+        :Vector<String> {
+    let argv=Vector<String>();
+    argv.push(String.from(tool));
+    argv.push(String.from(a));
+    return move argv;
+}
+
+// ---- notifications ----
+function ui_notify_app(app:string,title:string,
+        body:string,urgency:string,expire_ms:long long)
+        :Result<long long,int> {
+    if len(title)==0 || len(title)>1024
+            || len(body)>8192 || len(app)>256
+            || uihi_has_control(title,false)
+            || uihi_has_control(body,true)
+            || uihi_has_control(app,false) {
+        return Result<long long,int>.err(22);
+    }
+    if len(urgency)>0 && urgency!="low"
+            && urgency!="normal"
+            && urgency!="critical" {
+        return Result<long long,int>.err(22);
+    }
+    let argv=Vector<String>();
+    argv.push(String.from("notify-send"));
+    if len(app)>0 {
+        let flag=String.from("--app-name=");
+        flag.append(app);
+        argv.push(move flag);
+    }
+    if len(urgency)>0 {
+        let flag=String.from("--urgency=");
+        flag.append(urgency);
+        argv.push(move flag);
+    }
+    if expire_ms>=0 {
+        let flag=String.from("--expire-time=");
+        flag.append_i64(expire_ms);
+        argv.push(move flag);
+    }
+    argv.push(String.from("--"));
+    argv.push(String.from(title));
+    if len(body)>0 {argv.push(String.from(body));}
+    let sent=uihi_run_checked(move argv,String());
+    if sent.is_ok() {return move sent;}
+    let code=sent.take_err();
+    if code!=2 {
+        return Result<long long,int>.err(code);
+    }
+    // notify-send absent: dbus-send fallback, still
+    // argv-only; title/body ride inside single
+    // string: arguments, never a shell or variant
+    // expression.
+    let app_name=app;
+    if len(app_name)==0 {app_name="Nox";}
+    let expire=expire_ms;
+    if expire<0 {expire=-1;}
+    let dargv=Vector<String>();
+    dargv.push(String.from("dbus-send"));
+    dargv.push(String.from("--session"));
+    dargv.push(String.from("--print-reply"));
+    dargv.push(String.from(
+        "--dest=org.freedesktop.Notifications"));
+    dargv.push(String.from(
+        "/org/freedesktop/Notifications"));
+    dargv.push(String.from(
+        "org.freedesktop.Notifications.Notify"));
+    let a_app=String.from("string:");
+    a_app.append(app_name);
+    dargv.push(move a_app);
+    dargv.push(String.from("uint32:0"));
+    dargv.push(String.from("string:"));
+    let a_title=String.from("string:");
+    a_title.append(title);
+    dargv.push(move a_title);
+    let a_body=String.from("string:");
+    a_body.append(body);
+    dargv.push(move a_body);
+    dargv.push(String.from("array:string:"));
+    dargv.push(String.from("dict:string:string:"));
+    let a_expire=String.from("int32:");
+    a_expire.append_i64(expire);
+    dargv.push(move a_expire);
+    return uihi_run_checked(move dargv,String());
+}
+function ui_notify(title:string,body:string)
+        :Result<long long,int> {
+    return ui_notify_app("Nox",title,body,"",-1);
+}
+
+// ---- open URL / file ----
+function ui_open_url(url:string)
+        :Result<long long,int> {
+    if !ui_url_allowed(url) {
+        return Result<long long,int>.err(22);
+    }
+    return uihi_run_checked(
+        uihi_argv1("xdg-open",url),String());
+}
+function ui_open_file(path:string)
+        :Result<long long,int> {
+    let n=(long long)len(path);
+    if n==0 || n>4096 || uihi_has_control(path,false)
+            || text_byte(path,0,n)==45 {
+        return Result<long long,int>.err(22);
+    }
+    return uihi_run_checked(
+        uihi_argv1("xdg-open",path),String());
+}
+
+// ---- dark mode ----
+function ui_dark_mode():Result<long long,int> {
+    let gtk=os_getenv("GTK_THEME");
+    if gtk.is_some() {
+        let value=gtk.take();
+        if uihi_contains(value.clone(),":dark") {
+            return Result<long long,int>.ok(2);
+        }
+    }
+    let argv=Vector<String>();
+    argv.push(String.from("gsettings"));
+    argv.push(String.from("get"));
+    argv.push(String.from(
+        "org.gnome.desktop.interface"));
+    argv.push(String.from("color-scheme"));
+    let result=uihi_run(move argv,String());
+    if result.is_err() {
+        return Result<long long,int>.err(
+            result.take_err());
+    }
+    let done=result.take();
+    if done.returncode!=0 {
+        // Tool present, schema absent: unknown.
+        return Result<long long,int>.ok(0);
+    }
+    let parsed=ui_parse_color_scheme(
+        done.stdout.clone());
+    if parsed!=0 {
+        return Result<long long,int>.ok(parsed);
+    }
+    let targv=Vector<String>();
+    targv.push(String.from("gsettings"));
+    targv.push(String.from("get"));
+    targv.push(String.from(
+        "org.gnome.desktop.interface"));
+    targv.push(String.from("gtk-theme"));
+    let tresult=uihi_run(move targv,String());
+    if tresult.is_err() {
+        return Result<long long,int>.err(
+            tresult.take_err());
+    }
+    let tdone=tresult.take();
+    if tdone.returncode!=0
+            || tdone.stdout.length()==0 {
+        return Result<long long,int>.ok(0);
+    }
+    if ui_parse_gtk_theme_dark(tdone.stdout.clone()) {
+        return Result<long long,int>.ok(2);
+    }
+    return Result<long long,int>.ok(1);
+}
+
+// ---- external-tool clipboard ----
+function uihi_wayland():bool {
+    let display=os_getenv("WAYLAND_DISPLAY");
+    if display.is_none() {return false;}
+    let value=display.take();
+    return value.length()>0;
+}
+function ui_clipboard_set_external(text:String)
+        :Result<long long,int> {
+    if text.find_byte(0)>=0 || text.length()>1048576 {
+        return Result<long long,int>.err(22);
+    }
+    if uihi_wayland() {
+        let wargv=Vector<String>();
+        wargv.push(String.from("wl-copy"));
+        wargv.push(String.from("--type"));
+        wargv.push(String.from("text/plain"));
+        let sent=uihi_run_checked(move wargv,
+            text.clone());
+        if sent.is_ok() {return move sent;}
+        let code=sent.take_err();
+        if code!=2 {
+            return Result<long long,int>.err(code);
+        }
+    }
+    let xargv=Vector<String>();
+    xargv.push(String.from("xclip"));
+    xargv.push(String.from("-selection"));
+    xargv.push(String.from("clipboard"));
+    xargv.push(String.from("-i"));
+    let xsent=uihi_run_checked(move xargv,
+        text.clone());
+    if xsent.is_ok() {return move xsent;}
+    let xcode=xsent.take_err();
+    if xcode!=2 {
+        return Result<long long,int>.err(xcode);
+    }
+    let sargv=Vector<String>();
+    sargv.push(String.from("xsel"));
+    sargv.push(String.from("--clipboard"));
+    sargv.push(String.from("--input"));
+    return uihi_run_checked(move sargv,move text);
+}
+function ui_clipboard_get_external()
+        :Result<String,int> {
+    if uihi_wayland() {
+        let got=uihi_run(
+            uihi_argv1("wl-paste","--no-newline"),
+            String());
+        if got.is_ok() {
+            let done=got.take();
+            if done.returncode==0 {
+                return Result<String,int>.ok(
+                    done.stdout.clone());
+            }
+            return Result<String,int>.err(
+                (int)(10000+done.returncode));
+        }
+        let code=got.take_err();
+        if code!=2 {
+            return Result<String,int>.err(code);
+        }
+    }
+    let xargv=Vector<String>();
+    xargv.push(String.from("xclip"));
+    xargv.push(String.from("-selection"));
+    xargv.push(String.from("clipboard"));
+    xargv.push(String.from("-o"));
+    let xgot=uihi_run(move xargv,String());
+    if xgot.is_ok() {
+        let done=xgot.take();
+        if done.returncode==0 {
+            return Result<String,int>.ok(
+                done.stdout.clone());
+        }
+        return Result<String,int>.err(
+            (int)(10000+done.returncode));
+    }
+    let xcode=xgot.take_err();
+    if xcode!=2 {
+        return Result<String,int>.err(xcode);
+    }
+    let sargv=Vector<String>();
+    sargv.push(String.from("xsel"));
+    sargv.push(String.from("--clipboard"));
+    sargv.push(String.from("--output"));
+    let sgot=uihi_run(move sargv,String());
+    if sgot.is_err() {
+        return Result<String,int>.err(
+            sgot.take_err());
+    }
+    let sdone=sgot.take();
+    if sdone.returncode!=0 {
+        return Result<String,int>.err(
+            (int)(10000+sdone.returncode));
+    }
+    return Result<String,int>.ok(
+        sdone.stdout.clone());
+}
+
+// ---- X11 clipboard session ----
+function uihi_make_buffer(n:long long):string {
+    let bytes:unsigned char[]=alloc(n+1);
+    for i in range(0,n) {bytes[i]=1;}
+    bytes[n]=0;
+    let part=slice(bytes,0,n);
+    return bytes_text(part);
+}
+function uihi_make_zero_buffer(n:long long):string {
+    let buf=uihi_make_buffer(n);
+    for i in range(0,n) {
+        unsafe {
+            let addr=string_addr(buf);
+            let ptr:unsigned char*=int_to_ptr(
+                (uintptr_t)((long long)addr+i));
+            *ptr=0;
+        }
+    }
+    return buf;
+}
+// Item 26: uihi_read_long/int were free helpers that
+// passed a hardcoded length 192 to text_byte regardless
+// of the actual buffer, so uihi_read_long("a",100)
+// disclosed a word ~100 bytes past a 1-byte string from
+// safe code. They are now private statics of
+// UiHostSession (below) taking the caller's known
+// buffer capacity (8-byte property buffers, 192-byte
+// event buffer); the capacity cannot be recovered from
+// a legacy string after Xlib writes NUL bytes into it,
+// which is why this is containment by privacy, not a
+// length check on the string itself.
+// Bounds-checked event/property buffer writer (the
+// platform_x11.nx NuiX11Buffer pattern).
+class UiHostBuffer {
+    private let buf:string;
+    private let size:long long;
+    public constructor(size:long long) {
+        self.buf=uihi_make_zero_buffer(size);
+        self.size=size;
+    }
+    public function put_byte(offset:long long,
+            value:int):void {
+        if offset<0 || offset>=self.size {
+            panic("UiHostBuffer.put_byte: range");
+        }
+        unsafe {
+            let addr=string_addr(self.buf);
+            let ptr:unsigned char*=int_to_ptr(
+                (uintptr_t)((long long)addr+offset));
+            *ptr=(unsigned char)value;
+        }
+    }
+    public function put(offset:long long,
+            value:long long):void {
+        for i in range(0,8) {
+            self.put_byte(offset+i,
+                (int)((value>>((long long)i*8))&255));
+        }
+    }
+    public function put_int32(offset:long long,
+            value:int):void {
+        for i in range(0,4) {
+            self.put_byte(offset+i,
+                (value>>((int)i*8))&255);
+        }
+    }
+    public function text():string {return self.buf;}
+}
+
+class UiHostSession {
+    private let dpy:long long;
+    private let win:long long;
+    private let clip_text:string;
+    private let primary_text:string;
+    private let inbox:String;
+    private let inbox_ready:bool;
+    private let inbox_none:bool;
+    private let event_buf:string;
+    // Private (item 26): UiHostSession(12345,1) from
+    // safe code made every method pass a forged
+    // Display* to Xlib, which dereferences it
+    // (demonstrated SIGSEGV). Only open() mints a
+    // session, around a real XOpenDisplay result.
+    private constructor(dpy:long long,win:long long) {
+        self.dpy=dpy;
+        self.win=win;
+        self.clip_text="";
+        self.primary_text="";
+        self.inbox=String();
+        self.inbox_ready=false;
+        self.inbox_none=false;
+        self.event_buf=uihi_make_buffer(192);
+    }
+    public const function is_open():bool {
+        return self.dpy!=0;
+    }
+    private static function read_long(buf:string,
+            offset:int,capacity:long long):long long {
+        if offset<0 || (long long)offset+8>capacity {
+            panic("UiHostSession.read_long: range");
+        }
+        let v:long long=0;
+        for i in range(0,8) {
+            let b=(long long)text_byte(buf,
+                (long long)(offset+(int)i),capacity);
+            v=v|(b<<((long long)i*8));
+        }
+        return v;
+    }
+    private static function read_int(buf:string,
+            offset:int,capacity:long long):int {
+        if offset<0 || (long long)offset+4>capacity {
+            panic("UiHostSession.read_int: range");
+        }
+        let b0=(int)text_byte(buf,(long long)offset,
+            capacity);
+        let b1=(int)text_byte(buf,
+            (long long)(offset+1),capacity);
+        let b2=(int)text_byte(buf,
+            (long long)(offset+2),capacity);
+        let b3=(int)text_byte(buf,
+            (long long)(offset+3),capacity);
+        return b0|(b1<<8)|(b2<<16)|(b3<<24);
+    }
+    private function atom(name:string):long long {
+        let a:long long=0;
+        unsafe {a=XInternAtom(self.dpy,name,0);}
+        return a;
+    }
+    private function set_selection(name:string,
+            text:string):Result<long long,int> {
+        if self.dpy==0 {
+            return Result<long long,int>.err(9);
+        }
+        if len(text)>1048576
+                || uihi_has_control(text,true) {
+            return Result<long long,int>.err(22);
+        }
+        if name=="CLIPBOARD" {
+            self.clip_text=text;
+        } else {
+            self.primary_text=text;
+        }
+        let selection=self.atom(name);
+        let rc:int=0;
+        unsafe {
+            rc=XSetSelectionOwner(self.dpy,selection,
+                self.win,0);
+        }
+        unsafe {rc=XFlush(self.dpy);}
+        let owner:long long=0;
+        unsafe {
+            owner=XGetSelectionOwner(self.dpy,
+                selection);
+        }
+        if owner!=self.win {
+            return Result<long long,int>.err(5);
+        }
+        return Result<long long,int>.ok(0);
+    }
+    public function clipboard_set(text:string)
+            :Result<long long,int> {
+        return self.set_selection("CLIPBOARD",text);
+    }
+    public function clipboard_set_primary(
+            text:string):Result<long long,int> {
+        return self.set_selection("PRIMARY",text);
+    }
+    public function clipboard_owned():bool {
+        if self.dpy==0 {return false;}
+        let owner:long long=0;
+        unsafe {
+            owner=XGetSelectionOwner(self.dpy,
+                self.atom("CLIPBOARD"));
+        }
+        return owner==self.win;
+    }
+    private function read_property(property:long long)
+            :String {
+        let out=String();
+        let atype=uihi_make_buffer(8);
+        let aformat=uihi_make_buffer(8);
+        let nitems_buf=uihi_make_buffer(8);
+        let after_buf=uihi_make_buffer(8);
+        let prop_buf=uihi_make_buffer(8);
+        let rc:int=1;
+        unsafe {
+            rc=XGetWindowProperty(self.dpy,self.win,
+                property,0,65536,1,0,atype,aformat,
+                nitems_buf,after_buf,prop_buf);
+        }
+        if rc!=0 {return move out;}
+        let nitems=UiHostSession.read_long(nitems_buf,0,8);
+        let prop=UiHostSession.read_long(prop_buf,0,8);
+        if prop!=0 && nitems>0 {
+            for i in range(0,nitems) {
+                let b:int=0;
+                unsafe {
+                    let ptr:unsigned char*=int_to_ptr(
+                        (uintptr_t)(prop+i));
+                    b=(int)*ptr;
+                }
+                out.append_byte((unsigned char)b);
+            }
+        }
+        if prop!=0 {
+            let freed:int=0;
+            unsafe {freed=XFree(prop);}
+        }
+        return move out;
+    }
+    // Serve one SelectionRequest from our stored
+    // text; TARGETS and UTF8_STRING/STRING/text
+    // targets answered, anything else refused with
+    // property None in the notify.
+    private function serve_request():void {
+        let requestor=UiHostSession.read_long(self.event_buf,40,192);
+        let selection=UiHostSession.read_long(self.event_buf,48,192);
+        let target=UiHostSession.read_long(self.event_buf,56,192);
+        let property=UiHostSession.read_long(self.event_buf,64,192);
+        if property==0 {property=target;}
+        let payload=self.clip_text;
+        if selection==self.atom("PRIMARY") {
+            payload=self.primary_text;
+        }
+        let utf8=self.atom("UTF8_STRING");
+        let targets=self.atom("TARGETS");
+        let ok=false;
+        if target==targets {
+            let bytes=UiHostBuffer(16);
+            bytes.put(0,utf8);
+            bytes.put(8,targets);
+            let data=bytes.text();
+            let rc:int=0;
+            unsafe {
+                rc=XChangeProperty(self.dpy,requestor,
+                    property,4,32,0,data,2);
+            }
+            ok=true;
+        } else {
+            if target==utf8 || target==31
+                    || target==self.atom("text/plain")
+                    || target==self.atom(
+                        "text/plain;charset=utf-8") {
+                let rc:int=0;
+                unsafe {
+                    rc=XChangeProperty(self.dpy,
+                        requestor,property,target,8,0,
+                        payload,(int)len(payload));
+                }
+                ok=true;
+            }
+        }
+        let ev=UiHostBuffer(96);
+        ev.put(0,31);
+        ev.put(32,requestor);
+        ev.put(40,selection);
+        ev.put(48,target);
+        if ok {ev.put(56,property);} else {
+            ev.put(56,0);
+        }
+        ev.put(64,0);
+        let ev_text=ev.text();
+        let rc:int=0;
+        unsafe {
+            rc=XSendEvent(self.dpy,requestor,0,0,
+                ev_text);
+        }
+        unsafe {rc=XFlush(self.dpy);}
+    }
+    private function take_notify():void {
+        let property=UiHostSession.read_long(self.event_buf,56,192);
+        if property==0 {
+            self.inbox_none=true;
+            self.inbox_ready=true;
+            return;
+        }
+        let got=self.read_property(property);
+        self.inbox.clear();
+        self.inbox.append_owned(move got);
+        self.inbox_none=false;
+        self.inbox_ready=true;
+    }
+    // Drain pending X events, serving selection
+    // requests, for up to timeout_ms (0 = drain once
+    // without sleeping). Returns requests served.
+    public function pump(timeout_ms:long long)
+            :Result<long long,int> {
+        if self.dpy==0 {
+            return Result<long long,int>.err(9);
+        }
+        if timeout_ms<0 {
+            return Result<long long,int>.err(22);
+        }
+        let served:long long=0;
+        let waited:long long=0;
+        while true {
+            let pending:int=0;
+            unsafe {pending=XPending(self.dpy);}
+            while pending>0 {
+                let rc:int=0;
+                unsafe {
+                    rc=XNextEvent(self.dpy,
+                        self.event_buf);
+                }
+                let kind=UiHostSession.read_int(
+                    self.event_buf,0,192);
+                if kind==30 {
+                    self.serve_request();
+                    served=served+1;
+                } else {
+                    if kind==31 {self.take_notify();}
+                }
+                unsafe {pending=XPending(self.dpy);}
+            }
+            if waited>=timeout_ms {break;}
+            let slice=timeout_ms-waited;
+            if slice>5 {slice=5;}
+            let slept:int=0;
+            unsafe {
+                slept=usleep(
+                    (unsigned int)(slice*1000));
+            }
+            waited=waited+slice;
+        }
+        return Result<long long,int>.ok(served);
+    }
+    private function get_selection(name:string,
+            timeout_ms:long long)
+            :Result<String,int> {
+        if self.dpy==0 {
+            return Result<String,int>.err(9);
+        }
+        if timeout_ms<0 {
+            return Result<String,int>.err(22);
+        }
+        self.inbox_ready=false;
+        self.inbox_none=false;
+        self.inbox.clear();
+        let rc:int=0;
+        unsafe {
+            rc=XConvertSelection(self.dpy,
+                self.atom(name),
+                self.atom("UTF8_STRING"),
+                self.atom("NUI_HOST_CLIP"),self.win,0);
+        }
+        unsafe {rc=XFlush(self.dpy);}
+        let waited:long long=0;
+        while !self.inbox_ready {
+            if waited>=timeout_ms {
+                return Result<String,int>.err(110);
+            }
+            let slice=timeout_ms-waited;
+            if slice>50 {slice=50;}
+            let pumped=self.pump(slice);
+            if pumped.is_err() {
+                return Result<String,int>.err(
+                    pumped.take_err());
+            }
+            let served=pumped.take();
+            waited=waited+slice;
+        }
+        if self.inbox_none {
+            // No owner, or conversion refused.
+            return Result<String,int>.err(61);
+        }
+        return Result<String,int>.ok(
+            self.inbox.clone());
+    }
+    public function clipboard_get(timeout_ms:long long)
+            :Result<String,int> {
+        return self.get_selection("CLIPBOARD",
+            timeout_ms);
+    }
+    public function clipboard_get_primary(
+            timeout_ms:long long):Result<String,int> {
+        return self.get_selection("PRIMARY",
+            timeout_ms);
+    }
+    public function close():void {
+        if self.dpy!=0 {
+            let rc:int=0;
+            unsafe {
+                rc=XDestroyWindow(self.dpy,self.win);
+            }
+            unsafe {rc=XCloseDisplay(self.dpy);}
+            self.dpy=0;
+            self.win=0;
+        }
+    }
+    // Open an X11 host session. display "" uses
+    // $DISPLAY, else :0 (labelled). Err 111 when no X
+    // server answers (ECONNREFUSED shape), 9 never here.
+    public static function open(display:string)
+            :Result<UiHostSession,int> {
+    let name=display;
+    if len(name)==0 {
+        let env=os_getenv("DISPLAY");
+        if env.is_some() {
+            let value=env.take();
+            name=value.to_string();
+        }
+    }
+    if len(name)==0 {name=":0";}
+    let dpy:long long=0;
+    unsafe {dpy=XOpenDisplay(name);}
+    if dpy==0 {
+        return Result<UiHostSession,int>.err(111);
+    }
+    let root:long long=0;
+    unsafe {root=XDefaultRootWindow(dpy);}
+    let win:long long=0;
+    unsafe {
+        win=XCreateSimpleWindow(dpy,root,0,0,1,1,0,
+            0,0);
+    }
+    if win==0 {
+        let rc:int=0;
+        unsafe {rc=XCloseDisplay(dpy);}
+        return Result<UiHostSession,int>.err(5);
+    }
+    let rc:int=0;
+    unsafe {rc=XFlush(dpy);}
+    return Result<UiHostSession,int>.ok(
+        UiHostSession(dpy,win));
+}
+    destructor() {self.close();}
+}
+// Open an X11 host session; see UiHostSession.open.
+// Signature unchanged (item 26).
+function ui_host_open(display:string)
+        :Result<UiHostSession,int> {
+    return UiHostSession.open(display);
+}

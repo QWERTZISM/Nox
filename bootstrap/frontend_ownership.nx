@@ -1,0 +1,1198 @@
+// SPDX-License-Identifier: MIT
+// bootstrap/frontend_ownership.nx -- heap/map/vector decls, ownership/loan/view checking, storage, pointers, borrow/slice blocks, text/file/length.
+// Interface: heap_decl/map_decl, consumed/consume_slot, register_view/shorten_views/end_lifetime/move_binding, storage_op/vector_op, pointer_*, location, borrow_block, slice_decl.
+// order after runtime/text/result/diag/tables. Acyclic: earlier layers only (tests/modules.py).
+function heap_decl(key:string,k:string,fixed:bool):void {
+    if in_interrupt {reject("heap operations in interrupt handler");return;}
+    heap_used=true; if freestanding && !custom_heap {reject("freestanding heap requires --custom-allocator");return;}
+    if is_cb(k) || is_record(k) || is_enum(k) || k=="" || k=="s" {reject("numeric or bool element type required");return;}
+    need("=");let vec=take("vector");
+    if vec && fixed {reject("vector requires let");return;}
+    if !vec {need("alloc");}
+    need("(");let size=widen(expression(""));need(")");need(";");
+    let tag="x";if fixed {tag="X";}
+    let empty=fresh("%t");line(join(empty," = icmp eq i64 ",concat(size,", 0")));
+    let capacity=size;
+    if vec {
+        tag="z";
+        let large=fresh("%t");line(join(large," = icmp ugt i64 ",concat(size,", 67108864")));guard_reason(large,"allocation size out of range");
+        capacity=fresh("%v");line(join(capacity," = select i1 ",join(empty,", i64 1, i64 ",size)));
+    } else {
+        guard_reason(empty,"allocation size out of range");let neg=fresh("%t");line(join(neg," = icmp slt i64 ",concat(size,", 0")));guard_reason(neg,"allocation size out of range");
+    }
+    let slot=allocate("ptr");let length=concat(slot,"_len");
+    if !ir_off() {allocations=join(allocations,length," = alloca i64\n");}
+    if vec {
+        let cap=concat(slot,"_cap");if !ir_off() {allocations=join(allocations,cap," = alloca i64\n");}
+        store_value(cap,Operand("v",capacity));size="0";
+    }
+    let ptr=fresh("%p");
+    line(join(ptr,join(" = call ptr @",abi_name("calloc"),"(i64 "),join(capacity,", i64 ",concat(bytes_per(k),")"))));
+    nonnull(ptr);put_ptr(slot,ptr);store_value(length,Operand("v",size));
+    declare_slot(key,tag,concat(k,slot));
+}
+// Maps own a zeroed array of occupied/key/value triples.
+static let use_maps:bool=false;
+function map_decl(key:string):void {
+    if in_interrupt {reject("heap operations in interrupt handler");return;}
+    heap_used=true;
+    if freestanding && !custom_heap {reject("freestanding heap requires --custom-allocator");return;}
+    use_maps=true;
+    need("(");let cap=widen(expression(""));need(")");need(";");
+    let large=fresh("%t");let empty=fresh("%t");
+    line(join(large," = icmp ugt i64 ",concat(cap,", 33554432")));guard_reason(large,"allocation size out of range");
+    line(join(empty," = icmp eq i64 ",concat(cap,", 0")));guard_reason(empty,"allocation size out of range");
+    let slot=allocate("ptr");let ptr=fresh("%p");
+    line(join(ptr,join(" = call ptr @",abi_name("calloc"),"(i64 "),concat(cap,", i64 24)")));
+    nonnull(ptr);put_ptr(slot,ptr);
+    let size=concat(slot,"_len");
+    if !ir_off() {allocations=join(allocations,size," = alloca i64\n");}
+    store_value(size,Operand("v",cap));declare_slot(key,"m",concat("v",slot));
+}
+function map_op(name:string):string {
+    need("(");let key=identifier();let idx=find_binding(key,false);
+    if consumed(idx,key) {return "0";}
+    if idx<0 || binding_tag(idx)!="m" {reject("expected hashmap");return "0";}
+    let data=binding_payload(idx);let slot=substr(data,1,len(data));
+    need(",");let index=typed(expression("v"),"v");let value=Operand("v","0");
+    if name!="map_has" {need(",");value=typed(expression("v"),"v");}
+    need(")");let ptr=get_ptr(slot);let size=load_slot("v",concat(slot,"_len"));
+    let put="false";if name=="map_put" {put="true";}
+    let cell=fresh("%p");let found=fresh("%b");
+    let args=join(ptr,", i64 ",join(size,", i64 ",join(index.value,", i1 ",put)));
+    line(join(cell," = call ptr @nix_probe(ptr ",concat(args,")")));
+    line(join(found," = icmp ne ptr ",concat(cell,", null")));
+    if name=="map_has" {return found;}
+    let hit=fresh("hit");let miss=fresh("miss");let end=fresh("end");
+    branch(found,hit,miss);label(hit);let read="";
+    if name=="map_put" {store_value(cell,value);}else {read=load_slot("v",cell);}
+    jump(end);label(miss);jump(end);label(end);
+    if name=="map_put" {return found;}
+    let result=fresh("%v");
+    let a=join("[",read,join(", %",hit,"], "));
+    let b=join("[",value.value,join(", %",miss,"]"));
+    line(join(result," = phi i64 ",concat(a,b)));return result;
+}
+static let exposed_slots:string="";
+// P0.1: exposure-sensitive operations on outer owners inside a loop body, and unscoped exposures reaching a back edge (continue or fallthrough).
+// Exposure persists across iterations, so the two sets must be disjoint at the loop header. Break and return exposures never reach the header.
+static let loop_sensitive:string="";
+static let loop_back:string="";
+static let loop_depth:long long=0;
+function record_sensitive(owner:string,at:long long):void {
+    if loop_depth==0 {return;}
+    // Keyed by binding identity, not spelling or payload: a shadowed loop-local owner has a different id and cannot match the header.
+    loop_sensitive=join(loop_sensitive,
+        join(binding_id_at(at),":",join(owner,":",join(binding_root(at),"@",number(statement_at)))),"|");
+}
+// Each view carries its original storage identity through nested slices. Lexical views expire at block exit. Raw address exposure lasts for the whole function, including after a slice goes out of scope.
+static let views:string="";
+static let live_slots:string="";
+static let loans:long long=0;
+static let loan_aliases:string="";
+// Reborrowing an alias temporarily freezes or hides its parent. A live slice of that allocation would remain writable through a second name.
+function has_slice(root:string):bool {
+    let i=0;
+    while i<(long long)len(views) {
+        if views[i]=='s' && substr(payload(views,i),0,split_at(payload(views,i),','))==root {return true;}
+        while views[i]!='.' {i=i+1;}
+        i=i+1;
+    }
+    return false;
+}
+// A reborrow names either the owner (now a lock entry with a fresh id) or the alias; both share the root id and a recorded descriptor.
+function loan_nested(root:string,data:string):bool {
+    let i=0;
+    while i<(long long)len(loan_aliases) {
+        let sep=split_at(substr(loan_aliases,i,len(loan_aliases)),':');
+        if substr(loan_aliases,i+1,i+sep)==root && payload(loan_aliases,i)==data {return true;}
+        i=entry_end(loan_aliases,i);
+    }
+    return false;
+}
+// Conditional arms and loop bodies can consume outer bindings. Borrow and unsafe blocks still start a new boundary.
+static let arm_depth:long long=0;
+static let parent_views:string="";
+static let conditional:bool=false;
+static let conditional_at:long long=0;
+static let statement_at:long long=0;
+static let in_statement:bool=false;
+static let ended_here:string="";
+static let edge_ends:string="";
+function owner_index(key:string):long long {
+    let at=find_binding(key,false);
+    if at<0 {return -1;}
+    if binding_depth_before(at)<=arm_depth {return at;}
+    return -1;
+}
+function ownership_error(message:string):void {
+    if !bad {error(message,statement_at);}
+    bad=true;
+}
+// P0.4 diagnostics: declaration spans come from binding identities; conditional consumption sites are recorded per binding id (the state itself stays normalized so join equality is unchanged), letting join errors name both branch sites and the edge each state arrived on.
+static let diag_sites:string="";
+function note_at(message:string,site:long long):void {
+    if site>=0 {report_at(message,site,": note: ");}
+}
+function decl_span(entry:string):long long {
+    let span=binding_field(entry,3);mark=0;return read_number(span);
+}
+function note_decl(at:long long):void {
+    if at>=0 {note_at(concat("binding declared here: ",binding_name(at)),decl_span(binding_entry(at)));}
+}
+function diag_notes(id:string):void {
+    let rest=diag_sites;let shown=0;
+    while rest!="" && shown<4 {
+        let sep=split_at(rest,'|');let entry=substr(rest,0,sep);
+        rest=substr(rest,sep+1,len(rest));
+        let at_sign=split_at(entry,'@');
+        if substr(entry,0,at_sign)==id {
+            mark=at_sign+1;let site=read_number(entry);
+            note_at(join("consumed here on a continuing branch (",
+                substr(entry,mark,len(entry)),")"),site);
+            shown=shown+1;
+        }
+    }
+}
+function state_desc(state:string):string {
+    if state=="" {return "live";}
+    return join("consumed by ",substr(state,0,split_at(state,'@')),"");
+}
+function consumed(at:long long,key:string):bool {
+    if at<0 {return false;}
+    if binding_tag(at)=="#" {ownership_error(concat("owner is exclusively borrowed: ",key));return true;}
+    let state=binding_state(at);
+    if state=="" {return false;}
+    let info=state;let sep=split_at(info,'@');
+    let reason=substr(info,0,sep);
+    ownership_error(join("use after move or lifetime end of ",key,concat(" after ",reason)));
+    if sep<(long long)len(info) {
+        mark=sep+1;let site=read_number(info);
+        if reason=="conditional move or drop" {
+            note_at("join note: consumed on every continuing branch of this conditional, not a single prior move or drop",site);
+            diag_notes(binding_id_at(at));
+        }else {
+            note_at(concat("prior consumption here: ",reason),site);
+        }
+    }
+    note_decl(at);
+    return true;
+}
+function consume_slot(at:long long,reason:string):void {
+    let site=statement_at;
+    if conditional && at>binding_first_bar() {
+        diag_sites=join(diag_sites,binding_id_at(at),
+            join("@",number(site),join(":",reason,"|")));
+        if reason!="end_view" {reason="conditional move or drop";}site=conditional_at;
+    }
+    set_binding_state(at,join(reason,"@",field(site)));
+}
+// Views are keyed by the view binding id; the payload is root-binding-id,descriptor. root_slot resolves a descriptor to its root binding id, or "" when the descriptor is not a live view.
+function root_slot(data:string):string {
+    let i=0;
+    while i<(long long)len(views) {
+        let body=payload(views,i);let sep=split_at(body,',');
+        if substr(body,sep+1,len(body))==data {return substr(body,0,sep);}
+        i=entry_end(views,i);
+    }
+    return "";
+}
+function register_view(id:string,root:string,kind:string,desc:string):void {
+    views=join(join(kind,id,":"),join(root,",",desc),concat(".",views));
+    live_slots=join(live_slots,root,"|");
+}
+// Keep descendants registered independently of the view being ended.
+function remove_view(i:long long):void {
+        let end=entry_end(views,i);
+        views=concat(substr(views,0,i),substr(views,end,len(views)));
+        live_slots="";i=0;
+        while i<(long long)len(views) {
+            let body=payload(views,i);
+            live_slots=join(live_slots,substr(body,0,split_at(body,',')),"|");
+            i=entry_end(views,i);
+        }
+}
+function apply_ends(ends:string):void {
+    while ends!="" {
+        let sep=split_at(ends,'|');
+        let id=substr(ends,0,sep);
+        let at=find(views,id,false);
+        if conditional && find(parent_views,id,false)>=0 {ended_here=join(ended_here,id,"|");}
+        if at<0 {reject("inconsistent view lifetime");return;}
+        remove_view(at);ends=substr(ends,sep+1,len(ends));
+    }
+}
+// P0.3: a slice ends implicitly at an owner conflict only if every past use is non-escaping and its name never occurs again in this function.
+static let shorten_name:string="";static let shorten_why:string="";static let shorten_decl:long long=0;
+static let dead_tok:string="";static let dead_at:long long=0;
+function source_token(pos:long long):long long {
+    let begin=scan_space_n(source,pos,source_size);dead_at=begin;dead_tok="";
+    if begin>=source_size {return -1;}
+    let end=scan_end_n(source,begin,source_size);
+    if end<0 {return -1;}
+    dead_tok=text_part(source,begin,end,source_size);return end;
+}
+function remaining_limit():long long {
+    let limit=0;let i=node_pos;
+    while i<statements_len {
+        if text_byte(statements,i,statements_len)=='@' {mark=i+1;let at=read_number_n(statements,statements_len);
+            if at>limit {limit=at;} i=mark;
+        }else {i=i+1;}
+    }
+    return limit;
+}
+function pending_defer():bool {return binding_has_tag('~');}
+static let view_depth:long long=0;
+function view_binding_at(id:string):long long {
+    let at=binding_find_id(id);
+    if at>=0 {view_depth=binding_depth_before(at);}
+    else {view_depth=binding_depth_before(binding_table_len);}
+    return at;
+}
+function view_dead(name:string,decl:long long,id:string,root:string):bool {
+    if loop_depth>0 {
+        // Loop-local: view+owner declared in innermost loop body
+        // (absent from header capture) are fresh each iteration.
+        let root_at=view_binding_at(root);
+        if cap_has_id(loop_capture(),id) || cap_has_id(loop_capture(),root) ||
+           root_at<0 || root_at>=binding_local_hi() {
+            shorten_why="may be reused by a loop";return false; }
+    }
+    if pending_defer() {shorten_why="has a deferred call pending";return false;}
+    let pos=decl;let prev="";let prev2="";
+    while pos<statement_at {
+        let next_pos=source_token(pos);if next_pos<0 {break;}
+        let tok=dead_tok;
+        if tok==name {
+            source_token(next_pos);
+            let allowed=prev=="let" || prev=="const" || (dead_tok=="[" && prev!="&") ||
+                (prev=="(" && (prev2=="slice" || prev2=="len" || prev2=="end_view")) ||
+                ((prev=="borrow" || prev=="borrow_mut") && dead_tok=="as");
+            if !allowed {shorten_why="may have escaped earlier";return false;}
+        }
+        prev2=prev;prev=tok;pos=next_pos;
+    }
+    let limit=remaining_limit();pos=cursor;
+    while true {
+        let next_pos=source_token(pos);if next_pos<0 {break;}
+        if dead_at>limit && (dead_tok==";" || dead_tok=="}") {break;}
+        if dead_tok==name {shorten_why="is still used later";return false;}
+        pos=next_pos;
+    }
+    return true;
+}
+function shorten_views(root:string):bool {
+    shorten_name="";shorten_why="";let ids="";let i=0;
+    while i<(long long)len(views) {
+        let body=payload(views,i);let sep=split_at(body,',');
+        if substr(body,0,sep)==root && views[i]=='s' {
+            ids=join(ids,substr(views,i+1,i+split_at(substr(views,i,len(views)),':')),"|");
+        }
+        i=entry_end(views,i);
+    }
+    if ids=="" {shorten_why="is held by a borrow alias";return false;}
+    let rest=ids;
+    while rest!="" {
+        let sep=split_at(rest,'|');let id=substr(rest,0,sep);rest=substr(rest,sep+1,len(rest));
+        let at=view_binding_at(id);
+        if at<0 || binding_state(at)!="" {shorten_why="has inconsistent state";return false;}
+        shorten_name=binding_name(at);shorten_decl=decl_span(binding_entry(at));
+        let span=binding_field(binding_entry(at),3);mark=0;
+        if !view_dead(shorten_name,read_number(span),id,root) {return false;}
+    }
+    rest=ids;
+    while rest!="" {
+        let sep=split_at(rest,'|');let id=substr(rest,0,sep);rest=substr(rest,sep+1,len(rest));
+        let at=view_binding_at(id);
+        if conditional && view_depth<=arm_depth && at>binding_first_bar() {ended_here=join(ended_here,id,"|");}
+        let slot=find(views,id,false);if slot>=0 {remove_view(slot);}
+        consume_slot(at,"end_view");
+    }
+    return true;
+}
+function shorten_hint():string {
+    if shorten_name=="" {return "";}
+    return join("; view ",shorten_name,join(" ",shorten_why,
+        join("; end_view(",shorten_name,") first if unused")));
+}
+function view_conflict_notes(owner_at:long long):void {
+    if shorten_name!="" {
+        note_at(concat("view declared here: ",shorten_name),shorten_decl);
+    }
+    note_decl(owner_at);
+}
+function end_lifetime(view:bool):void {
+    need("(");let key=identifier();need(")");need(";");
+    let at=owner_index(key);
+    if at<0 || unsafe_depth!=0 {
+        reject("lifetime must end in its declaring block outside unsafe");return;
+    }
+    if binding_state(at)!="" {
+        let info=binding_state(at);
+        ownership_error(join("binding already consumed by ",substr(info,0,split_at(info,'@')),concat(" on ",key)));
+        diag_notes(binding_id_at(at));note_decl(at);return;
+    }
+    let data=binding_payload(at);let root=binding_root(at);
+    if !view && closure_borrow_conflict(root,key,"move") {reject(join("drop while a closure borrows ",key,""));return;}
+    if view {
+        let i=find(views,binding_id_at(at),false);
+        if !contains_byte("aA",binding_tag_byte(at)) || i<0 || views[i]!='s' {reject("end_view requires a local slice");return;}
+        if conditional && at>binding_first_bar() {ended_here=join(ended_here,binding_id_at(at),"|");}
+        remove_view(i);
+    }else {
+        if !contains_byte("xXzm&^",binding_tag_byte(at)) {reject("drop requires an owned collection or resource");return;}
+        if listed(live_slots,root) {if !shorten_views(root) {ownership_error(join("drop while slice is live for ",key,shorten_hint()));view_conflict_notes(at);return;} at=owner_index(key);}
+        if listed(exposed_slots,root) {reject(concat("drop after taking address for ",key));note_decl(at);return;}
+        record_sensitive(key,at);
+        if contains_byte("&^",binding_tag_byte(at)) {destroy_object(data);}else {free_collection(data);}
+    }
+    if view {consume_slot(at,"end_view");}else {consume_slot(at,"drop");}
+}
+function move_binding(dest:string):void {
+    let key=identifier();need(";");let at=owner_index(key);
+    if consumed(at,key) {return;}
+    if unsafe_depth!=0 || at<0 || !contains_byte("xzXmrR&^",binding_tag_byte(at)) {reject("move requires a local owner in the same block");return;}
+    if closure_borrow_conflict(binding_root(at),key,"move") {reject(join("move while a closure borrows ",key,""));return;}
+    let tag=binding_tag(at);let data=binding_payload(at);let root=binding_root(at);
+    if listed(live_slots,root) {if !shorten_views(root) {ownership_error(join("move while slice is live for ",key,shorten_hint()));view_conflict_notes(at);return;} at=owner_index(key);}
+    if listed(exposed_slots,root) {reject(concat("move after taking address for ",key));note_decl(at);return;}
+    record_sensitive(key,at);
+    let old_bid=binding_id_at(at);
+    consume_slot(at,concat("move to ",dest));
+    declare_slot(dest,tag,data);
+    if contains_byte("rR&^",tag[0]) {
+        must_use_track(dest,substr(data,split_at(data,',')+1,len(data)));
+    }
+    let slot=data;if contains_byte("rR&^",tag[0]) {slot=substr(data,0,split_at(data,','));}
+    closure_borrow_rebind(old_bid,slot,last_binding_id);
+}
+// Must-use Result overwrite (0.122 tranche D, S6.24): plain assignment to a Result binding used to fall into the generic move-only resource reject,
+// checked or not, so the retry pattern (check, then reassign) was impossible and the unchecked case had no must-use diagnostic. Now
+// statement_assign_place snapshots the tracked used-flag before location() (whose target lookup would itself mark the binding used), restores it,
+// lets the RHS reference/check/transfer the old value, then rejects if it is still unchecked; a legal overwrite resets the flag so the new value must
+// be checked before scope exit or the next overwrite. Field/element/capture assignment stays move-only, so no unchecked overwrite is possible there.
+// Frontend-only, like S6.24 itself.
+static let mu_assign_stack:string="";
+function must_use_state(id:string):long long {
+    let rest=mu_tracked;
+    while rest!="" {
+        let sep=split_at(rest,';');
+        let entry=substr(rest,0,sep);rest=substr(rest,sep+1,len(rest));
+        if substr(entry,0,split_at(entry,'|'))==id {
+            if entry[len(entry)-1]=='1' {return 1;}
+            return 0;
+        }
+    }
+    return -1;
+}
+function must_use_set(id:string,flag:long long):void {
+    let out="";let rest=mu_tracked;
+    while rest!="" {
+        let sep=split_at(rest,';');
+        let entry=substr(rest,0,sep);rest=substr(rest,sep+1,len(rest));
+        if substr(entry,0,split_at(entry,'|'))==id {
+            entry=concat(substr(entry,0,len(entry)-1),number(flag));
+        }
+        out=join(out,entry,";");
+    }
+    mu_tracked=out;
+}
+function must_use_assign_begin(id:string):void {
+    mu_assign_stack=join(mu_assign_stack,id,";");
+}
+function must_use_assign_end(name:string,check:bool):void {
+    let stack=mu_assign_stack;let cut=0;let i=0;
+    while i<(long long)len(stack)-1 {
+        if stack[i]==';' {cut=i+1;}
+        i=i+1;
+    }
+    let id=substr(stack,cut,len(stack)-1);
+    mu_assign_stack=substr(stack,0,cut);
+    if !check || bad {return;}
+    let state=must_use_state(id);
+    if state==0 {
+        error(join("Result must be used: binding `",name,
+            "` is overwritten before it is checked; check it (is_ok/is_err/unwrap) or discard it explicitly with let _ = ...; before assigning a new value"),statement_at);
+        bad=true;
+    }else {if state==1 {must_use_set(id,0);}}
+}
+function map_runtime():void { panic_register_symbol("nix_probe","nix_probe"); emit_ir("define internal ptr @nix_probe(ptr %base,i64 %cap,i64 %key,i1 %put){");
+emit_ir("entry:"); emit_ir("  %hi = lshr i64 %key, 32"); emit_ir("  %mix = xor i64 %hi,%key"); emit_ir("  %hash = mul i64 %mix,-7046029254386353131");
+emit_ir("  %mask = sub i64 %cap,1"); emit_ir("  %pow = and i64 %cap,%mask"); emit_ir("  %ispow = icmp eq i64 %pow,0");
+emit_ir("  br i1 %ispow,label %masked,label %rem"); emit_ir("masked:"); emit_ir("  %mstart = and i64 %hash,%mask"); emit_ir("  br label %loop");
+emit_ir("rem:"); emit_ir("  %rstart = urem i64 %hash,%cap"); emit_ir("  br label %loop"); emit_ir("loop:");
+emit_ir("  %n = phi i64 [0,%masked],[0,%rem],[%next,%advance]"); emit_ir("  %idx = phi i64 [%mstart,%masked],[%rstart,%rem],[%nextidx,%advance]");
+emit_ir("  %cell = getelementptr [3 x i64],ptr %base,i64 %idx"); emit_ir("  %kp = getelementptr i64,ptr %cell,i64 1");
+emit_ir("  %vp = getelementptr i64,ptr %cell,i64 2"); emit_ir("  %flag = load i64,ptr %cell"); emit_ir("  %free = icmp eq i64 %flag,0");
+emit_ir("  br i1 %free,label %vacant,label %occupied"); emit_ir("vacant:"); emit_ir("  br i1 %put,label %insert,label %missing"); emit_ir("insert:");
+emit_ir("  store i64 1,ptr %cell"); emit_ir("  store i64 %key,ptr %kp"); emit_ir("  br label %found"); emit_ir("occupied:");
+emit_ir("  %old = load i64,ptr %kp"); emit_ir("  %same = icmp eq i64 %old,%key"); emit_ir("  br i1 %same,label %found,label %advance"); emit_ir("advance:");
+emit_ir("  %next = add i64 %n,1"); emit_ir("  %inc = add i64 %idx,1"); emit_ir("  %wrap = icmp eq i64 %inc,%cap");
+emit_ir("  %nextidx = select i1 %wrap,i64 0,i64 %inc"); emit_ir("  %full = icmp eq i64 %next,%cap"); emit_ir("  br i1 %full,label %missing,label %loop");
+emit_ir("missing:"); emit_ir("  ret ptr null"); emit_ir("found:"); emit_ir("  ret ptr %vp"); emit_ir("}"); }
+// A storage field is always first. Only the owning receiver can touch it. No address survives an operation that might grow the backing buffer.
+static let hash_text_used:bool=false;
+function storage_word(index:string):string {
+    let p=fresh("%p");
+    line(join(p," = getelementptr inbounds {ptr,i64,i64}, ptr %this, i32 0, i32 ",index));
+    return p;
+}
+// Destroy storage elements in reverse index order, exactly once each. The counter slot is caller-provided so cleanup functions (which have no alloc block) can pass an entry alloca.
+function destroy_range(k:string,base:string,count:string,slot:string):void {
+    store_value(slot,Operand("v",count));
+    let loop=fresh("dloop");let body=fresh("dbody");let done=fresh("ddone");
+    jump(loop);label(loop);
+    let left=load_slot("v",slot);
+    let empty=fresh("%t");line(join(empty," = icmp eq i64 ",concat(left,", 0")));
+    branch(empty,done,body);label(body);
+    let index=word_op("sub","v",left,"1");
+    store_value(slot,Operand("v",index));
+    let addr=fresh("%p");
+    line(join(addr," = getelementptr inbounds ",join(llvm(k),", ptr ",join(base,", i64 ",index))));
+    line(join(join("call void @cleanup$",type_name(k),"(ptr "),addr,")"));
+    jump(loop);label(done);
+}
+// Transfer expression: `move owner` as a direct argument, storage operand, constructor field value or annotated declaration consumes the owner and yields its value; anything else is a plain expression (temporaries and resource-returning calls transfer implicitly, naming a resource owner without move is a copy and rejects).
+function transfer_expression(k:string):Operand {
+    if token!="move" {
+        if !closure_seen {return typed(expression(k),k);}
+        // Implicit move/conversion for closure values, and transfer of a named closure out of a field (zeroed in place).
+        if token!="" && alpha(token[0]) {
+            let saved_cursor=cursor;let saved_start=start;let saved_token=token;
+            let key=token;advance();
+            if token=="." {
+                advance();let field_name=token;advance();
+                let at=find_binding(key,false);
+                if (token=="," || token==")" || token==";" || token=="}") && at>=0 &&
+                    contains_byte("rR&^",binding_tag_byte(at)) {
+                    let data=binding_payload(at);let sep=split_at(data,',');
+                    let owner=type_name(substr(data,sep+1,len(data)));
+                    let fields=record_fields(owner);let i=0;let j=0;
+                    while i<(long long)len(fields) {
+                        let begin=i;while fields[i]!=',' {i=i+1;}
+                        if matches(fields,tag_end(fields,begin),i,field_name) {
+                            let field_tag=tag_at(fields,begin);
+                            let meta=closure_meta_of(field_tag);
+                            if meta!="" && closure_field(meta,1)=="n" {
+                                if consumed(at,key) {return Operand(k,"0");}
+                                let ptr=field_pointer(owner,substr(data,0,sep),j);
+                                let value=load_slot(field_tag,ptr);
+                                line(join("store %rec_",type_name(field_tag),concat(" zeroinitializer, ptr ",ptr)));
+                                return typed(value,k);
+                            }
+                            break;
+                        }
+                        i=i+1;j=j+1;
+                    }
+                }
+                cursor=saved_cursor;start=saved_start;token=saved_token;
+            }else {
+                if token=="," || token==")" || token==";" || token=="}" {
+                    let capture=closure_capture_of(key);
+                    if capture!="" {
+                        let place=closure_capture_place(key,false);
+                        if resource_kind(place.kind) {
+                            reject("transfer of a captured closure is not supported");
+                            return Operand(k,"0");
+                        }
+                        return typed(load_slot(place.kind,place.value),k);
+                    }
+                    let at=find_binding(key,false);
+                    if at>=0 && contains_byte("rR&^",binding_tag_byte(at)) {
+                        let data=binding_payload(at);let sep=split_at(data,',');
+                        let source_tag=substr(data,sep+1,len(data));
+                        let meta=closure_meta_of(source_tag);
+                        if meta!="" {
+                            if consumed(at,key) {return Operand(k,"0");}
+                            if closure_borrow_access(binding_root(at),key,false,true) {return Operand(k,"0");}
+                            let value=load_slot(source_tag,substr(data,0,sep));
+                            let result=typed(value,k);
+                            if !bad && ((resource_kind(source_tag) && !closure_env_copyable(meta)) || closure_field(meta,1)=="n") {
+                                consume_slot(at,"move to argument");
+                            }
+                            return result;
+                        }
+                    }
+                }
+                cursor=saved_cursor;start=saved_start;token=saved_token;
+            }
+        }
+        return typed(expression(k),k);
+    }
+    advance();let key=identifier();let at=find_binding(key,false);
+    if consumed(at,key) {return Operand(k,"0");}
+    if unsafe_depth!=0 || at<0 {
+        reject("move requires an owner in the same block");return Operand(k,"0");
+    }
+    if closure_borrow_conflict(binding_root(at),key,"move") {
+        reject(join("move while a closure borrows ",key,""));return Operand(k,"0");
+    }
+    if !contains_byte("&^",binding_tag_byte(at)) {
+        let place=location(key,false);
+        if place.kind!=k && closure_meta_of(place.kind)=="" {reject("move type mismatch");return Operand(k,"0");}
+        let copied=load_slot(place.kind,place.value);
+        let result=typed(copied,k);
+        consume_slot(at,"move to argument");
+        return result;
+    }
+    let data=binding_payload(at);let sep=split_at(data,',');
+    let source_tag=substr(data,sep+1,len(data));
+    if source_tag!=k && closure_meta_of(source_tag)=="" {reject("move type mismatch");return Operand(k,"0");}
+    let root=binding_root(at);
+    if listed(live_slots,root) {reject(concat("move while slice is live for ",key));return Operand(k,"0");}
+    if listed(exposed_slots,root) {reject(concat("move after taking address for ",key));note_decl(at);return Operand(k,"0");}
+    record_sensitive(key,at);
+    let value=load_slot(source_tag,substr(data,0,sep));
+    let result=typed(value,k);
+    consume_slot(at,"move to argument");
+    return result;
+}
+// Checked element access emits inbounds GEPs (0.122): the bounds guard above each access proves the index inside the allocation, so LLVM may
+// hoist/vectorize without weakening the panic. Frontend-only; the C seed has no storage types.
+function storage_op(op:string):string {
+    let k=lookup_text(st_bucket(enclosing_type,""),enclosing_type);
+    let at=find_binding("self",false);
+    if k=="" || at<0 || !contains_byte("rR",binding_tag_byte(at)) || !starts_with(binding_payload(at),"%this,") {
+        reject("storage requires a live owning receiver");return "0";
+    }
+    if binding_tag(at)=="R" && op!="storage_get" && op!="storage_count" && op!="storage_capacity" {
+        reject("storage mutation requires a mutable receiver");return "0";
+    }
+    need("(");let index="0";let item=Operand(k,"0");let index2="0";
+    let proven=false;
+    if op=="storage_get" {proven=bounds_index_proven("self",")");}
+    if op=="storage_set" {proven=bounds_index_proven("self",",");}
+    if op=="storage_get" || op=="storage_set" || op=="storage_reserve" || op=="storage_remove" || op=="storage_shift_remove" || op=="storage_swap" {index=widen(expression(""));}
+    if op=="storage_swap" {need(",");index2=widen(expression(""));}
+    if op=="storage_set" {need(",");}
+    if op=="storage_push" || op=="storage_set" {let saved_escape=closure_escape;closure_escape=true;item=transfer_expression(k);closure_escape=saved_escape;}
+    need(")");if bad {return "0";}
+    if op=="storage_get" && resource_kind(k) && !starts_with(enclosing_type,"Vector$") && !starts_with(enclosing_type,"Option$") {
+        reject("storage_get copies a move-only element; transfer it out with storage_pop or storage_remove");return "0";
+    }
+    let length=storage_word("1");
+    // Width-adaptive i64/u64 storage (tranche D, in frontend_bounds.nx): narrow i32/u32 elements until a value needs the wide range; exact semantics.
+    if adaptive_kind(k) {
+        return adaptive_storage_op(op,k,index,index2,item,proven);
+    }
+    if op=="storage_clear" {
+        if resource_kind(k) {destroy_range(k,get_ptr("%this"),load_slot("v",length),allocate("i64"));}
+        store_value(length,Operand("v","0"));return "0";
+    }
+    if op=="storage_swap" {
+        let count0=load_slot("v",length);
+        check_index("uge",index,count0);check_index("uge",index2,count0);
+        let base0=get_ptr("%this");
+        let a0=fresh("%p");line(join(a0," = getelementptr inbounds ",join(llvm(k),", ptr ",join(base0,", i64 ",index))));
+        let b0=fresh("%p");line(join(b0," = getelementptr inbounds ",join(llvm(k),", ptr ",join(base0,", i64 ",index2))));
+        let va=load_slot(k,a0);let vb=load_slot(k,b0);
+        store_value(a0,Operand(k,vb));store_value(b0,Operand(k,va));
+        return "0";
+    }
+    if op=="storage_remove" || op=="storage_shift_remove" {
+        let count0=load_slot("v",length);
+        check_index("uge",index,count0);
+        let base0=get_ptr("%this");
+        let addr0=fresh("%p");line(join(addr0," = getelementptr inbounds ",join(llvm(k),", ptr ",join(base0,", i64 ",index))));
+        let taken=load_slot(k,addr0);
+        let last=word_op("sub","v",count0,"1");
+        if op=="storage_remove" {
+            let same=fresh("%t");line(join(same," = icmp eq i64 ",join(index,", ",last)));
+            let fill=fresh("fill");let done=fresh("rdone");
+            branch(same,done,fill);label(fill);
+            let tail=fresh("%p");line(join(tail," = getelementptr inbounds ",join(llvm(k),", ptr ",join(base0,", i64 ",last))));
+            store_value(addr0,Operand(k,load_slot(k,tail)));
+            jump(done);label(done);
+        }else {
+            let slot=allocate("i64");store_value(slot,Operand("v",index));
+            let loop=fresh("sloop");let body=fresh("sbody");let done=fresh("sdone");
+            jump(loop);label(loop);
+            let at=load_slot("v",slot);
+            let more=fresh("%t");line(join(more," = icmp ult i64 ",join(at,", ",last)));
+            branch(more,body,done);label(body);
+            let next=word_op("add","v",at,"1");
+            let dst=fresh("%p");line(join(dst," = getelementptr inbounds ",join(llvm(k),", ptr ",join(base0,", i64 ",at))));
+            let src=fresh("%p");line(join(src," = getelementptr inbounds ",join(llvm(k),", ptr ",join(base0,", i64 ",next))));
+            store_value(dst,Operand(k,load_slot(k,src)));
+            store_value(slot,Operand("v",next));
+            jump(loop);label(done);
+        }
+        store_value(length,Operand("v",last));
+        return taken;
+    }
+    let count=load_slot("v",length);
+    if op=="storage_count" {return count;}
+    if op=="storage_capacity" {return load_slot("v",storage_word("2"));}
+    if op=="storage_reserve" {
+        grow_used=true;
+        let cap_ptr=storage_word("2");let cap=load_slot("v",cap_ptr);
+        let end=fresh("%p");let width=fresh("%v");
+        line(join(end," = getelementptr ",concat(llvm(k),", ptr null, i64 1")));
+        line(join(width," = ptrtoint ptr ",concat(end," to i64")));
+        let limit=word_op("udiv","v","2147483647",width);
+        check_word("ugt","v",index,limit);
+        let short=fresh("%t");let grow=fresh("grow");let ready=fresh("ready");
+        line(join(short," = icmp ugt i64 ",join(index,", ",cap)));branch(short,grow,ready);
+        label(grow);
+        let bytes=word_op("mul","v",index,width);
+        let old=get_ptr("%this");let next=fresh("%p");
+        line(join(next,join(" = call ptr @",abi_name("realloc"),"(ptr "),join(old,", i64 ",concat(bytes,")"))));
+        nonnull(next);put_ptr("%this",next);store_value(cap_ptr,Operand("v",index));
+        jump(ready);label(ready);return "0";
+    }
+    if op=="storage_push" {
+        grow_used=true;
+        let cap_ptr=storage_word("2");let cap=load_slot("v",cap_ptr);
+        let full=fresh("%t");let grow=fresh("grow");let ready=fresh("ready");
+        line(join(full," = icmp eq i64 ",join(count,", ",cap)));branch(full,grow,ready);
+        label(grow);
+        let tiny=fresh("%t");let grown=fresh("%v");
+        line(join(tiny," = icmp ult i64 ",concat(cap,", 3")));
+        let tripled=word_op("mul","v",cap,"3");
+        line(join(grown," = select i1 ",join(tiny,", i64 8, i64 ",tripled)));
+        let end=fresh("%p");let width=fresh("%v");
+        line(join(end," = getelementptr ",concat(llvm(k),", ptr null, i64 1")));
+        line(join(width," = ptrtoint ptr ",concat(end," to i64")));
+        let limit=word_op("udiv","v","2147483647",width);
+        let over=fresh("%t");line(join(over," = icmp ugt i64 ",join(grown,", ",limit)));
+        let bigger=fresh("%v");line(join(bigger," = select i1 ",join(over,", i64 ",join(limit,", i64 ",grown))));
+        let bytes=word_op("mul","v",bigger,width);
+        let old=get_ptr("%this");let next=fresh("%p");
+        line(join(next,join(" = call ptr @",abi_name("realloc"),"(ptr "),join(old,", i64 ",concat(bytes,")"))));
+        nonnull(next);put_ptr("%this",next);store_value(cap_ptr,Operand("v",bigger));
+        jump(ready);label(ready);
+        index=count;store_value(length,Operand("v",word_op("add","v",count,"1")));
+    }else {if op=="storage_pop" {
+        check_index("eq",count,"0");
+        index=word_op("sub","v",count,"1");store_value(length,Operand("v",index));
+    }else {if !proven {check_index("uge",index,count);}}}
+    let base=get_ptr("%this");let addr=fresh("%p");
+    line(join(addr," = getelementptr inbounds ",join(llvm(k),", ptr ",join(base,", i64 ",index))));
+    if op=="storage_push" || op=="storage_set" {
+        if op=="storage_set" && resource_kind(k) {
+            line(join(join("call void @cleanup$",type_name(k),"(ptr "),addr,")"));
+        }
+        store_value(addr,item);return "0";
+    }
+    return load_slot(k,addr);
+}
+function hash_key_expr():string {
+    need("(");let v=expression("");need(")");let k=kind_of(v);
+    if bad {return "0";}
+    let h="";
+    if k=="s" {
+        hash_text_used=true;h=fresh("%v");
+        line(join(h," = call i64 @nix.hash(ptr ",concat(v,")")));
+    }else {
+        if !contains_byte("hjlwcuvqn",k[0]) {reject("hash key requires an integer or string");return "0";}
+        let raw_bits=widen(v);
+        let folded=word_op("xor","v",raw_bits,word_op("lshr","v",raw_bits,"32"));
+        h=word_op("mul","v",folded,"-7046029254386353131");
+    }
+    return word_op("and","v",h,"9223372036854775807");
+}
+function hash_runtime():void { panic_register_symbol("nix.hash","nix.hash"); emit_ir("define internal i64 @nix.hash(ptr %s) {");
+emit_ir("entry: br label %loop"); emit_ir("loop:"); emit_ir("  %p = phi ptr [%s,%entry],[%next,%body]");
+emit_ir("  %h = phi i64 [-3750763034362895579,%entry],[%new,%body]"); emit_ir("  %c = load i8, ptr %p"); emit_ir("  %done = icmp eq i8 %c,0");
+emit_ir("  br i1 %done,label %exit,label %body"); emit_ir("body:"); emit_ir("  %b = zext i8 %c to i64"); emit_ir("  %x = xor i64 %h,%b");
+emit_ir("  %new = mul i64 %x,1099511628211"); emit_ir("  %next = getelementptr i8,ptr %p,i64 1"); emit_ir("  br label %loop"); emit_ir("exit: ret i64 %h");
+emit_ir("}"); }
+function vector_op(push_item:bool):string {
+    need("(");let key=identifier();let idx=find_binding(key,false);
+    if consumed(idx,key) {return "0";}
+    if idx<0 || binding_tag(idx)!="z" {reject("expected vector");return "0";}
+    let data=binding_payload(idx);let k=substr(data,0,1);let slot=substr(data,1,len(data));
+    let item=Operand(k,"0");
+    if push_item {need(",");item=typed(expression(k),k);}
+    need(")");
+    let length=concat(slot,"_len");let count=load_slot("v",length);
+    let at=count;let next=fresh("%v");
+    if push_item {
+        grow_used=true;let cap_ptr=concat(slot,"_cap");let cap=load_slot("v",cap_ptr);
+        let full=fresh("%t");let grow=fresh("grow");let ready=fresh("ready");
+        line(join(full," = icmp eq i64 ",join(count,", ",cap)));branch(full,grow,ready);
+        label(grow);
+        let limit=fresh("%t");line(join(limit," = icmp uge i64 ",concat(cap,", 67108864")));guard_reason(limit,"capacity limit exceeded");
+        // Grow at least to eight elements so small vectors do not reallocate on every early push; triple thereafter, clamped to the element limit.
+        // Tripling reallocates and copies less often than doubling at the cost of up to 3x capacity waste.
+        let tripled=fresh("%v");line(join(tripled," = mul i64 ",concat(cap,", 3")));
+        let tiny=fresh("%t");line(join(tiny," = icmp ult i64 ",concat(cap,", 3")));
+        let grown=fresh("%v");line(join(grown," = select i1 ",join(tiny,", i64 8, i64 ",tripled)));
+        let over=fresh("%t");line(join(over," = icmp ugt i64 ",concat(grown,", 67108864")));
+        let bigger=fresh("%v");line(join(bigger," = select i1 ",join(over,", i64 67108864, i64 ",grown)));
+        let bytes=fresh("%v");line(join(bytes," = mul i64 ",join(bigger,", ",bytes_per(k))));
+        let old=get_ptr(slot);let changed=fresh("%p");
+        line(join(changed,join(" = call ptr @",abi_name("realloc"),"(ptr "),join(old,", i64 ",concat(bytes,")"))));
+        nonnull(changed);put_ptr(slot,changed);store_value(cap_ptr,Operand("v",bigger));
+        jump(ready);label(ready);
+        line(join(next," = add i64 ",concat(count,", 1")));
+    } else {
+        let empty=fresh("%t");line(join(empty," = icmp eq i64 ",concat(count,", 0")));guard_reason(empty,"pop from empty collection");
+        line(join(next," = sub i64 ",concat(count,", 1")));at=next;
+    }
+    let base=get_ptr(slot);let addr=fresh("%p");
+    line(join(addr," = getelementptr inbounds ",join(llvm(k),", ptr ",join(base,", i64 ",at))));
+    store_value(length,Operand("v",next));
+    if push_item {store_value(addr,item);return "0";}
+    return load_slot(k,addr);
+}
+// reserve(v, total) grows capacity to at least total elements without changing length. It never shrinks. A negative or over-limit total traps, as
+// does allocation failure. Existing elements are preserved; no view or address may survive it, exactly as with push growth.
+function reserve_op():void { need("(");let key=identifier();let idx=find_binding(key,false); if consumed(idx,key) {return;}
+if idx<0 || binding_tag(idx)!="z" {reject("expected vector");return;} let data=binding_payload(idx);let k=substr(data,0,1);let slot=substr(data,1,len(data));
+need(",");let wanted=widen(expression(""));need(")");
+let over=fresh("%t");line(join(over," = icmp ugt i64 ",concat(wanted,", 67108864")));guard_reason(over,"capacity limit exceeded");
+grow_used=true;let cap_ptr=concat(slot,"_cap");let cap=load_slot("v",cap_ptr); let short=fresh("%t");let grow=fresh("grow");let ready=fresh("ready");
+line(join(short," = icmp ugt i64 ",join(wanted,", ",cap)));branch(short,grow,ready); label(grow);
+let bytes=fresh("%v");line(join(bytes," = mul i64 ",join(wanted,", ",bytes_per(k)))); let old=get_ptr(slot);let changed=fresh("%p");
+line(join(changed,join(" = call ptr @",abi_name("realloc"),"(ptr "),join(old,", i64 ",concat(bytes,")"))));
+nonnull(changed);put_ptr(slot,changed);store_value(cap_ptr,Operand("v",wanted)); jump(ready);label(ready); }
+static let unsafe_depth:long long=0;
+static let scoped_pointers:bool=false;
+// Pointer values cannot be returned, assigned to outer bindings or passed as ordinary arguments. Restore only exposures introduced by this scope.
+function unsafe_block():bool {
+    let scoped=take("scoped");
+    let previous=scoped_pointers;let saved=exposed_slots;let bounds=pointer_bounds;
+    scoped_pointers=previous || scoped;unsafe_depth=unsafe_depth+1;
+    let done=block();
+    unsafe_depth=unsafe_depth-1;scoped_pointers=previous;
+    if scoped {exposed_slots=saved;}
+    pointer_bounds=bounds;
+    return done;
+}
+function pointer_ref():Operand {
+    let key=identifier();let idx=find_binding(key,false);
+    if unsafe_depth==0 || idx<0 || binding_tag(idx)!="p" {reject("expected pointer in unsafe block");return Operand("v","null");}
+    let data=binding_payload(idx);return Operand(tag_at(data,0),substr(data,tag_end(data,0),len(data)));
+}
+// The SSA address identifies the source view, element position and limit. Keep this metadata separate from symbol entries used for dereferencing.
+static let pointer_bounds:string="";
+static let last_index:string="";
+static let last_count:string="";
+function remember_pointer(address:string,owner:string,index:string,count:string):void {
+    let info=join(owner,"/",join(index,"/",count));
+    pointer_bounds=join(join("p",address,":"),info,concat(".",pointer_bounds));
+}
+function bounds_of(address:string):string {
+    let i=find(pointer_bounds,address,false);
+    if i<0 {reject("expected a pointer into an array or buffer");return "x/0/0";}
+    return payload(pointer_bounds,i);
+}
+function pointer_part(info:string,n:long long):string {
+    let first=0;
+    for i in range(0,n) {
+        while info[first]!='/' {first=first+1;}
+        first=first+1;
+    }
+    let end=first;
+    while end<(long long)len(info) && info[end]!='/' {end=end+1;}
+    return substr(info,first,end);
+}
+function pointer_shift(key:string,k:string):void {
+    need("(");let source_ptr=pointer_ref();need(",");
+    let delta=expression("");need(")");need(";");
+    if bad {return;}
+    if k!="" && k!=source_ptr.kind {reject("pointer type mismatch");return;}
+    if kind_of(delta)=="q" {delta=cast_number(delta,"v");}else {delta=widen(delta);}
+    let info=bounds_of(source_ptr.value);if bad {return;}
+    let index=pointer_part(info,1);let count=pointer_part(info,2);
+    // A valid source index is nonnegative. Signed addition overflow or a negative destination both fail the unsigned bounds comparison.
+    let revised=word_op("add","v",index,delta);
+    check_word("uge","v",revised,count);
+    let ptr=fresh("%p");
+    line(join(ptr," = getelementptr ",join(llvm(source_ptr.kind),", ptr ",join(source_ptr.value,", i64 ",delta))));
+    remember_pointer(ptr,pointer_part(info,0),revised,count);
+    declare_slot(key,"p",concat(source_ptr.kind,ptr));
+}
+function pointer_distance():string {
+    need("(");let a=pointer_ref();need(",");let b=pointer_ref();need(")");
+    if bad {return "0";}
+    let left=bounds_of(a.value);let right=bounds_of(b.value);
+    if bad || pointer_part(left,0)!=pointer_part(right,0) {reject("pointer difference requires the same view");return "0";}
+    let delta=word_op("sub","v",pointer_part(left,1),pointer_part(right,1));
+    if ptr16 {return cast_number(delta,"l");} if arm32 {return cast_number(delta,"c");}
+    return delta;
+}
+function pointer_decl(key:string,k:string):void {
+    if unsafe_depth==0 {reject("address requires unsafe block");return;}
+    let owner=identifier();let idx=find_binding(owner,false);
+    if idx<0 || binding_tag(idx)=="z" || binding_tag(idx)=="p" {reject("invalid address target");return;}
+    if closure_borrow_conflict(binding_root(idx),owner,"borrow_mut") {reject(join("address while a closure borrows ",owner,""));return;}
+    if contains_byte("axr&^",binding_tag_byte(idx)) {
+        // Address through a view itself is allowed (it still exposes the root); address of the owner while a view is live is not.
+        if find(views,binding_id_at(idx),false)<0 && listed(live_slots,binding_root(idx)) {
+            if !shorten_views(binding_root(idx)) {ownership_error(join("cannot take mutable address while slice is live for ",owner,shorten_hint()));view_conflict_notes(idx);return;}
+            idx=find_binding(owner,false);
+        }
+        exposed_slots=join(exposed_slots,binding_root(idx),"|");
+    }
+    let addr=location(owner,true);need(";");
+    if addr.kind=="s" || (k!="" && k!=addr.kind) {reject("pointer type mismatch");return;}
+    if !bad && contains_byte("ax",binding_tag_byte(idx)) {
+        remember_pointer(addr.value,binding_payload(idx),last_index,last_count);
+    }
+    declare_slot(key,"p",concat(addr.kind,addr.value));
+}
+function location(key:string,write:bool):Operand {
+    if closure_capture_of(key)!="" {return closure_capture_location(key,write);}
+    let idx=find_binding(key,false);
+    if idx<0 {reject("undefined variable");return Operand("v","null");}
+    if consumed(idx,key) {return Operand("v","null");}
+    if binding_tag(idx)=="m" {reject("use a map operation");return Operand("v","null");}
+    if closure_borrow_access(binding_root(idx),key,write,contains_byte("rR&^",binding_tag_byte(idx))) {return Operand("v","null");}
+    if write && contains_byte("XARBCDFHJLQSUWVEGIKY^",binding_tag_byte(idx)) {reject("assignment to const");}
+    let data=binding_payload(idx);
+    if contains_byte("+-",binding_tag_byte(idx)) {
+        if write && binding_tag(idx)=="-" {reject("assignment to const");}
+        // Enum/callback values have no fields or elements; without
+        // this the trailing .field/[index] inside the expression
+        // leaf span was silently dropped (item29 fuzz idx 113185:
+        // let e=E.B; print(e.x); accepted, seed rejects).
+        if token=="." || token=="[" {reject("invalid index or field");}
+        return Operand(tag_at(data,0),substr(data,tag_end(data,0),len(data)));
+    }
+    if binding_tag(idx)=="p" {reject("pointer requires dereference");return Operand("v","null");}
+    if contains_byte("xXz",binding_tag_byte(idx)) {
+        need("[");let proven=bounds_index_proven(key,"]");
+        let index=widen(expression(""));need("]");
+        let k=substr(data,0,1);let slot=substr(data,1,len(data));
+        let count=load_slot("v",concat(slot,"_len"));
+        if !proven {let outside=fresh("%t");
+        line(join(outside," = icmp uge i64 ",join(index,", ",count)));guard_reason(outside,"index out of bounds");}
+        let p=fresh("%p");let base=get_ptr(slot);
+        line(join(p," = getelementptr inbounds ",join(llvm(k),", ptr ",join(base,", i64 ",index))));
+        last_index=index;last_count=count;return Operand(k,p);
+    }
+    if contains_byte("aA",binding_tag_byte(idx)) {
+        need("[");let sep0=split_at(data,',');
+        let proven=bounds_index_proven(key,"]") ||
+            (find(views,binding_id_at(idx),false)<0 &&
+             bounds_const_proven(substr(data,sep0+1,len(data))));
+        let index=widen(expression(""));need("]");
+        let sep=split_at(data,',');let k=substr(data,0,1);
+        let ptr=substr(data,1,sep);let count=substr(data,sep+1,len(data));
+        if !proven {let outside=fresh("%t");line(join(outside," = icmp uge i64 ",join(index,", ",count)));guard_reason(outside,"index out of bounds");}
+        let p=fresh("%p");line(join(p," = getelementptr inbounds ",join(llvm(k),", ptr ",join(ptr,", i64 ",index))));
+        last_index=index;last_count=count;return Operand(k,p);
+    }
+    if contains_byte("rR&^",binding_tag_byte(idx)) {
+        let sep=split_at(data,',');let k=substr(data,sep+1,len(data));let ptr=substr(data,0,sep);
+        while !bad && take(".") {
+            if !is_record(k) {reject("field requires struct");return Operand("v","null");}
+            let name=identifier();let ty=field_owner(type_name(k),name);
+            if !visible_member(ty,name) {return Operand("v","null");}
+            if write && ty!=enclosing_type && find(pr_bucket(member_id(ty,name),""),member_id(ty,name),false)>=0 {
+                reject("property is read-only outside its class");return Operand("v","null");
+            }
+            if find(un_bucket(ty,""),ty,false)>=0 && unsafe_depth==0 {reject("union field access requires unsafe");return Operand("v","null");}
+            let fields=record_fields(ty);
+            let i=0;let j=0;let found=false;
+            while i<(long long)len(fields) {
+                let at=i;while fields[i]!=',' {i=i+1;}
+                if matches(fields,tag_end(fields,at),i,name) {
+                    k=tag_at(fields,at);ptr=field_pointer(ty,ptr,j);found=true;break;
+                }
+                i=i+1;j=j+1;
+            }
+            if !found {reject("unknown field");return Operand("v","null");}
+        }
+        if is_record(k) && (ptr=="%this" || listed(base_views,binding_id_at(idx))) && ptr==substr(data,0,sep) {
+            if listed(base_views,binding_id_at(idx)) || find(tw_bucket(type_name(k),""),type_name(k),false)>=0 {reject("cannot copy or replace a polymorphic receiver");return Operand("v","null");}
+        }
+        if resource_kind(k) && !closure_place_ok {reject("resource is move-only");return Operand("v","null");}
+        return Operand(k,ptr);
+    }
+    if token=="[" || token=="." {reject("invalid index or field");}
+    return Operand(lower_tag(substr(binding_tag(idx),0,1)),data);
+}
+function length_of(key:string):string {
+    let idx=find_binding(key,false);
+    if consumed(idx,key) {return "0";}
+    if idx<0 {reject("unknown variable");return "0";}
+    let data=binding_payload(idx);
+    if contains_byte("xXz",binding_tag_byte(idx)) {return load_slot("v",concat(substr(data,1,len(data)),"_len"));}
+    if contains_byte("aA",binding_tag_byte(idx)) {return substr(data,split_at(data,',')+1,len(data));}
+    if contains_byte("sS",binding_tag_byte(idx)) {
+        if freestanding {reject("string indexing requires hosted mode");return "0";}
+        let ptr=load_slot("s",data);let v=fresh("%v");
+        line(join(v,join(" = call i64 @",abi_name("strlen"),"(ptr "),concat(ptr,")")));return v;
+    }
+    reject("expected array or string");return "0";
+}
+// The overflow midpoint for p significant bits is 2^emax - 2^(emax-p-1). Compare the input digits directly, without overflowing a host integer.
+function finite_decimal(text:string,single:bool):bool {
+    let edge="179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792";
+    if single {edge="340282356779733661637539395458142568448";}
+    let exponent=0;let point=false;let significant=0;
+    let i=0;let order=0;
+    while i<(long long)len(text) && !contains_byte("eE",text[i]) {
+        let c=text[i];i=i+1;
+        if c=='.' {point=true;continue;}
+        if point {exponent=exponent-1;}
+        if significant==0 && c=='0' {continue;}
+        if order==0 && significant<(long long)len(edge) {
+            if c<edge[significant] {order=-1;}
+            if c>edge[significant] {order=1;}
+        }
+        significant=significant+1;
+    }
+    if significant==0 {return true;}
+    if i<(long long)len(text) {
+        i=i+1;let negative=text[i]=='-';
+        if contains_byte("+-",text[i]) {i=i+1;}
+        let shift=0;
+        while i<(long long)len(text) && shift<100000 {
+            shift=shift*10+((long long)text[i]-'0');i=i+1;
+        }
+        if negative {exponent=exponent-shift;}else {exponent=exponent+shift;}
+    }
+    let places=significant+exponent;
+    if places!=(long long)len(edge) {return places<(long long)len(edge);}
+    return order<0 || (order==0 && significant<(long long)len(edge));
+}
+// Named byte views retain the base allocation's lexical lifetime.
+struct ByteSpan { base:string; count:string; readonly:bool; }
+static let file_used:bool=false;
+static let text_used:bool=false;
+function byte_span(key:string,view:bool):ByteSpan {
+    let idx=find_binding(key,false);
+    if consumed(idx,key) {return ByteSpan("null","0",true);}
+    if idx<0 || !contains_byte("aAxX",binding_tag_byte(idx)) {
+        reject("expected a byte buffer");return ByteSpan("null","0",true);
+    }
+    let data=binding_payload(idx);
+    if !view && data[0]!='j' {reject("unsigned char buffer required");}
+    let fixed=contains_byte("AX",binding_tag_byte(idx));
+    if contains_byte("aA",binding_tag_byte(idx)) {
+        let sep=split_at(data,',');
+        return ByteSpan(substr(data,1,sep),substr(data,sep+1,len(data)),fixed);
+    }
+    
+    let slot=substr(data,1,len(data));
+    return ByteSpan(get_ptr(slot),load_slot("v",concat(slot,"_len")),fixed);
+}
+static let base_views:string="";
+// Group join kind: the live alias binding sharing root+descriptor carries the shape tag (record vs buffer); the lock payload alone does not (record
+// payloads start with a slot name).
+function group_alias_tag(root:string,owner:string,data:string):string {
+    return binding_group_alias_tag(root,owner,data);
+}
+function borrow_block(exclusive:bool):bool {
+    advance();let owner=identifier();need("as");let alias=identifier();
+    let idx=find_binding(owner,false);
+    // Group borrowing (Valen-inspired churn model, 0.117): inside an exclusive borrow the owner name is locked ("#"), but a further borrow/borrow_mut
+    // of the owner joins the same alias group instead of rejecting. Mutable aliases coexist; what stays forbidden is churn -- drop/move/resize of the
+    // owner and live child-group views (slices) at a reborrow -- which the existing lock, has_slice and shortening checks still enforce. Joining a
+    // shared borrow with borrow_mut stays rejected (no upgrade).
+    let group=idx>=0 && binding_tag(idx)=="#";
+    if !group && consumed(idx,owner) {return false;}
+    if unsafe_depth!=0 || idx<0 || (!group && !contains_byte("aAxXrR&^",binding_tag_byte(idx))) || alias==owner {
+        reject("borrow requires a struct, array or buffer and a distinct alias");return false;
+    }
+    let data=binding_payload(idx);
+    let root=binding_root(idx);
+    let nested=group || loan_nested(root,data);
+    if nested {
+        if has_slice(root) {if !shorten_views(root) {ownership_error(join("end live slices before reborrowing ",owner,shorten_hint()));view_conflict_notes(idx);return false;} idx=find_binding(owner,false);data=binding_payload(idx);}
+    }else {
+        if listed(exposed_slots,root) {
+            reject(concat("borrow requires an owner without live views or exposed addresses, found ",owner));note_decl(idx);return false;
+        }
+        if listed(live_slots,root) {
+            if !shorten_views(root) {reject(join("borrow requires an owner without live views or exposed addresses, found ",owner,shorten_hint()));view_conflict_notes(idx);return false;}
+            idx=find_binding(owner,false);data=binding_payload(idx);
+        }
+    }
+    if closure_borrow_conflict(root,owner,"borrow_mut") {reject(join("borrow while a closure borrows ",owner,""));return false;}
+    record_sensitive(owner,idx);
+    let old_aliases=loan_aliases;
+    let old_views=views;let old_live=live_slots;
+    let desc=data;let mode="R";let lock="R";let gtag="";
+    if exclusive && !group && contains_byte("RAX^",binding_tag_byte(idx)) {ownership_error(concat("exclusive borrow requires mutable owner: ",owner));return false;}
+    if group {
+        // Lock payload is the group descriptor; kind byte decides shape.
+        lock="#";
+        gtag=group_alias_tag(root,owner,data);
+        if gtag!="" && contains_byte("rR&^",gtag[0]) {mode="R";if exclusive {mode="r";}}
+        else {mode="A";if exclusive {mode="a";}}
+    }else {if contains_byte("rR&^",binding_tag_byte(idx)) {
+        if exclusive {mode="r";lock="#";}
+    }else {
+        let span=byte_span(owner,true);
+        desc=join(substr(data,0,1),span.base,concat(",",span.count));
+        mode="A";lock="A";
+        if exclusive {mode="a";lock="#";}
+    }}
+    // Keep the owner's cleanup entry intact on early returns.
+    let original=desc;let saved_bases=base_views;let parent_view=false;
+    if take(":") {
+        resolve_value();
+        let ty=identifier();let sep=split_at(data,',');
+        if find(rec_bucket(ty,""),ty,false)>=0 {ty=record_use(ty);if bad {return false;}}
+        if !(contains_byte("rR&^",binding_tag_byte(idx)) || (group && gtag!="" && contains_byte("rR&^",gtag[0]))) || find(cl_bucket(ty,""),ty,false)<0 || !derives(type_name(substr(data,sep+1,len(data))),ty) {
+            reject("borrow requires a compatible parent class");return false;
+        }
+        desc=concat(substr(data,0,sep+1),record_id(ty));
+        parent_view=true;
+    }
+    let saved_bindings=binding_capture();let saved_scope=current_scope;
+    scope_serial=scope_serial+1;current_scope=scope_serial;
+    binding_push_bar();
+    declare_slot_root(owner,lock,original,root);
+    declare_slot_root(alias,mode,desc,root);
+    register_view(last_binding_id,root,"v",desc);
+    if parent_view {base_views=join(base_views,last_binding_id,"|");}
+    if !exclusive {loan_aliases=join(join("b",root,":"),original,concat(".",loan_aliases));}
+    loan_aliases=join(join("b",root,":"),desc,concat(".",loan_aliases));
+    loans=loans+1;let done=block();loans=loans-1;
+    binding_restore(saved_bindings);current_scope=saved_scope;
+    views=old_views;live_slots=old_live;base_views=saved_bases;loan_aliases=old_aliases;
+    return done;
+}
+// resized returns an independent zero-filled allocation. A successful calloc establishes that min(old,new) * element_size fits the target.
+static let copy_used:bool=false;
+function resize_decl(key:string,fixed:bool):void {
+    if in_interrupt {reject("heap operations in interrupt handler");return;}
+    heap_used=true;
+    if freestanding && !custom_heap {reject("freestanding heap requires --custom-allocator");return;}
+    need("(");let owner=identifier();let span=byte_span(owner,true);need(",");
+    if bad {return;}
+    let data=binding_payload(find_binding(owner,false));let k=substr(data,0,1);
+    let n=widen(expression(""));need(")");need(";");
+    let invalid=fresh("%t");line(join(invalid," = icmp sle i64 ",concat(n,", 0")));guard_reason(invalid,"allocation size out of range");
+    let ptr=fresh("%p");let slot=allocate("ptr");let width=bytes_per(k);
+    line(join(ptr,join(" = call ptr @",abi_name("calloc"),"(i64 "),join(n,", i64 ",concat(width,")"))));
+    nonnull(ptr);put_ptr(slot,ptr);
+    let length=concat(slot,"_len");if !ir_off() {allocations=join(allocations,length," = alloca i64\n");}
+    store_value(length,Operand("v",n));
+    let shorter=fresh("%t");let count=fresh("%v");let bytes=fresh("%v");
+    line(join(shorter," = icmp ult i64 ",join(n,", ",span.count)));
+    line(join(count," = select i1 ",join(shorter,", i64 ",join(n,", i64 ",span.count))));
+    line(join(bytes," = mul i64 ",join(count,", ",width)));
+    copy_used=true;
+    line(join("call void @llvm.memcpy.p0.p0.i64(ptr ",ptr,join(", ptr ",span.base,join(", i64 ",bytes,", i1 false)"))));
+    let tag="x";if fixed {tag="X";}
+    declare_slot(key,tag,concat(k,slot));
+}
+function slice_bounds(lo:string,hi:string,size:string):string {
+    let reverse=fresh("%t");let past=fresh("%t");let count=fresh("%v");
+    line(join(reverse," = icmp ugt i64 ",join(lo,", ",hi)));guard_reason(reverse,"slice bounds out of range");
+    line(join(past," = icmp ugt i64 ",join(hi,", ",size)));guard_reason(past,"slice bounds out of range");
+    line(join(count," = sub i64 ",join(hi,", ",lo)));return count;
+}
+function slice_decl(key:string,fixed:bool):void {
+    need("(");let owner=identifier();let span=byte_span(owner,true);need(",");
+    if bad {return;}
+    let data=binding_payload(find_binding(owner,false));let k=substr(data,0,1);
+    let lo=widen(expression(""));need(",");let hi=widen(expression(""));need(")");need(";");
+    let count=slice_bounds(lo,hi,span.count);let addr=fresh("%p");
+    line(join(addr,join(" = getelementptr ",llvm(k),", ptr "),join(span.base,", i64 ",lo)));
+    let tag="a";if fixed || span.readonly {tag="A";}
+    let desc=join(k,addr,concat(",",count));
+    declare_slot_root(key,tag,desc,binding_root(find_binding(owner,false)));
+    register_view(last_binding_id,binding_root(find_binding(key,false)),"s",desc);
+}
+function text_length(v:string):string {
+    if freestanding {reject("string length requires hosted mode");return "0";}
+    let n=fresh("%v");line(join(n,join(" = call i64 @",abi_name("strlen"),"(ptr "),concat(v,")")));return n;
+}
+// Loop versioning (0.122): a small while loop (<=64 body tokens, no nested
+// loop) is emitted twice when a runtime guard or a push check can prove the
+// fast copy safe; the slow copy is the original loop, so semantics (including
+// panic sites in the body) are unchanged and only one copy runs.
+//  A (bounds): while ind<boundVar, body accesses cont.at/set(ind). Guard
+//    bound<=cont.length() && ind>=0 && step>0 (step var in ind=ind+step)
+//    activates the bounds fact in the fast copy; prescan proves bound/step/
+//    cont cannot change or shrink in the body. (Sieve inner loop.)
+//  B (push): first body statement is cont.push/append(pure item), the only
+//    push in the body. Fast copy push check branches to the slow loop instead
+//    of calling push, so no call remains in the fast loop and descriptor
+//    fields hoist (TBAA above); item purity makes re-execution in the slow
+//    copy exact. (Vector/struct/sieve fill loops.)
+// Bodies with move/return/borrow/view/closure/defer/Result tokens are not
+// versioned: duplicated emission must not disturb ownership/must-use state.
+static let ver_kind:string="";static let ver_ind:string=""; static let ver_cont:string="";static let ver_bound:string="";
+static let ver_step:string="";static let ver_body_end:long long=0; static let ver_cond_at:long long=0; static let ver_bound_kind:string="";
+static let ver_bound_const:string=""; static let ver_step_const:long long=0; static let ver_limit_slot:string=""; static let bounds_push_chunk:bool=false;
+// Width versioning (kind B, adaptive elem, item = ind+off or constant; helpers in frontend_bounds.nx): chunk guard branches once on width,
+// narrow copy runs only when every chunk item fits i32/u32, so neither copy branches per element and LLVM can vectorize the store loop.
+// Step-add elision: fast-copy ind=ind+step cannot overflow (A: ind<bound<=length<=2^31-1, step<=2^31-1; B step 1: ind<limit<=bound), so
+// lower_binary emits a plain add for exactly that statement offset; the slow copy keeps the checked add and its panic.
+static let ver_item_kind:string=""; static let ver_item_off:long long=0; static let ver_width:bool=false; static let ver_assign_at:long long=-1;
+static let step_no_overflow_at:long long=-1; static let bounds_push_width:string=""; static let ver_unroll:bool=false;
+function ver_tok(toks:string,idx:long long):string { return bounds_wtok(toks,idx); } function ver_scalar_i64(name:string):bool {
+let at=find_binding(name,false); return at>=0 && at<binding_local_hi() && binding_state(at)=="" && contains_byte("vV",binding_tag_byte(at)); }
+function ver_cont_ok(cont:string):bool { let at=find_binding(cont,false); if at<0 {return false;} let payload=binding_payload(at);
+let ty=type_name(substr(payload,split_at(payload,',')+1, len(payload))); if !starts_with(ty,"Vector$") {return false;}
+if lookup_text(st_bucket(ty,""),ty)=="" {return false;} return bounds_container_ok(cont,"L")!=""; } function bounds_version_plan():bool {
+ver_kind="";ver_bound="";ver_step="";ver_cont="";ver_bound_kind="";ver_bound_const="";ver_step_const=0;ver_limit_slot="";
+ver_item_kind="";ver_item_off=0;ver_width=false;ver_assign_at=-1;ver_unroll=false; let item_at=-1;
+if bad || token=="" || !alpha(token[0]) {return false;} ver_cond_at=start;ver_ind=token;
+// Collect condition + body tokens (bounded).
+let toks="";let ends="";let pos=start;let count=0; let depth=0;let body_idx=-1;let end_idx=-1; while count<160 { if !bounds_scan(pos) {return false;}
+toks=concat(toks,record_part(bounds_tok)); ends=concat(ends,field(bounds_tok_end)); pos=bounds_tok_end;count=count+1; if bounds_tok=="{" { depth=depth+1;
+if depth==1 && body_idx<0 {body_idx=count-1;} } if bounds_tok=="}" { depth=depth-1; if depth==0 && body_idx>=0 {end_idx=count-1;break;}
+if depth<0 {return false;} } } if body_idx<0 || end_idx<0 {return false;} if end_idx-body_idx>66 {return false;} ver_body_end=pos;
+// Condition: ind < boundVar | const | cont.length() | len(cont)
+if ver_tok(toks,1)!="<" {return false;} let bound_kind="";let cond_cont=""; let t2=ver_tok(toks,2); if body_idx==3 && t2!="" && alpha(t2[0]) {
+bound_kind="var";ver_bound=t2; }else {if body_idx==3 && t2!="" && digit(t2[0]) { bound_kind="const";ver_bound_const=t2;
+}else {if body_idx==7 && t2!="" && alpha(t2[0]) && ver_tok(toks,3)=="." && ver_tok(toks,4)=="length" && ver_tok(toks,5)=="(" && ver_tok(toks,6)==")" {
+bound_kind="length";cond_cont=t2; }else {if body_idx==6 && t2=="len" && ver_tok(toks,3)=="(" && ver_tok(toks,5)==")" {
+bound_kind="length";cond_cont=ver_tok(toks,4); }else {return false;}}}} if !ver_scalar_i64(ver_ind) {return false;}
+if bound_kind=="var" && !ver_scalar_i64(ver_bound) { return false; }
+// Body scan: cont candidates, push form, forbidden tokens.
+let cont="";let access=false;let pushes=0; let first_push=false;let item_pure=true; let i=body_idx+1; while i<end_idx { let cur=ver_tok(toks,i);
+if listed("while|for|closure|unsafe|asm|defer|function|goto|label|return|move|borrow|borrow_mut|view|Result|unwrap|is_ok|is_err|drop|&|",cur) { return false; }
+if cur=="." && i+3<end_idx && listed("at|set|push|append|",ver_tok(toks,i+1)) && ver_tok(toks,i+2)=="(" { let owner=ver_tok(toks,i-1);
+if owner=="" || !alpha(owner[0]) {return false;} if cont=="" {cont=owner;} else {if cont!=owner {return false;}} if listed("push|append|",ver_tok(toks,i+1)) {
+pushes=pushes+1; if i-1==body_idx+1 {first_push=true;item_at=i+3;}
+// Item tokens up to matching close paren must be pure:
+// identifiers, constants, arithmetic, one record ctor.
+let d=1;let j=i+3;let calls=0; while j<end_idx && d>0 { let it=ver_tok(toks,j); if it=="(" {d=d+1;} if it==")" {d=d-1;} if it=="." || it=="[" || it=="{" ||
+it==";" {item_pure=false;} if it!="" && alpha(it[0]) && ver_tok(toks,j+1)=="(" { calls=calls+1; if it[0]<'A' || it[0]>'Z' { item_pure=false; } } j=j+1; }
+if calls>1 {item_pure=false;} }else { if ver_tok(toks,i+3)==ver_ind && (ver_tok(toks,i+4)==")" || ver_tok(toks,i+4)==",") { access=true; } } } i=i+1; }
+if cont=="" {cont=cond_cont;} if cont=="" || cont==ver_ind || cont==ver_bound { return false; } if cond_cont!="" && cond_cont!=cont {return false;}
+ver_cont=cont;ver_bound_kind=bound_kind; let kind=""; if bound_kind=="var" && access && pushes==0 {kind="A";} else {if first_push && pushes==1 && item_pure {
+// Chunked push needs exactly one push and one ind step per
+// iteration: straight-line body, single top-level ind step.
+let d2=1;let steps=0;let straight=true;let j2=body_idx+1; while j2<end_idx { let cur2=ver_tok(toks,j2); if cur2=="{" {d2=d2+1;} if cur2=="}" {d2=d2-1;}
+if listed("if|else|switch|continue|break|",cur2) { straight=false; } if cur2==ver_ind && d2==1 && ver_tok(toks,j2+1)=="=" { steps=steps+1;
+if ver_tok(toks,j2+2)==ver_ind && ver_tok(toks,j2+3)=="+" { ver_step_const=bounds_const( ver_tok(toks,j2+4)); } } j2=j2+1; }
+if straight && steps==1 && ver_step_const>0 && ver_step_const<=1024 {kind="B";} }} if kind=="" {return false;} if !ver_cont_ok(cont) {return false;}
+if kind=="B" && item_at>=0 {ver_item_parse(toks,item_at,ver_ind);}
+// Prescan twice: discover step var, then guard bound/step/cont.
+let body_at=0;mark=0; for k in range(0,body_idx+1) { body_at=read_number_n(ends,(long long)len(ends)); } bounds_prescan_step_ok=true;
+bounds_prescan_push_ok=kind=="B"; bounds_guard_vars=join(ver_bound,"|",join(cont,"|","")); if ver_bound=="" {bounds_guard_vars=join(cont,"|","");}
+bounds_step_var=""; let ok=bounds_prescan(ver_ind,cont,"L",false,body_at-1,true); ver_step=bounds_step_var; if ok && ver_step!="" {
+if !ver_scalar_i64(ver_step) {ok=false;} bounds_guard_vars=join(bounds_guard_vars,ver_step,"|"); bounds_step_var="";
+ok=bounds_prescan(ver_ind,cont,"L",false,body_at-1,true); if bounds_step_var!=ver_step {ok=false;} } let assign_at=bounds_assign_at;ver_assign_at=assign_at;
+bounds_prescan_step_ok=false;bounds_prescan_push_ok=false; bounds_guard_vars="";bounds_step_var=""; if !ok {return false;} if kind=="A" {
+let limit=source_size+1; if assign_at>=0 {limit=assign_at;} let cont_id=bounds_container_ok(cont,"L"); bounds_pending=join(cont_id,"|L|0|0|0|",number(limit));
+bounds_pending_ind=ver_ind; } if kind=="A" {ver_unroll=ver_unroll_parse(toks,body_idx,end_idx,cont,ver_ind,ver_step);} ver_kind=kind; return true; } function ver_load(name:string):string { let at=find_binding(name,false);
+return load_slot("v",binding_payload(at)); } function bounds_version_guard(fast_label:string, slow_label:string,chunk_label:string, end_label:string,narrow_label:string,wide_label:string):void {
+if ver_kind=="A" { let at=find_binding(ver_cont,false); let payload=binding_payload(at); let ptr=substr(payload,0,split_at(payload,','));
+let vlen=desc_load(ptr,"1","v"); let ok=fresh("%t"); line(join(ok," = icmp sle i64 ",join(ver_load(ver_bound), ", ",vlen))); let nonneg=fresh("%t");
+line(join(nonneg," = icmp sge i64 ", concat(ver_load(ver_ind),", 0"))); let both=fresh("%t"); line(join(both," = and i1 ",join(ok,", ",nonneg)));
+if ver_step!="" { let positive=fresh("%t"); line(join(positive," = icmp sgt i64 ", concat(ver_load(ver_step),", 0"))); let bounded=fresh("%t");
+line(join(bounded," = icmp sle i64 ", concat(ver_load(ver_step),", 2147483647"))); let step_ok=fresh("%t");
+line(join(step_ok," = and i1 ",join(positive,", ",bounded))); let all=fresh("%t");
+line(join(all," = and i1 ",join(both,", ",step_ok))); both=all; } if !ir_off() {line(join("br i1 ",both,join(", label %",
+fast_label,join(", label %",slow_label, ", !prof !{!\"branch_weights\", i32 1000, i32 1}"))));} return; }
+// Kind B chunk guard: room for up to 1M pushes is proven here, so
+// the fast loop needs no room check or call; a slow single
+// iteration (grow/promote) re-enters this guard. See plan comment.
+jump(chunk_label);label(chunk_label); let cat=find_binding(ver_cont,false); let cpayload=binding_payload(cat);
+let cptr=substr(cpayload,0,split_at(cpayload,',')); let elem=lookup_text(st_bucket(type_name(substr(cpayload, split_at(cpayload,',')+1,len(cpayload))),""),
+type_name(substr(cpayload,split_at(cpayload,',')+1, len(cpayload)))); let indv=ver_load(ver_ind); let boundv=ver_bound_const;
+if ver_bound_kind=="var" {boundv=ver_load(ver_bound);} if ver_bound_kind=="length" {boundv=desc_load(cptr,"1","v");} let done=fresh("%t");
+line(join(done," = icmp sge i64 ",join(indv,", ",boundv))); let room_label=fresh("vroom"); branch(done,end_label,room_label);label(room_label);
+let count=desc_load(cptr,"1","v"); let cap=desc_load(cptr,"2","v"); let room=word_op("sub","v",cap,count); if adaptive_kind(elem) {
+room=word_op("sub","v",adaptive_abs(cap),count); } let has_room=fresh("%t"); line(join(has_room," = icmp sgt i64 ",concat(room,", 0")));
+let limit_label=fresh("vlimit"); branch(has_room,limit_label,slow_label);label(limit_label); let small=fresh("%t"); line(join(small," = icmp slt i64 ",
+concat(room,", 1048576"))); let chunk=fresh("%v"); line(join(chunk," = select i1 ",join(small, ", i64 ",concat(room,", i64 1048576"))));
+let span=word_op("mul","v",chunk,number(ver_step_const)); let remaining=word_op("sub","v",boundv,indv); let covers=fresh("%t");
+line(join(covers," = icmp sge i64 ",join(span,", ",remaining))); let limit=fresh("%v"); line(join(limit," = select i1 ",join(covers,", i64 ",
+join(boundv,", i64 ",word_op("add","v",indv,span))))); if ver_limit_slot=="" {ver_limit_slot=allocate("i64");}
+ver_width=adaptive_kind(elem) && ver_item_kind!="";
+if !ver_width {store_value(ver_limit_slot,Operand("v",limit));jump(fast_label);return;}
+ver_width_guard(elem,cap,indv,limit,slow_label,narrow_label,wide_label); }

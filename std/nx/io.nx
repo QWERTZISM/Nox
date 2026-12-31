@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MIT
+// Python io module (0.62) subset: BytesIO/StringIO in-memory
+// streams and whole-file open helpers. Errors: Result err = errno
+// for files, 1 for ValueError (closed stream / bad seek).
+import "common.nx";
+import "../fs.nx";
+import "seam.nx";
+extern function nx_py_stat(path:string,field:int):long long;
+
+class PyBytesIO {
+    private let buffer:String;
+    private let pos:long long;
+    private let closed:bool;
+    public constructor() {
+        self.buffer=String();
+        self.pos=0;
+        self.closed=false;
+    }
+    public static function from_bytes(data:String):PyBytesIO {
+        let stream=PyBytesIO();
+        stream.buffer.append_owned(move data);
+        return move stream;
+    }
+    public const function length():long long {return self.buffer.length();}
+    public const function tell():long long {return self.pos;}
+    public const function is_closed():bool {return self.closed;}
+    public function close():void {self.closed=true;}
+    public function write(data:String):Result<long long,int> {
+        if self.closed {return Result<long long,int>.err(1);}
+        let n=data.length();
+        // Overwrite at pos, extending with zero bytes past the end.
+        while self.buffer.length()<self.pos {self.buffer.append_byte(0);}
+        for i in range(0,n) {
+            if self.pos+i<self.buffer.length() {
+                self.buffer.set_byte(self.pos+i,data.byte_at(i));
+            }else {
+                self.buffer.append_byte(data.byte_at(i));
+            }
+        }
+        self.pos=self.pos+n;
+        return Result<long long,int>.ok(n);
+    }
+    public function read(count:long long):Result<String,int> {
+        if self.closed {return Result<String,int>.err(1);}
+        let available=self.buffer.length()-self.pos;
+        if available<0 {available=0;}
+        let take=count;
+        if take<0 || take>available {take=available;}
+        let out=self.buffer.substring(self.pos,self.pos+take);
+        self.pos=self.pos+take;
+        return Result<String,int>.ok(move out);
+    }
+    public function readline():Result<String,int> {
+        if self.closed {return Result<String,int>.err(1);}
+        let start=self.pos;
+        while self.pos<self.buffer.length()
+            && self.buffer.byte_at(self.pos)!=10 {
+            self.pos=self.pos+1;
+        }
+        if self.pos<self.buffer.length() {self.pos=self.pos+1;}
+        return Result<String,int>.ok(self.buffer.substring(start,self.pos));
+    }
+    public function seek(offset:long long,whence:long long):Result<long long,int> {
+        if self.closed {return Result<long long,int>.err(1);}
+        let target=offset;
+        if whence==1 {target=self.pos+offset;}
+        if whence==2 {target=self.buffer.length()+offset;}
+        if target<0 {return Result<long long,int>.err(1);}
+        self.pos=target;
+        return Result<long long,int>.ok(target);
+    }
+    public const function getvalue():String {return self.buffer.clone();}
+    public function truncate(size:long long):Result<long long,int> {
+        if self.closed || size<0 {return Result<long long,int>.err(1);}
+        if size<self.buffer.length() {self.buffer.truncate(size);}
+        while self.buffer.length()<size {self.buffer.append_byte(0);}
+        return Result<long long,int>.ok(size);
+    }
+}
+// StringIO is BytesIO over UTF-8 bytes (documented: positions are
+// byte offsets, not codepoint offsets).
+function io_open_read_text(path:string):Result<String,int> {
+    let size:long long=0;
+    unsafe {size=nx_py_stat(path,0);}
+    if size<0 {size=0;}
+    if size>67108864 {return Result<String,int>.err(27);}
+    let result=read_text(path,size);
+    if result.is_err() {
+        let code=result.unwrap_err();
+        if code==-1 {return Result<String,int>.err(2);}
+        return Result<String,int>.err(5);
+    }
+    return Result<String,int>.ok(String.from(result.unwrap()));
+}
+function io_open_read_bytes(path:string,limit:long long):Result<String,int> {
+    if limit<0 || limit>67108864 {return Result<String,int>.err(22);}
+    // Bulk seam read (Phase 8): the seam reads straight into
+    // the owned String's reserved buffer. Previously fread
+    // into an alloc slice plus one checked append_byte per
+    // byte (seq_read 562ms vs Go 42ms at 4x64MiB; RSS held
+    // both copies). Errors unchanged: 2 on open/read
+    // failure, 27 when the file exceeds limit.
+    let out=String();
+    out.reserve(limit+1);
+    let n:long long=0;
+    unsafe {n=nx2_fs_read(path,limit,(long long)addr_of(out));}
+    if n==-27 {return Result<String,int>.err(27);}
+    if n<0 {return Result<String,int>.err(2);}
+    return Result<String,int>.ok(move out);
+}
+function io_open_write_text(path:string,text:string):Result<long long,int> {
+    let result=write_text(path,text);
+    if result.is_err() {return Result<long long,int>.err(2);}
+    return Result<long long,int>.ok(result.unwrap());
+}
+function io_open_write_bytes(path:string,data:String):Result<long long,int> {
+    let n=data.length();
+    // Bulk seam write (Phase 8): write straight from the
+    // owned String's buffer. Previously a byte-by-byte copy
+    // into an alloc slice first.
+    if n<=1073741824 {
+        let written:long long=0;
+        unsafe {
+            written=nx2_fs_write_from_addr(path,
+                (long long)addr_of(data));
+        }
+        if written<0 {return Result<long long,int>.err(2);}
+        return Result<long long,int>.ok(written);
+    }
+    let bytes:unsigned char[]=alloc(n+1);
+    for i in range(0,n) {bytes[i]=data.byte_at(i);}
+    let part=slice(bytes,0,n);
+    let written=write_file(path,part);
+    if written<0 {return Result<long long,int>.err(2);}
+    return Result<long long,int>.ok(written);
+}

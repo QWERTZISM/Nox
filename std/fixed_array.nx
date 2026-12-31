@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT
+// Fixed-length arrays + language-gap helpers (0.122 P6-I,
+// audit elems 1.18/1.19/1.20/4.27; findings in tests/p6_image_lang.py). Honest labels: the language has
+// a local-only fixed array form `let a:int[4]=[...]` (no parameter/return/struct-field/nested form, no const
+// generic length), no bitfield declarations (deliberate
+// exclusion, LANGUAGE.md), unsafe-only union field access,
+// and no field-disjoint borrow syntax (`borrow_mut p.x` does not parse; whole-owner group borrowing exists).
+// This module is the safe stdlib-level substitute, not a language feature: FixedArray<T> is a Vector<T> whose
+// length is fixed at construction (no push/pop/insert in
+// the API, so the invariant cannot be broken through it);
+// bitfield_get_checked/bitfield_set_checked do checked mask/shift on a 64-bit word; TaggedValue is a safe tagged union (kind-checked
+// accessors return err instead of reinterpreting bytes); split_views hands out two disjoint BorrowedView index
+// ranges -- owner-revalidated on every access, NOT two simultaneous mutable borrows (no such borrow exists for
+// disjoint fields/elements; mutation goes through the owner one call at a time). Errors: err 1 = index/range
+// out of bounds, err 2 = wrong length/kind/width.
+import "vector.nx"; import "string.nx"; import "outcome.nx";
+// Two disjoint half-open ranges [0,mid) and [mid,n).
+struct FixedSplit { left:BorrowedView; right:BorrowedView; }
+class FixedArray<T> { private let n:long long; private let elems:Vector<T>;
+// Takes ownership; the length is fixed from here on.
+public constructor(elems:Vector<T>) { self.n=elems.length(); self.elems=move elems; }
+// n copies of fill (copyable T). Err 1 if n<0.
+public static function filled(n:long long,fill:T) :Result<FixedArray<T>,int> {
+if n<0 {return Result<FixedArray<T>,int>.err(1);} let elems=Vector<T>(); elems.reserve(n);
+for i in range(0,n) {elems.push(fill);} return Result<FixedArray<T>,int>.ok( FixedArray<T>(move elems)); }
+// Err 2 unless elems.length()==n exactly.
+public static function exact(elems:Vector<T>,n:long long) :Result<FixedArray<T>,int> { if elems.length()!=n {
+return Result<FixedArray<T>,int>.err(2); } return Result<FixedArray<T>,int>.ok( FixedArray<T>(move elems)); }
+public const function length():long long {return self.n;}
+public const function is_empty():bool {return self.n==0;}
+// Traps out of range, like Vector.at.
+public const function at(i:long long):T { return self.elems.at(i); }
+public const function get(i:long long):Option<T> { return self.elems.get(i); }
+// Err 1 out of range; length never changes.
+public function set(i:long long,value:T) :Result<long long,int> { if i<0 || i>=self.n {
+return Result<long long,int>.err(1); } self.elems.set(i,move value); return Result<long long,int>.ok(i); }
+public function fill(value:T):void { for i in range(0,self.n) {self.elems.set(i,value);} }
+public function swap(i:long long,j:long long) :Result<long long,int> { if i<0 || i>=self.n || j<0 || j>=self.n {
+return Result<long long,int>.err(1); } let tmp=self.elems.at(i); self.elems.set(i,self.elems.at(j));
+self.elems.set(j,move tmp); return Result<long long,int>.ok(i); }
+public function reverse():void {self.elems.reverse();}
+// Rotate left by k (k taken modulo n; no-op when empty).
+public function rotate_left(k:long long):void { if self.n<=1 {return;} let shift=((k%self.n)+self.n)%self.n;
+for s in range(0,shift) { let first=self.elems.at(0); for i in range(0,self.n-1) {
+self.elems.set(i,self.elems.at(i+1)); } self.elems.set(self.n-1,move first); } }
+public const function clone():FixedArray<T> { return FixedArray<T>(self.elems.clone()); }
+// Explicit copy out as a growable Vector.
+public const function to_vector():Vector<T> { return self.elems.clone(); }
+// Disjoint ranges [0,mid)/[mid,n). Err 1 unless 0<=mid<=n. Views are index ranges re-validated by
+// view_at/view_set below (and by Vector itself); they are not borrows and grant no aliasing rights.
+public const function split_views(mid:long long) :Result<FixedSplit,int> { if mid<0 || mid>self.n {
+return Result<FixedSplit,int>.err(1); } return Result<FixedSplit,int>.ok(FixedSplit( BorrowedView(0,mid,0),
+BorrowedView(mid,self.n,0))); }
+// i is relative to view.lo. Traps if the view is stale or i is outside it (Vector.at(view,i) semantics).
+public const function view_at(view:BorrowedView, i:long long):T { return self.elems.at(view,i); }
+public function view_set(view:BorrowedView,i:long long, value:T):Result<long long,int> {
+if i<0 || i>=view.length() || view.lo<0 || view.hi>self.n { return Result<long long,int>.err(1); }
+self.elems.set(view.lo+i,move value); return Result<long long,int>.ok(i); } }
+// ---- Checked bitfields on a 64-bit word ---- Width 1..64, offset 0..63, offset+width<=64; anything
+// else is err 2. Values are unsigned (long long bit pattern); sign extension is the caller's job.
+function bitfield_mask(width:long long) :Result<long long,int> { if width<1 || width>64 {
+return Result<long long,int>.err(2); } if width==64 {return Result<long long,int>.ok(-1);}
+return Result<long long,int>.ok((1<<width)-1); } function bitfield_get_checked(word:long long,offset:long long,
+width:long long):Result<long long,int> { if offset<0 || width<1 || offset+width>64 {
+return Result<long long,int>.err(2); } let mask_r=bitfield_mask(width); let mask=mask_r.unwrap();
+// Arithmetic >> sign-extends, but the mask removes every bit above the field, so this is exact.
+return Result<long long,int>.ok((word>>offset)&mask); }
+// Err 2 on bad offset/width or a value that does not fit the field (no silent truncation).
+// Item 28-D: renamed from bitfield_set, which collided with
+// std/bit.nx bitfield_set (different signature) and made the
+// two modules impossible to co-import.
+function bitfield_set_checked(word:long long,offset:long long, width:long long,value:long long) :Result<long long,int> {
+if offset<0 || width<1 || offset+width>64 { return Result<long long,int>.err(2); }
+let mask_r=bitfield_mask(width); let mask=mask_r.unwrap(); if (value&~mask)!=0 {
+return Result<long long,int>.err(2); } let cleared=word&~(mask<<offset); return Result<long long,int>.ok(
+cleared|(value<<offset)); }
+// ---- Safe tagged union ---- Kind-checked alternative to unsafe union reinterpretation:
+// exactly one payload is live, accessors for the wrong kind
+// return err 2. Kinds: 0 int, 1 double, 2 text (String).
+class TaggedValue { public let kind:long long; private let i:long long; private let f:double;
+private let s:String; private constructor(kind:long long,i:long long, f:double,s:String) { self.kind=kind;
+self.i=i; self.f=f; self.s=move s; } public static function of_int(v:long long):TaggedValue {
+return TaggedValue(0,v,0.0,String()); } public static function of_double(v:double):TaggedValue {
+return TaggedValue(1,0,v,String()); } public static function of_text(v:String):TaggedValue {
+return TaggedValue(2,0,0.0,move v); } public const function is_int():bool { return self.kind==0; }
+public const function is_double():bool { return self.kind==1; } public const function is_text():bool {
+return self.kind==2; } public const function as_int():Result<long long,int> { if self.kind!=0 {
+return Result<long long,int>.err(2); } return Result<long long,int>.ok(self.i); }
+public const function as_double():Result<double,int> { if self.kind!=1 { return Result<double,int>.err(2); }
+return Result<double,int>.ok(self.f); } public const function as_text():Result<String,int> { if self.kind!=2 {
+return Result<String,int>.err(2); } return Result<String,int>.ok(self.s.clone()); } }

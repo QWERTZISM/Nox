@@ -1,0 +1,724 @@
+// SPDX-License-Identifier: MIT
+// Thread-safety types (0.79): Mutex/RwLock/Atomic interior
+// mutability, Arc/Rc shared ownership, Cell/RefCell/Local
+// single-thread types and RawPtr, classified for the Send/Sync
+// proof (LANGUAGE.md, SEMANTICS S6.12). Hosted only: the shared
+// state lives behind the nx2_* seam (std/nx/seam.nx), so
+// importing this module links std/nx_host.o like threading.
+//
+// Sharing model: Mutex/RwLock/Rc/Arc are move-only handles with
+// an explicit clone() that shares the same state (the value
+// lives in a heap box, Option<T> storage stolen by descriptor,
+// the same pinned layout AsyncChannel payloads use). AtomicLong
+// and AtomicBool are copyable scalar handles like AsyncChannel;
+// close() frees the seam slot and stale copies are then invalid
+// (documented, same contract as channel destroy()).
+//
+// Access model: there is no guard/reference type, so Mutex and
+// RwLock expose lock()/unlock() plus get()/set()/replace() that
+// trap unless the calling thread holds the lock. get() copies
+// out, so it requires a copyable T; replace() transfers and
+// works for move-only T. Holding a Mutex across a fiber await
+// blocks that worker thread when another task locks it (other
+// workers keep running and can steal the holder; with one
+// worker it deadlocks): do not hold across await points (same
+// rule as a blocking mutex in async Rust).
+import "option.nx";
+import "nx/seam.nx";
+import "nx/time.nx";
+
+// ---- internal box substrate (synci_ = sync internal) ----
+function synci_trap():void {
+    panic("sync operation violated its contract");
+}
+// Item 28-G: these helpers are callable from safe code (no
+// module-private visibility), so every raw address they
+// dereference is validated against the seam substrate
+// registry first. A forged/stale/out-of-bounds state or a
+// wrong-type/double-claimed box panics here instead of
+// reading or writing arbitrary memory.
+function synci_box_tag<T>():long long {
+    static let marker:long long=0;
+    unsafe {return (long long)addr_of(marker);}
+}
+// 0.122 width-adaptive integer storage (frontend_bounds):
+// Option<long long>/Option<unsigned long long> keep i32/u32
+// elements while the capacity word is negative, and an empty
+// Option replaced with a small value lands narrow. The box
+// slot is one long long, so the width travels in the pointer's
+// low bit (calloc memory is 16-byte aligned): bit 0 set means
+// the buffer is narrow. synci_box_fabricate then rebuilds a
+// matching descriptor (capacity -1) instead of always claiming
+// a wide one, so get()/set()/take() read and write the element
+// at its real width.
+function synci_box_new<T>(value:T):long long {
+    let box=Option<T>();
+    box.replace(move value);
+    let slot:long long=0;
+    let narrow:bool=false;
+    unsafe {
+        let addr=(long long)addr_of(box);
+        slot=nx2_word_read(addr,0);
+        narrow=nx2_word_read(addr,16)<=0;
+        let _a=nx2_word_write(addr,0,0);
+        let _b=nx2_word_write(addr,8,0);
+        let _c=nx2_word_write(addr,16,0);
+    }
+    if slot!=0 {
+        let rc:int=0;
+        unsafe {rc=nx2_sub_register(slot,0,synci_box_tag<T>(),1);}
+        if rc!=0 {synci_trap();}
+    }
+    if narrow {return slot|1;}
+    return slot;
+}
+function synci_box_fabricate<T>(slot:long long):Option<T> {
+    let box=Option<T>();
+    let narrow=slot&1;
+    let ptr=slot&(~1);
+    let claim:int=0;
+    unsafe {claim=nx2_sub_claim(ptr,synci_box_tag<T>(),1);}
+    if claim!=0 {synci_trap();}
+    let cap:long long=1;
+    if narrow!=0 {cap=-1;}
+    unsafe {
+        let addr=(long long)addr_of(box);
+        let _a=nx2_word_write(addr,0,ptr);
+        let _b=nx2_word_write(addr,8,1);
+        let _c=nx2_word_write(addr,16,cap);
+    }
+    return move box;
+}
+function synci_box_disown<T>(box:Option<T>):long long {
+    let slot:long long=0;
+    let narrow:long long=0;
+    unsafe {
+        let addr=(long long)addr_of(box);
+        slot=nx2_word_read(addr,0);
+        narrow=nx2_word_read(addr,16);
+        let _a=nx2_word_write(addr,0,0);
+        let _b=nx2_word_write(addr,8,0);
+        let _c=nx2_word_write(addr,16,0);
+    }
+    if slot!=0 {
+        let rc:int=0;
+        unsafe {rc=nx2_sub_unclaim(slot,synci_box_tag<T>(),1);}
+        if rc!=0 {
+            // Storage entered the substrate through disown
+            // (or replace reallocated it): register it under
+            // this type so later fabrication is checked.
+            unsafe {rc=nx2_sub_register(slot,0,
+                                        synci_box_tag<T>(),1);}
+            if rc!=0 {synci_trap();}
+        }
+    }
+    if narrow<=0 {return slot|1;}
+    return slot;
+}
+// Copy out is inlined in each wrapper get(): the frontend
+// copy-out guard rejects move-only T at the get() call site
+// (like Option.unwrap) while the lowered class body stays
+// valid for every T.
+function synci_box_replace<T>(slot:long long,value:T):long long {
+    let box=synci_box_fabricate<T>(slot);
+    box.replace(move value);
+    return synci_box_disown<T>(move box);
+}
+function synci_box_take<T>(slot:long long):T {
+    let box=synci_box_fabricate<T>(slot);
+    let value=box.take();
+    return move value;
+}
+function synci_box_destroy<T>(slot:long long):void {
+    let box=synci_box_fabricate<T>(slot);
+    // Scope exit destroys the element exactly once and frees
+    // the storage. The binding is the owner; nothing moves it.
+    if box.is_none() {synci_trap();}
+}
+function synci_state_new(words:long long):long long {
+    if words<1 || words>131072 {synci_trap();}
+    let state:long long=0;
+    unsafe {state=nx2_box_alloc(words*8);}
+    if state==0 {synci_trap();}
+    let rc:int=0;
+    unsafe {rc=nx2_sub_register(state,words*8,0,0);}
+    if rc!=0 {synci_trap();}
+    return state;
+}
+function synci_word(state:long long,offset:long long):long long {
+    let rc:int=0;
+    unsafe {rc=nx2_sub_check(state,offset,0);}
+    if rc!=0 {synci_trap();}
+    unsafe {return nx2_word_read(state,offset);}
+}
+function synci_set_word(state:long long,offset:long long,
+                        value:long long):void {
+    let rc:int=0;
+    unsafe {rc=nx2_sub_check(state,offset,0);}
+    if rc!=0 {synci_trap();}
+    unsafe {let _w=nx2_word_write(state,offset,value);}
+}
+extern function nx2_async_owner_id():long long;
+// Owner identity (0.115): inside a fiber task this is the
+// task identity, stable across worker migration and
+// preemption; outside tasks it is the OS thread identity.
+// (Before 0.115 it was always the thread identity, which
+// broke Mutex/RwLock owner checks when a task migrated.)
+function synci_thread():long long {
+    unsafe {return nx2_async_owner_id();}
+}
+
+// Identity assertions, Rust assert_send/assert_sync shape.
+function assert_send<T:Send>(value:T):T {return move value;}
+function assert_sync<T:Sync>(value:T):T {return move value;}
+
+// ---- Atomics: copyable seq_cst handles ----
+struct AtomicLong {
+    id:int;
+    const function load():long long {
+        unsafe {return nx2_atomic_load(self.id);}
+    }
+    const function store(value:long long):void {
+        unsafe {let _r=nx2_atomic_store(self.id,value);}
+    }
+    const function fetch_add(delta:long long):long long {
+        unsafe {return nx2_atomic_fetch_add(self.id,delta);}
+    }
+    const function fetch_sub(delta:long long):long long {
+        unsafe {return nx2_atomic_fetch_add(self.id,-delta);}
+    }
+    const function exchange(value:long long):long long {
+        unsafe {return nx2_atomic_exchange(self.id,value);}
+    }
+    const function compare_exchange(expected:long long,
+            desired:long long):bool {
+        let r:int=0;
+        unsafe {
+            r=nx2_atomic_compare_exchange(self.id,expected,desired);
+        }
+        return r==1;
+    }
+    const function close():void {
+        unsafe {let _r=nx2_atomic_free(self.id);}
+    }
+}
+function atomic_long_new(initial:long long):AtomicLong {
+    let id:int=0;
+    unsafe {id=nx2_atomic_new(initial);}
+    if id<0 {synci_trap();}
+    return AtomicLong(id);
+}
+unsafe impl Send for AtomicLong;
+unsafe impl Sync for AtomicLong;
+struct AtomicBool {
+    id:int;
+    const function load():bool {
+        unsafe {return nx2_atomic_load(self.id)!=0;}
+    }
+    const function store(value:bool):void {
+        let word:long long=0;
+        if value {word=1;}
+        unsafe {let _r=nx2_atomic_store(self.id,word);}
+    }
+    const function exchange(value:bool):bool {
+        let word:long long=0;
+        if value {word=1;}
+        unsafe {return nx2_atomic_exchange(self.id,word)!=0;}
+    }
+    const function compare_exchange(expected:bool,
+            desired:bool):bool {
+        let was:long long=0;
+        if expected {was=1;}
+        let word:long long=0;
+        if desired {word=1;}
+        let r:int=0;
+        unsafe {
+            r=nx2_atomic_compare_exchange(self.id,was,word);
+        }
+        return r==1;
+    }
+    const function close():void {
+        unsafe {let _r=nx2_atomic_free(self.id);}
+    }
+}
+function atomic_bool_new(initial:bool):AtomicBool {
+    let value:long long=0;
+    if initial {value=1;}
+    let id:int=0;
+    unsafe {id=nx2_atomic_new(value);}
+    if id<0 {synci_trap();}
+    return AtomicBool(id);
+}
+unsafe impl Send for AtomicBool;
+unsafe impl Sync for AtomicBool;
+
+// ---- Mutex<T>: interior mutability, clone shares state ----
+// State block words: refs, owner thread ident, value slot.
+class Mutex<T> {
+    private let state:long long;
+    private let lock_id:int;
+    private constructor() {
+        self.state=0;
+        self.lock_id=-1;
+    }
+    public static function new(value:T):Mutex<T> {
+        let mutex=Mutex<T>();
+        mutex.state=synci_state_new(3);
+        synci_set_word(mutex.state,0,1);
+        synci_set_word(mutex.state,16,synci_box_new<T>(move value));
+        unsafe {mutex.lock_id=nx2_lock_new(0);}
+        if mutex.lock_id<0 {synci_trap();}
+        return move mutex;
+    }
+    public const function clone():Mutex<T> {
+        unsafe {let _old=nx2_atomic_add_addr(self.state,1);}
+        let mutex=Mutex<T>();
+        mutex.state=self.state;
+        mutex.lock_id=self.lock_id;
+        return move mutex;
+    }
+    public const function strong_count():long long {
+        unsafe {return nx2_atomic_add_addr(self.state,0);}
+    }
+    // 0 on success, negative errno otherwise. Blocking.
+    public const function lock():int {
+        let r:int=0;
+        unsafe {r=nx2_lock_acquire(self.lock_id,-1);}
+        if r==0 {synci_set_word(self.state,8,synci_thread());}
+        return r;
+    }
+    public const function try_lock():bool {
+        let r:int=0;
+        unsafe {r=nx2_lock_acquire(self.lock_id,0);}
+        if r!=0 {return false;}
+        synci_set_word(self.state,8,synci_thread());
+        return true;
+    }
+    public const function unlock():int {
+        if synci_word(self.state,8)!=synci_thread() {
+            synci_trap();
+        }
+        synci_set_word(self.state,8,0);
+        unsafe {return nx2_lock_release(self.lock_id);}
+    }
+    public const function is_locked():bool {
+        return synci_word(self.state,8)!=0;
+    }
+    private const function require_owner():void {
+        if synci_word(self.state,8)!=synci_thread() {
+            synci_trap();
+        }
+    }
+    // Copy out; caller must hold the lock. Copyable T only.
+    public const function get():T {
+        self.require_owner();
+        let box=synci_box_fabricate<T>(synci_word(self.state,16));
+        let value=box.unwrap();
+        let _slot=synci_box_disown<T>(move box);
+        return move value;
+    }
+    // Replace and destroy the old value; caller holds the lock.
+    public const function set(value:T):void {
+        self.require_owner();
+        let slot=synci_box_replace<T>(
+            synci_word(self.state,16),move value);
+        synci_set_word(self.state,16,slot);
+    }
+    // Transfer the old value out; caller holds the lock.
+    public const function replace(value:T):T {
+        self.require_owner();
+        let old=synci_box_take<T>(synci_word(self.state,16));
+        synci_set_word(self.state,16,synci_box_new<T>(move value));
+        return move old;
+    }
+    destructor() {
+        if self.state==0 {return;}
+        let old:long long=0;
+        unsafe {old=nx2_atomic_add_addr(self.state,-1);}
+        if old==1 {
+            synci_box_destroy<T>(synci_word(self.state,16));
+            unsafe {
+                let _a=nx2_lock_free(self.lock_id);
+                let _b=nx2_box_free(self.state);
+            }
+        }
+    }
+}
+unsafe impl<T:Send> Send for Mutex<T>;
+unsafe impl<T:Send> Sync for Mutex<T>;
+
+// ---- RwLock<T>: many readers or one writer ----
+// State block words: refs, reader count, writer ident, slot.
+// The seam lock guards the state words; waiters poll at 1 ms
+// (writer starvation is possible under reader churn, labelled).
+class RwLock<T> {
+    private let state:long long;
+    private let lock_id:int;
+    private constructor() {
+        self.state=0;
+        self.lock_id=-1;
+    }
+    public static function new(value:T):RwLock<T> {
+        let lock=RwLock<T>();
+        lock.state=synci_state_new(4);
+        synci_set_word(lock.state,0,1);
+        synci_set_word(lock.state,24,synci_box_new<T>(move value));
+        unsafe {lock.lock_id=nx2_lock_new(0);}
+        if lock.lock_id<0 {synci_trap();}
+        return move lock;
+    }
+    public const function clone():RwLock<T> {
+        unsafe {let _old=nx2_atomic_add_addr(self.state,1);}
+        let lock=RwLock<T>();
+        lock.state=self.state;
+        lock.lock_id=self.lock_id;
+        return move lock;
+    }
+    public const function strong_count():long long {
+        unsafe {return nx2_atomic_add_addr(self.state,0);}
+    }
+    private const function guard():void {
+        let r:int=0;
+        unsafe {r=nx2_lock_acquire(self.lock_id,-1);}
+        if r!=0 {synci_trap();}
+    }
+    private const function unguard():void {
+        unsafe {let _r=nx2_lock_release(self.lock_id);}
+    }
+    public const function read_lock():void {
+        let prof_started:long long=0;
+        let prof_on:long long=0;
+        unsafe {prof_on=nx2_profile_block_enabled();}
+        if prof_on!=0 {prof_started=time_monotonic_ns();}
+        while true {
+            self.guard();
+            if synci_word(self.state,16)==0 {
+                synci_set_word(self.state,8,
+                    synci_word(self.state,8)+1);
+                self.unguard();
+                if prof_started>0 {
+                    let waited=time_monotonic_ns()-prof_started;
+                    unsafe {
+                        let _n=nx2_profile_block_note(2,waited);
+                    }
+                }
+                return;
+            }
+            self.unguard();
+            let _slept=time_sleep(0.001);
+        }
+    }
+    public const function try_read_lock():bool {
+        self.guard();
+        if synci_word(self.state,16)!=0 {
+            self.unguard();
+            return false;
+        }
+        synci_set_word(self.state,8,synci_word(self.state,8)+1);
+        self.unguard();
+        return true;
+    }
+    public const function read_unlock():void {
+        self.guard();
+        if synci_word(self.state,8)<=0 {
+            self.unguard();
+            synci_trap();
+        }
+        synci_set_word(self.state,8,synci_word(self.state,8)-1);
+        self.unguard();
+    }
+    public const function write_lock():void {
+        let prof_started:long long=0;
+        let prof_on:long long=0;
+        unsafe {prof_on=nx2_profile_block_enabled();}
+        if prof_on!=0 {prof_started=time_monotonic_ns();}
+        while true {
+            self.guard();
+            if synci_word(self.state,16)==0 &&
+               synci_word(self.state,8)==0 {
+                synci_set_word(self.state,16,synci_thread());
+                self.unguard();
+                if prof_started>0 {
+                    let waited=time_monotonic_ns()-prof_started;
+                    unsafe {
+                        let _n=nx2_profile_block_note(3,waited);
+                    }
+                }
+                return;
+            }
+            self.unguard();
+            let _slept=time_sleep(0.001);
+        }
+    }
+    public const function try_write_lock():bool {
+        self.guard();
+        if synci_word(self.state,16)!=0 ||
+           synci_word(self.state,8)!=0 {
+            self.unguard();
+            return false;
+        }
+        synci_set_word(self.state,16,synci_thread());
+        self.unguard();
+        return true;
+    }
+    public const function write_unlock():void {
+        self.guard();
+        if synci_word(self.state,16)!=synci_thread() {
+            self.unguard();
+            synci_trap();
+        }
+        synci_set_word(self.state,16,0);
+        self.unguard();
+    }
+    // Copy out under a read or write lock. Copyable T only.
+    // The copy runs under the guard lock (item 5 unsafe
+    // audit): reader identity is not tracked, so checking
+    // the reader count and then copying unguarded let a
+    // non-holder copy while the last reader unlocked and
+    // a writer replaced the value. Holding the guard
+    // across the copy blocks read_unlock/write_lock
+    // transitions until the copy is done; copying a
+    // copyable T runs no user code, so this cannot
+    // re-enter the guard.
+    public const function get():T {
+        self.guard();
+        if synci_word(self.state,8)<=0 &&
+           synci_word(self.state,16)!=synci_thread() {
+            self.unguard();
+            synci_trap();
+        }
+        let box=synci_box_fabricate<T>(synci_word(self.state,24));
+        let value=box.unwrap();
+        let _slot=synci_box_disown<T>(move box);
+        self.unguard();
+        return move value;
+    }
+    // Replace under the write lock; destroys the old value.
+    public const function set(value:T):void {
+        if synci_word(self.state,16)!=synci_thread() {
+            synci_trap();
+        }
+        let slot=synci_box_replace<T>(
+            synci_word(self.state,24),move value);
+        synci_set_word(self.state,24,slot);
+    }
+    destructor() {
+        if self.state==0 {return;}
+        let old:long long=0;
+        unsafe {old=nx2_atomic_add_addr(self.state,-1);}
+        if old==1 {
+            synci_box_destroy<T>(synci_word(self.state,24));
+            unsafe {
+                let _a=nx2_lock_free(self.lock_id);
+                let _b=nx2_box_free(self.state);
+            }
+        }
+    }
+}
+unsafe impl<T:Send> Send for RwLock<T>;
+unsafe impl<T:Send & Sync> Sync for RwLock<T>;
+
+// ---- Rc<T>: single-thread shared ownership, !Send/!Sync ----
+// State block words: refs (plain, non-atomic), value slot.
+class Rc<T> {
+    private let state:long long;
+    private constructor() {self.state=0;}
+    public static function new(value:T):Rc<T> {
+        let rc=Rc<T>();
+        rc.state=synci_state_new(2);
+        synci_set_word(rc.state,0,1);
+        synci_set_word(rc.state,8,synci_box_new<T>(move value));
+        return move rc;
+    }
+    public const function clone():Rc<T> {
+        synci_set_word(self.state,0,synci_word(self.state,0)+1);
+        let rc=Rc<T>();
+        rc.state=self.state;
+        return move rc;
+    }
+    public const function strong_count():long long {
+        return synci_word(self.state,0);
+    }
+    // Copy out. Copyable T only.
+    public const function get():T {
+        let box=synci_box_fabricate<T>(synci_word(self.state,8));
+        let value=box.unwrap();
+        let _slot=synci_box_disown<T>(move box);
+        return move value;
+    }
+    // Replace only when uniquely owned; false otherwise.
+    public const function replace_if_unique(value:T):bool {
+        if synci_word(self.state,0)!=1 {return false;}
+        let slot=synci_box_replace<T>(
+            synci_word(self.state,8),move value);
+        synci_set_word(self.state,8,slot);
+        return true;
+    }
+    destructor() {
+        if self.state==0 {return;}
+        let refs=synci_word(self.state,0)-1;
+        synci_set_word(self.state,0,refs);
+        if refs==0 {
+            synci_box_destroy<T>(synci_word(self.state,8));
+            unsafe {let _b=nx2_box_free(self.state);}
+        }
+    }
+}
+impl<T> !Send for Rc<T>;
+impl<T> !Sync for Rc<T>;
+
+// ---- Arc<T>: atomic shared ownership ----
+// State block words: refs (atomic), value slot. The last drop
+// destroys T on whichever thread drops it, hence T: Send+Sync.
+class Arc<T> {
+    private let state:long long;
+    private constructor() {self.state=0;}
+    public static function new(value:T):Arc<T> {
+        let arc=Arc<T>();
+        arc.state=synci_state_new(2);
+        synci_set_word(arc.state,0,1);
+        synci_set_word(arc.state,8,synci_box_new<T>(move value));
+        return move arc;
+    }
+    public const function clone():Arc<T> {
+        unsafe {let _old=nx2_atomic_add_addr(self.state,1);}
+        let arc=Arc<T>();
+        arc.state=self.state;
+        return move arc;
+    }
+    public const function strong_count():long long {
+        unsafe {return nx2_atomic_add_addr(self.state,0);}
+    }
+    // Copy out. Copyable T only; for shared mutation put an
+    // AtomicLong, Mutex or channel inside, or clone the Arc.
+    public const function get():T {
+        let box=synci_box_fabricate<T>(synci_word(self.state,8));
+        let value=box.unwrap();
+        let _slot=synci_box_disown<T>(move box);
+        return move value;
+    }
+    destructor() {
+        if self.state==0 {return;}
+        let old:long long=0;
+        unsafe {old=nx2_atomic_add_addr(self.state,-1);}
+        if old==1 {
+            synci_box_destroy<T>(synci_word(self.state,8));
+            unsafe {let _b=nx2_box_free(self.state);}
+        }
+    }
+}
+unsafe impl<T:Send & Sync> Send for Arc<T>;
+unsafe impl<T:Send & Sync> Sync for Arc<T>;
+
+// ---- Cell<T> / RefCell<T>: single-thread interior mutability
+// Cell is Send when T is (derived) and never Sync. RefCell adds
+// explicit borrow accounting; without a guard type the borrow
+// protocol is begin/end pairs, checked at runtime.
+class Cell<T> {
+    private let value:Option<T>;
+    private constructor() {self.value=Option<T>();}
+    public static function new(value:T):Cell<T> {
+        let cell=Cell<T>();
+        cell.value.replace(move value);
+        return move cell;
+    }
+    public const function get():T {return self.value.unwrap();}
+    public function set(value:T):void {
+        self.value.replace(move value);
+    }
+    public function replace(value:T):T {
+        let old=self.value.take();
+        self.value.replace(move value);
+        return move old;
+    }
+    public function take():T {return self.value.take();}
+}
+impl<T> !Sync for Cell<T>;
+
+class RefCell<T> {
+    private let value:Option<T>;
+    private let borrows:long long;
+    private constructor() {
+        self.value=Option<T>();
+        self.borrows=0;
+    }
+    public static function new(value:T):RefCell<T> {
+        let cell=RefCell<T>();
+        cell.value.replace(move value);
+        return move cell;
+    }
+    public function begin_borrow():bool {
+        if self.borrows<0 {return false;}
+        self.borrows=self.borrows+1;
+        return true;
+    }
+    public function end_borrow():void {
+        if self.borrows<=0 {synci_trap();}
+        self.borrows=self.borrows-1;
+    }
+    public function begin_borrow_mut():bool {
+        if self.borrows!=0 {return false;}
+        self.borrows=-1;
+        return true;
+    }
+    public function end_borrow_mut():void {
+        if self.borrows!=-1 {synci_trap();}
+        self.borrows=0;
+    }
+    public const function borrow_count():long long {
+        return self.borrows;
+    }
+    // Copy out; traps while mutably borrowed. Copyable T only.
+    public const function get():T {
+        if self.borrows<0 {synci_trap();}
+        return self.value.unwrap();
+    }
+    // Replace; traps while any borrow is live.
+    public function set(value:T):void {
+        if self.borrows!=0 {synci_trap();}
+        self.value.replace(move value);
+    }
+}
+impl<T> !Sync for RefCell<T>;
+
+// ---- Local<T>: pinned to one thread by type ----
+class Local<T> {
+    private let value:Option<T>;
+    private constructor() {self.value=Option<T>();}
+    public static function new(value:T):Local<T> {
+        let local=Local<T>();
+        local.value.replace(move value);
+        return move local;
+    }
+    public const function get():T {return self.value.unwrap();}
+    public function replace(value:T):T {
+        let old=self.value.take();
+        self.value.replace(move value);
+        return move old;
+    }
+    public function take():T {return self.value.take();}
+}
+impl<T> !Send for Local<T>;
+impl<T> !Sync for Local<T>;
+
+// ---- RawPtr<T>: an explicit raw address, !Send/!Sync ----
+// Raw pointer bindings cannot be stored in fields or passed as
+// parameters in Nox; this wrapper is how an address becomes a
+// value, and the type system then refuses to send or share it.
+// Dereferencing remains unsafe-code responsibility.
+class RawPtr<T> {
+    private let addr:long long;
+    private constructor() {self.addr=0;}
+    public static function new(addr:long long):RawPtr<T> {
+        let ptr=RawPtr<T>();
+        ptr.addr=addr;
+        return move ptr;
+    }
+    public const function address():long long {return self.addr;}
+    public const function is_null():bool {return self.addr==0;}
+}
+impl<T> !Send for RawPtr<T>;
+impl<T> !Sync for RawPtr<T>;
+
+// WaitGroup/Once/Pool/SyncMap (0.92) live in
+// std/sync_go.nx (line cap); import that module for them.

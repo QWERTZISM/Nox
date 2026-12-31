@@ -1,0 +1,895 @@
+// SPDX-License-Identifier: MIT
+// Structured logging (0.96): the Go log/slog contract in Nox
+// shape. Levels are Go's numbers (DEBUG=-4, INFO=0, WARN=4,
+// ERROR=8, custom levels between/around them), attributes are
+// typed SlogAttr values (string/int/float/bool/duration/time/
+// group), handlers render Go's JSON or text shapes, and a
+// Logger carries pre-bound attributes and groups exactly like
+// slog's With/WithGroup. A process default logger (text to
+// stderr at INFO, like Go's) backs the slog_info/... package
+// functions; slog_set_default replaces it. SlogMultiLogger is
+// the fan-out handler (Go 1.21+ slog.NewMultiHandler shape).
+//
+// Divergences, labelled: no reflection, so no slog.Any
+// inference and no LogValuer — callers build typed attrs
+// (slog_string/slog_int/...). ReplaceAttr callbacks do not
+// exist; handler options are level/add_source plus an explicit
+// rename/drop rule list (with_replace). Source location is
+// caller-supplied on the record (no caller introspection).
+// Times render in UTC (Go renders the local offset). Attr
+// keys/values are legacy strings, so an embedded NUL truncates
+// at construction. The memory handler exists for tests and
+// embedding; it is not a Go handler. Error codes: 3801 invalid
+// level text, errno for file append failures.
+// See OBSERVABILITY.md.
+import "slog_attr.nx";
+import "nx/sys.nx";
+import "nx/seam.nx";
+import "context.nx";
+
+// ---- record ----
+class SlogRecord {
+    public let time_ns:long long;
+    public let level:long long;
+    public let message:string;
+    public let attrs:Vector<SlogAttr>;
+    public let source_function:string;
+    public let source_file:string;
+    public let source_line:long long;
+    public constructor(level:long long,message:string) {
+        self.time_ns=time_time_ns();
+        self.level=level;
+        self.message=message;
+        self.attrs=Vector<SlogAttr>();
+        self.source_function="";
+        self.source_file="";
+        self.source_line=0;
+    }
+    public const function clone():SlogRecord {
+        let copy=SlogRecord(self.level,self.message);
+        copy.time_ns=self.time_ns;
+        copy.attrs.extend(self.attrs.clone());
+        copy.source_function=self.source_function;
+        copy.source_file=self.source_file;
+        copy.source_line=self.source_line;
+        return move copy;
+    }
+    public function add(attr:SlogAttr):void {
+        self.attrs.push(move attr);
+    }
+    public function set_source(function_name:string,
+                               file:string,line:long long):void {
+        self.source_function=function_name;
+        self.source_file=file;
+        self.source_line=line;
+    }
+}
+
+// ---- handler ----
+// Kinds: 0 text (stderr), 1 JSON (stderr), 2 discard,
+// 3 memory text, 4 memory JSON, 5 text file append,
+// 6 JSON file append. Groups/replace rules/pre-bound attrs
+// ride in encoded strings so the handler stays copyable.
+// Replace rules rename a key; replacement "" drops the attr.
+// Rules apply at the top level and inside groups.
+class SlogHandler {
+    public let kind:long long;
+    public let level:long long;
+    public let level_var_id:long long;
+    public let add_source:bool;
+    public let groups_encoded:string;
+    public let attrs_encoded:string;
+    public let buffer:string;
+    public let filename:string;
+    public let replace_encoded:string;
+    public constructor(kind:long long,level:long long) {
+        self.kind=kind;
+        self.level=level;
+        self.level_var_id=-1;
+        self.add_source=false;
+        self.groups_encoded="";
+        self.attrs_encoded="";
+        self.buffer="";
+        self.filename="";
+        self.replace_encoded="";
+    }
+    public const function clone():SlogHandler {
+        let copy=SlogHandler(self.kind,self.level);
+        copy.level_var_id=self.level_var_id;
+        copy.add_source=self.add_source;
+        copy.groups_encoded=self.groups_encoded;
+        copy.attrs_encoded=self.attrs_encoded;
+        copy.buffer=self.buffer;
+        copy.filename=self.filename;
+        copy.replace_encoded=self.replace_encoded;
+        return move copy;
+    }
+    public const function groups():Vector<string> {
+        let out=Vector<string>();
+        let text=self.groups_encoded;
+        let start:long long=0;
+        let n=(long long)len(text);
+        for i in range(0,n+1) {
+            if i==n || text[i]==31 {
+                if i>start {
+                    out.push(substr(text,start,i));
+                }
+                start=i+1;
+            }
+        }
+        return move out;
+    }
+    public const function min_level():long long {
+        if self.level_var_id>=0 {
+            return slogi_level_var_read(self.level_var_id,
+                                        self.level);
+        }
+        return self.level;
+    }
+    public const function enabled(level:long long):bool {
+        if self.kind==2 {return false;}
+        return level>=self.min_level();
+    }
+    public const function with_level_var_id(
+            level_var_id:long long):SlogHandler {
+        let copy=self.clone();
+        copy.level_var_id=level_var_id;
+        return move copy;
+    }
+    public const function with_add_source():SlogHandler {
+        let copy=self.clone();
+        copy.add_source=true;
+        return move copy;
+    }
+    public const function with_attrs(
+            attrs:Vector<SlogAttr>):SlogHandler {
+        let copy=self.clone();
+        // Pre-bound attrs sit inside the current groups (Go
+        // WithAttrs after WithGroup nests them).
+        let wrapped=attrs.clone();
+        let groups=copy.groups();
+        let g=groups.length()-1;
+        while g>=0 {
+            let group_attr=slog_group(groups.at(g),
+                                      wrapped.clone());
+            wrapped.clear();
+            wrapped.push(move group_attr);
+            g=g-1;
+        }
+        let existing=slogi_attrs_decode(copy.attrs_encoded);
+        for i in range(0,wrapped.length()) {
+            existing.push(wrapped.at(i));
+        }
+        let encoded=slogi_attrs_encode(move existing);
+        copy.attrs_encoded=encoded.to_string();
+        return move copy;
+    }
+    public const function with_group(name:string):SlogHandler {
+        if len(name)==0 {return self.clone();}
+        let copy=self.clone();
+        if len(copy.groups_encoded)>0 {
+            copy.groups_encoded=concat(copy.groups_encoded,
+                                       concat(slogi_sep(31),name));
+        }else {
+            copy.groups_encoded=name;
+        }
+        return move copy;
+    }
+    public const function with_replace(from_key:string,
+            to_key:string):SlogHandler {
+        let copy=self.clone();
+        let rule=concat(from_key,concat(slogi_sep(31),to_key));
+        if len(copy.replace_encoded)>0 {
+            copy.replace_encoded=concat(copy.replace_encoded,
+                                        concat(slogi_sep(30),rule));
+        }else {
+            copy.replace_encoded=rule;
+        }
+        return move copy;
+    }
+    public const function output():String {
+        return String.from(self.buffer);
+    }
+    public function clear_output():void {self.buffer="";}
+    // Effective key after replace rules; "" means drop.
+    public const function replaced_key(key:string):string {
+        let text=self.replace_encoded;
+        let n=(long long)len(text);
+        let start:long long=0;
+        for i in range(0,n+1) {
+            if i==n || text[i]==30 {
+                if i>start {
+                    let rule=substr(text,start,i);
+                    let sep:long long=-1;
+                    for j in range(0,(long long)len(rule)) {
+                        if rule[j]==31 {sep=j;}
+                    }
+                    if sep>=0
+                            && substr(rule,0,sep)==key {
+                        return substr(rule,sep+1,
+                                      (long long)len(rule));
+                    }
+                }
+                start=i+1;
+            }
+        }
+        return key;
+    }
+    public const function is_json():bool {
+        return self.kind==1 || self.kind==4 || self.kind==6;
+    }
+    public const function format(record:SlogRecord):String {
+        if self.is_json() {
+            return self.format_json(move record);
+        }
+        return self.format_text(move record);
+    }
+    public const function format_json(record:SlogRecord):String {
+        let out=String.from("{");
+        let first=true;
+        if record.time_ns!=0 {
+            out.append("\"time\":");
+            out.append_owned(slog_json_string_owned(
+                slog_time_text(record.time_ns)));
+            first=false;
+        }
+        if !first {out.append(",");}
+        out.append("\"level\":");
+        out.append_owned(slog_json_string_owned(
+            slog_level_name(record.level)));
+        out.append(",\"msg\":");
+        out.append_owned(slog_json_string(record.message));
+        if self.add_source && len(record.source_file)>0 {
+            out.append(",\"source\":{\"function\":");
+            out.append_owned(slog_json_string(
+                record.source_function));
+            out.append(",\"file\":");
+            out.append_owned(slog_json_string(
+                record.source_file));
+            out.append(",\"line\":");
+            out.append_owned(pyi_i64_text(record.source_line));
+            out.append("}");
+        }
+        // Bound attrs and record attrs (wrapped in the open
+        // groups) render as one list so same-name groups
+        // merge instead of emitting duplicate JSON keys.
+        let all=slogi_attrs_decode(self.attrs_encoded);
+        if record.attrs.length()>0 {
+            let wrapped=record.attrs.clone();
+            let groups=self.groups();
+            let g=groups.length()-1;
+            while g>=0 {
+                let group_attr=slog_group(groups.at(g),
+                                          wrapped.clone());
+                wrapped.clear();
+                wrapped.push(move group_attr);
+                g=g-1;
+            }
+            for i in range(0,wrapped.length()) {
+                all.push(wrapped.at(i));
+            }
+        }
+        let rendered_all=self.json_attr_list(move all);
+        if rendered_all.length()>0 {
+            out.append(",");
+            out.append_owned(rendered_all.clone());
+        }
+        out.append("}");
+        return move out;
+    }
+    // Render an attr list, merging same-key groups (Go's
+    // WithGroup/WithAttrs output has one object per group).
+    public const function json_attr_list(
+            attrs:Vector<SlogAttr>):String {
+        let merged=Vector<SlogAttr>();
+        for i in range(0,attrs.length()) {
+            let attr=attrs.at(i);
+            let combined=false;
+            if attr.kind==6 && len(attr.key)>0 {
+                for j in range(0,merged.length()) {
+                    let existing=merged.at(j);
+                    if existing.kind==6
+                            && existing.key==attr.key {
+                        let children=slogi_attrs_decode(
+                            existing.group_encoded);
+                        let extra=slogi_attrs_decode(
+                            attr.group_encoded);
+                        for k in range(0,extra.length()) {
+                            children.push(extra.at(k));
+                        }
+                        let group_attr=slog_group(
+                            attr.key,move children);
+                        merged.set(j,move group_attr);
+                        combined=true;
+                        break;
+                    }
+                }
+            }
+            if !combined {merged.push(attr.clone());}
+        }
+        let out=String();
+        let first=true;
+        for i in range(0,merged.length()) {
+            let rendered=self.json_attr(merged.at(i));
+            if rendered.length()>0 {
+                if !first {out.append(",");}
+                out.append_owned(rendered.clone());
+                first=false;
+            }
+        }
+        return move out;
+    }
+    // One attr as "key":value, or "" when Go omits it (empty
+    // key non-group, empty group, dropped by replace).
+    public const function json_attr(attr:SlogAttr):String {
+        if attr.kind==6 {
+            let children=slogi_attrs_decode(attr.group_encoded);
+            let inner=self.json_attr_list(move children);
+            if inner.length()==0 {return String();}
+            if len(attr.key)==0 {return move inner;}
+            let key=self.replaced_key(attr.key);
+            if len(key)==0 {return String();}
+            let out=slog_json_string(key);
+            out.append(":{");
+            out.append_owned(move inner);
+            out.append("}");
+            return move out;
+        }
+        if len(attr.key)==0 {return String();}
+        let key=self.replaced_key(attr.key);
+        if len(key)==0 {return String();}
+        let out=slog_json_string(key);
+        out.append(":");
+        if attr.kind==0 {
+            out.append_owned(slog_json_string(attr.text));
+        }
+        if attr.kind==1 || attr.kind==4 {
+            out.append_owned(pyi_i64_text(attr.num));
+        }
+        if attr.kind==2 {
+            if slogi_float_is_finite(attr.fnum) {
+                out.append_owned(slog_float_json(attr.fnum));
+            }else {
+                let message=String.from(
+                    "!ERROR: json: unsupported value: ");
+                message.append_owned(pyi_double_text(attr.fnum));
+                out.append_owned(slog_json_string(
+                    message.to_string()));
+            }
+        }
+        if attr.kind==3 {
+            if attr.flag {out.append("true");}
+            else {out.append("false");}
+        }
+        if attr.kind==5 {
+            out.append_owned(slog_json_string_owned(
+                slog_time_text(attr.num)));
+        }
+        return move out;
+    }
+    public const function format_text(record:SlogRecord):String {
+        let out=String();
+        if record.time_ns!=0 {
+            out.append("time=");
+            out.append_owned(slog_time_text(record.time_ns));
+            out.append(" ");
+        }
+        out.append("level=");
+        out.append_owned(slog_level_name(record.level));
+        out.append(" msg=");
+        out.append_owned(slog_text_value(record.message));
+        if self.add_source && len(record.source_file)>0 {
+            out.append(" source=");
+            let source=String.from(record.source_file);
+            source.append(":");
+            source.append_owned(pyi_i64_text(record.source_line));
+            out.append_owned(slog_text_value(
+                source.to_string()));
+        }
+        let bound=slogi_attrs_decode(self.attrs_encoded);
+        for i in range(0,bound.length()) {
+            let rendered=self.text_attr(bound.at(i),"");
+            if rendered.length()>0 {
+                out.append(" ");
+                out.append_owned(rendered.clone());
+            }
+        }
+        let groups=self.groups();
+        let prefix=String();
+        for i in range(0,groups.length()) {
+            if prefix.length()>0 {prefix.append(".");}
+            prefix.append(groups.at(i));
+        }
+        for i in range(0,record.attrs.length()) {
+            let rendered=self.text_attr(record.attrs.at(i),
+                                        prefix.to_string());
+            if rendered.length()>0 {
+                out.append(" ");
+                out.append_owned(rendered.clone());
+            }
+        }
+        return move out;
+    }
+    public const function text_attr(attr:SlogAttr,
+                                    prefix:string):String {
+        if attr.kind==6 {
+            let next_prefix=prefix;
+            if len(attr.key)>0 {
+                let key=self.replaced_key(attr.key);
+                if len(key)==0 {return String();}
+                if len(next_prefix)>0 {
+                    next_prefix=concat(next_prefix,
+                                       concat(".",key));
+                }else {
+                    next_prefix=key;
+                }
+            }
+            let children=slogi_attrs_decode(attr.group_encoded);
+            let out=String();
+            for i in range(0,children.length()) {
+                let rendered=self.text_attr(children.at(i),
+                                            next_prefix);
+                if rendered.length()>0 {
+                    if out.length()>0 {out.append(" ");}
+                    out.append_owned(rendered.clone());
+                }
+            }
+            return move out;
+        }
+        if len(attr.key)==0 {return String();}
+        let key=self.replaced_key(attr.key);
+        if len(key)==0 {return String();}
+        let out=String();
+        if len(prefix)>0 {
+            out.append(prefix);
+            out.append(".");
+        }
+        out.append(key);
+        out.append("=");
+        if attr.kind==0 {
+            out.append_owned(slog_text_value(attr.text));
+        }
+        if attr.kind==1 {
+            out.append_owned(pyi_i64_text(attr.num));
+        }
+        if attr.kind==2 {
+            if slogi_float_is_finite(attr.fnum) {
+                out.append_owned(slog_float_json(attr.fnum));
+            }else {
+                out.append_owned(pyi_double_text(attr.fnum));
+            }
+        }
+        if attr.kind==3 {
+            if attr.flag {out.append("true");}
+            else {out.append("false");}
+        }
+        if attr.kind==4 {
+            out.append_owned(slog_duration_text(attr.num));
+        }
+        if attr.kind==5 {
+            out.append_owned(slog_time_text(attr.num));
+        }
+        return move out;
+    }
+    public function handle(record:SlogRecord):Result<long long,int> {
+        if self.kind==2 {
+            return Result<long long,int>.ok(0);
+        }
+        if !self.enabled(record.level) {
+            return Result<long long,int>.ok(0);
+        }
+        let line=self.format(move record);
+        line.append("\n");
+        if self.kind==3 || self.kind==4 {
+            let buffer=String.from(self.buffer);
+            buffer.append_owned(move line);
+            self.buffer=buffer.to_string();
+            return Result<long long,int>.ok(0);
+        }
+        if self.kind==5 || self.kind==6 {
+            pyi2_stage(move line);
+            let r:int=0;
+            unsafe {
+                r=nx2_fs_append_staged(self.filename);
+            }
+            if r!=0 {return Result<long long,int>.err(r);}
+            return Result<long long,int>.ok(0);
+        }
+        let _written=sys_stderr_write(line.to_string());
+        return Result<long long,int>.ok(0);
+    }
+}
+function slog_text_handler(level:long long):SlogHandler {
+    return SlogHandler(0,level);
+}
+function slog_json_handler(level:long long):SlogHandler {
+    return SlogHandler(1,level);
+}
+function slog_discard_handler():SlogHandler {
+    return SlogHandler(2,slog_LEVEL_ERROR()+1000);
+}
+function slog_memory_handler(json:bool,
+                             level:long long):SlogHandler {
+    if json {return SlogHandler(4,level);}
+    return SlogHandler(3,level);
+}
+function slog_file_handler(json:bool,level:long long,
+                           filename:string):SlogHandler {
+    let kind:long long=5;
+    if json {kind=6;}
+    let handler=SlogHandler(kind,level);
+    handler.filename=filename;
+    return move handler;
+}
+
+// ---- logger ----
+class SlogLogger {
+    public let handler:SlogHandler;
+    public constructor(handler:SlogHandler) {
+        self.handler=move handler;
+    }
+    public const function clone():SlogLogger {
+        return SlogLogger(self.handler.clone());
+    }
+    public const function enabled(level:long long):bool {
+        return self.handler.enabled(level);
+    }
+    public const function with_attrs(
+            attrs:Vector<SlogAttr>):SlogLogger {
+        return SlogLogger(self.handler.with_attrs(move attrs));
+    }
+    public const function with_group(name:string):SlogLogger {
+        return SlogLogger(self.handler.with_group(name));
+    }
+    public function log_record(record:SlogRecord):Result<long long,int> {
+        return self.handler.handle(move record);
+    }
+    public function log(level:long long,message:string,
+            attrs:Vector<SlogAttr>):Result<long long,int> {
+        if !self.enabled(level) {
+            return Result<long long,int>.ok(0);
+        }
+        let record=SlogRecord(level,message);
+        record.attrs.extend(attrs.clone());
+        return self.handler.handle(move record);
+    }
+    // Context form: trace ids from the context join the record
+    // when present, so logs correlate with spans (0.96 trace
+    // propagation stores nix.traceparent in the context).
+    public function log_ctx(ctx:Context,level:long long,
+            message:string,
+            attrs:Vector<SlogAttr>):Result<long long,int> {
+        if !self.enabled(level) {
+            return Result<long long,int>.ok(0);
+        }
+        let record=SlogRecord(level,message);
+        record.attrs.extend(attrs.clone());
+        let traceparent=ctx.value("nix.traceparent");
+        if traceparent.is_some() {
+            let text=traceparent.take();
+            let parts=text.split_byte(45);
+            if parts.length()==4 {
+                let span_id=parts.remove(2);
+                let trace_id=parts.remove(1);
+                record.add(slog_string("trace_id",
+                                       trace_id.to_string()));
+                record.add(slog_string("span_id",
+                                       span_id.to_string()));
+            }
+        }
+        return self.handler.handle(move record);
+    }
+    public function debug(message:string):void {
+        let _r=self.log(slog_LEVEL_DEBUG(),message,
+                       slog_no_attrs());
+    }
+    public function info(message:string):void {
+        let _r=self.log(slog_LEVEL_INFO(),message,
+                       slog_no_attrs());
+    }
+    public function warn(message:string):void {
+        let _r=self.log(slog_LEVEL_WARN(),message,
+                       slog_no_attrs());
+    }
+    public function error(message:string):void {
+        let _r=self.log(slog_LEVEL_ERROR(),message,
+                       slog_no_attrs());
+    }
+    public function debug_attrs(message:string,
+            attrs:Vector<SlogAttr>):void {
+        let _r=self.log(slog_LEVEL_DEBUG(),message,move attrs);
+    }
+    public function info_attrs(message:string,
+            attrs:Vector<SlogAttr>):void {
+        let _r=self.log(slog_LEVEL_INFO(),message,move attrs);
+    }
+    public function warn_attrs(message:string,
+            attrs:Vector<SlogAttr>):void {
+        let _r=self.log(slog_LEVEL_WARN(),message,move attrs);
+    }
+    public function error_attrs(message:string,
+            attrs:Vector<SlogAttr>):void {
+        let _r=self.log(slog_LEVEL_ERROR(),message,move attrs);
+    }
+    public function info_attr(message:string,
+                              attr:SlogAttr):void {
+        let attrs=Vector<SlogAttr>();
+        attrs.push(move attr);
+        self.info_attrs(message,move attrs);
+    }
+    public function error_attr(message:string,
+                               attr:SlogAttr):void {
+        let attrs=Vector<SlogAttr>();
+        attrs.push(move attr);
+        self.error_attrs(message,move attrs);
+    }
+}
+// Fan-out logger: every child whose handler is enabled for the
+// level receives the record; first error wins.
+class SlogMultiLogger {
+    public let loggers:Vector<SlogLogger>;
+    public constructor(loggers:Vector<SlogLogger>) {
+        self.loggers=move loggers;
+    }
+    public const function enabled(level:long long):bool {
+        for i in range(0,self.loggers.length()) {
+            let logger=self.loggers.at(i);
+            if logger.enabled(level) {return true;}
+        }
+        return false;
+    }
+    public function log(level:long long,message:string,
+            attrs:Vector<SlogAttr>):Result<long long,int> {
+        let first_err:long long=0;
+        for i in range(0,self.loggers.length()) {
+            let logger=self.loggers.at(i);
+            if logger.enabled(level) {
+                let result=logger.log(level,message,
+                                      attrs.clone());
+                if result.is_err() && first_err==0 {
+                    first_err=(long long)result.unwrap_err();
+                }
+            }
+            self.loggers.set(i,move logger);
+        }
+        if first_err!=0 {
+            return Result<long long,int>.err((int)first_err);
+        }
+        return Result<long long,int>.ok(0);
+    }
+    public function info_attrs(message:string,
+            attrs:Vector<SlogAttr>):void {
+        let _r=self.log(slog_LEVEL_INFO(),message,move attrs);
+    }
+    public function error_attrs(message:string,
+            attrs:Vector<SlogAttr>):void {
+        let _r=self.log(slog_LEVEL_ERROR(),message,move attrs);
+    }
+}
+function slog_new(handler:SlogHandler):SlogLogger {
+    return SlogLogger(move handler);
+}
+
+// ---- shared process state (default logger + level vars) ----
+// Static class values do not exist, so the global lives in a
+// seam box like std/context state; a seam lock serialises
+// access. First use must not race (documented); after that
+// the lock protects every take/put pair.
+class SlogGlobal {
+    public let level_values:Vector<long long>;
+    public let default_logger:SlogLogger;
+    public constructor() {
+        self.level_values=Vector<long long>();
+        self.default_logger=SlogLogger(
+            slog_text_handler(slog_LEVEL_INFO()));
+    }
+}
+static let slog_global_slot:long long=0;
+static let slog_global_lock:long long=0;
+// Process-global slot/lock are touched only through seq_cst
+// atomic fetch-add on their addresses, so --strict-threads
+// builds accept them; the lock state word is 0 uninitialised,
+// 1 initialising (one winner creates the recursive seam lock),
+// >=2 holding lock id + 2.
+function slogi_atomic_add(addr:long long,
+                           delta:long long):long long {
+    // Item 28-G: safe-callable; only this module's own
+    // slot/lock globals may be atomically modified.
+    if addr!=slogi_slot_addr()
+            && addr!=slogi_lock_addr() {
+        panic("global substrate address corrupted");
+    }
+    unsafe {return nx2_atomic_add_addr(addr,delta);}
+}
+function slogi_atomic_store(addr:long long,value:long long):void {
+    let old=slogi_atomic_add(addr,0);
+    let _done=slogi_atomic_add(addr,value-old);
+}
+function slogi_slot_addr():long long {
+    let addr:long long=0;
+    unsafe {addr=(long long)addr_of(slog_global_slot);}
+    return addr;
+}
+function slogi_lock_addr():long long {
+    let addr:long long=0;
+    unsafe {addr=(long long)addr_of(slog_global_lock);}
+    return addr;
+}
+function slogi_slot_load():long long {
+    return slogi_atomic_add(slogi_slot_addr(),0);
+}
+function slogi_slot_store(value:long long):void {
+    slogi_atomic_store(slogi_slot_addr(),value);
+}
+function slogi_lock_id():long long {
+    let addr=slogi_lock_addr();
+    while true {
+        let state=slogi_atomic_add(addr,0);
+        if state>=2 {return state-2;}
+        if state==0 {
+            let old=slogi_atomic_add(addr,1);
+            if old==0 {
+                let id:int=0;
+                unsafe {id=nx2_lock_new(1);}
+                slogi_atomic_store(addr,(long long)id+2);
+                return (long long)id;
+            }
+        }
+    }
+    return -1;
+}
+function slogi_lock_reset():void {
+    let addr=slogi_lock_addr();
+    let state=slogi_atomic_add(addr,0);
+    if state>=2 {
+        unsafe {let _r=nx2_lock_free((int)(state-2));}
+    }
+    slogi_atomic_store(addr,0);
+}
+function slogi_lock():void {
+    unsafe {
+        let _r=nx2_lock_acquire((int)slogi_lock_id(),-1);
+    }
+}
+function slogi_unlock():void {
+    unsafe {
+        let _r=nx2_lock_release((int)slogi_lock_id());
+    }
+}
+function slogi_box_new(value:SlogGlobal):long long {
+    let box=Option<SlogGlobal>();
+    box.replace(move value);
+    let slot:long long=0;
+    unsafe {
+        let addr=(long long)addr_of(box);
+        slot=nx2_word_read(addr,0);
+        let _a=nx2_word_write(addr,0,0);
+        let _b=nx2_word_write(addr,8,0);
+        let _c=nx2_word_write(addr,16,0);
+    }
+    return slot;
+}
+function slogi_global_take():SlogGlobal {
+    // Caller holds the lock.
+    if slogi_slot_load()==0 {
+        slogi_slot_store(slogi_box_new(SlogGlobal()));
+    }
+    let box=Option<SlogGlobal>();
+    unsafe {
+        let addr=(long long)addr_of(box);
+        let _a=nx2_word_write(addr,0,slogi_slot_load());
+        let _b=nx2_word_write(addr,8,1);
+        let _c=nx2_word_write(addr,16,1);
+    }
+    slogi_slot_store(0);
+    return box.take();
+}
+function slogi_global_put(value:SlogGlobal):void {
+    slogi_slot_store(slogi_box_new(move value));
+}
+function slogi_level_var_read(id:long long,
+                              fallback:long long):long long {
+    slogi_lock();
+    let global=slogi_global_take();
+    let value=fallback;
+    if id>=0 && id<global.level_values.length() {
+        value=global.level_values.at(id);
+    }
+    slogi_global_put(move global);
+    slogi_unlock();
+    return value;
+}
+function slogi_level_var_new(initial:long long):long long {
+    slogi_lock();
+    let global=slogi_global_take();
+    global.level_values.push(initial);
+    let id=global.level_values.length()-1;
+    slogi_global_put(move global);
+    slogi_unlock();
+    return id;
+}
+// Go slog.LevelVar: dynamically adjustable level shared by
+// every handler built with it; clones share the variable.
+class SlogLevelVar {
+    public let id:long long;
+    public constructor(initial:long long) {
+        self.id=slogi_level_var_new(initial);
+    }
+    public const function clone():SlogLevelVar {
+        let copy=SlogLevelVar(slog_LEVEL_INFO());
+        copy.id=self.id;
+        return move copy;
+    }
+    public const function level():long long {
+        return slogi_level_var_read(self.id,slog_LEVEL_INFO());
+    }
+    public function set(level:long long):void {
+        slogi_lock();
+        let global=slogi_global_take();
+        if self.id>=0
+                && self.id<global.level_values.length() {
+            global.level_values.set(self.id,level);
+        }
+        slogi_global_put(move global);
+        slogi_unlock();
+    }
+}
+function slog_handler_with_level_var(handler:SlogHandler,
+        level_var:SlogLevelVar):SlogHandler {
+    return handler.with_level_var_id(level_var.id);
+}
+// Release the process global (default logger + level vars).
+// Heap-audited programs call this before exit; the next slog
+// call re-initialises defaults.
+function slog_shutdown_global():void {
+    if slogi_slot_load()==0 {return;}
+    slogi_lock();
+    let global=slogi_global_take();
+    drop(global);
+    slogi_unlock();
+    slogi_lock_reset();
+}
+function slog_default():SlogLogger {
+    slogi_lock();
+    let global=slogi_global_take();
+    let logger=global.default_logger.clone();
+    slogi_global_put(move global);
+    slogi_unlock();
+    return move logger;
+}
+function slog_set_default(logger:SlogLogger):void {
+    slogi_lock();
+    let global=slogi_global_take();
+    global.default_logger=logger.clone();
+    slogi_global_put(move global);
+    slogi_unlock();
+}
+// Package-level logging through the default logger (Go
+// slog.Info/...). The default is cloned per call, so a memory
+// default handler does not accumulate; use an explicit logger
+// for that.
+function slog_log(level:long long,message:string,
+        attrs:Vector<SlogAttr>):void {
+    let logger=slog_default();
+    let _r=logger.log(level,message,move attrs);
+}
+function slog_debug(message:string):void {
+    slog_log(slog_LEVEL_DEBUG(),message,slog_no_attrs());
+}
+function slog_info(message:string):void {
+    slog_log(slog_LEVEL_INFO(),message,slog_no_attrs());
+}
+function slog_warn(message:string):void {
+    slog_log(slog_LEVEL_WARN(),message,slog_no_attrs());
+}
+function slog_error(message:string):void {
+    slog_log(slog_LEVEL_ERROR(),message,slog_no_attrs());
+}
+function slog_info_attrs(message:string,
+        attrs:Vector<SlogAttr>):void {
+    slog_log(slog_LEVEL_INFO(),message,move attrs);
+}
+function slog_error_attrs(message:string,
+        attrs:Vector<SlogAttr>):void {
+    slog_log(slog_LEVEL_ERROR(),message,move attrs);
+}

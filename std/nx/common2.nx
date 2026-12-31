@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: MIT
+// Shared pure-Nox internals for stdlib tier 2 (0.67). No externs
+// here: modules that need the host seam import seam.nx, so pure
+// modules (argparse, logging, ...) link no extra libraries.
+// Symbols are pyi2_-prefixed and not part of the public API,
+// except PyHeaders which is shared by http/urllib/smtp.
+import "common.nx";
+
+// Case-insensitive header multimap (HTTP/email semantics):
+// insertion order preserved, get returns the first match.
+class PyHeaders {
+    // Blob + spans storage (0.113): all names/values live in
+    // one String, spans holds [name_lo,name_len,val_lo,val_len]
+    // per header. Previously Vector<string> arena copies: every
+    // parsed header cost substring + arena copy per name/value,
+    // and get() another copy. Now add_range copies a slice of
+    // the request buffer straight into the blob (one memmove,
+    // no per-header allocation), get() is one substring, and
+    // to_text appends slices with no allocation. Embedded NUL
+    // bytes in values survive (legacy storage truncated them).
+    private let blob:String;
+    private let spans:Vector<long long>;
+    public constructor() {
+        self.blob=String();
+        self.spans=Vector<long long>();
+    }
+    public function add(name:string,value:string):void {
+        if self.spans.length()==0 {
+            self.blob.reserve(128);
+            self.spans.reserve(16);
+        }
+        let name_lo=self.blob.length();
+        self.blob.append(name);
+        let val_lo=self.blob.length();
+        self.blob.append(value);
+        self.spans.push(name_lo);
+        self.spans.push((long long)len(name));
+        self.spans.push(val_lo);
+        self.spans.push((long long)len(value));
+    }
+    public function add_owned(name:String,value:String):void {
+        let name_lo=self.blob.length();
+        let name_len=name.length();
+        self.blob.append_owned(move name);
+        let val_lo=self.blob.length();
+        let val_len=value.length();
+        self.blob.append_owned(move value);
+        self.spans.push(name_lo);
+        self.spans.push(name_len);
+        self.spans.push(val_lo);
+        self.spans.push(val_len);
+    }
+    // Append header name/value as slices of source (consumes
+    // source) with no intermediate String allocation. Bounds
+    // trap like substring. Parsers that must keep their buffer
+    // build blob/spans with append_from and use from_parts.
+    public function add_range(source:String,name_lo:long long,
+                              name_hi:long long,
+                              val_lo:long long,
+                              val_hi:long long):void {
+        let blob_name_lo=self.blob.length();
+        self.blob.append_from(source,name_lo,name_hi);
+        let blob_val_lo=self.blob.length();
+        self.blob.append_from(source,val_lo,val_hi);
+        self.spans.push(blob_name_lo);
+        self.spans.push(name_hi-name_lo);
+        self.spans.push(blob_val_lo);
+        self.spans.push(val_hi-val_lo);
+    }
+    // Build from a parser-built blob + spans (see storage
+    // comment). Spans must be [name_lo,name_len,val_lo,val_len]
+    // quadruples inside blob; trusted internal contract.
+    public static function from_parts(blob:String,
+            spans:Vector<long long>):PyHeaders {
+        let out=PyHeaders();
+        out.blob.append_owned(move blob);
+        out.spans.reserve(spans.length());
+        for i in range(0,spans.length()) {
+            out.spans.push(spans.at(i));
+        }
+        return move out;
+    }
+    // Replace all existing entries for name (dict-style assignment).
+    public function set(name:string,value:string):void {
+        self.remove_all(name);
+        self.add(name,value);
+    }
+    public function remove(name:string):void {
+        self.remove_all(name);
+    }
+    private function remove_all(name:string):void {
+        // Fast path: absent name (the common set() case on a
+        // fresh response) rebuilds nothing.
+        let present=false;
+        for i in range(0,self.length()) {
+            if self.name_eq(i,name) {present=true;break;}
+        }
+        if !present {return;}
+        let kept_blob=String();
+        let kept_spans=Vector<long long>();
+        for i in range(0,self.length()) {
+            if !self.name_eq(i,name) {
+                let name_lo=kept_blob.length();
+                kept_blob.append_from(
+                    self.blob,self.spans.at(i*4),
+                    self.spans.at(i*4)+self.spans.at(i*4+1));
+                let val_lo=kept_blob.length();
+                kept_blob.append_from(
+                    self.blob,self.spans.at(i*4+2),
+                    self.spans.at(i*4+2)+self.spans.at(i*4+3));
+                kept_spans.push(name_lo);
+                kept_spans.push(self.spans.at(i*4+1));
+                kept_spans.push(val_lo);
+                kept_spans.push(self.spans.at(i*4+3));
+            }
+        }
+        self.blob.clear();
+        self.blob.append_owned(move kept_blob);
+        self.spans.clear();
+        while kept_spans.length()>0 {
+            self.spans.push(kept_spans.remove(0));
+        }
+    }
+    private const function name_eq(i:long long,
+                                   name:string):bool {
+        let lo=self.spans.at(i*4);
+        let n=self.spans.at(i*4+1);
+        if n!=(long long)len(name) {return false;}
+        for j in range(0,n) {
+            if pyi_lower_byte(self.blob.byte_at(lo+j))
+                    !=pyi_lower_byte(name[j]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    public const function get(name:string):Option<String> {
+        for i in range(0,self.length()) {
+            if self.name_eq(i,name) {
+                let lo=self.spans.at(i*4+2);
+                return some<String>(self.blob.substring(
+                    lo,lo+self.spans.at(i*4+3)));
+            }
+        }
+        return none<String>();
+    }
+    public const function get_or(name:string,fallback:string):String {
+        let value=self.get(name);
+        if value.is_none() {return String.from(fallback);}
+        return value.take();
+    }
+    public const function get_all(name:string):Vector<String> {
+        let out=Vector<String>();
+        for i in range(0,self.length()) {
+            if self.name_eq(i,name) {
+                let lo=self.spans.at(i*4+2);
+                out.push(self.blob.substring(
+                    lo,lo+self.spans.at(i*4+3)));
+            }
+        }
+        return move out;
+    }
+    // True when any value for name contains needle (ASCII,
+    // case-sensitive), with no substring allocation (0.113
+    // gzip gate previously allocated both header values).
+    public const function value_contains(name:string,
+            needle:string):bool {
+        let n=(long long)len(needle);
+        if n==0 {return self.contains(name);}
+        for i in range(0,self.length()) {
+            if !self.name_eq(i,name) {continue;}
+            let lo=self.spans.at(i*4+2);
+            let hi=lo+self.spans.at(i*4+3);
+            let at=lo;
+            while at+n<=hi {
+                let hit=true;
+                for k in range(0,n) {
+                    if self.blob.byte_at(at+k)!=needle[k] {
+                        hit=false;break;
+                    }
+                }
+                if hit {return true;}
+                at=at+1;
+            }
+        }
+        return false;
+    }
+    public const function contains(name:string):bool {
+        for i in range(0,self.length()) {
+            if self.name_eq(i,name) {return true;}
+        }
+        return false;
+    }
+    public const function length():long long {
+        return self.spans.length()/4;
+    }
+    public function clear():void {
+        self.blob.clear();
+        self.spans.clear();
+    }
+    public const function name_at(i:long long):string {
+        let lo=self.spans.at(i*4);
+        let name=self.blob.substring(lo,lo+self.spans.at(i*4+1));
+        return name.to_string();
+    }
+    public const function value_at(i:long long):string {
+        let lo=self.spans.at(i*4+2);
+        let value=self.blob.substring(
+            lo,lo+self.spans.at(i*4+3));
+        return value.to_string();
+    }
+    // Replace contents with other's (consumes other).
+    public function assign_from(other:PyHeaders):void {
+        self.blob.clear();
+        self.blob.append_from(other.blob,0,other.blob.length());
+        self.spans.clear();
+        for i in range(0,other.spans.length()) {
+            self.spans.push(other.spans.at(i));
+        }
+    }
+    public const function clone():PyHeaders {
+        let out=PyHeaders();
+        out.blob.append_owned(self.blob.clone());
+        for i in range(0,self.spans.length()) {
+            out.spans.push(self.spans.at(i));
+        }
+        return move out;
+    }
+    // Item 28-G: serialization is the last trusted decision
+    // point for header injection. A header whose name or
+    // value carries CR/LF/NUL/control/DEL bytes (HTAB in a
+    // value excepted, as parsers accept it) is dropped here
+    // rather than framed, so reflecting caller input into a
+    // header, cookie or redirect cannot split the response.
+    // Storage is unchanged; get() still returns the value.
+    private const function header_framable(i:long long):bool {
+        let name_lo=self.spans.at(i*4);
+        let name_len=self.spans.at(i*4+1);
+        if name_len==0 {return false;}
+        for j in range(0,name_len) {
+            let b=self.blob.byte_at(name_lo+j);
+            // Leading ':' is an HTTP/2 pseudo-header name.
+            if b<=32 || b==127 || (b==58 && j!=0) {return false;}
+        }
+        let val_lo=self.spans.at(i*4+2);
+        let val_len=self.spans.at(i*4+3);
+        for j in range(0,val_len) {
+            let b=self.blob.byte_at(val_lo+j);
+            if (b<32 && b!=9) || b==127 {return false;}
+        }
+        return true;
+    }
+    public const function to_text():String {
+        let out=String();
+        out.reserve(self.blob.length()+self.length()*4);
+        for i in range(0,self.length()) {
+            if !self.header_framable(i) {continue;}
+            out.append_from(self.blob,self.spans.at(i*4),
+                self.spans.at(i*4)+self.spans.at(i*4+1));
+            out.append(": ");
+            out.append_from(self.blob,self.spans.at(i*4+2),
+                self.spans.at(i*4+2)+self.spans.at(i*4+3));
+            out.append("\r\n");
+        }
+        return move out;
+    }
+}
+
+// Split text on a single byte, preserving empty fields.
+function pyi2_split(text:string,delim:unsigned char):Vector<string> {
+    let out=Vector<string>();
+    let n=(long long)len(text);
+    let begin:long long=0;
+    for i in range(0,n) {
+        if text[i]==delim {
+            out.push(substr(text,begin,i));
+            begin=i+1;
+        }
+    }
+    out.push(substr(text,begin,n));
+    return move out;
+}
+// Split into lines on \n, stripping a trailing \r per line. A
+// final newline does not produce an empty last line.
+function pyi2_lines(text:string):Vector<string> {
+    let out=Vector<string>();
+    let n=(long long)len(text);
+    let begin:long long=0;
+    for i in range(0,n) {
+        if text[i]==10 {
+            let end=i;
+            if end>begin && text[end-1]==13 {end=end-1;}
+            out.push(substr(text,begin,end));
+            begin=i+1;
+        }
+    }
+    if begin<n {out.push(substr(text,begin,n));}
+    return move out;
+}
+function pyi2_join(parts:Vector<string>,sep:string):String {
+    let out=String();
+    for i in range(0,parts.length()) {
+        if i>0 {out.append(sep);}
+        out.append(parts.at(i));
+    }
+    return move out;
+}
+// Parse a non-negative decimal integer; -1 on any non-digit
+// or on overflow past i64 max (item 28-D: network parsers
+// feed chunk sizes/status/ports here; overflow used to
+// panic the process instead of returning the -1 sentinel).
+function pyi2_parse_uint(text:string):long long {
+    let trimmed=pyi_trim(text);
+    let n=(long long)len(trimmed);
+    if n==0 {return -1;}
+    let value:long long=0;
+    for i in range(0,n) {
+        if !pyi_is_digit(trimmed[i]) {return -1;}
+        let digit=(long long)trimmed[i]-48;
+        if value>(9223372036854775807-digit)/10 {return -1;}
+        value=value*10+digit;
+    }
+    return value;
+}
+function pyi2_parse_int(text:string):Result<long long,int> {
+    return pyi_parse_i64(text);
+}
+// CRC-32 (IEEE, as zip/gzip/PNG) and Adler-32, pure Nox.
+function pyi2_crc32_update(crc:unsigned long long,data:String):unsigned long long {
+    let c=crc ^ 4294967295;
+    for i in range(0,data.length()) {
+        c=c ^ (unsigned long long)data.byte_at(i);
+        for bit in range(0,8) {
+            if c%2==1 {c=(c>>1) ^ 3988292384;}
+            else {c=c>>1;}
+        }
+    }
+    return (c ^ 4294967295) & 4294967295;
+}
+function pyi2_crc32(data:String):unsigned long long {
+    return pyi2_crc32_update(0,move data);
+}
+function pyi2_adler32(data:String):unsigned long long {
+    let a:unsigned long long=1;
+    let b:unsigned long long=0;
+    for i in range(0,data.length()) {
+        a=(a+(unsigned long long)data.byte_at(i))%65521;
+        b=(b+a)%65521;
+    }
+    return (b<<16) | a;
+}
+// Little/big-endian field codecs over owned Strings.
+function pyi2_get_u16le(data:String,at:long long):long long {
+    return (long long)data.byte_at(at)
+        +(long long)data.byte_at(at+1)*256;
+}
+function pyi2_get_u32le(data:String,at:long long):unsigned long long {
+    let value:unsigned long long=0;
+    for i in range(0,4) {
+        value=value | (((unsigned long long)data.byte_at(at+i))
+            <<(unsigned long long)(i*8));
+    }
+    return value;
+}
+function pyi2_get_u16be(data:String,at:long long):long long {
+    return (long long)data.byte_at(at)*256
+        +(long long)data.byte_at(at+1);
+}
+function pyi2_get_u32be(data:String,at:long long):unsigned long long {
+    let value:unsigned long long=0;
+    for i in range(0,4) {
+        value=value | (((unsigned long long)data.byte_at(at+i))
+            <<(unsigned long long)((3-i)*8));
+    }
+    return value;
+}
+
+function pyi2_u16le_bytes(value:long long):String {
+    let out=String();
+    out.append_byte((unsigned char)(value%256));
+    out.append_byte((unsigned char)((value/256)%256));
+    return move out;
+}
+function pyi2_u32le_bytes(value:unsigned long long):String {
+    let out=String();
+    for i in range(0,4) {
+        out.append_byte((unsigned char)((value>>(unsigned long long)(i*8))%256));
+    }
+    return move out;
+}
+function pyi2_u16be_bytes(value:long long):String {
+    let out=String();
+    out.append_byte((unsigned char)((value/256)%256));
+    out.append_byte((unsigned char)(value%256));
+    return move out;
+}
+function pyi2_u32be_bytes(value:unsigned long long):String {
+    let out=String();
+    for i in range(0,4) {
+        out.append_byte((unsigned char)((value>>(unsigned long long)((3-i)*8))%256));
+    }
+    return move out;
+}
+// Common errno text (Python OSError strerror subset).
+function pyi2_strerror(code:int):string {
+    if code==1 {return "Operation not permitted";}
+    if code==2 {return "No such file or directory";}
+    if code==5 {return "Input/output error";}
+    if code==9 {return "Bad file descriptor";}
+    if code==11 {return "Resource temporarily unavailable";}
+    if code==13 {return "Permission denied";}
+    if code==17 {return "File exists";}
+    if code==20 {return "Not a directory";}
+    if code==21 {return "Is a directory";}
+    if code==22 {return "Invalid argument";}
+    if code==24 {return "Too many open files";}
+    if code==28 {return "No space left on device";}
+    if code==32 {return "Broken pipe";}
+    if code==38 {return "Function not implemented";}
+    if code==98 {return "Address already in use";}
+    if code==99 {return "Cannot assign requested address";}
+    if code==100 {return "Network is down";}
+    if code==101 {return "Network is unreachable";}
+    if code==104 {return "Connection reset by peer";}
+    if code==110 {return "Connection timed out";}
+    if code==111 {return "Connection refused";}
+    return "Unknown error";
+}

@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT
+// Fernet symmetric encryption, wire-compatible with Python
+// cryptography.fernet (0.69 tier 3 crypto, bot parity): key is
+// 32 bytes urlsafe-base64 (16 signing + 16 AES-128), token is
+// urlsafe-base64(0x80 || timestamp u64be || IV ||
+// AES-128-CBC/PKCS#7 ciphertext || HMAC-SHA256).
+// No externs in this module; fernet_encrypt_now and
+// fernet_generate_key use the time/secrets modules (host clock
+// and OS CSPRNG through their seams).
+// Errors: Result err 1 = malformed key/token, 2 = HMAC mismatch,
+// 3 = invalid padding, 4 = expired or not-yet-valid (ttl check),
+// other = errno from the CSPRNG (encrypt_now/generate_key).
+// Deviation from Python: HMAC is verified before the ttl check,
+// so a forged expired token reports err 2, not err 4.
+import "aes.nx";
+import "hmac.nx";
+import "base64.nx";
+import "time.nx";
+import "secrets.nx";
+
+function pyi3f_parse_key(key_b64:string):Result<String,int> {
+    let decoded=base64_urlsafe_b64decode(key_b64);
+    if decoded.is_err() {return move decoded;}
+    let key=decoded.take();
+    if key.length()!=32 {return Result<String,int>.err(1);}
+    return Result<String,int>.ok(move key);
+}
+function fernet_generate_key():Result<String,int> {
+    let bytes=secrets_token_bytes(32);
+    if bytes.is_err() {return move bytes;}
+    return Result<String,int>.ok(
+        base64_urlsafe_b64encode(bytes.take()));
+}
+// Deterministic core: caller supplies timestamp (seconds since
+// epoch) and IV (16 bytes, must be unique per message under a
+// key; use fernet_encrypt_now for random IV + current time).
+function fernet_encrypt(key_b64:string,plaintext:String,
+        timestamp:long long,iv:String):Result<String,int> {
+    if iv.length()!=16 || timestamp<0 {
+        return Result<String,int>.err(1);
+    }
+    let parsed=pyi3f_parse_key(key_b64);
+    if parsed.is_err() {return move parsed;}
+    let key=parsed.take();
+    let padded=aes_pkcs7_pad(move plaintext);
+    let encrypted=aes_cbc_encrypt(
+        key.substring(16,32),iv.clone(),move padded);
+    if encrypted.is_err() {return move encrypted;}
+    let body=String();
+    body.append_byte(128);
+    for j in range(0,8) {
+        let shift=(7-j)*8;
+        body.append_byte((unsigned char)((timestamp>>shift)%256));
+    }
+    body.append_owned(iv.clone());
+    body.append_owned(encrypted.take());
+    let mac=hmac_new(key.substring(0,16),body.clone(),"sha256");
+    if mac.is_err() {return move mac;}
+    body.append_owned(mac.take());
+    return Result<String,int>.ok(base64_urlsafe_b64encode(move body));
+}
+function fernet_encrypt_now(key_b64:string,plaintext:String)
+        :Result<String,int> {
+    let iv=secrets_token_bytes(16);
+    if iv.is_err() {return move iv;}
+    let timestamp=time_time_ns()/1000000000;
+    return fernet_encrypt(key_b64,move plaintext,timestamp,iv.take());
+}
+function pyi3f_decode_token(token:string):Result<String,int> {
+    let decoded=base64_urlsafe_b64decode(token);
+    if decoded.is_err() {return move decoded;}
+    let raw=decoded.take();
+    // 1 version + 8 timestamp + 16 IV + >=16 ciphertext + 32 HMAC,
+    // ciphertext a multiple of 16.
+    if raw.length()<73 || (raw.length()-57)%16!=0
+            || raw.byte_at(0)!=128 {
+        return Result<String,int>.err(1);
+    }
+    return Result<String,int>.ok(move raw);
+}
+function pyi3f_timestamp(raw:String):Result<long long,int> {
+    if raw.byte_at(1)>=128 {
+        // Would overflow a signed 64-bit timestamp.
+        return Result<long long,int>.err(1);
+    }
+    let value:long long=0;
+    for j in range(0,8) {
+        value=value*256+(long long)raw.byte_at(1+j);
+    }
+    return Result<long long,int>.ok(value);
+}
+function fernet_extract_timestamp(token:string)
+        :Result<long long,int> {
+    let decoded=pyi3f_decode_token(token);
+    if decoded.is_err() {
+        return Result<long long,int>.err(decoded.unwrap_err());
+    }
+    return pyi3f_timestamp(decoded.take());
+}
+function pyi3f_decrypt(key_b64:string,token:string,ttl:long long,
+        now:long long,check_ttl:bool):Result<String,int> {
+    let parsed=pyi3f_parse_key(key_b64);
+    if parsed.is_err() {return move parsed;}
+    let key=parsed.take();
+    let decoded=pyi3f_decode_token(token);
+    if decoded.is_err() {return move decoded;}
+    let raw=decoded.take();
+    let total=raw.length();
+    let body=raw.substring(0,total-32);
+    let given_mac=raw.substring(total-32,total);
+    let mac=hmac_new(key.substring(0,16),body.clone(),"sha256");
+    if mac.is_err() {return move mac;}
+    if !hmac_compare_digest(mac.take(),move given_mac) {
+        return Result<String,int>.err(2);
+    }
+    if check_ttl {
+        let stamp=pyi3f_timestamp(raw.clone());
+        if stamp.is_err() {
+            return Result<String,int>.err(stamp.unwrap_err());
+        }
+        let timestamp=stamp.unwrap();
+        // Python semantics: expired, or >60s in the future.
+        if timestamp+ttl<now || now+60<timestamp {
+            return Result<String,int>.err(4);
+        }
+    }
+    let iv=raw.substring(9,25);
+    let ciphertext=raw.substring(25,total-32);
+    let decrypted=aes_cbc_decrypt(
+        key.substring(16,32),move iv,move ciphertext);
+    if decrypted.is_err() {return move decrypted;}
+    return aes_pkcs7_unpad(decrypted.take());
+}
+function fernet_decrypt(key_b64:string,token:string)
+        :Result<String,int> {
+    return pyi3f_decrypt(key_b64,token,0,0,false);
+}
+// ttl in seconds; now is seconds since epoch (caller-supplied
+// for determinism). ttl must be >= 0.
+function fernet_decrypt_ttl(key_b64:string,token:string,
+        ttl:long long,now:long long):Result<String,int> {
+    if ttl<0 {return Result<String,int>.err(1);}
+    return pyi3f_decrypt(key_b64,token,ttl,now,true);
+}

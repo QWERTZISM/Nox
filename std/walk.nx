@@ -1,0 +1,770 @@
+// SPDX-License-Identifier: MIT
+import "string.nx";
+import "outcome.nx";
+import "fs.nx";
+import "path.nx";
+
+// Walk + gitignore (item 13, Blood fs/walk rows;
+// clean-room Nox design, Blood not executed or
+// copied). No recursive walker or ignore matcher
+// existed in the tree (std/nx/os.nx listdir and
+// std/nx/glob.nx are the shallow neighbours).
+//
+// walk_list(root, max_depth, follow_symlinks,
+// respect_gitignore) returns entries in deterministic
+// depth-first pre-order: siblings are byte-sorted
+// ascending and a directory is immediately followed
+// by its subtree. The root itself is not an entry;
+// depth 1 is the root's children. max_depth -1 means
+// unlimited, 0 returns no entries (after verifying
+// the root is listable), N stops descending past
+// depth N. follow_symlinks=false (the default
+// callers should pass) lists a symlink-to-directory
+// as an entry but never descends into it; true
+// descends, with two labelled guards against cycles:
+// a link whose lexically resolved target is the root
+// or an ancestor of itself is not descended, and
+// descent while following is hard-capped at depth
+// 128. There is no (dev,inode) visited set in the
+// host seam, so a cycle routed outside the root
+// through absolute links is bounded by the depth cap,
+// not detected exactly. is_dir/is_file describe the
+// stat target (following links); is_symlink is
+// separate, and a broken symlink has both false.
+// Errors are must-use Result err = positive errno
+// and abort the whole walk: there is no partial
+// result, so an unreadable subdirectory is reported,
+// never silently skipped. The one exception is a
+// missing .gitignore, which is normal.
+//
+// Gitignore implements gitignore(5) matching:
+// comments and blank lines, '\#' and '\!' escapes,
+// trailing-space stripping unless backslash-escaped,
+// '!' negation (last matching pattern decides),
+// trailing '/' directory-only patterns, patterns
+// with an interior or leading '/' anchored to the
+// .gitignore's directory, other patterns matching
+// the basename at any depth below it, '*' and '?'
+// not crossing '/', '[...]' classes with ranges,
+// '[!...]'/'[^...]' negation and POSIX classes such
+// as [[:alpha:]], backslash escapes, and '**' as a
+// whole segment (leading '**/' and '/**/' match zero
+// or more directories; trailing '/**' matches
+// everything inside but not the directory itself
+// (so a negation can still re-include a child); a
+// '**' inside a segment is just two stars). A file
+// under an excluded directory stays excluded even if
+// a negation names it, matching git. Matching is
+// byte-wise, like git's wildmatch, so '?' matches
+// one byte of a multibyte name. During a respecting
+// walk, .gitignore files are read in every entered
+// directory and apply to that subtree (deeper files
+// override shallower ones), excluded directories are
+// pruned without reading their .gitignore, and a
+// '.git' directory is always skipped (never listed);
+// without respect_gitignore nothing is filtered,
+// including '.git'. A symlink-to-directory is
+// matched as a non-directory, as git does.
+//
+// Ownership: WalkEntry/GitignoreRule/Gitignore own
+// their Strings (move-only); clone() copies. Because
+// there is no peek into a Vector of move-only rules,
+// Gitignore.is_ignored and duplicate take a mutable
+// receiver and rotate the rule vector internally;
+// the observable state is unchanged. Errors are
+// must-use Result err = errno (22 for bad arguments).
+//
+// Remainder, labelled: .git/info/exclude and
+// core.excludesFile / global gitignore are NOT read;
+// only in-tree .gitignore files. Directory listing
+// goes through the host seam's newline-joined buffer,
+// so a name containing a newline, or a directory
+// whose joined names exceed the seam buffer, fails
+// the walk with an errno instead of listing. No
+// parallel walk, no entry metadata beyond the three
+// kind flags (stat via std/nx/os.nx), no sorting
+// options (byte order only), no case-insensitive
+// matching (core.ignorecase is not consulted), and
+// bind-mount cycles are not detected.
+// Unsafe/FFI, narrow and counted: 7 externs (nx_list,
+// nx_byte, nx_py_stat, nx_py_errno from the host;
+// nx2_fs_readlink, nx2_out_len, nx2_out_byte from the
+// seam) and 7 unsafe blocks, each wrapping one call
+// group on one path.
+extern function nx_list(path:string):int;
+extern function nx_byte(i:int):int;
+extern function nx_py_stat(path:string,field:int)
+    :long long;
+extern function nx_py_errno():int;
+extern function nx2_fs_readlink(path:string):int;
+extern function nx2_out_len():long long;
+extern function nx2_out_byte(at:long long):int;
+
+function walki_errno():int {
+    let e:int=0;
+    unsafe {e=nx_py_errno();}
+    if e==0 {e=2;}
+    return e;
+}
+// Sorted child names of a directory (seam listing).
+function walki_list_dir(path:string)
+        :Result<Vector<string>,int> {
+    let listed:int=0;
+    unsafe {listed=nx_list(path);}
+    if listed<0 {
+        return Result<Vector<string>,int>.err(
+            walki_errno());
+    }
+    let text=String();
+    if listed>0 {text.reserve((long long)listed);}
+    for i in range(0,(long long)listed) {
+        let b:int=0;
+        unsafe {b=nx_byte((int)i);}
+        text.append_byte((unsigned char)b);
+    }
+    let names=Vector<string>();
+    let lines=text.split_byte(10);
+    while lines.length()>0 {
+        let line=lines.remove(0);
+        if line.length()>0 {
+            names.push(line.to_string());
+        }
+    }
+    names.sort();
+    return Result<Vector<string>,int>.ok(move names);
+}
+// Symlink target, or none when path is not a symlink
+// (including when it does not exist).
+function walki_readlink(path:string):Option<String> {
+    let rc:int=0;
+    unsafe {rc=nx2_fs_readlink(path);}
+    if rc<0 {return none<String>();}
+    let n:long long=0;
+    unsafe {n=nx2_out_len();}
+    let out=String();
+    if n>0 {out.reserve(n);}
+    for i in range(0,n) {
+        let b:int=0;
+        unsafe {b=nx2_out_byte(i);}
+        out.append_byte((unsigned char)b);
+    }
+    return some<String>(move out);
+}
+// stat field following symlinks: 4=is_dir, 5=is_file.
+// False when stat fails (missing, broken link, ...).
+function walki_stat_flag(path:string,field:int):bool {
+    let v:long long=0;
+    unsafe {v=nx_py_stat(path,field);}
+    return v>0;
+}
+
+// ---- gitignore ------------------------------------
+
+class GitignoreRule {
+    public let base:String;
+    public let pattern:String;
+    public let negated:bool;
+    public let dir_only:bool;
+    public let anchored:bool;
+    public constructor(base:String,pattern:String,
+            negated:bool,dir_only:bool,anchored:bool) {
+        self.base=move base;
+        self.pattern=move pattern;
+        self.negated=negated;
+        self.dir_only=dir_only;
+        self.anchored=anchored;
+    }
+    public const function clone():GitignoreRule {
+        return GitignoreRule(self.base.clone(),
+            self.pattern.clone(),self.negated,
+            self.dir_only,self.anchored);
+    }
+}
+
+class Gitignore {
+    private let rules:Vector<GitignoreRule>;
+    public constructor() {
+        self.rules=Vector<GitignoreRule>();
+    }
+    public const function rule_count():long long {
+        return self.rules.length();
+    }
+    // Named duplicate, not clone: the frontend
+    // move-only copy-out guard is keyed on the
+    // clone name for this receiver shape.
+    public function duplicate():Gitignore {
+        let out=Gitignore();
+        let count=self.rules.length();
+        for i in range(0,count) {
+            let rule=self.rules.remove(0);
+            out.rules.push(rule.clone());
+            self.rules.push(move rule);
+        }
+        return move out;
+    }
+    // Append every rule in `text`, anchored relative
+    // to base_rel ("" for the walk root, else the
+    // root-relative directory holding the .gitignore).
+    public function add_text(text:string,
+            base_rel:string):void {
+        let owned=String.from(text);
+        let lines=owned.split_byte(10);
+        while lines.length()>0 {
+            let line=lines.remove(0);
+            self.add_line(move line,base_rel);
+        }
+    }
+    private function add_line(line:String,
+            base_rel:string):void {
+        // Tolerate CRLF files.
+        if line.length()>0
+            && line.byte_at(line.length()-1)==13 {
+            line.truncate(line.length()-1);
+        }
+        if line.length()==0 {return;}
+        if line.byte_at(0)==35 {return;}
+        // Trailing spaces are stripped unless escaped
+        // by an odd number of backslashes.
+        while line.length()>0
+            && line.byte_at(line.length()-1)==32 {
+            let backslashes:long long=0;
+            let i=line.length()-2;
+            while i>=0 && line.byte_at(i)==92 {
+                backslashes=backslashes+1;
+                i=i-1;
+            }
+            if backslashes%2==1 {
+                // Escaped space: drop the backslash,
+                // keep the space, stop stripping.
+                let kept=line.substring(
+                    0,line.length()-2);
+                line.clear();
+                line.append_owned(move kept);
+                line.append(" ");
+                break;
+            }
+            line.truncate(line.length()-1);
+        }
+        if line.length()==0 {return;}
+        let negated=false;
+        if line.byte_at(0)==33 {
+            negated=true;
+            let rest=line.substring(1,line.length());
+            line.clear();
+            line.append_owned(move rest);
+        }
+        if line.length()==0 {return;}
+        let dir_only=false;
+        while line.length()>0
+            && line.byte_at(line.length()-1)==47 {
+            dir_only=true;
+            line.truncate(line.length()-1);
+        }
+        if line.length()==0 {return;}
+        // A slash anywhere but the (stripped) end
+        // anchors the pattern to base_rel.
+        let anchored=line.find_byte(47)>=0;
+        if line.byte_at(0)==47 {
+            let rest=line.substring(1,line.length());
+            line.clear();
+            line.append_owned(move rest);
+        }
+        if line.length()==0 {return;}
+        self.rules.push(GitignoreRule(
+            String.from(base_rel),move line,negated,
+            dir_only,anchored));
+    }
+    public function extend(other:Gitignore):void {
+        while other.rules.length()>0 {
+            self.rules.push(other.rules.remove(0));
+        }
+    }
+    // Last matching rule decides; see header for the
+    // excluded-parent rule. rel has no leading '/'.
+    public function is_ignored(rel:string,is_dir:bool)
+            :bool {
+        if len(rel)==0 {return false;}
+        // Any excluded proper ancestor excludes rel,
+        // whatever negations name rel itself.
+        let owned=String.from(rel);
+        let parts=owned.split_byte(47);
+        let prefix=String();
+        let total=parts.length();
+        for i in range(0,total-1) {
+            let part=parts.remove(0);
+            if prefix.length()>0 {prefix.append("/");}
+            prefix.append_owned(move part);
+            if self.decision(prefix.to_string(),true) {
+                return true;
+            }
+        }
+        return self.decision(rel,is_dir);
+    }
+    private function decision(rel:string,is_dir:bool)
+            :bool {
+        let ignored=false;
+        let count=self.rules.length();
+        for i in range(0,count) {
+            let rule=self.rules.remove(0);
+            if walki_rule_matches(rule.clone(),rel,
+                    is_dir) {
+                ignored=!rule.negated;
+            }
+            self.rules.push(move rule);
+        }
+        return ignored;
+    }
+}
+
+function gitignore_parse(text:string,base_rel:string)
+        :Gitignore {
+    let out=Gitignore();
+    out.add_text(text,base_rel);
+    return move out;
+}
+
+// Does one rule match rel (root-relative, no leading
+// slash)? The rule is consumed (callers clone).
+function walki_rule_matches(rule:GitignoreRule,
+        rel:string,is_dir:bool):bool {
+    if rule.dir_only && !is_dir {return false;}
+    let sub=String.from(rel);
+    if rule.base.length()>0 {
+        let prefix=rule.base.clone();
+        prefix.append("/");
+        if !sub.starts_with_text(prefix.to_string()) {
+            return false;
+        }
+        let rest=sub.substring(prefix.length(),
+            sub.length());
+        sub.clear();
+        sub.append_owned(move rest);
+    }
+    if sub.length()==0 {return false;}
+    if !rule.anchored {
+        // Basename at any depth below base.
+        let slash:long long=-1;
+        for i in range(0,sub.length()) {
+            if sub.byte_at(i)==47 {slash=i;}
+        }
+        let name=sub.substring(slash+1,sub.length());
+        return walki_segment_match(
+            rule.pattern.to_string(),name.to_string());
+    }
+    let pattern_parts=rule.pattern.split_byte(47);
+    let path_parts=sub.split_byte(47);
+    let patterns=Vector<string>();
+    while pattern_parts.length()>0 {
+        let part=pattern_parts.remove(0);
+        patterns.push(part.to_string());
+    }
+    let segments=Vector<string>();
+    while path_parts.length()>0 {
+        let part=path_parts.remove(0);
+        segments.push(part.to_string());
+    }
+    return walki_segments_match(move patterns,0,
+        move segments,0,is_dir);
+}
+// Whole-segment matching with '**' segments.
+function walki_segments_match(patterns:Vector<string>,
+        pi:long long,segments:Vector<string>,
+        si:long long,is_dir:bool):bool {
+    if pi>=patterns.length() {
+        return si>=segments.length();
+    }
+    let pattern=patterns.at(pi);
+    if pattern=="**" {
+        let is_last=pi==patterns.length()-1;
+        if is_last && patterns.length()>1 {
+            // Trailing '/**': everything inside, but
+            // at least one segment must remain, so the
+            // directory itself is not excluded.
+            return si<segments.length();
+        }
+        // Zero or more whole segments.
+        let k=si;
+        while k<=segments.length() {
+            if walki_segments_match(patterns.clone(),
+                    pi+1,segments.clone(),k,is_dir) {
+                return true;
+            }
+            k=k+1;
+        }
+        return false;
+    }
+    if si>=segments.length() {return false;}
+    if !walki_segment_match(pattern,segments.at(si)) {
+        return false;
+    }
+    return walki_segments_match(move patterns,pi+1,
+        move segments,si+1,is_dir);
+}
+// One segment: '*', '?', '[...]', '\' escapes, bytes.
+function walki_segment_match(pattern:string,
+        text:string):bool {
+    return walki_glob_at(pattern,0,text,0);
+}
+function walki_glob_at(pattern:string,pi:long long,
+        text:string,ti:long long):bool {
+    let plen=(long long)len(pattern);
+    let tlen=(long long)len(text);
+    let p=pi;
+    let t=ti;
+    while p<plen {
+        let pc=pattern[p];
+        if pc==42 {
+            // Collapse a run of stars; try every split.
+            while p<plen && pattern[p]==42 {p=p+1;}
+            if p>=plen {return true;}
+            let k=t;
+            while k<=tlen {
+                if walki_glob_at(pattern,p,text,k) {
+                    return true;
+                }
+                k=k+1;
+            }
+            return false;
+        }
+        if t>=tlen {return false;}
+        if pc==63 {
+            p=p+1;
+            t=t+1;
+            continue;
+        }
+        if pc==92 {
+            // Backslash escapes the next byte.
+            if p+1<plen {
+                if pattern[p+1]!=text[t] {return false;}
+                p=p+2;
+                t=t+1;
+                continue;
+            }
+            if text[t]!=92 {return false;}
+            p=p+1;
+            t=t+1;
+            continue;
+        }
+        if pc==91 {
+            let class_end=walki_class_end(pattern,p);
+            if class_end<0 {
+                // No closing ']': '[' is literal.
+                if text[t]!=91 {return false;}
+                p=p+1;
+                t=t+1;
+                continue;
+            }
+            if !walki_class_match(pattern,p,class_end,
+                    (int)text[t]) {
+                return false;
+            }
+            p=class_end+1;
+            t=t+1;
+            continue;
+        }
+        if pc!=text[t] {return false;}
+        p=p+1;
+        t=t+1;
+    }
+    return t>=tlen;
+}
+// Index of the ']' closing the class at pattern[at],
+// or -1 when there is none.
+function walki_class_end(pattern:string,at:long long)
+        :long long {
+    let plen=(long long)len(pattern);
+    let i=at+1;
+    if i<plen && (pattern[i]==33 || pattern[i]==94) {
+        i=i+1;
+    }
+    if i<plen && pattern[i]==93 {i=i+1;}
+    while i<plen {
+        if pattern[i]==92 {i=i+2;continue;}
+        if pattern[i]==91 && i+1<plen
+            && pattern[i+1]==58 {
+            // POSIX class [:name:] inside the class.
+            let j=i+2;
+            while j+1<plen
+                && !(pattern[j]==58
+                    && pattern[j+1]==93) {
+                j=j+1;
+            }
+            if j+1<plen {i=j+2;continue;}
+        }
+        if pattern[i]==93 {return i;}
+        i=i+1;
+    }
+    return -1;
+}
+function walki_class_match(pattern:string,lo:long long,
+        hi:long long,ch:int):bool {
+    // pattern[lo]=='[', pattern[hi]==']'.
+    let i=lo+1;
+    let negated=false;
+    if i<hi && (pattern[i]==33 || pattern[i]==94) {
+        negated=true;
+        i=i+1;
+    }
+    let matched=false;
+    while i<hi {
+        if pattern[i]==91 && i+1<hi && pattern[i+1]==58 {
+            let j=i+2;
+            while j+1<hi
+                && !(pattern[j]==58
+                    && pattern[j+1]==93) {
+                j=j+1;
+            }
+            if j+1<hi {
+                let name=substr(pattern,i+2,j);
+                if walki_posix_class(name,ch) {
+                    matched=true;
+                }
+                i=j+2;
+                continue;
+            }
+        }
+        let c1=(int)pattern[i];
+        let step:long long=1;
+        if c1==92 && i+1<hi {
+            c1=(int)pattern[i+1];
+            step=2;
+        }
+        // Range, unless '-' is last in the class.
+        if i+step<hi && pattern[i+step]==45
+            && i+step+1<hi {
+            let c2=(int)pattern[i+step+1];
+            let step2:long long=1;
+            if c2==92 && i+step+2<hi {
+                c2=(int)pattern[i+step+2];
+                step2=2;
+            }
+            if ch>=c1 && ch<=c2 {matched=true;}
+            i=i+step+1+step2;
+            continue;
+        }
+        if ch==c1 {matched=true;}
+        i=i+step;
+    }
+    if negated {return !matched;}
+    return matched;
+}
+function walki_posix_class(name:string,ch:int):bool {
+    let alpha=(ch>=65 && ch<=90)
+        || (ch>=97 && ch<=122);
+    let digit=ch>=48 && ch<=57;
+    if name=="alpha" {return alpha;}
+    if name=="digit" {return digit;}
+    if name=="alnum" {return alpha || digit;}
+    if name=="upper" {return ch>=65 && ch<=90;}
+    if name=="lower" {return ch>=97 && ch<=122;}
+    if name=="space" {
+        return ch==32 || (ch>=9 && ch<=13);
+    }
+    if name=="blank" {return ch==32 || ch==9;}
+    if name=="xdigit" {
+        return digit || (ch>=65 && ch<=70)
+            || (ch>=97 && ch<=102);
+    }
+    if name=="cntrl" {return ch<32 || ch==127;}
+    if name=="print" {return ch>=32 && ch<127;}
+    if name=="graph" {return ch>32 && ch<127;}
+    if name=="punct" {
+        return ch>32 && ch<127 && !alpha && !digit;
+    }
+    return false;
+}
+
+// ---- walk -----------------------------------------
+
+class WalkEntry {
+    // Path as joined from the root argument spelling.
+    public let path:String;
+    // Root-relative path ('/'-joined, never empty).
+    public let rel:String;
+    public let name:String;
+    // 1 for the root's children.
+    public let depth:long long;
+    // Stat-target kind (following symlinks); a broken
+    // symlink has is_dir and is_file both false.
+    public let is_dir:bool;
+    public let is_file:bool;
+    public let is_symlink:bool;
+    public constructor(path:String,rel:String,
+            name:String,depth:long long,is_dir:bool,
+            is_file:bool,is_symlink:bool) {
+        self.path=move path;
+        self.rel=move rel;
+        self.name=move name;
+        self.depth=depth;
+        self.is_dir=is_dir;
+        self.is_file=is_file;
+        self.is_symlink=is_symlink;
+    }
+    public const function clone():WalkEntry {
+        return WalkEntry(self.path.clone(),
+            self.rel.clone(),self.name.clone(),
+            self.depth,self.is_dir,self.is_file,
+            self.is_symlink);
+    }
+}
+
+function walk_list(root:string,max_depth:long long,
+        follow_symlinks:bool,respect_gitignore:bool)
+        :Result<Vector<WalkEntry>,int> {
+    if len(root)==0 || max_depth<-1 {
+        return Result<Vector<WalkEntry>,int>.err(22);
+    }
+    // Strip trailing slashes (except a bare root) so
+    // joined entry paths have one spelling.
+    let clean=root;
+    while len(clean)>1
+        && clean[len(clean)-1]==47 {
+        clean=substr(clean,0,len(clean)-1);
+    }
+    if max_depth==0 {
+        let probe=walki_list_dir(clean);
+        if probe.is_err() {
+            return Result<Vector<WalkEntry>,int>.err(
+                probe.unwrap_err());
+        }
+        return Result<Vector<WalkEntry>,int>.ok(
+            Vector<WalkEntry>());
+    }
+    return walki_walk_dir(clean,"",1,max_depth,
+        follow_symlinks,respect_gitignore,Gitignore());
+}
+
+function walki_join(parent:string,name:string):String {
+    let out=String.from(parent);
+    if out.length()==0
+        || out.byte_at(out.length()-1)!=47 {
+        out.append("/");
+    }
+    out.append(name);
+    return move out;
+}
+
+// Would descending into this symlink loop back to the
+// root or an ancestor of itself (lexically)? See the
+// header for the exact guard and its limits.
+function walki_link_loops(parent_rel:string,
+        child_rel:string,target:string):bool {
+    let target_path=Path.parse(target);
+    if target_path.is_absolute() {return false;}
+    let base=Path.parse(parent_rel);
+    let joined=base.join(move target_path);
+    let normalized=joined.normalize();
+    if normalized.is_err() {return false;}
+    let resolved=normalized.take();
+    let resolved_text=resolved.to_string();
+    if resolved_text.equals_text(".") {return true;}
+    if resolved_text.equals_text(child_rel) {
+        return true;
+    }
+    let prefix=resolved_text.clone();
+    prefix.append("/");
+    let child=String.from(child_rel);
+    return child.starts_with_text(prefix.to_string());
+}
+
+function walki_walk_dir(fs_path:string,rel:string,
+        depth:long long,max_depth:long long,
+        follow_symlinks:bool,respect_gitignore:bool,
+        rules:Gitignore)
+        :Result<Vector<WalkEntry>,int> {
+    let ignore_text=String();
+    let have_ignore=false;
+    if respect_gitignore {
+        let ignore_path=walki_join(fs_path,".gitignore");
+        // read_text reports a generic -1 on failure,
+        // so existence is checked first: a missing
+        // .gitignore is normal, a present-but-unreadable
+        // one is an error.
+        if path_exists(ignore_path.to_string()) {
+        let read=read_text(ignore_path.to_string(),
+            1048576);
+        if read.is_ok() {
+            ignore_text.append(read.take());
+            have_ignore=true;
+        }else {
+            let e=read.unwrap_err();
+            if e!=2 && e!=-2 {
+                let positive=e;
+                if positive<0 {positive=0-positive;}
+                return Result<Vector<WalkEntry>,int>.err(
+                    positive);
+            }
+        }
+        }
+    }
+    let local_rules=Gitignore();
+    local_rules.extend(move rules);
+    if have_ignore {
+        local_rules.add_text(ignore_text.to_string(),rel);
+    }
+    let out=Vector<WalkEntry>();
+    let listed=walki_list_dir(fs_path);
+    if listed.is_err() {
+        return Result<Vector<WalkEntry>,int>.err(
+            listed.unwrap_err());
+    }
+    let names=listed.take();
+    for i in range(0,names.length()) {
+        let name=names.at(i);
+        let child_fs=walki_join(fs_path,name);
+        let child_fs_text=child_fs.to_string();
+        let child_rel=String.from(name);
+        if len(rel)>0 {
+            child_rel.clear();
+            child_rel.append(rel);
+            child_rel.append("/");
+            child_rel.append(name);
+        }
+        let link_target=walki_readlink(child_fs_text);
+        let is_link=link_target.is_some();
+        let target_text=String();
+        if is_link {
+            target_text.append_owned(link_target.take());
+        }
+        let stat_dir=walki_stat_flag(child_fs_text,4);
+        let stat_file=walki_stat_flag(child_fs_text,5);
+        if respect_gitignore {
+            if name==".git" && stat_dir && !is_link {
+                continue;
+            }
+            // Git matches a symlink-to-directory as a
+            // non-directory.
+            if local_rules.is_ignored(
+                    child_rel.to_string(),
+                    stat_dir && !is_link) {
+                continue;
+            }
+        }
+        out.push(WalkEntry(child_fs.clone(),
+            child_rel.clone(),String.from(name),depth,
+            stat_dir,stat_file,is_link));
+        let descend=stat_dir
+            && (!is_link || follow_symlinks)
+            && (max_depth<0 || depth<max_depth);
+        if descend && follow_symlinks && depth>=128 {
+            descend=false;
+        }
+        if descend && is_link
+            && walki_link_loops(rel,
+                child_rel.to_string(),
+                target_text.to_string()) {
+            descend=false;
+        }
+        if descend {
+            let child_rules=local_rules.duplicate();
+            let walked=walki_walk_dir(child_fs_text,
+                child_rel.to_string(),depth+1,
+                max_depth,follow_symlinks,
+                respect_gitignore,
+                move child_rules);
+            if walked.is_err() {return move walked;}
+            out.extend(walked.take());
+        }
+    }
+    return Result<Vector<WalkEntry>,int>.ok(move out);
+}

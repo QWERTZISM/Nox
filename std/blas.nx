@@ -1,0 +1,966 @@
+// SPDX-License-Identifier: MIT
+// BLAS-shaped dense linear algebra over borrowed views (P6 tranche G, item 5.13; item 15 group D
+// adds the f32 arena, strided level-1 forms, and the *_fast kernels): dot / axpy / scal / copy /
+// swap / nrm2 / asum / iamax (level 1), gemv (level 2), gemm (level 3), in f64 (BlasArena) and
+// f32 (BlasArena32, same view discipline over Vector<float>).
+//
+// Shape: an owning BlasArena holds one Vector<double>; alloc(n) appends n zeroed slots and returns
+// a BorrowedView naming them, and every operation takes views into that arena while the receiver
+// is borrowed. That is what "over borrowed views" means here: no operand is consumed and nothing
+// is cloned to pass it (a free function taking Vector<double> consumes it; see the Vector<i32>
+// audit in std/numeric.nx). Views are live index ranges re-validated on access (std/vector.nx).
+//
+// Layout is row-major with explicit leading dimensions: a rows x cols matrix at view A with
+// leading dimension lda occupies A[i*lda+j], lda >= cols, so a submatrix of a wider stored matrix
+// is addressable without copying. (Classic BLAS is column-major; row-major gemm(A,B) here equals
+// column-major gemm(B^T,A^T) on the same bytes. Transpose flags are not provided -- labelled
+// remainder, along with banded/triangular/symmetric variants, complex BLAS, negative strides,
+// and any threading claim. Level-1 strided forms (dot_strided/axpy_strided/scal_strided, both
+// arenas) take positive increments incx/incy over an explicit element count n, so offset and
+// interleaved sub-vectors are addressable through the same views; a view itself may start at any
+// element offset, which is the unaligned-offset story (there is no raw-pointer surface here).
+//
+// Error contract: shape errors return codes, they do not trap and do not partially write. Status-
+// returning operations return 0 ok, 1 shape mismatch, 2 view outside the arena. Result-returning
+// reductions return err(1)/err(2) the same way; iamax of an empty view is err(1). Element access
+// through set/get still traps out of range, like Vector.at.
+//
+// Aliasing: gemv/gemm compute into a temporary and copy back, so the output view may overlap an
+// input view (result is as if inputs were snapshotted, matching numpy's copy semantics for a @ b
+// assigned over a). axpy/scal/copy/swap are elementwise sequential in index order; overlapping
+// views observe that order. Accumulation in the plain f64 operations is strict sequential order
+// (no pairwise/FMA reassociation), so dot/gemv/gemm rounding is reproducible but may differ in
+// last ulps from numpy's blocked kernels; tests compare with tolerance, not bitwise.
+//
+// *_fast kernels (item 15): same shapes, error codes, and aliasing rules, different inner loops.
+// f64 has no double[4] SIMD intrinsic in the language, so the f64 fast forms are unrolled
+// scalar loops with multiple accumulators, written to be vectorizable by LLVM under the generic
+// (SSE2-baseline) target; no AVX or hardware-kernel claim is made and whether a given loop
+// vectorizes is a compiler decision. dot_fast/asum_fast/nrm2_fast/gemv_fast reassociate the
+// reduction (four partial sums), so their rounding differs in last ulps from the sequential
+// forms -- labelled, and tests compare with an FP tolerance. axpy_fast/scal_fast are elementwise
+// and bitwise identical to axpy/scal, including overlapping-view order. gemm_fast unrolls the
+// innermost j loop only, so each output lane still accumulates in increasing k order and the
+// result is bitwise identical to gemm. nrm2_fast is additionally scaled by the largest magnitude
+// lane, so it stays finite where plain nrm2 overflows to inf (see nrm2); that is a deliberate,
+// labelled difference, matching scaled dnrm2 practice. The f32 arena uses the language's
+// float[4] simd_mul4/simd_add4/simd_dot4 intrinsics on 4-lane chunks with scalar tails:
+// axpy/scal/gemm lane arithmetic is the same two roundings as scalar f32, dot/nrm2/asum
+// reassociate by chunk. Overlapping f32 axpy/copy/swap views that are not identical fall back to
+// the sequential elementwise loop, preserving the aliasing rule above. Differential and
+// microbenchmark evidence: tests/item15_rows.py (benchmarks are labelled micro, not a gate).
+import "vector.nx";import "outcome.nx";import "nx/math.nx";
+class BlasArena {
+    private let data:Vector<double>;
+    public constructor() {self.data=Vector<double>();}
+    public const function length():long long { return self.data.length(); }
+    public function reserve(total:long long):void { self.data.reserve(total); }
+    public function alloc(n:long long):BorrowedView {
+        let lo=self.data.length();
+        self.reserve(lo+n);
+        for i in range(0,n) {self.data.push(0.0);}
+        return BorrowedView(lo,lo+n,0);
+    }
+    public const function view(lo:long long,hi:long long)
+            :BorrowedView { return self.data.view(lo,hi); }
+    public const function view_all():BorrowedView { return self.data.view_all(); }
+    public function set(view:BorrowedView,i:long long,
+            value:double):void { self.data.view_set(view,i,value); }
+    public const function get(view:BorrowedView,
+            i:long long):double { return self.data.at(view,i); }
+    public function fill(view:BorrowedView,value:double)
+            :long long {
+        if !self.view_ok(view) {return 2;}
+        for i in range(0,view.hi-view.lo) { self.data.view_set(view,i,value); }
+        return 0;
+    }
+    private const function view_ok(view:BorrowedView):bool {
+        return view.lo>=0 && view.hi>=view.lo
+            && view.hi<=self.data.length();
+    }
+    // Extent a rows x cols matrix with leading dimension lda needs inside its view; -1 when the
+    // shape itself is bad.
+    private const function matrix_extent(rows:long long, cols:long long,lda:long long):long long {
+        if rows<0 || cols<0 {return -1;}
+        if rows==0 || cols==0 {return 0;}
+        if lda<cols {return -1;}
+        return (rows-1)*lda+cols;
+    }
+    private const function pair_check(x:BorrowedView, y:BorrowedView):long long {
+        if !self.view_ok(x) || !self.view_ok(y) {return 2;}
+        if x.hi-x.lo!=y.hi-y.lo {return 1;}
+        return 0;
+    }
+    // ---- Level 1 ----
+    public const function dot(x:BorrowedView,y:BorrowedView)
+            :Result<double,int> {
+        let rc=self.pair_check(x,y);
+        if rc!=0 {return Result<double,int>.err((int)rc);}
+        let sum=0.0;
+        for i in range(0,x.hi-x.lo) { sum=sum+self.data.at(x,i)*self.data.at(y,i); }
+        return Result<double,int>.ok(sum);
+    }
+    // y = alpha*x + y, elementwise sequential.
+    public function axpy(alpha:double,x:BorrowedView, y:BorrowedView):long long {
+        let rc=self.pair_check(x,y);
+        if rc!=0 {return rc;}
+        for i in range(0,x.hi-x.lo) {
+            self.data.view_set(y,i, alpha*self.data.at(x,i)+self.data.at(y,i));
+        }
+        return 0;
+    }
+    public function scal(alpha:double,x:BorrowedView)
+            :long long {
+        if !self.view_ok(x) {return 2;}
+        for i in range(0,x.hi-x.lo) { self.data.view_set(x,i,alpha*self.data.at(x,i)); }
+        return 0;
+    }
+    public function copy(x:BorrowedView,y:BorrowedView)
+            :long long {
+        let rc=self.pair_check(x,y);
+        if rc!=0 {return rc;}
+        for i in range(0,x.hi-x.lo) { self.data.view_set(y,i,self.data.at(x,i)); }
+        return 0;
+    }
+    public function swap(x:BorrowedView,y:BorrowedView)
+            :long long {
+        let rc=self.pair_check(x,y);
+        if rc!=0 {return rc;}
+        for i in range(0,x.hi-x.lo) {
+            let tmp=self.data.at(x,i);
+            self.data.view_set(x,i,self.data.at(y,i));
+            self.data.view_set(y,i,tmp);
+        }
+        return 0;
+    }
+    // Euclidean norm. Plain sqrt(dot(x,x)): overflow to inf for lanes near 1e200 where a scaled
+    // BLAS dnrm2 stays finite; labelled, not hidden.
+    public const function nrm2(x:BorrowedView)
+            :Result<double,int> {
+        if !self.view_ok(x) { return Result<double,int>.err(2); }
+        let sum=0.0;
+        for i in range(0,x.hi-x.lo) {
+            let v=self.data.at(x,i);
+            sum=sum+v*v;
+        }
+        return Result<double,int>.ok(math_sqrt(sum));
+    }
+    public const function asum(x:BorrowedView)
+            :Result<double,int> {
+        if !self.view_ok(x) { return Result<double,int>.err(2); }
+        let sum=0.0;
+        for i in range(0,x.hi-x.lo) { sum=sum+math_fabs(self.data.at(x,i)); }
+        return Result<double,int>.ok(sum);
+    }
+    // Index of the largest |x[i]|, first index on ties (BLAS idamax convention). Empty view is
+    // err(1).
+    public const function iamax(x:BorrowedView)
+            :Result<long long,int> {
+        if !self.view_ok(x) { return Result<long long,int>.err(2); }
+        if x.hi-x.lo==0 { return Result<long long,int>.err(1); }
+        let best:long long=0;
+        let best_v=math_fabs(self.data.at(x,0));
+        for i in range(1,x.hi-x.lo) {
+            let v=math_fabs(self.data.at(x,i));
+            if v>best_v {best_v=v;best=i;}
+        }
+        return Result<long long,int>.ok(best);
+    }
+    // ---- Level 2 ---- y = alpha*A*x + beta*y; A is rows x cols row-major with leading dimension
+    // lda; x has cols lanes, y has rows. Computed through a temporary: y may overlap A or x.
+    public function gemv(alpha:double,a:BorrowedView, rows:long long,cols:long long,lda:long long,
+            x:BorrowedView,beta:double,y:BorrowedView)
+            :long long {
+        if !self.view_ok(a) || !self.view_ok(x)
+                || !self.view_ok(y) {return 2;}
+        let extent=self.matrix_extent(rows,cols,lda);
+        if extent<0 || extent>a.hi-a.lo {return 1;}
+        if x.hi-x.lo!=cols || y.hi-y.lo!=rows {return 1;}
+        let out=Vector<double>();
+        out.reserve(rows);
+        for i in range(0,rows) {
+            let sum=0.0;
+            for j2 in range(0,cols) {
+                sum=sum+self.data.at(a,i*lda+j2)
+                    *self.data.at(x,j2);
+            }
+            out.push(alpha*sum+beta*self.data.at(y,i));
+        }
+        for i in range(0,rows) { self.data.view_set(y,i,out.at(i)); }
+        return 0;
+    }
+    // ---- Level 3 ---- C = alpha*A*B + beta*C; A is m x k (lda), B is k x n (ldb), C is m x n
+    // (ldc), all row-major. Computed through a temporary: C may overlap A or B. The i,k,j loop
+    // order streams B and the output row; accumulation into each C lane is still in increasing k
+    // order.
+    public function gemm(alpha:double,a:BorrowedView, b:BorrowedView,beta:double,c:BorrowedView,
+            m:long long,n:long long,k:long long, lda:long long,ldb:long long,ldc:long long)
+            :long long {
+        if !self.view_ok(a) || !self.view_ok(b)
+                || !self.view_ok(c) {return 2;}
+        let ea=self.matrix_extent(m,k,lda);
+        let eb=self.matrix_extent(k,n,ldb);
+        let ec=self.matrix_extent(m,n,ldc);
+        if ea<0 || eb<0 || ec<0 {return 1;}
+        if ea>a.hi-a.lo || eb>b.hi-b.lo || ec>c.hi-c.lo { return 1; }
+        let out=Vector<double>();
+        out.reserve(m*n);
+        for i in range(0,m*n) {out.push(0.0);}
+        for i in range(0,m) {
+            for kk in range(0,k) {
+                let aik=alpha*self.data.at(a,i*lda+kk);
+                for j2 in range(0,n) {
+                    out.set(i*n+j2,out.at(i*n+j2)
+                        +aik*self.data.at(b,kk*ldb+j2));
+                }
+            }
+            for j2 in range(0,n) {
+                out.set(i*n+j2,out.at(i*n+j2)
+                    +beta*self.data.at(c,i*ldc+j2));
+            }
+        }
+        for i in range(0,m) {
+            for j2 in range(0,n) { self.data.view_set(c,i*ldc+j2,out.at(i*n+j2)); }
+        }
+        return 0;
+    }
+    // ---- item 15: strided level 1 + *_fast kernels (f64) ----
+    // Extent a strided operand needs: n elements at positive
+    // increment inc; -1 for a bad shape. Overflow-safe: the
+    // product is only formed after a division bound check
+    // against the view length the caller supplies.
+    private const function strided_extent(n:long long,
+            inc:long long,view_len:long long):long long {
+        if n<0 || inc<1 {return -1;}
+        if n==0 {return 0;}
+        if view_len<1 {return -1;}
+        if n-1>(view_len-1)/inc {return -1;}
+        return (n-1)*inc+1;
+    }
+    // Four-accumulator dot over raw arena offsets; callers
+    // have validated both ranges. Reassociates (see header).
+    private const function dot_range_fast(x_lo:long long,
+            y_lo:long long,n:long long):double {
+        let s0=0.0;
+        let s1=0.0;
+        let s2=0.0;
+        let s3=0.0;
+        let i:long long=0;
+        while i+4<=n {
+            s0=s0+self.data.at(x_lo+i)*self.data.at(y_lo+i);
+            s1=s1+self.data.at(x_lo+i+1)*self.data.at(y_lo+i+1);
+            s2=s2+self.data.at(x_lo+i+2)*self.data.at(y_lo+i+2);
+            s3=s3+self.data.at(x_lo+i+3)*self.data.at(y_lo+i+3);
+            i=i+4;
+        }
+        let sum=(s0+s1)+(s2+s3);
+        while i<n {
+            sum=sum+self.data.at(x_lo+i)*self.data.at(y_lo+i);
+            i=i+1;
+        }
+        return sum;
+    }
+    public const function dot_fast(x:BorrowedView,y:BorrowedView)
+            :Result<double,int> {
+        let rc=self.pair_check(x,y);
+        if rc!=0 {return Result<double,int>.err((int)rc);}
+        return Result<double,int>.ok(
+            self.dot_range_fast(x.lo,y.lo,x.hi-x.lo));
+    }
+    // Elementwise unrolled; bitwise identical to axpy,
+    // including overlapping-view order (each lane is loaded
+    // and stored before the next lane is touched).
+    public function axpy_fast(alpha:double,x:BorrowedView,
+            y:BorrowedView):long long {
+        let rc=self.pair_check(x,y);
+        if rc!=0 {return rc;}
+        let n=x.hi-x.lo;
+        let i:long long=0;
+        while i+4<=n {
+            self.data.set(y.lo+i,
+                alpha*self.data.at(x.lo+i)+self.data.at(y.lo+i));
+            self.data.set(y.lo+i+1,
+                alpha*self.data.at(x.lo+i+1)
+                    +self.data.at(y.lo+i+1));
+            self.data.set(y.lo+i+2,
+                alpha*self.data.at(x.lo+i+2)
+                    +self.data.at(y.lo+i+2));
+            self.data.set(y.lo+i+3,
+                alpha*self.data.at(x.lo+i+3)
+                    +self.data.at(y.lo+i+3));
+            i=i+4;
+        }
+        while i<n {
+            self.data.set(y.lo+i,
+                alpha*self.data.at(x.lo+i)+self.data.at(y.lo+i));
+            i=i+1;
+        }
+        return 0;
+    }
+    public function scal_fast(alpha:double,x:BorrowedView)
+            :long long {
+        if !self.view_ok(x) {return 2;}
+        let n=x.hi-x.lo;
+        let i:long long=0;
+        while i+4<=n {
+            self.data.set(x.lo+i,alpha*self.data.at(x.lo+i));
+            self.data.set(x.lo+i+1,alpha*self.data.at(x.lo+i+1));
+            self.data.set(x.lo+i+2,alpha*self.data.at(x.lo+i+2));
+            self.data.set(x.lo+i+3,alpha*self.data.at(x.lo+i+3));
+            i=i+4;
+        }
+        while i<n {
+            self.data.set(x.lo+i,alpha*self.data.at(x.lo+i));
+            i=i+1;
+        }
+        return 0;
+    }
+    // Scaled Euclidean norm: finite for lanes near 1e200
+    // where plain nrm2 overflows. Reassociates by fours.
+    public const function nrm2_fast(x:BorrowedView)
+            :Result<double,int> {
+        if !self.view_ok(x) {
+            return Result<double,int>.err(2);
+        }
+        let n=x.hi-x.lo;
+        let scale=0.0;
+        let saw_nan=false;
+        for i in range(0,n) {
+            let v=math_fabs(self.data.at(x.lo+i));
+            if v!=v {saw_nan=true;}
+            if v>scale {scale=v;}
+        }
+        if saw_nan {
+            // Propagate NaN like plain nrm2.
+            return Result<double,int>.ok(0.0/0.0);
+        }
+        if scale==0.0 {
+            return Result<double,int>.ok(0.0);
+        }
+        if scale>1.7976931348623157e308 {
+            return Result<double,int>.ok(scale);
+        }
+        let s0=0.0;
+        let s1=0.0;
+        let s2=0.0;
+        let s3=0.0;
+        let i:long long=0;
+        while i+4<=n {
+            let v0=self.data.at(x.lo+i)/scale;
+            let v1=self.data.at(x.lo+i+1)/scale;
+            let v2=self.data.at(x.lo+i+2)/scale;
+            let v3=self.data.at(x.lo+i+3)/scale;
+            s0=s0+v0*v0;
+            s1=s1+v1*v1;
+            s2=s2+v2*v2;
+            s3=s3+v3*v3;
+            i=i+4;
+        }
+        let sum=(s0+s1)+(s2+s3);
+        while i<n {
+            let v=self.data.at(x.lo+i)/scale;
+            sum=sum+v*v;
+            i=i+1;
+        }
+        return Result<double,int>.ok(
+            scale*math_sqrt(sum));
+    }
+    public const function asum_fast(x:BorrowedView)
+            :Result<double,int> {
+        if !self.view_ok(x) {
+            return Result<double,int>.err(2);
+        }
+        let n=x.hi-x.lo;
+        let s0=0.0;
+        let s1=0.0;
+        let s2=0.0;
+        let s3=0.0;
+        let i:long long=0;
+        while i+4<=n {
+            s0=s0+math_fabs(self.data.at(x.lo+i));
+            s1=s1+math_fabs(self.data.at(x.lo+i+1));
+            s2=s2+math_fabs(self.data.at(x.lo+i+2));
+            s3=s3+math_fabs(self.data.at(x.lo+i+3));
+            i=i+4;
+        }
+        let sum=(s0+s1)+(s2+s3);
+        while i<n {
+            sum=sum+math_fabs(self.data.at(x.lo+i));
+            i=i+1;
+        }
+        return Result<double,int>.ok(sum);
+    }
+    // Same contract and tie rule as iamax (first index wins);
+    // the unrolled comparisons still run in index order.
+    public const function iamax_fast(x:BorrowedView)
+            :Result<long long,int> {
+        if !self.view_ok(x) {
+            return Result<long long,int>.err(2);
+        }
+        let n=x.hi-x.lo;
+        if n==0 {return Result<long long,int>.err(1);}
+        let best:long long=0;
+        let best_v=math_fabs(self.data.at(x.lo));
+        let i:long long=1;
+        while i+4<=n {
+            let v0=math_fabs(self.data.at(x.lo+i));
+            if v0>best_v {best_v=v0;best=i;}
+            let v1=math_fabs(self.data.at(x.lo+i+1));
+            if v1>best_v {best_v=v1;best=i+1;}
+            let v2=math_fabs(self.data.at(x.lo+i+2));
+            if v2>best_v {best_v=v2;best=i+2;}
+            let v3=math_fabs(self.data.at(x.lo+i+3));
+            if v3>best_v {best_v=v3;best=i+3;}
+            i=i+4;
+        }
+        while i<n {
+            let v=math_fabs(self.data.at(x.lo+i));
+            if v>best_v {best_v=v;best=i;}
+            i=i+1;
+        }
+        return Result<long long,int>.ok(best);
+    }
+    // Strided forms: n elements at positive increments.
+    // Sequential accumulation/order, like the plain forms.
+    public const function dot_strided(x:BorrowedView,
+            incx:long long,y:BorrowedView,incy:long long,
+            n:long long):Result<double,int> {
+        if !self.view_ok(x) || !self.view_ok(y) {
+            return Result<double,int>.err(2);
+        }
+        if self.strided_extent(n,incx,x.hi-x.lo)<0
+                || self.strided_extent(n,incy,y.hi-y.lo)<0 {
+            return Result<double,int>.err(1);
+        }
+        let sum=0.0;
+        for i in range(0,n) {
+            sum=sum+self.data.at(x.lo+i*incx)
+                *self.data.at(y.lo+i*incy);
+        }
+        return Result<double,int>.ok(sum);
+    }
+    public function axpy_strided(alpha:double,x:BorrowedView,
+            incx:long long,y:BorrowedView,incy:long long,
+            n:long long):long long {
+        if !self.view_ok(x) || !self.view_ok(y) {return 2;}
+        if self.strided_extent(n,incx,x.hi-x.lo)<0
+                || self.strided_extent(n,incy,y.hi-y.lo)<0 {
+            return 1;
+        }
+        for i in range(0,n) {
+            self.data.set(y.lo+i*incy,
+                alpha*self.data.at(x.lo+i*incx)
+                    +self.data.at(y.lo+i*incy));
+        }
+        return 0;
+    }
+    public function scal_strided(alpha:double,x:BorrowedView,
+            incx:long long,n:long long):long long {
+        if !self.view_ok(x) {return 2;}
+        if self.strided_extent(n,incx,x.hi-x.lo)<0 {
+            return 1;
+        }
+        for i in range(0,n) {
+            self.data.set(x.lo+i*incx,
+                alpha*self.data.at(x.lo+i*incx));
+        }
+        return 0;
+    }
+    // gemv with the four-accumulator row dot; reassociates
+    // each row reduction (labelled, tolerance-compared).
+    public function gemv_fast(alpha:double,a:BorrowedView,
+            rows:long long,cols:long long,lda:long long,
+            x:BorrowedView,beta:double,y:BorrowedView)
+            :long long {
+        if !self.view_ok(a) || !self.view_ok(x)
+                || !self.view_ok(y) {return 2;}
+        let extent=self.matrix_extent(rows,cols,lda);
+        if extent<0 || extent>a.hi-a.lo {return 1;}
+        if x.hi-x.lo!=cols || y.hi-y.lo!=rows {return 1;}
+        let out=Vector<double>();
+        out.reserve(rows);
+        for i in range(0,rows) {
+            let sum=self.dot_range_fast(a.lo+i*lda,x.lo,cols);
+            out.push(alpha*sum+beta*self.data.at(y.lo+i));
+        }
+        for i in range(0,rows) {
+            self.data.set(y.lo+i,out.at(i));
+        }
+        return 0;
+    }
+    // gemm with the innermost loop unrolled by four. Each
+    // output lane still accumulates in increasing k order,
+    // so the result is bitwise identical to gemm.
+    public function gemm_fast(alpha:double,a:BorrowedView,
+            b:BorrowedView,beta:double,c:BorrowedView,
+            m:long long,n:long long,k:long long,
+            lda:long long,ldb:long long,ldc:long long)
+            :long long {
+        if !self.view_ok(a) || !self.view_ok(b)
+                || !self.view_ok(c) {return 2;}
+        let ea=self.matrix_extent(m,k,lda);
+        let eb=self.matrix_extent(k,n,ldb);
+        let ec=self.matrix_extent(m,n,ldc);
+        if ea<0 || eb<0 || ec<0 {return 1;}
+        if ea>a.hi-a.lo || eb>b.hi-b.lo || ec>c.hi-c.lo {
+            return 1;
+        }
+        let out=Vector<double>();
+        out.reserve(m*n);
+        for i in range(0,m*n) {out.push(0.0);}
+        for i in range(0,m) {
+            for kk in range(0,k) {
+                let aik=alpha*self.data.at(a.lo+i*lda+kk);
+                let b_row=b.lo+kk*ldb;
+                let o_row=i*n;
+                let j2:long long=0;
+                while j2+4<=n {
+                    out.set(o_row+j2,out.at(o_row+j2)
+                        +aik*self.data.at(b_row+j2));
+                    out.set(o_row+j2+1,out.at(o_row+j2+1)
+                        +aik*self.data.at(b_row+j2+1));
+                    out.set(o_row+j2+2,out.at(o_row+j2+2)
+                        +aik*self.data.at(b_row+j2+2));
+                    out.set(o_row+j2+3,out.at(o_row+j2+3)
+                        +aik*self.data.at(b_row+j2+3));
+                    j2=j2+4;
+                }
+                while j2<n {
+                    out.set(o_row+j2,out.at(o_row+j2)
+                        +aik*self.data.at(b_row+j2));
+                    j2=j2+1;
+                }
+            }
+            for j2 in range(0,n) {
+                out.set(i*n+j2,out.at(i*n+j2)
+                    +beta*self.data.at(c.lo+i*ldc+j2));
+            }
+        }
+        for i in range(0,m) {
+            for j2 in range(0,n) {
+                self.data.set(c.lo+i*ldc+j2,out.at(i*n+j2));
+            }
+        }
+        return 0;
+    }
+}
+
+// ---- f32 arena (item 15 group D) ----
+// Same view/error/aliasing contract as BlasArena, over
+// Vector<float>. Chunk kernels load 4 lanes into float[4]
+// values and use the language simd_mul4/simd_add4/simd_dot4
+// intrinsics, with scalar tails for n%4 and for strided or
+// partially-overlapping operands. There is no f32 sequential
+// dot name clash: dot is the chunked (reassociating) form and
+// dot_sequential is the strict-order reference, mirroring the
+// f64 dot/dot_fast split. nrm2 is scaled like nrm2_fast.
+class BlasArena32 {
+    private let data:Vector<float>;
+    public constructor() {self.data=Vector<float>();}
+    public const function length():long long {
+        return self.data.length();
+    }
+    public function reserve(total:long long):void {
+        self.data.reserve(total);
+    }
+    public function alloc(n:long long):BorrowedView {
+        let lo=self.data.length();
+        self.reserve(lo+n);
+        for i in range(0,n) {self.data.push(0.0f);}
+        return BorrowedView(lo,lo+n,0);
+    }
+    public const function view(lo:long long,hi:long long)
+            :BorrowedView {return self.data.view(lo,hi);}
+    public const function view_all():BorrowedView {
+        return self.data.view_all();
+    }
+    public function set(view:BorrowedView,i:long long,
+            value:float):void {
+        self.data.view_set(view,i,value);
+    }
+    public const function get(view:BorrowedView,
+            i:long long):float {
+        return self.data.at(view,i);
+    }
+    public function fill(view:BorrowedView,value:float)
+            :long long {
+        if !self.view_ok(view) {return 2;}
+        for i in range(0,view.hi-view.lo) {
+            self.data.view_set(view,i,value);
+        }
+        return 0;
+    }
+    private const function view_ok(view:BorrowedView):bool {
+        return view.lo>=0 && view.hi>=view.lo
+            && view.hi<=self.data.length();
+    }
+    private const function matrix_extent(rows:long long,
+            cols:long long,lda:long long):long long {
+        if rows<0 || cols<0 {return -1;}
+        if rows==0 || cols==0 {return 0;}
+        if lda<cols {return -1;}
+        return (rows-1)*lda+cols;
+    }
+    private const function pair_check(x:BorrowedView,
+            y:BorrowedView):long long {
+        if !self.view_ok(x) || !self.view_ok(y) {return 2;}
+        if x.hi-x.lo!=y.hi-y.lo {return 1;}
+        return 0;
+    }
+    private const function overlaps(x:BorrowedView,
+            y:BorrowedView):bool {
+        return x.lo<y.hi && y.lo<x.hi;
+    }
+    private const function strided_extent(n:long long,
+            inc:long long,view_len:long long):long long {
+        if n<0 || inc<1 {return -1;}
+        if n==0 {return 0;}
+        if view_len<1 {return -1;}
+        if n-1>(view_len-1)/inc {return -1;}
+        return (n-1)*inc+1;
+    }
+    // Chunked dot over raw offsets; reassociates by chunk.
+    private const function dot_range(x_lo:long long,
+            y_lo:long long,n:long long):float {
+        let sum:float=0.0f;
+        let i:long long=0;
+        while i+4<=n {
+            let xa:float[4]=[self.data.at(x_lo+i),
+                self.data.at(x_lo+i+1),self.data.at(x_lo+i+2),
+                self.data.at(x_lo+i+3)];
+            let ya:float[4]=[self.data.at(y_lo+i),
+                self.data.at(y_lo+i+1),self.data.at(y_lo+i+2),
+                self.data.at(y_lo+i+3)];
+            sum=sum+simd_dot4(xa,ya);
+            i=i+4;
+        }
+        while i<n {
+            sum=sum+self.data.at(x_lo+i)*self.data.at(y_lo+i);
+            i=i+1;
+        }
+        return sum;
+    }
+    public const function dot(x:BorrowedView,y:BorrowedView)
+            :Result<float,int> {
+        let rc=self.pair_check(x,y);
+        if rc!=0 {return Result<float,int>.err((int)rc);}
+        return Result<float,int>.ok(
+            self.dot_range(x.lo,y.lo,x.hi-x.lo));
+    }
+    public const function dot_sequential(x:BorrowedView,
+            y:BorrowedView):Result<float,int> {
+        let rc=self.pair_check(x,y);
+        if rc!=0 {return Result<float,int>.err((int)rc);}
+        let sum:float=0.0f;
+        for i in range(0,x.hi-x.lo) {
+            sum=sum+self.data.at(x.lo+i)*self.data.at(y.lo+i);
+        }
+        return Result<float,int>.ok(sum);
+    }
+    public function axpy(alpha:float,x:BorrowedView,
+            y:BorrowedView):long long {
+        let rc=self.pair_check(x,y);
+        if rc!=0 {return rc;}
+        let n=x.hi-x.lo;
+        if self.overlaps(x,y) && x.lo!=y.lo {
+            // Sequential order for shifted overlap.
+            for i in range(0,n) {
+                self.data.set(y.lo+i,
+                    alpha*self.data.at(x.lo+i)
+                        +self.data.at(y.lo+i));
+            }
+            return 0;
+        }
+        let alpha4:float[4]=[alpha,alpha,alpha,alpha];
+        let i:long long=0;
+        while i+4<=n {
+            let xa:float[4]=[self.data.at(x.lo+i),
+                self.data.at(x.lo+i+1),self.data.at(x.lo+i+2),
+                self.data.at(x.lo+i+3)];
+            let ya:float[4]=[self.data.at(y.lo+i),
+                self.data.at(y.lo+i+1),self.data.at(y.lo+i+2),
+                self.data.at(y.lo+i+3)];
+            let tmp:float[4]=[];
+            simd_mul4(tmp,alpha4,xa);
+            simd_add4(ya,tmp,ya);
+            self.data.set(y.lo+i,ya[0]);
+            self.data.set(y.lo+i+1,ya[1]);
+            self.data.set(y.lo+i+2,ya[2]);
+            self.data.set(y.lo+i+3,ya[3]);
+            i=i+4;
+        }
+        while i<n {
+            self.data.set(y.lo+i,
+                alpha*self.data.at(x.lo+i)
+                    +self.data.at(y.lo+i));
+            i=i+1;
+        }
+        return 0;
+    }
+    public function scal(alpha:float,x:BorrowedView)
+            :long long {
+        if !self.view_ok(x) {return 2;}
+        let n=x.hi-x.lo;
+        let alpha4:float[4]=[alpha,alpha,alpha,alpha];
+        let i:long long=0;
+        while i+4<=n {
+            let xa:float[4]=[self.data.at(x.lo+i),
+                self.data.at(x.lo+i+1),self.data.at(x.lo+i+2),
+                self.data.at(x.lo+i+3)];
+            simd_mul4(xa,alpha4,xa);
+            self.data.set(x.lo+i,xa[0]);
+            self.data.set(x.lo+i+1,xa[1]);
+            self.data.set(x.lo+i+2,xa[2]);
+            self.data.set(x.lo+i+3,xa[3]);
+            i=i+4;
+        }
+        while i<n {
+            self.data.set(x.lo+i,alpha*self.data.at(x.lo+i));
+            i=i+1;
+        }
+        return 0;
+    }
+    public function copy(x:BorrowedView,y:BorrowedView)
+            :long long {
+        let rc=self.pair_check(x,y);
+        if rc!=0 {return rc;}
+        // Sequential in index order (overlap-observing), and
+        // a plain lane copy so -0.0 and NaN payloads survive
+        // exactly, unlike an add-zero chunk form.
+        for i in range(0,x.hi-x.lo) {
+            self.data.set(y.lo+i,self.data.at(x.lo+i));
+        }
+        return 0;
+    }
+    public function swap(x:BorrowedView,y:BorrowedView)
+            :long long {
+        let rc=self.pair_check(x,y);
+        if rc!=0 {return rc;}
+        for i in range(0,x.hi-x.lo) {
+            let tmp=self.data.at(x.lo+i);
+            self.data.set(x.lo+i,self.data.at(y.lo+i));
+            self.data.set(y.lo+i,tmp);
+        }
+        return 0;
+    }
+    // Scaled norm (finite near 1e30, where squaring in f32
+    // would overflow), chunk-reassociated.
+    public const function nrm2(x:BorrowedView)
+            :Result<float,int> {
+        if !self.view_ok(x) {
+            return Result<float,int>.err(2);
+        }
+        let n=x.hi-x.lo;
+        let scale:float=0.0f;
+        let saw_nan=false;
+        for i in range(0,n) {
+            let v=self.data.at(x.lo+i);
+            if v<0.0f {v=-v;}
+            if v!=v {saw_nan=true;}
+            if v>scale {scale=v;}
+        }
+        if saw_nan {
+            return Result<float,int>.ok(0.0f/0.0f);
+        }
+        if scale==0.0f {
+            return Result<float,int>.ok(0.0f);
+        }
+        if scale>3.4028235e38f {
+            return Result<float,int>.ok(scale);
+        }
+        let sum:float=0.0f;
+        let i:long long=0;
+        while i+4<=n {
+            let xa:float[4]=[self.data.at(x.lo+i)/scale,
+                self.data.at(x.lo+i+1)/scale,
+                self.data.at(x.lo+i+2)/scale,
+                self.data.at(x.lo+i+3)/scale];
+            sum=sum+simd_dot4(xa,xa);
+            i=i+4;
+        }
+        while i<n {
+            let v=self.data.at(x.lo+i)/scale;
+            sum=sum+v*v;
+            i=i+1;
+        }
+        return Result<float,int>.ok(
+            scale*(float)math_sqrt((double)sum));
+    }
+    public const function asum(x:BorrowedView)
+            :Result<float,int> {
+        if !self.view_ok(x) {
+            return Result<float,int>.err(2);
+        }
+        let n=x.hi-x.lo;
+        let s0:float=0.0f;
+        let s1:float=0.0f;
+        let s2:float=0.0f;
+        let s3:float=0.0f;
+        let i:long long=0;
+        while i+4<=n {
+            let v0=self.data.at(x.lo+i);
+            if v0<0.0f {v0=-v0;}
+            let v1=self.data.at(x.lo+i+1);
+            if v1<0.0f {v1=-v1;}
+            let v2=self.data.at(x.lo+i+2);
+            if v2<0.0f {v2=-v2;}
+            let v3=self.data.at(x.lo+i+3);
+            if v3<0.0f {v3=-v3;}
+            s0=s0+v0;
+            s1=s1+v1;
+            s2=s2+v2;
+            s3=s3+v3;
+            i=i+4;
+        }
+        let sum=(s0+s1)+(s2+s3);
+        while i<n {
+            let v=self.data.at(x.lo+i);
+            if v<0.0f {v=-v;}
+            sum=sum+v;
+            i=i+1;
+        }
+        return Result<float,int>.ok(sum);
+    }
+    public const function iamax(x:BorrowedView)
+            :Result<long long,int> {
+        if !self.view_ok(x) {
+            return Result<long long,int>.err(2);
+        }
+        let n=x.hi-x.lo;
+        if n==0 {return Result<long long,int>.err(1);}
+        let best:long long=0;
+        let best_v=self.data.at(x.lo);
+        if best_v<0.0f {best_v=-best_v;}
+        for i in range(1,n) {
+            let v=self.data.at(x.lo+i);
+            if v<0.0f {v=-v;}
+            if v>best_v {best_v=v;best=i;}
+        }
+        return Result<long long,int>.ok(best);
+    }
+    public const function dot_strided(x:BorrowedView,
+            incx:long long,y:BorrowedView,incy:long long,
+            n:long long):Result<float,int> {
+        if !self.view_ok(x) || !self.view_ok(y) {
+            return Result<float,int>.err(2);
+        }
+        if self.strided_extent(n,incx,x.hi-x.lo)<0
+                || self.strided_extent(n,incy,y.hi-y.lo)<0 {
+            return Result<float,int>.err(1);
+        }
+        let sum:float=0.0f;
+        for i in range(0,n) {
+            sum=sum+self.data.at(x.lo+i*incx)
+                *self.data.at(y.lo+i*incy);
+        }
+        return Result<float,int>.ok(sum);
+    }
+    public function axpy_strided(alpha:float,x:BorrowedView,
+            incx:long long,y:BorrowedView,incy:long long,
+            n:long long):long long {
+        if !self.view_ok(x) || !self.view_ok(y) {return 2;}
+        if self.strided_extent(n,incx,x.hi-x.lo)<0
+                || self.strided_extent(n,incy,y.hi-y.lo)<0 {
+            return 1;
+        }
+        for i in range(0,n) {
+            self.data.set(y.lo+i*incy,
+                alpha*self.data.at(x.lo+i*incx)
+                    +self.data.at(y.lo+i*incy));
+        }
+        return 0;
+    }
+    public function scal_strided(alpha:float,x:BorrowedView,
+            incx:long long,n:long long):long long {
+        if !self.view_ok(x) {return 2;}
+        if self.strided_extent(n,incx,x.hi-x.lo)<0 {
+            return 1;
+        }
+        for i in range(0,n) {
+            self.data.set(x.lo+i*incx,
+                alpha*self.data.at(x.lo+i*incx));
+        }
+        return 0;
+    }
+    public function gemv(alpha:float,a:BorrowedView,
+            rows:long long,cols:long long,lda:long long,
+            x:BorrowedView,beta:float,y:BorrowedView)
+            :long long {
+        if !self.view_ok(a) || !self.view_ok(x)
+                || !self.view_ok(y) {return 2;}
+        let extent=self.matrix_extent(rows,cols,lda);
+        if extent<0 || extent>a.hi-a.lo {return 1;}
+        if x.hi-x.lo!=cols || y.hi-y.lo!=rows {return 1;}
+        let out=Vector<float>();
+        out.reserve(rows);
+        for i in range(0,rows) {
+            let sum=self.dot_range(a.lo+i*lda,x.lo,cols);
+            out.push(alpha*sum+beta*self.data.at(y.lo+i));
+        }
+        for i in range(0,rows) {
+            self.data.set(y.lo+i,out.at(i));
+        }
+        return 0;
+    }
+    // Chunked innermost loop; each output lane accumulates
+    // in increasing k order with scalar f32 roundings.
+    public function gemm(alpha:float,a:BorrowedView,
+            b:BorrowedView,beta:float,c:BorrowedView,
+            m:long long,n:long long,k:long long,
+            lda:long long,ldb:long long,ldc:long long)
+            :long long {
+        if !self.view_ok(a) || !self.view_ok(b)
+                || !self.view_ok(c) {return 2;}
+        let ea=self.matrix_extent(m,k,lda);
+        let eb=self.matrix_extent(k,n,ldb);
+        let ec=self.matrix_extent(m,n,ldc);
+        if ea<0 || eb<0 || ec<0 {return 1;}
+        if ea>a.hi-a.lo || eb>b.hi-b.lo || ec>c.hi-c.lo {
+            return 1;
+        }
+        let out=Vector<float>();
+        out.reserve(m*n);
+        for i in range(0,m*n) {out.push(0.0f);}
+        for i in range(0,m) {
+            for kk in range(0,k) {
+                let aik=alpha*self.data.at(a.lo+i*lda+kk);
+                let aik4:float[4]=[aik,aik,aik,aik];
+                let b_row=b.lo+kk*ldb;
+                let o_row=i*n;
+                let j2:long long=0;
+                while j2+4<=n {
+                    let ba:float[4]=[self.data.at(b_row+j2),
+                        self.data.at(b_row+j2+1),
+                        self.data.at(b_row+j2+2),
+                        self.data.at(b_row+j2+3)];
+                    let ca:float[4]=[out.at(o_row+j2),
+                        out.at(o_row+j2+1),out.at(o_row+j2+2),
+                        out.at(o_row+j2+3)];
+                    let tmp:float[4]=[];
+                    simd_mul4(tmp,aik4,ba);
+                    simd_add4(ca,ca,tmp);
+                    out.set(o_row+j2,ca[0]);
+                    out.set(o_row+j2+1,ca[1]);
+                    out.set(o_row+j2+2,ca[2]);
+                    out.set(o_row+j2+3,ca[3]);
+                    j2=j2+4;
+                }
+                while j2<n {
+                    out.set(o_row+j2,out.at(o_row+j2)
+                        +aik*self.data.at(b_row+j2));
+                    j2=j2+1;
+                }
+            }
+            for j2 in range(0,n) {
+                out.set(i*n+j2,out.at(i*n+j2)
+                    +beta*self.data.at(c.lo+i*ldc+j2));
+            }
+        }
+        for i in range(0,m) {
+            for j2 in range(0,n) {
+                self.data.set(c.lo+i*ldc+j2,out.at(i*n+j2));
+            }
+        }
+        return 0;
+    }
+}

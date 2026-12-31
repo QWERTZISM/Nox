@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: MIT
+import "http_depth2_core.nx";
+import "http_depth2_state.nx";
+import "url.nx";
+
+// HttpDepth2 facade: serialization, parsing and
+// redirect decisions, re-exporting (by transitive
+// import) the message/chunked core in
+// std/http_depth2_core.nx and the cookie /
+// content-encoding / range / ETag state layer in
+// std/http_depth2_state.nx. The full design and
+// strictness contract is documented at the top of
+// http_depth2_core.nx. Import "std/http_depth2.nx".
+
+// ---- serialization validation ----
+
+// hdi_validate_header lives in http_depth2_core.nx
+// (item28-B: core's chunk encoder calls it, so core
+// must check standalone; facade re-exports by import).
+function hd_validate_header(name:string,value:string)
+        :Result<long long,int> {
+    return hdi_validate_header(String.from(name),
+                               String.from(value));
+}
+function hdi_validate_headers(headers:PyHeaders)
+        :Result<long long,int> {
+    for i in range(0,headers.length()) {
+        let name=headers.name_at(i);
+        if pyi_ascii_ieq(name,"Content-Length")
+            || pyi_ascii_ieq(name,"Transfer-Encoding") {
+            return Result<long long,int>.err(22);
+        }
+        let valid=hdi_validate_header(String.from(name),
+            String.from(headers.value_at(i)));
+        if valid.is_err() {return move valid;}
+    }
+    return Result<long long,int>.ok(0);
+}
+function hd_reason_phrase(status:long long):string {
+    if status==100 {return "Continue";}
+    if status==101 {return "Switching Protocols";}
+    if status==102 {return "Processing";}
+    if status==103 {return "Early Hints";}
+    if status==200 {return "OK";}
+    if status==201 {return "Created";}
+    if status==202 {return "Accepted";}
+    if status==203 {return "Non-Authoritative Information";}
+    if status==204 {return "No Content";}
+    if status==205 {return "Reset Content";}
+    if status==206 {return "Partial Content";}
+    if status==207 {return "Multi-Status";}
+    if status==208 {return "Already Reported";}
+    if status==226 {return "IM Used";}
+    if status==300 {return "Multiple Choices";}
+    if status==301 {return "Moved Permanently";}
+    if status==302 {return "Found";}
+    if status==303 {return "See Other";}
+    if status==304 {return "Not Modified";}
+    if status==305 {return "Use Proxy";}
+    if status==307 {return "Temporary Redirect";}
+    if status==308 {return "Permanent Redirect";}
+    if status==400 {return "Bad Request";}
+    if status==401 {return "Unauthorized";}
+    if status==402 {return "Payment Required";}
+    if status==403 {return "Forbidden";}
+    if status==404 {return "Not Found";}
+    if status==405 {return "Method Not Allowed";}
+    if status==406 {return "Not Acceptable";}
+    if status==407 {return "Proxy Authentication Required";}
+    if status==408 {return "Request Timeout";}
+    if status==409 {return "Conflict";}
+    if status==410 {return "Gone";}
+    if status==411 {return "Length Required";}
+    if status==412 {return "Precondition Failed";}
+    if status==413 {return "Content Too Large";}
+    if status==414 {return "URI Too Long";}
+    if status==415 {return "Unsupported Media Type";}
+    if status==416 {return "Range Not Satisfiable";}
+    if status==417 {return "Expectation Failed";}
+    if status==418 {return "I'm a teapot";}
+    if status==421 {return "Misdirected Request";}
+    if status==422 {return "Unprocessable Content";}
+    if status==423 {return "Locked";}
+    if status==424 {return "Failed Dependency";}
+    if status==425 {return "Too Early";}
+    if status==426 {return "Upgrade Required";}
+    if status==428 {return "Precondition Required";}
+    if status==429 {return "Too Many Requests";}
+    if status==431 {return "Request Header Fields Too Large";}
+    if status==451 {return "Unavailable For Legal Reasons";}
+    if status==500 {return "Internal Server Error";}
+    if status==501 {return "Not Implemented";}
+    if status==502 {return "Bad Gateway";}
+    if status==503 {return "Service Unavailable";}
+    if status==504 {return "Gateway Timeout";}
+    if status==505 {return "HTTP Version Not Supported";}
+    if status==507 {return "Insufficient Storage";}
+    if status==511 {return "Network Authentication Required";}
+    return "";
+}
+function hdi_no_body_status(status:long long):bool {
+    return (status>=100 && status<200)
+        || status==204 || status==304;
+}
+
+function hd_serialize_request(method:string,
+        target:string,version:string,
+        headers:PyHeaders,body:String,chunked:bool,
+        trailers:PyHeaders):Result<String,int> {
+    if !hdi_is_token(String.from(method)) {
+        return Result<String,int>.err(22);
+    }
+    if len(target)==0 {
+        return Result<String,int>.err(22);
+    }
+    for i in range(0,(long long)len(target)) {
+        let b=target[i];
+        if b<=32 || b>=127 {
+            return Result<String,int>.err(22);
+        }
+    }
+    if version!="HTTP/1.0" && version!="HTTP/1.1" {
+        return Result<String,int>.err(22);
+    }
+    if chunked && version=="HTTP/1.0" {
+        return Result<String,int>.err(22);
+    }
+    let valid=hdi_validate_headers(headers.clone());
+    if valid.is_err() {
+        return Result<String,int>.err(valid.unwrap_err());
+    }
+    let out=String();
+    out.append(method);
+    out.append(" ");
+    out.append(target);
+    out.append(" ");
+    out.append(version);
+    out.append("\r\n");
+    out.append_owned(headers.to_text());
+    if chunked {
+        out.append("Transfer-Encoding: chunked\r\n\r\n");
+        let encoded=hd_chunk_encode(move body,0,
+                                    move trailers);
+        if encoded.is_err() {return move encoded;}
+        out.append_owned(encoded.take());
+    }else {
+        if trailers.length()>0 {
+            return Result<String,int>.err(22);
+        }
+        hdi_drop_headers(move trailers);
+        out.append("Content-Length: ");
+        out.append_i64(body.length());
+        out.append("\r\n\r\n");
+        out.append_owned(move body);
+    }
+    return Result<String,int>.ok(move out);
+}
+
+// request_method drives HEAD body suppression: the
+// Content-Length still describes the would-be body,
+// no body bytes are emitted. No-body statuses
+// (1xx/204/304) require an empty body and emit no
+// framing header at all (a CL there would describe a
+// hypothetical GET body; callers needing that exact
+// 304 form must add it themselves -- but CL is
+// reserved here, so that form is a labelled
+// remainder, not silently approximated).
+function hd_serialize_response(status:long long,
+        reason:string,version:string,
+        headers:PyHeaders,body:String,chunked:bool,
+        trailers:PyHeaders,request_method:string)
+        :Result<String,int> {
+    if status<100 || status>599 {
+        return Result<String,int>.err(22);
+    }
+    if version!="HTTP/1.0" && version!="HTTP/1.1" {
+        return Result<String,int>.err(22);
+    }
+    if chunked && version=="HTTP/1.0" {
+        return Result<String,int>.err(22);
+    }
+    let reason_text=String.from(reason);
+    if reason_text.length()==0 {
+        reason_text.clear();
+        reason_text.append(hd_reason_phrase(status));
+    }
+    for i in range(0,reason_text.length()) {
+        if !hdi_is_field_byte(reason_text.byte_at(i)) {
+            return Result<String,int>.err(22);
+        }
+    }
+    let valid=hdi_validate_headers(headers.clone());
+    if valid.is_err() {
+        return Result<String,int>.err(valid.unwrap_err());
+    }
+    let no_body=hdi_no_body_status(status);
+    if no_body && body.length()>0 {
+        return Result<String,int>.err(22);
+    }
+    if no_body && chunked {
+        return Result<String,int>.err(22);
+    }
+    let out=String();
+    out.append(version);
+    out.append(" ");
+    out.append_i64(status);
+    out.append(" ");
+    out.append_owned(move reason_text);
+    out.append("\r\n");
+    out.append_owned(headers.to_text());
+    if no_body {
+        if trailers.length()>0 {
+            return Result<String,int>.err(22);
+        }
+        out.append("\r\n");
+        return Result<String,int>.ok(move out);
+    }
+    if chunked {
+        out.append("Transfer-Encoding: chunked\r\n\r\n");
+        if request_method!="HEAD" {
+            let encoded=hd_chunk_encode(move body,0,
+                                        move trailers);
+            if encoded.is_err() {return move encoded;}
+            out.append_owned(encoded.take());
+        }else {
+            // HEAD: headers as if GET, no chunks. Still
+            // validate trailers via a dry encode.
+            let encoded=hd_chunk_encode(move body,0,
+                                        move trailers);
+            if encoded.is_err() {
+                return Result<String,int>.err(
+                    encoded.unwrap_err());
+            }
+            let dropped=encoded.take(); dropped.clear();
+        }
+    }else {
+        if trailers.length()>0 {
+            return Result<String,int>.err(22);
+        }
+        hdi_drop_headers(move trailers);
+        out.append("Content-Length: ");
+        out.append_i64(body.length());
+        out.append("\r\n\r\n");
+        if request_method!="HEAD" {
+            out.append_owned(move body);
+        }else {
+            hdi_drop_string(move body);
+        }
+    }
+    return Result<String,int>.ok(move out);
+}
+
+// ---- parsing ----
+
+function hdi_parse_message(data:String,is_request:bool,
+        request_method:string,max_head:long long,
+        max_body:long long):Result<HttpMessage,int> {
+    if max_head<=0 || max_body<0 {
+        return Result<HttpMessage,int>.err(22);
+    }
+    let head_len=hdi_scan_head(data.clone(),0,max_head);
+    if head_len==-11 {
+        return Result<HttpMessage,int>.err(11);
+    }
+    if head_len<0 {
+        return Result<HttpMessage,int>.err((int)(-head_len));
+    }
+    let line_end=data.find("\r\n",0);
+    if line_end<0 || line_end>head_len {
+        return Result<HttpMessage,int>.err(1003);
+    }
+    if line_end>hd_max_line_bytes() {
+        return Result<HttpMessage,int>.err(27);
+    }
+    let start=data.substring(0,line_end);
+    let method=String();
+    let target=String();
+    let status:long long=0;
+    let reason=String();
+    let version=String();
+    if is_request {
+        let sp1=start.find_byte(32);
+        if sp1<=0 {
+            return Result<HttpMessage,int>.err(1003);
+        }
+        let sp2=start.find_byte_from(32,sp1+1);
+        if sp2<=sp1+1 {
+            return Result<HttpMessage,int>.err(1003);
+        }
+        if start.find_byte_from(32,sp2+1)>=0 {
+            return Result<HttpMessage,int>.err(1003);
+        }
+        method.append_owned(start.substring(0,sp1));
+        target.append_owned(
+            start.substring(sp1+1,sp2));
+        version.append_owned(
+            start.substring(sp2+1,start.length()));
+        if !hdi_is_token(method.clone()) {
+            return Result<HttpMessage,int>.err(1003);
+        }
+        for i in range(0,target.length()) {
+            let b=target.byte_at(i);
+            if b<=32 || b>=127 {
+                return Result<HttpMessage,int>.err(1003);
+            }
+        }
+    }else {
+        // HTTP/1.x SP ddd [SP reason]
+        if start.length()<12 {
+            return Result<HttpMessage,int>.err(1003);
+        }
+        version.append_owned(start.substring(0,8));
+        if start.byte_at(8)!=32 {
+            return Result<HttpMessage,int>.err(1003);
+        }
+        for i in range(9,12) {
+            let b=start.byte_at(i);
+            if b<48 || b>57 {
+                return Result<HttpMessage,int>.err(1003);
+            }
+            status=status*10+((long long)b-48);
+        }
+        if status<100 || status>599 {
+            return Result<HttpMessage,int>.err(1003);
+        }
+        if start.length()>12 {
+            if start.byte_at(12)!=32 {
+                return Result<HttpMessage,int>.err(1003);
+            }
+            reason.append_owned(
+                start.substring(13,start.length()));
+            for i in range(0,reason.length()) {
+                if !hdi_is_field_byte(reason.byte_at(i)) {
+                    return Result<HttpMessage,int>
+                        .err(1003);
+                }
+            }
+        }
+    }
+    if !version.equals_text("HTTP/1.0")
+            && !version.equals_text("HTTP/1.1") {
+        return Result<HttpMessage,int>.err(1003);
+    }
+    // Header lines live in [line_end+2, head_len-4+2):
+    // head_len-2 is the final empty line's CRLF, so
+    // lines end at head_len-2 and the range passed
+    // ends with CRLF as hdi_parse_headers expects.
+    let headers_r=hdi_parse_headers(data.clone(),
+        line_end+2,head_len-2);
+    if headers_r.is_err() {
+        return Result<HttpMessage,int>.err(
+            headers_r.unwrap_err());
+    }
+    let headers=headers_r.take();
+    let framing_r=hdi_framing(headers.clone());
+    if framing_r.is_err() {
+        return Result<HttpMessage,int>.err(
+            framing_r.unwrap_err());
+    }
+    let framing=framing_r.take();
+    let body=String();
+    let trailers=PyHeaders();
+    let consumed=head_len;
+    let kind=framing.kind.clone();
+    let no_body=false;
+    if !is_request {
+        if hdi_no_body_status(status) {no_body=true;}
+        if request_method=="HEAD" {no_body=true;}
+        if request_method=="CONNECT"
+                && status>=200 && status<300 {
+            no_body=true;
+        }
+    }
+    if no_body {
+        kind.clear();
+        kind.append("none");
+    }
+    if !no_body && kind.equals_text("chunked") {
+        if version.equals_text("HTTP/1.0") {
+            return Result<HttpMessage,int>.err(1003);
+        }
+        let rest=data.substring(head_len,data.length());
+        let decoded=hd_chunk_decode(move rest,max_body);
+        if decoded.is_err() {
+            return Result<HttpMessage,int>.err(
+                decoded.unwrap_err());
+        }
+        let chunked=decoded.take();
+        body.append_owned(chunked.body.clone());
+        trailers.assign_from(chunked.trailers.clone());
+        consumed=head_len+chunked.consumed;
+    }
+    if !no_body && kind.equals_text("content-length") {
+        if framing.length>max_body {
+            return Result<HttpMessage,int>.err(27);
+        }
+        if data.length()<head_len+framing.length {
+            return Result<HttpMessage,int>.err(11);
+        }
+        body.append_from(data,head_len,
+                         head_len+framing.length);
+        consumed=head_len+framing.length;
+    }
+    if !no_body && kind.equals_text("none") {
+        // No framing headers.
+        if is_request {
+            kind.clear();
+            kind.append("none");
+        }else {
+            kind.clear();
+            kind.append("close");
+            if data.length()-head_len>max_body {
+                return Result<HttpMessage,int>.err(27);
+            }
+            body.append_from(data,head_len,data.length());
+            consumed=data.length();
+        }
+    }
+    let keep=hd_keep_alive(version.to_string(),
+        headers.clone(),kind.to_string());
+    if !is_request && status==101 {keep=false;}
+    if !is_request && request_method=="CONNECT"
+            && status>=200 && status<300 {keep=false;}
+    return Result<HttpMessage,int>.ok(HttpMessage(
+        is_request,move method,move target,status,
+        move reason,move version,move headers,move body,
+        move trailers,consumed,move kind,keep));
+}
+function hd_parse_request_limits(data:String,
+        max_head:long long,max_body:long long)
+        :Result<HttpMessage,int> {
+    return hdi_parse_message(move data,true,"",
+                             max_head,max_body);
+}
+function hd_parse_request(data:String)
+        :Result<HttpMessage,int> {
+    return hd_parse_request_limits(move data,
+        hd_max_head_bytes(),hd_max_body_bytes());
+}
+function hd_parse_response_limits(data:String,
+        request_method:string,max_head:long long,
+        max_body:long long):Result<HttpMessage,int> {
+    return hdi_parse_message(move data,false,
+        request_method,max_head,max_body);
+}
+function hd_parse_response(data:String,
+        request_method:string):Result<HttpMessage,int> {
+    return hd_parse_response_limits(move data,
+        request_method,hd_max_head_bytes(),
+        hd_max_body_bytes());
+}
+
+// ---- redirects ----
+
+class HttpRedirect {
+    public let is_redirect:bool;
+    public let status:long long;
+    public let method:String;
+    public let drop_body:bool;
+    public let url:String;
+    // True when the target origin differs (host or
+    // scheme) or downgrades https->http: strip
+    // Authorization and other credentials.
+    public let strip_credentials:bool;
+    public constructor(is_redirect:bool,
+            status:long long,method:String,
+            drop_body:bool,url:String,
+            strip_credentials:bool) {
+        self.is_redirect=is_redirect;
+        self.status=status;
+        self.method=move method;
+        self.drop_body=drop_body;
+        self.url=move url;
+        self.strip_credentials=strip_credentials;
+    }
+}
+function hd_is_redirect_status(status:long long):bool {
+    return status==301 || status==302 || status==303
+        || status==307 || status==308;
+}
+// Method rewriting: 303 turns everything except HEAD
+// into GET and drops the body; 301/302 turn POST
+// into GET and drop the body (the historical browser
+// / urllib behaviour, labelled: RFC 9110 permits the
+// user agent to change the method, it does not
+// require it for other methods, so PUT/DELETE/etc.
+// are preserved); 307/308 preserve method and body
+// exactly. A redirect status without Location, and
+// any non-redirect status, yields is_redirect=false
+// with the current URL/method unchanged. Location is
+// resolved against current_url (RFC 3986 via
+// std/url.nx); a Location with no fragment inherits
+// the current fragment (RFC 9110 10.2.2).
+function hd_redirect_decision(status:long long,
+        method:string,location:string,
+        current_url:string):Result<HttpRedirect,int> {
+    if !hd_is_redirect_status(status)
+            || len(location)==0 {
+        return Result<HttpRedirect,int>.ok(HttpRedirect(
+            false,status,String.from(method),false,
+            String.from(current_url),false));
+    }
+    for i in range(0,(long long)len(location)) {
+        let b=location[i];
+        if b<=32 || b==127 {
+            return Result<HttpRedirect,int>.err(22);
+        }
+    }
+    let base_r=Url.parse(current_url);
+    if base_r.is_err() {
+        return Result<HttpRedirect,int>.err(22);
+    }
+    let base=base_r.take();
+    let ref_r=Url.parse(location);
+    if ref_r.is_err() {
+        return Result<HttpRedirect,int>.err(22);
+    }
+    let ref=ref_r.take();
+    let ref_has_fragment=ref.has_fragment;
+    let resolved=base.resolve(ref.clone());
+    let next=resolved.clone();
+    if !ref_has_fragment && base.has_fragment {
+        // Rebuild with the inherited fragment.
+        let rebuilt=Url(next.scheme.clone(),
+            next.has_authority,next.userinfo.clone(),
+            next.has_userinfo,next.host.clone(),
+            next.host_is_ipv6,next.port,
+            next.path.clone(),next.query.clone(),
+            next.has_query,base.fragment.clone(),true);
+        let url_text=rebuilt.to_string();
+        let strip=!next.host.equals_owned(
+                base.host.clone())
+            || !next.scheme.equals_owned(
+                base.scheme.clone());
+        return Result<HttpRedirect,int>.ok(
+            hdi_redirect_finish(status,method,
+                move url_text,strip));
+    }
+    let strip=!next.host.equals_owned(base.host.clone())
+        || !next.scheme.equals_owned(base.scheme.clone());
+    return Result<HttpRedirect,int>.ok(
+        hdi_redirect_finish(status,method,
+            next.to_string(),strip));
+}
+function hdi_redirect_finish(status:long long,
+        method:string,url:String,strip:bool)
+        :HttpRedirect {
+    let next_method=String.from(method);
+    let drop_body=false;
+    if status==303 {
+        if method!="HEAD" {
+            next_method.clear();
+            next_method.append("GET");
+            drop_body=true;
+        }
+    }
+    if (status==301 || status==302)
+            && method=="POST" {
+        next_method.clear();
+        next_method.append("GET");
+        drop_body=true;
+    }
+    return HttpRedirect(true,status,move next_method,
+                        drop_body,move url,strip);
+}
+

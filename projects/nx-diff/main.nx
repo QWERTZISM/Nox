@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: MIT
+// nx-diff: GNU-diff-subset unified diff dogfooding
+// std/nx/difflib.nx (SequenceMatcher + unified_diff).
+//
+//   nx-diff [-u] [-U N|--context[=]N]
+//           [--label NAME] [--label NAME]
+//           [-q|--brief] FILE1 FILE2
+//   -u/--unified       unified format (the only
+//                      format; accepted for GNU
+//                      compatibility)
+//   -U N, --context N  context lines (default 3;
+//                      -UN and --context=N too)
+//   --label NAME       header name (first use for
+//                      FILE1, second for FILE2)
+//   -q/--brief         print only "Files X and Y
+//                      differ" when they differ
+//   -h/--help, -v/--version (GNU uses --version;
+//                      -v is a labelled extra)
+//   --                 end of flags
+//
+// FILE may be "-" for stdin (read once; a second "-"
+// sees EOF, like GNU). Headers are "--- NAME" /
+// "+++ NAME" with no timestamp (labelled divergence
+// from GNU, which appends one; --label output matches
+// GNU exactly). A missing final newline is reported
+// with "\ No newline at end of file" like GNU, and a
+// file differing only in that final newline differs.
+// Binary input (a NUL byte in either file) prints
+// "Binary files X and Y differ" and exits 1 when the
+// bytes differ, like GNU diff -u; identical binary
+// files exit 0 silently. There is no -a/--text force
+// (labelled remainder: lines are C strings at the
+// difflib seam, so NUL cannot be represented).
+// Directory operands are an error (no recursive
+// comparison, labelled). Files over 64 MiB, and line
+// counts whose product exceeds 16M (the difflib DP
+// table), are errors rather than unbounded work
+// (labelled; GNU has no such cap). The diff itself
+// is difflib's longest-match algorithm, so hunk
+// choices can differ from GNU's Myers algorithm on
+// ambiguous inputs (labelled); the test corpus pins
+// the cases where they agree byte-for-byte.
+// Exit codes like GNU: 0 identical, 1 different,
+// 2 usage or IO error.
+// Import note: difflib (std:nx, via common.nx) does
+// not compose with std/walk.nx (duplicate host-seam
+// externs, item 13c), but composes with std:nx/sys
+// and std:stream, verified by building this app.
+import "std:nx/difflib";
+import "std:nx/sys";
+import "std:stream";
+
+extern function nx_py_stat(path:string,field:int)
+    :long long;
+
+function diff_err(text:string):void {
+    let _n=sys_stderr_write(text);
+}
+function diff_out(text:string):void {
+    let _n=sys_stdout_write(text);
+}
+
+function diff_help():void {
+    diff_out("usage: nx-diff [-u] [-U N] [--label NAME] [-q] FILE1 FILE2\n");
+    diff_out("  -u --unified       unified format (only format)\n");
+    diff_out("  -U --context N     context lines (default 3)\n");
+    diff_out("  --label NAME       header name (use twice)\n");
+    diff_out("  -q --brief         only report that files differ\n");
+    diff_out("  -h --help  --version\n");
+    diff_out("FILE may be - for stdin. Exit 0 same, 1 differ, 2 error.\n");
+}
+
+function diff_usage_error(message:string):int {
+    diff_err(message);
+    diff_err("usage: nx-diff [-u] [-U N] [--label NAME] [-q] FILE1 FILE2\n");
+    return 2;
+}
+
+// Non-negative integer, or -1 when malformed.
+function diff_parse_count(text:string):long long {
+    if len(text)==0 {return -1;}
+    let value:long long=0;
+    for i in range(0,(long long)len(text)) {
+        let b=text[i];
+        if b<48 || b>57 {return -1;}
+        value=value*10+((long long)b-48);
+        if value>1000000 {return -1;}
+    }
+    return value;
+}
+
+// Whole-file read with a 64 MiB cap, binary-safe via
+// the stream reader. Err = errno, or -4 over cap.
+// "-" reads /dev/stdin (exact bytes, labelled Linux
+// spelling; the hosted profile is POSIX here).
+function diff_read(path:string):Result<String,int> {
+    let open_path=path;
+    if path=="-" {open_path="/dev/stdin";}
+    let opened=stream_open_reader_buffered(open_path,65536);
+    if opened.is_err() {
+        return Result<String,int>.err(opened.unwrap_err());
+    }
+    let reader=opened.take();
+    let text=String();
+    while true {
+        let chunk_r=reader.read_chunk();
+        if chunk_r.is_err() {
+            let code=chunk_r.unwrap_err();
+            let closed=reader.close();
+            if closed.is_err() {
+                let _c=closed.unwrap_err();
+            }
+            return Result<String,int>.err(code);
+        }
+        let chunk=chunk_r.take();
+        if chunk.length()==0 {break;}
+        text.append_owned(move chunk);
+        if text.length()>67108864 {
+            let closed=reader.close();
+            if closed.is_err() {
+                let _c=closed.unwrap_err();
+            }
+            return Result<String,int>.err(-4);
+        }
+    }
+    let closed=reader.close();
+    if closed.is_err() {
+        let _c=closed.unwrap_err();
+    }
+    return Result<String,int>.ok(move text);
+}
+
+function diff_has_nul(text:String):bool {
+    for i in range(0,text.length()) {
+        if text.byte_at(i)==0 {return true;}
+    }
+    return false;
+}
+
+function diff_bytes_equal(a:String,b:String):bool {
+    if a.length()!=b.length() {return false;}
+    for i in range(0,a.length()) {
+        if a.byte_at(i)!=b.byte_at(i) {return false;}
+    }
+    return true;
+}
+
+// Split into lines without terminators. A trailing
+// newline does not invent a last line; empty content
+// has no lines. CR stays part of the line, like GNU.
+function diff_lines(text:String):Vector<string> {
+    let out=Vector<string>();
+    if text.length()==0 {return move out;}
+    let parts=text.split_byte(10);
+    let total=parts.length();
+    if text.byte_at(text.length()-1)==10 {
+        total=total-1;
+    }
+    let seen:long long=0;
+    while parts.length()>0 {
+        let part=parts.remove(0);
+        if seen<total {
+            out.push(part.to_string());
+        }
+        seen=seen+1;
+    }
+    return move out;
+}
+
+function diff_run():int {
+    let context:long long=3;
+    let brief=false;
+    let labels=Vector<string>();
+    let files=Vector<string>();
+    let only_files=false;
+    let i:int=1;
+    while i<argc() {
+        let arg_text=arg(i);
+        i=i+1;
+        if only_files {
+            files.push(arg_text);
+            continue;
+        }
+        if arg_text=="--" {
+            only_files=true;
+            continue;
+        }
+        if arg_text=="--help" {
+            diff_help();
+            return 0;
+        }
+        if arg_text=="--version" {
+            diff_out("nx-diff 0.1.0\n");
+            return 0;
+        }
+        if arg_text=="--unified" {
+            continue;
+        }
+        if arg_text=="--brief" {
+            brief=true;
+            continue;
+        }
+        if arg_text=="--context" || arg_text=="--label" {
+            if i>=argc() {
+                return diff_usage_error(
+                    "error: flag needs a value\n");
+            }
+            let value=arg(i);
+            i=i+1;
+            if arg_text=="--context" {
+                let parsed=diff_parse_count(value);
+                if parsed<0 {
+                    return diff_usage_error(
+                        "error: bad --context value\n");
+                }
+                context=parsed;
+            }else {
+                labels.push(value);
+            }
+            continue;
+        }
+        if len(arg_text)>10
+            && substr(arg_text,0,10)=="--context=" {
+            let value=substr(arg_text,10,len(arg_text));
+            let parsed=diff_parse_count(value);
+            if parsed<0 {
+                return diff_usage_error(
+                    "error: bad --context value\n");
+            }
+            context=parsed;
+            continue;
+        }
+        if len(arg_text)>8
+            && substr(arg_text,0,8)=="--label=" {
+            labels.push(substr(arg_text,8,
+                len(arg_text)));
+            continue;
+        }
+        if len(arg_text)>1 && arg_text[0]==45
+            && arg_text[1]==45 {
+            let msg=String.from("error: unknown flag ");
+            msg.append(arg_text);
+            msg.append("\n");
+            return diff_usage_error(msg.to_string());
+        }
+        if len(arg_text)>1 && arg_text[0]==45
+            && arg_text!="-" {
+            let bad=false;
+            let j:long long=1;
+            while j<(long long)len(arg_text) {
+                let flag=arg_text[j];
+                j=j+1;
+                if flag==117 {continue;}  // -u
+                if flag==113 {brief=true; continue;}
+                if flag==104 {diff_help(); return 0;}
+                if flag==118 {
+                    diff_out("nx-diff 0.1.0\n");
+                    return 0;
+                }
+                if flag==85 {  // -U
+                    let value="";
+                    if j<(long long)len(arg_text) {
+                        value=substr(arg_text,(int)j,
+                            len(arg_text));
+                        j=(long long)len(arg_text);
+                    }else {
+                        if i>=argc() {
+                            return diff_usage_error(
+                                "error: flag needs a value\n");
+                        }
+                        value=arg(i);
+                        i=i+1;
+                    }
+                    let parsed=diff_parse_count(value);
+                    if parsed<0 {
+                        return diff_usage_error(
+                            "error: bad -U value\n");
+                    }
+                    context=parsed;
+                    continue;
+                }
+                bad=true;
+            }
+            if bad {
+                let msg=String.from(
+                    "error: unknown flag in ");
+                msg.append(arg_text);
+                msg.append("\n");
+                return diff_usage_error(msg.to_string());
+            }
+            continue;
+        }
+        files.push(arg_text);
+    }
+    if files.length()!=2 {
+        return diff_usage_error(
+            "error: expected exactly two files\n");
+    }
+    if labels.length()>2 {
+        return diff_usage_error(
+            "error: at most two --label values\n");
+    }
+    let path_a=files.at(0);
+    let path_b=files.at(1);
+    let label_a=path_a;
+    let label_b=path_b;
+    if labels.length()>=1 {label_a=labels.at(0);}
+    if labels.length()>=2 {label_b=labels.at(1);}
+
+    for side in range(0,2) {
+        let path=path_a;
+        if side==1 {path=path_b;}
+        if path!="-" {
+            let is_dir:long long=0;
+            unsafe {is_dir=nx_py_stat(path,4);}
+            if is_dir>0 {
+                let msg=String.from("error: ");
+                msg.append(path);
+                msg.append(": is a directory (recursive diff not supported)\n");
+                diff_err(msg.to_string());
+                return 2;
+            }
+        }
+    }
+    let read_a=diff_read(path_a);
+    if read_a.is_err() {
+        let code=read_a.unwrap_err();
+        let msg=String.from("error: cannot read ");
+        msg.append(path_a);
+        msg.append(" (errno ");
+        msg.append_i64((long long)code);
+        msg.append(")\n");
+        diff_err(msg.to_string());
+        return 2;
+    }
+    let text_a=read_a.take();
+    let read_b=diff_read(path_b);
+    if read_b.is_err() {
+        let code=read_b.unwrap_err();
+        let msg=String.from("error: cannot read ");
+        msg.append(path_b);
+        msg.append(" (errno ");
+        msg.append_i64((long long)code);
+        msg.append(")\n");
+        diff_err(msg.to_string());
+        return 2;
+    }
+    let text_b=read_b.take();
+
+    if diff_bytes_equal(text_a.clone(),text_b.clone()) {
+        return 0;
+    }
+    if brief {
+        let msg=String.from("Files ");
+        msg.append(label_a);
+        msg.append(" and ");
+        msg.append(label_b);
+        msg.append(" differ\n");
+        diff_out(msg.to_string());
+        return 1;
+    }
+    if diff_has_nul(text_a.clone())
+        || diff_has_nul(text_b.clone()) {
+        let msg=String.from("Binary files ");
+        msg.append(label_a);
+        msg.append(" and ");
+        msg.append(label_b);
+        msg.append(" differ\n");
+        diff_out(msg.to_string());
+        return 1;
+    }
+
+    let a_no_newline=text_a.length()>0
+        && text_a.byte_at(text_a.length()-1)!=10;
+    let b_no_newline=text_b.length()>0
+        && text_b.byte_at(text_b.length()-1)!=10;
+    let lines_a=diff_lines(text_a.clone());
+    let lines_b=diff_lines(text_b.clone());
+    if lines_a.length()*lines_b.length()>16000000 {
+        diff_err("error: files too large for difflib DP table (labelled cap)\n");
+        return 2;
+    }
+    // Mark a final line that lacks its newline with a
+    // sentinel byte absent from both files, so the
+    // line-based difflib sees the difference GNU sees;
+    // the marker is stripped again on output and the
+    // "\ No newline" note emitted in its place.
+    let marker:long long=0;
+    if a_no_newline || b_no_newline {
+        let candidate:long long=1;
+        while candidate<32 && marker==0 {
+            let present=false;
+            for k in range(0,text_a.length()) {
+                if (long long)text_a.byte_at(k)==candidate {
+                    present=true;
+                }
+            }
+            for k in range(0,text_b.length()) {
+                if (long long)text_b.byte_at(k)==candidate {
+                    present=true;
+                }
+            }
+            if !present {marker=candidate;}
+            candidate=candidate+1;
+        }
+    }
+    if marker>0 && a_no_newline && lines_a.length()>0 {
+        let last=lines_a.length()-1;
+        let marked=String.from(lines_a.at(last));
+        marked.append_byte((unsigned char)marker);
+        lines_a.set(last,marked.to_string());
+    }
+    if marker>0 && b_no_newline && lines_b.length()>0 {
+        let last=lines_b.length()-1;
+        let marked=String.from(lines_b.at(last));
+        marked.append_byte((unsigned char)marker);
+        lines_b.set(last,marked.to_string());
+    }
+
+    let out_lines=difflib_unified_diff(move lines_a,move lines_b,
+        label_a,label_b,context);
+    if out_lines.length()==0 {
+        // Bytes differ but lines do not: only possible
+        // when no sentinel byte was available (every
+        // control byte present), labelled in the header.
+        diff_err("error: cannot represent final-newline difference\n");
+        return 2;
+    }
+    while out_lines.length()>0 {
+        let line=out_lines.remove(0);
+        let no_newline_note=false;
+        if marker>0 && line.length()>0
+            && (long long)line.byte_at(line.length()-1)
+                ==marker {
+            line.truncate(line.length()-1);
+            no_newline_note=true;
+        }
+        let out=line.clone();
+        out.append("\n");
+        diff_out(out.to_string());
+        if no_newline_note {
+            diff_out("\\ No newline at end of file\n");
+        }
+    }
+    return 1;
+}
+
+set_exit_code(diff_run());

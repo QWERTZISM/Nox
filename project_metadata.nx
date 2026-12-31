@@ -1,0 +1,540 @@
+// Native package metadata tools. The launcher supplies immutable file snapshots.
+// P2 item 2: version constraints, compiler/target compatibility fields and
+// format-2 lockfiles with dependency provenance (origin, requires, locked_by).
+import "bootstrap/lexer.nx";
+// Toolchain version recorded in lockfiles and checked against each
+// package's optional compiler constraint. Keep in step with the driver
+// version in bootstrap/commands.nx and VERSION in the Python nx launcher.
+static let tool_version:string="0.122.0";
+static let data:string="";
+static let pos:long long=0;
+static let limit:long long=0;
+static let failed:bool=false;
+function cat(a:string,b:string,c:string):string {return concat(concat(a,b),c);}
+function quote(s:string):string {return cat("\"",s,"\"");}
+function peek():int {
+    if pos>=limit {return 0;}
+    return (int)data[pos];
+}
+function spaces():void {
+    while peek()==' ' || peek()=='\t' {pos=pos+1;}
+}
+function accept(c:int):bool {
+    spaces();
+    if peek()!=c {return false;}
+    pos=pos+1;return true;
+}
+function key():string {
+    spaces();let begin=pos;
+    while scan_alpha(peek()) || scan_digit(peek()) || peek()=='-' {pos=pos+1;}
+    if begin==pos {failed=true;}
+    return substr(data,begin,pos);
+}
+function value():string {
+    spaces();let q=peek();
+    if q!='"' && q!='\'' {failed=true;return "";}
+    pos=pos+1;let begin=pos;
+    while peek()!=q {
+        if peek()<32 || peek()==127 || peek()=='\\' || peek()=='"' {failed=true;return "";}
+        pos=pos+1;
+    }
+    let text=substr(data,begin,pos);pos=pos+1;
+    return text;
+}
+function valid_name(s:string):bool {
+    if len(s)==0 || !scan_alpha((int)s[0]) {return false;}
+    for i in range(1,len(s)) {
+        let c=(int)s[i];
+        if !scan_alpha(c) && !scan_digit(c) && c!='-' {return false;}
+    }
+    return true;
+}
+function core_of(s:string):string {
+    for i in range(0,len(s)) {
+        if s[i]=='-' {return substr(s,0,i);}
+    }
+    return s;
+}
+function pre_of(s:string):string {
+    for i in range(0,len(s)) {
+        if s[i]=='-' {return substr(s,i+1,len(s));}
+    }
+    return "";
+}
+function valid_core(s:string):bool {
+    let dots=0;let digits=0;let zero=false;
+    for i in range(0,len(s)) {
+        if s[i]=='.' {
+            if digits==0 {return false;}
+            dots=dots+1;digits=0;
+        }else {
+            if !scan_digit((int)s[i]) || (digits>0 && zero) || digits>=9 {return false;}
+            if digits==0 {zero=s[i]=='0';}
+            digits=digits+1;
+        }
+    }
+    return dots==2 && digits>0;
+}
+// Semver X.Y.Z with optional -prerelease (0.82). Build metadata
+// (+...) is rejected: no precedence meaning, ambiguous lock pins.
+function valid_version(s:string):bool {
+    if !valid_core(core_of(s)) {return false;}
+    let pre=pre_of(s);
+    if pre=="" {
+        for i in range(0,len(s)) {if s[i]=='-' {return false;}}
+        return true;
+    }
+    let start=0;
+    for i in range(0,len(pre)+1) {
+        if i==len(pre) || pre[i]=='.' {
+            if i==start {return false;}
+            let numeric=true;
+            for j in range(start,i) {
+                let c=(int)pre[j];
+                if !scan_alpha(c) && !scan_digit(c) && c!='-' {return false;}
+                if !scan_digit(c) {numeric=false;}
+            }
+            if numeric && i-start>1 && pre[start]=='0' {return false;}
+            start=i+1;
+        }
+    }
+    return true;
+}
+// Version constraints (dependency versions and the compiler field):
+//   *              any release version (never a prerelease)
+//   X.Y.Z[-pre]    exact
+//   ^X.Y.Z         >=X.Y.Z and <(X+1).0.0, with 0.x narrowing:
+//                  ^0.Y.Z is <0.(Y+1).0 and ^0.0.Z is exact
+//   ~X.Y.Z         >=X.Y.Z and <X.(Y+1).0
+//   >=X.Y.Z, >X.Y.Z, <=X.Y.Z, <X.Y.Z, =X.Y.Z
+//   >=X.Y.Z <A.B.C space-separated comparator range (any count)
+// Prerelease rule (0.82, npm-style): a prerelease candidate only
+// matches when some comparator names a prerelease with the same
+// X.Y.Z core.
+static let pv0:long long=0;
+static let pv1:long long=0;
+static let pv2:long long=0;
+function parse_version(s:string):bool {
+    let core=core_of(s);
+    if !valid_core(core) {return false;}
+    pv0=0;pv1=0;pv2=0;let part=0;
+    for i in range(0,len(core)) {
+        if core[i]=='.' {part=part+1;}
+        else {
+            let d=(long long)core[i]-48;
+            if part==0 {pv0=pv0*10+d;}
+            else {if part==1 {pv1=pv1*10+d;}else {pv2=pv2*10+d;}}
+        }
+    }
+    return true;
+}
+function int_text(v:long long):string {
+    if v==0 {return "0";}
+    let out="";
+    while v>0 {
+        out=concat(substr("0123456789",v%10,v%10+1),out);
+        v=v/10;
+    }
+    return out;
+}
+function pre_ident(pre:string,index:long long):string {
+    let part=0;let start=0;
+    for i in range(0,len(pre)+1) {
+        if i==len(pre) || pre[i]=='.' {
+            if part==index {return substr(pre,start,i);}
+            part=part+1;start=i+1;
+        }
+    }
+    return "";
+}
+function ident_numeric(s:string):bool {
+    if s=="" {return false;}
+    for i in range(0,len(s)) {
+        if !scan_digit((int)s[i]) {return false;}
+    }
+    return true;
+}
+function ident_value(s:string):long long {
+    let v:long long=0;
+    for i in range(0,len(s)) {v=v*10+(long long)s[i]-48;}
+    return v;
+}
+// Semver precedence: core, then release > prerelease, then
+// prerelease identifiers (numeric < alphanumeric, shorter < longer).
+function cmp_versions(a:string,b:string):int {
+    parse_version(a);let a0=pv0;let a1=pv1;let a2=pv2;
+    parse_version(b);
+    if a0!=pv0 {if a0<pv0 {return -1;}return 1;}
+    if a1!=pv1 {if a1<pv1 {return -1;}return 1;}
+    if a2!=pv2 {if a2<pv2 {return -1;}return 1;}
+    let pa=pre_of(a);let pb=pre_of(b);
+    if pa=="" && pb=="" {return 0;}
+    if pa=="" {return 1;}
+    if pb=="" {return -1;}
+    let index=0;
+    while true {
+        let ia=pre_ident(pa,index);let ib=pre_ident(pb,index);
+        if ia=="" && ib=="" {return 0;}
+        if ia=="" {return -1;}
+        if ib=="" {return 1;}
+        if ia!=ib {
+            let na=ident_numeric(ia);let nb=ident_numeric(ib);
+            if na && nb {
+                if ident_value(ia)<ident_value(ib) {return -1;}
+                return 1;
+            }
+            if na {return -1;}
+            if nb {return 1;}
+            if earlier(ia,ib) {return -1;}
+            return 1;
+        }
+        index=index+1;
+    }
+    return 0;
+}
+function token_version(token:string):string {
+    if len(token)>=2 && (substr(token,0,2)==">=" || substr(token,0,2)=="<=") {
+        return substr(token,2,len(token));
+    }
+    if len(token)>=1 && (token[0]=='>' || token[0]=='<' || token[0]=='=') {
+        return substr(token,1,len(token));
+    }
+    return token;
+}
+function valid_constraint(s:string):bool {
+    if s=="*" {return true;}
+    if len(s)>=1 && (s[0]=='^' || s[0]=='~') {
+        return valid_version(substr(s,1,len(s)));
+    }
+    let start=0;let first=true;
+    for i in range(0,len(s)+1) {
+        if i==len(s) || s[i]==' ' {
+            if i==start {return false;}
+            let token=substr(s,start,i);
+            if !first && token_version(token)==token {return false;}
+            if !valid_version(token_version(token)) {return false;}
+            first=false;start=i+1;
+        }
+    }
+    return true;
+}
+function comparator_ok(found:string,token:string):bool {
+    let order=cmp_versions(found,token_version(token));
+    if len(token)>=2 && substr(token,0,2)==">=" {return order>=0;}
+    if len(token)>=2 && substr(token,0,2)=="<=" {return order<=0;}
+    if len(token)>=1 && token[0]=='>' {return order>0;}
+    if len(token)>=1 && token[0]=='<' {return order<0;}
+    return order==0;
+}
+function satisfies(found:string,constraint:string):bool {
+    if !valid_version(found) || !valid_constraint(constraint) {return false;}
+    if constraint=="*" {return pre_of(found)=="";}
+    if len(constraint)>=1 && (constraint[0]=='^' || constraint[0]=='~') {
+        let base=substr(constraint,1,len(constraint));
+        if pre_of(found)!="" && !(pre_of(base)!="" && core_of(base)==core_of(found)) {
+            return false;
+        }
+        if cmp_versions(found,base)<0 {return false;}
+        parse_version(base);
+        let high="";
+        if constraint[0]=='~' {
+            high=cat(cat(int_text(pv0),".",int_text(pv1+1)),".0","");
+        }else {
+            if pv0>0 {high=cat(int_text(pv0+1),".0.0","");}
+            else {
+                if pv1>0 {high=cat("0.",int_text(pv1+1),".0");}
+                else {return cmp_versions(found,base)==0;}
+            }
+        }
+        return cmp_versions(found,high)<0;
+    }
+    if pre_of(found)!="" {
+        let named=false;let start=0;
+        for i in range(0,len(constraint)+1) {
+            if i==len(constraint) || constraint[i]==' ' {
+                let wanted=token_version(substr(constraint,start,i));
+                if pre_of(wanted)!="" && core_of(wanted)==core_of(found) {
+                    named=true;
+                }
+                start=i+1;
+            }
+        }
+        if !named {return false;}
+    }
+    let start=0;
+    for i in range(0,len(constraint)+1) {
+        if i==len(constraint) || constraint[i]==' ' {
+            if !comparator_ok(found,substr(constraint,start,i)) {return false;}
+            start=i+1;
+        }
+    }
+    return true;
+}
+function valid_targets(s:string):bool {
+    if s=="" {return false;}
+    let seen="";let start=0;
+    for i in range(0,len(s)+1) {
+        if i==len(s) || s[i]==',' {
+            let item=substr(s,start,i);start=i+1;
+            if !listed("armv7|aarch64|riscv64|x86_64|windows|macos|macos-arm64|wasm32|",item) || listed(seen,item) {return false;}
+            seen=cat(seen,item,"|");
+        }
+    }
+    return true;
+}
+function target_allowed(targets:string,arch:string):bool {
+    if targets=="" {return true;}
+    let start=0;
+    for i in range(0,len(targets)+1) {
+        if i==len(targets) || targets[i]==',' {
+            if substr(targets,start,i)==arch {return true;}
+            start=i+1;
+        }
+    }
+    return false;
+}
+function listed(names:string,name:string):bool {
+    let start=0;
+    for i in range(0,len(names)) {
+        if names[i]=='|' {
+            if substr(names,start,i)==name {return true;}
+            start=i+1;
+        }
+    }
+    return false;
+}
+static let meta_name:string="";
+static let meta_kind:string="";
+static let meta_version:string="";
+static let meta_compiler:string="";
+static let meta_description:string="";
+static let meta_targets:string="";
+static let meta_edges:string="";
+static let meta_names:string="";
+static let output:string="";
+function insert_line(lines:string,item:string):string {
+    let begin=0;
+    for i in range(0,len(lines)) {
+        if lines[i]=='\n' {
+            if earlier(item,substr(lines,begin,i)) {
+                return cat(substr(lines,0,begin),concat(item,"\n"),substr(lines,begin,len(lines)));
+            }
+            begin=i+1;
+        }
+    }
+    return cat(lines,item,"\n");
+}
+function manifest():bool {
+    meta_edges="";meta_compiler="";meta_targets="";meta_description="";
+    let section="";let package_seen=false;let deps_seen=false;
+    let name="";let version="";let kind="";let compiler="";let targets="";
+    let description="";
+    let deps="";let names="";let edges=0;
+    while pos<limit && !failed {
+        spaces();
+        if accept('[') {
+            section=key();
+            if !accept(']') {return false;}
+            if section=="package" && !package_seen {package_seen=true;}
+            else {if section=="dependencies" && !deps_seen {deps_seen=true;}else {return false;}}
+        }else {
+            if peek()!=0 && peek()!='#' && peek()!='\n' && peek()!='\r' {
+                let field=key();
+                if !accept('=') {return false;}
+                if section=="package" {
+                    let item=value();
+                    if item=="" {return false;}
+                    if field=="name" && name=="" {name=item;}
+                    else {if field=="version" && version=="" {version=item;}
+                    else {if field=="kind" && kind=="" {kind=item;}
+                    else {if field=="compiler" && compiler=="" {compiler=item;}
+                    else {if field=="targets" && targets=="" {targets=item;}
+                    else {if field=="description" && description=="" {description=item;}else {return false;}}}}}}
+                }else {
+                    edges=edges+1;if edges>32 {return false;}
+                    if section!="dependencies" || !valid_name(field) || listed(names,field) || !accept('{') {return false;}
+                    let path="";let ver="";
+                    for i in range(0,2) {
+                        if i==1 && !accept(',') {return false;}
+                        let k=key();if !accept('=') {return false;}
+                        if k=="path" {path=value();}else {if k=="version" {ver=value();}else {return false;}}
+                    }
+                    if !accept('}') || path=="" || path[0]=='/' || !valid_constraint(ver) {return false;}
+                    if deps!="" {deps=concat(deps,",");}
+                    names=cat(names,field,"|");
+                    meta_edges=insert_line(meta_edges,cat(cat(field,"\t",ver),"\t",path));
+                    deps=cat(deps,quote(field),":{\"path\":");
+                    deps=cat(deps,quote(path),",\"version\":");
+                    deps=cat(deps,quote(ver),"}");
+                }
+            }
+        }
+        if accept('#') {
+            while pos<limit && peek()!='\n' && peek()!='\r' {
+                if (peek()<32 && peek()!='\t') || peek()==127 {return false;}
+                pos=pos+1;
+            }
+        }
+        if pos<limit {
+            if peek()=='\r' {pos=pos+1;}
+            if peek()!='\n' {return false;}
+            pos=pos+1;
+        }
+    }
+    if failed || !valid_name(name) || !valid_version(version) || (kind!="app" && kind!="lib") {return false;}
+    if compiler!="" && !valid_constraint(compiler) {return false;}
+    if targets!="" && !valid_targets(targets) {return false;}
+    if len(description)>512 {return false;}
+    let json=cat("{\"package\":{\"name\":",quote(name),",\"version\":");
+    json=cat(json,quote(version),",\"kind\":");
+    json=cat(json,quote(kind),"");
+    if description!="" {json=cat(json,",\"description\":",quote(description));}
+    if compiler!="" {json=cat(json,",\"compiler\":",quote(compiler));}
+    if targets!="" {json=cat(json,",\"targets\":",quote(targets));}
+    json=concat(json,"},\"dependencies\":{");
+    meta_name=name;meta_version=version;meta_kind=kind;meta_names=names;
+    meta_compiler=compiler;meta_targets=targets;meta_description=description;
+    output=cat(json,deps,"}}");return true;
+}
+// Tab-delimited inventory. Line zero is the locking toolchain version.
+// Each package row supplies name, version, kind, content SHA-256, an
+// escaped JSON origin path relative to the root package, and registry
+// provenance (0.82: signed-envelope SHA-256, Ed25519 signature, public
+// key, yanked flag; empty/0 for local path packages). Each edge
+// supplies the required name, version constraint, a canonical directory
+// index and an escaped JSON path. Row zero is the root package.
+static let count:long long=0;
+static let visiting:long long=0;
+static let done:long long=0;
+static let reason:string="";
+static let locked_by:string="";
+function field():string {
+    let begin=pos;
+    while pos<limit && peek()!='\t' && peek()!='\n' {pos=pos+1;}
+    let s=substr(data,begin,pos);
+    if peek()=='\t' {pos=pos+1;}
+    return s;
+}
+function row(id:long long):void {
+    pos=0;id=id+1;
+    while id>0 && pos<limit {
+        if peek()=='\n' {id=id-1;}
+        pos=pos+1;
+    }
+}
+function destination(label:string):long long {
+    let alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
+    if len(label)==1 {
+        for i in range(0,count) {if label[0]==alphabet[i] {return i;}}
+    }
+    return -1;
+}
+function resolve(id:long long):bool {
+    let mask=1<<id;
+    if (visiting & mask)!=0 {reason="dependency cycle";return false;}
+    if (done & mask)!=0 {return true;}
+    visiting=visiting | mask;
+    row(id);
+    let name=field();let ver=field();let kind=field();let sha=field();let origin=field();
+    let reg_sha=field();let reg_sig=field();let reg_pub=field();let yanked=field();
+    if !valid_name(name) || !valid_version(ver) || (kind!="app" && kind!="lib") || len(sha)!=64 {return false;}
+    if reg_sha!="" && (len(reg_sha)!=64 || len(reg_sig)!=128 || len(reg_pub)!=64) {return false;}
+    if reg_sha=="" && (reg_sig!="" || reg_pub!="") {return false;}
+    if yanked!="0" && yanked!="1" {return false;}
+    if len(origin)<3 || origin[0]!='"' || origin[len(origin)-1]!='"' {return false;}
+    while pos<limit && peek()!='\n' {
+        let dep=field();let expected=field();let child=destination(field());let path=field();
+        if child<0 || !valid_name(dep) || !valid_constraint(expected) || len(path)<3 {return false;}
+        let saved=pos;
+        if !resolve(child) {return false;}
+        row(child);let actual=field();let found=field();let role=field();
+        if actual!=dep || role!="lib" {reason=concat("expected library ",dep);return false;}
+        if !satisfies(found,expected) {reason=cat(cat(dep," requires ",expected),", found ",found);return false;}
+        pos=saved;
+    }
+    visiting=visiting ^ mask;done=done | mask;
+    return true;
+}
+function earlier(a:string,b:string):bool {
+    let i=0;
+    while i<(long long)len(a) && i<(long long)len(b) {
+        if a[i]!=b[i] {return a[i]<b[i];}
+        i=i+1;
+    }
+    return len(a)<len(b);
+}
+function package_record(id:long long):string {
+    row(id);let name=field();let version=field();field();let hash=field();let origin=field();
+    let reg_sha=field();let reg_sig=field();let reg_pub=field();let yanked=field();
+    let deps="";let requires="";
+    while pos<limit && peek()!='\n' {
+        let dep=field();let constraint=field();field();field();
+        if deps!="" {deps=concat(deps,",");}
+        deps=cat(deps,"\n        ",quote(dep));
+        if requires!="" {requires=concat(requires,",");}
+        requires=cat(requires,"\n        ",quote(dep));
+        requires=cat(requires,": ",quote(constraint));
+    }
+    if deps!="" {deps=concat(deps,"\n      ");}
+    if requires!="" {requires=concat(requires,"\n      ");}
+    let rec=cat("\n    ",quote(name),": {\n      \"dependencies\": [");
+    rec=cat(rec,deps,"],\n      \"origin\": ");
+    rec=cat(rec,origin,"");
+    if reg_sha!="" {
+        rec=cat(rec,",\n      \"registry\": {\n        \"public_key\": ",quote(reg_pub));
+        rec=cat(rec,",\n        \"sha256\": ",quote(reg_sha));
+        rec=cat(rec,",\n        \"signature\": ",quote(reg_sig));
+        if yanked=="1" {rec=concat(rec,",\n        \"yanked\": true");}
+        else {rec=concat(rec,",\n        \"yanked\": false");}
+        rec=concat(rec,"\n      }");
+    }
+    rec=concat(rec,",\n      \"requires\": {");
+    rec=cat(rec,requires,"},\n      \"sha256\": ");
+    rec=cat(rec,quote(hash),",\n      \"version\": ");
+    return cat(rec,quote(version),"\n    }");
+}
+function lockfile():bool {
+    if limit==0 || data[limit-1]!='\n' {return false;}
+    count=0;
+    for i in range(0,limit) {if data[i]=='\n' {count=count+1;}}
+    count=count-1;
+    if count<1 {return false;}
+    if count>32 {reason="package limit exceeded";return false;}
+    pos=0;locked_by=field();
+    if !valid_version(locked_by) {return false;}
+    let seen="";
+    for i in range(0,count) {
+        row(i);let name=field();
+        if listed(seen,name) {reason=concat("conflicting paths for ",name);return false;}
+        seen=cat(seen,name,"|");
+    }
+    if !resolve(0) || done!=(1<<count)-1 {return false;}
+    row(0);let root=field();field();field();field();field();
+    field();field();field();field();
+    let direct="";
+    while pos<limit && peek()!='\n' {
+        let dep=field();let version=field();field();let path=field();
+        if direct!="" {direct=concat(direct,",");}
+        direct=cat(direct,"\n    ",quote(dep));
+        direct=cat(direct,": {\n      \"path\": ",path);
+        direct=cat(direct,",\n      \"version\": ",quote(version));
+        direct=concat(direct,"\n    }");
+    }
+    if direct!="" {direct=concat(direct,"\n  ");}
+    let packages="";let last="";
+    for i in range(1,count) {
+        let best="";let index=0;
+        for j in range(1,count) {
+            row(j);let name=field();
+            if earlier(last,name) && (best=="" || earlier(name,best)) {best=name;index=j;}
+        }
+        last=best;
+        if packages!="" {packages=concat(packages,",");}
+        packages=concat(packages,package_record(index));
+    }
+    if packages!="" {packages=concat(packages,"\n  ");}
+    let json=cat("{\n  \"direct\": {",direct,"},\n  \"format\": 2,\n  \"locked_by\": ");
+    json=cat(json,quote(locked_by),",\n  \"packages\": {");
+    json=cat(json,packages,"},\n  \"root\": ");
+    output=cat(json,quote(root),"\n}");return true;
+}

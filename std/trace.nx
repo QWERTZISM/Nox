@@ -1,0 +1,1014 @@
+// SPDX-License-Identifier: MIT
+// Distributed tracing (0.96): OpenTelemetry API shape in Nox.
+// A TracerProvider owns sampling, resource attributes and a
+// bounded queue of ended spans; a Tracer starts spans;
+// TraceSpan carries attributes, events, links and status.
+// Context propagation is W3C Trace Context (traceparent /
+// tracestate) plus W3C Baggage, explicit through carriers and
+// ambient through std/context values (nix.traceparent).
+// Export is std/trace_otlp.nx (OTLP/HTTP JSON); this module
+// has no network code, so the web server can start server
+// spans without pulling an HTTP client into every program.
+//
+// Divergences, labelled: spans are values, not handles —
+// clone() copies, and ending a clone after the original is a
+// no-op (provider token registry), but attribute writes on a
+// clone do not reach the original. There is no background
+// batch-processor thread; ended spans queue in the provider
+// and the application flushes (otlp_flush) on a timer or at
+// shutdown, which is the honest equivalent in a process model
+// without a runtime goroutine. Attribute values are scalar or
+// string-array (OTel also allows int/float/bool arrays).
+// Error codes: 4001 invalid trace context/carrier, 4002
+// exporter failure (trace_otlp), 4003 provider shut down or
+// queue full. See OBSERVABILITY.md.
+import "nx/time.nx";
+import "nx/secrets.nx";
+import "nx/seam.nx";
+import "context.nx";
+import "trace_propagation.nx";
+
+function trace_KIND_INTERNAL():long long {return 1;}
+function trace_KIND_SERVER():long long {return 2;}
+function trace_KIND_CLIENT():long long {return 3;}
+function trace_KIND_PRODUCER():long long {return 4;}
+function trace_KIND_CONSUMER():long long {return 5;}
+function trace_STATUS_UNSET():long long {return 0;}
+function trace_STATUS_OK():long long {return 1;}
+function trace_STATUS_ERROR():long long {return 2;}
+function trace_SAMPLER_ALWAYS_ON():long long {return 0;}
+function trace_SAMPLER_ALWAYS_OFF():long long {return 1;}
+function trace_SAMPLER_PARENT_BASED():long long {return 2;}
+function trace_SAMPLER_TRACE_ID_RATIO():long long {return 3;}
+
+// ---- span ----
+class TraceSpan {
+    public let provider_id:long long;
+    public let token:long long;
+    public let name:string;
+    public let kind:long long;
+    public let trace_id:string;
+    public let span_id:string;
+    public let parent_span_id:string;
+    public let trace_state:string;
+    public let sampled:bool;
+    public let recording:bool;
+    public let start_ns:long long;
+    public let end_ns:long long;
+    public let ended:bool;
+    public let status_code:long long;
+    public let status_message:string;
+    public let attrs_encoded:string;
+    public let events_encoded:string;
+    public let links_encoded:string;
+    public let baggage_encoded:string;
+    public let dropped_attrs:long long;
+    public let dropped_events:long long;
+    public let dropped_links:long long;
+    public let limit_attrs:long long;
+    public let limit_events:long long;
+    public let limit_links:long long;
+    public let tracer_name:string;
+    public let tracer_version:string;
+    public let service_name:string;
+    public let resource_encoded:string;
+    public constructor() {
+        self.provider_id=-1;
+        self.token=0;
+        self.name="";
+        self.kind=1;
+        self.trace_id="";
+        self.span_id="";
+        self.parent_span_id="";
+        self.trace_state="";
+        self.sampled=false;
+        self.recording=false;
+        self.start_ns=0;
+        self.end_ns=0;
+        self.ended=false;
+        self.status_code=0;
+        self.status_message="";
+        self.attrs_encoded="";
+        self.events_encoded="";
+        self.links_encoded="";
+        self.baggage_encoded="";
+        self.dropped_attrs=0;
+        self.dropped_events=0;
+        self.dropped_links=0;
+        self.limit_attrs=128;
+        self.limit_events=128;
+        self.limit_links=128;
+        self.tracer_name="";
+        self.tracer_version="";
+        self.service_name="";
+        self.resource_encoded="";
+    }
+    public const function clone():TraceSpan {
+        let copy=TraceSpan();
+        copy.provider_id=self.provider_id;
+        copy.token=self.token;
+        copy.name=self.name;
+        copy.kind=self.kind;
+        copy.trace_id=self.trace_id;
+        copy.span_id=self.span_id;
+        copy.parent_span_id=self.parent_span_id;
+        copy.trace_state=self.trace_state;
+        copy.sampled=self.sampled;
+        copy.recording=self.recording;
+        copy.start_ns=self.start_ns;
+        copy.end_ns=self.end_ns;
+        copy.ended=self.ended;
+        copy.status_code=self.status_code;
+        copy.status_message=self.status_message;
+        copy.attrs_encoded=self.attrs_encoded;
+        copy.events_encoded=self.events_encoded;
+        copy.links_encoded=self.links_encoded;
+        copy.baggage_encoded=self.baggage_encoded;
+        copy.dropped_attrs=self.dropped_attrs;
+        copy.dropped_events=self.dropped_events;
+        copy.dropped_links=self.dropped_links;
+        copy.limit_attrs=self.limit_attrs;
+        copy.limit_events=self.limit_events;
+        copy.limit_links=self.limit_links;
+        copy.tracer_name=self.tracer_name;
+        copy.tracer_version=self.tracer_version;
+        copy.service_name=self.service_name;
+        copy.resource_encoded=self.resource_encoded;
+        return move copy;
+    }
+    public const function context():TraceSpanContext {
+        let flags:long long=0;
+        if self.sampled {flags=1;}
+        let context=TraceSpanContext(self.trace_id,
+                                     self.span_id,flags);
+        context.trace_state=self.trace_state;
+        return move context;
+    }
+    public const function is_recording():bool {
+        return self.recording && !self.ended;
+    }
+    public function set_attribute(attr:TraceAttr):void {
+        if !self.is_recording() {return;}
+        let result=tracei_attrs_set(self.attrs_encoded,
+                                    move attr,
+                                    self.limit_attrs);
+        self.attrs_encoded=result.encoded;
+        if result.dropped {
+            self.dropped_attrs=self.dropped_attrs+1;
+        }
+    }
+    public function set_attributes(
+            attrs:Vector<TraceAttr>):void {
+        for i in range(0,attrs.length()) {
+            self.set_attribute(attrs.at(i));
+        }
+    }
+    public function add_event(name:string,
+            attrs:Vector<TraceAttr>):void {
+        self.add_event_at(name,time_time_ns(),move attrs);
+    }
+    public function add_event_at(name:string,at_ns:long long,
+            attrs:Vector<TraceAttr>):void {
+        if !self.is_recording() {return;}
+        let events=slogi_attrs_decode(self.events_encoded);
+        if self.limit_events>0
+                && events.length()>=self.limit_events {
+            self.dropped_events=self.dropped_events+1;
+            return;
+        }
+        let event=SlogAttr(name,0);
+        event.num=at_ns;
+        event.group_encoded=tracei_attrs_encode(move attrs);
+        events.push(move event);
+        let encoded=slogi_attrs_encode(move events);
+        self.events_encoded=encoded.to_string();
+    }
+    public function add_link(context:TraceSpanContext,
+            attrs:Vector<TraceAttr>):void {
+        if !self.is_recording() || !context.is_valid() {
+            return;
+        }
+        let links=slogi_attrs_decode(self.links_encoded);
+        if self.limit_links>0
+                && links.length()>=self.limit_links {
+            self.dropped_links=self.dropped_links+1;
+            return;
+        }
+        let link=SlogAttr(context.trace_id,0);
+        link.text=context.span_id;
+        link.num=context.flags;
+        link.group_encoded=tracei_attrs_encode(move attrs);
+        links.push(move link);
+        let encoded=slogi_attrs_encode(move links);
+        self.links_encoded=encoded.to_string();
+    }
+    public function set_status(code:long long,
+                               message:string):void {
+        if !self.is_recording() {return;}
+        // OTel: Ok is final; Error may replace Unset/Ok only
+        // through an explicit later set in this implementation
+        // is not allowed once Ok.
+        if self.status_code==1 {return;}
+        self.status_code=code;
+        if code==2 {self.status_message=message;}
+        else {self.status_message="";}
+    }
+    public function record_error(message:string,
+                                 error_type:string):void {
+        if !self.is_recording() {return;}
+        let attrs=Vector<TraceAttr>();
+        attrs.push(trace_string("exception.message",message));
+        if len(error_type)>0 {
+            attrs.push(trace_string("exception.type",
+                                    error_type));
+        }
+        self.add_event("exception",move attrs);
+        self.set_status(trace_STATUS_ERROR(),message);
+    }
+    public function update_name(name:string):void {
+        if self.is_recording() {self.name=name;}
+    }
+    // End the span and queue it on its provider. Returns true
+    // when queued; false for non-recording, already-ended
+    // (including via a clone), shut-down provider or a full
+    // queue (counted as dropped on the provider).
+    public function end():bool {
+        return self.end_at(time_time_ns());
+    }
+    public function end_at(at_ns:long long):bool {
+        if !self.recording || self.ended {return false;}
+        self.ended=true;
+        self.end_ns=at_ns;
+        if self.end_ns<self.start_ns {
+            self.end_ns=self.start_ns;
+        }
+        return tracei_provider_queue(self.clone());
+    }
+    public const function attributes():Vector<TraceAttr> {
+        return tracei_attrs_decode(self.attrs_encoded);
+    }
+    public const function baggage():TraceBaggage {
+        let baggage=TraceBaggage();
+        baggage.encoded=self.baggage_encoded;
+        return move baggage;
+    }
+}
+
+// Span wire encoding for the provider queue: length-prefixed
+// fields in declaration order.
+function tracei_put(text:string):String {
+    let out=pyi_i64_text((long long)len(text));
+    out.append(":");
+    out.append(text);
+    return move out;
+}
+function tracei_put_int(value:long long):String {
+    let out=pyi_i64_text(value);
+    out.append(",");
+    return move out;
+}
+function tracei_span_encode(span:TraceSpan):String {
+    let out=String();
+    out.append_owned(tracei_put_int(span.provider_id));
+    out.append_owned(tracei_put_int(span.token));
+    out.append_owned(tracei_put(span.name));
+    out.append_owned(tracei_put_int(span.kind));
+    out.append_owned(tracei_put(span.trace_id));
+    out.append_owned(tracei_put(span.span_id));
+    out.append_owned(tracei_put(span.parent_span_id));
+    out.append_owned(tracei_put(span.trace_state));
+    out.append_owned(tracei_put_int(
+        tracei_bool_int(span.sampled)));
+    out.append_owned(tracei_put_int(
+        tracei_bool_int(span.recording)));
+    out.append_owned(tracei_put_int(span.start_ns));
+    out.append_owned(tracei_put_int(span.end_ns));
+    out.append_owned(tracei_put_int(span.status_code));
+    out.append_owned(tracei_put(span.status_message));
+    out.append_owned(tracei_put(span.attrs_encoded));
+    out.append_owned(tracei_put(span.events_encoded));
+    out.append_owned(tracei_put(span.links_encoded));
+    out.append_owned(tracei_put(span.baggage_encoded));
+    out.append_owned(tracei_put_int(span.dropped_attrs));
+    out.append_owned(tracei_put_int(span.dropped_events));
+    out.append_owned(tracei_put_int(span.dropped_links));
+    out.append_owned(tracei_put(span.tracer_name));
+    out.append_owned(tracei_put(span.tracer_version));
+    out.append_owned(tracei_put(span.service_name));
+    out.append_owned(tracei_put(span.resource_encoded));
+    out.append(";");
+    return move out;
+}
+function tracei_bool_int(value:bool):long long {
+    if value {return 1;}
+    return 0;
+}
+function tracei_span_decode(encoded:string,
+        start_at:long long):TraceSpan {
+    let cursor=SlogiCursor(encoded);
+    cursor.at=start_at;
+    let span=TraceSpan();
+    span.provider_id=cursor.read_int(44);
+    span.token=cursor.read_int(44);
+    span.name=cursor.read_text(cursor.read_int(58));
+    span.kind=cursor.read_int(44);
+    span.trace_id=cursor.read_text(cursor.read_int(58));
+    span.span_id=cursor.read_text(cursor.read_int(58));
+    span.parent_span_id=cursor.read_text(
+        cursor.read_int(58));
+    span.trace_state=cursor.read_text(cursor.read_int(58));
+    span.sampled=cursor.read_int(44)!=0;
+    span.recording=cursor.read_int(44)!=0;
+    span.start_ns=cursor.read_int(44);
+    span.end_ns=cursor.read_int(44);
+    span.ended=true;
+    span.status_code=cursor.read_int(44);
+    span.status_message=cursor.read_text(
+        cursor.read_int(58));
+    span.attrs_encoded=cursor.read_text(cursor.read_int(58));
+    span.events_encoded=cursor.read_text(cursor.read_int(58));
+    span.links_encoded=cursor.read_text(cursor.read_int(58));
+    span.baggage_encoded=cursor.read_text(
+        cursor.read_int(58));
+    span.dropped_attrs=cursor.read_int(44);
+    span.dropped_events=cursor.read_int(44);
+    span.dropped_links=cursor.read_int(44);
+    span.tracer_name=cursor.read_text(cursor.read_int(58));
+    span.tracer_version=cursor.read_text(cursor.read_int(58));
+    span.service_name=cursor.read_text(cursor.read_int(58));
+    span.resource_encoded=cursor.read_text(
+        cursor.read_int(58));
+    return move span;
+}
+function tracei_spans_decode(encoded:string):Vector<TraceSpan> {
+    let out=Vector<TraceSpan>();
+    let index:long long=0;
+    while index<(long long)len(encoded) {
+        let span=tracei_span_decode(encoded,index);
+        let reencoded=tracei_span_encode(span.clone());
+        index=index+reencoded.length();
+        out.push(move span);
+    }
+    return move out;
+}
+function tracei_spans_encode(spans:Vector<TraceSpan>):string {
+    let out=String();
+    for i in range(0,spans.length()) {
+        out.append_owned(tracei_span_encode(spans.at(i)));
+    }
+    return out.to_string();
+}
+
+// ---- provider registry (lock-guarded seam box) ----
+class TraceGlobal {
+    public let services:Vector<string>;
+    public let resources:Vector<string>;
+    public let sampler_kinds:Vector<long long>;
+    public let sampler_ratios:Vector<double>;
+    public let queues:Vector<string>;
+    public let queue_counts:Vector<long long>;
+    public let max_queues:Vector<long long>;
+    public let dropped:Vector<long long>;
+    public let shutdowns:Vector<long long>;
+    public let seeds:Vector<long long>;
+    public let counters:Vector<long long>;
+    public let ended_tokens:Vector<string>;
+    public let limit_attrs:Vector<long long>;
+    public let limit_events:Vector<long long>;
+    public let limit_links:Vector<long long>;
+    public let default_provider:long long;
+    public constructor() {
+        self.services=Vector<string>();
+        self.resources=Vector<string>();
+        self.sampler_kinds=Vector<long long>();
+        self.sampler_ratios=Vector<double>();
+        self.queues=Vector<string>();
+        self.queue_counts=Vector<long long>();
+        self.max_queues=Vector<long long>();
+        self.dropped=Vector<long long>();
+        self.shutdowns=Vector<long long>();
+        self.seeds=Vector<long long>();
+        self.counters=Vector<long long>();
+        self.ended_tokens=Vector<string>();
+        self.limit_attrs=Vector<long long>();
+        self.limit_events=Vector<long long>();
+        self.limit_links=Vector<long long>();
+        self.default_provider=-1;
+    }
+}
+static let trace_global_slot:long long=0;
+static let trace_global_lock:long long=0;
+// Process-global slot/lock are touched only through seq_cst
+// atomic fetch-add on their addresses, so --strict-threads
+// builds accept them; the lock state word is 0 uninitialised,
+// 1 initialising (one winner creates the recursive seam lock),
+// >=2 holding lock id + 2.
+function tracei_atomic_add(addr:long long,
+                           delta:long long):long long {
+    // Item 28-G: safe-callable; only this module's own
+    // slot/lock globals may be atomically modified.
+    if addr!=tracei_slot_addr()
+            && addr!=tracei_lock_addr() {
+        panic("global substrate address corrupted");
+    }
+    unsafe {return nx2_atomic_add_addr(addr,delta);}
+}
+function tracei_atomic_store(addr:long long,value:long long):void {
+    let old=tracei_atomic_add(addr,0);
+    let _done=tracei_atomic_add(addr,value-old);
+}
+function tracei_slot_addr():long long {
+    let addr:long long=0;
+    unsafe {addr=(long long)addr_of(trace_global_slot);}
+    return addr;
+}
+function tracei_lock_addr():long long {
+    let addr:long long=0;
+    unsafe {addr=(long long)addr_of(trace_global_lock);}
+    return addr;
+}
+function tracei_slot_load():long long {
+    return tracei_atomic_add(tracei_slot_addr(),0);
+}
+function tracei_slot_store(value:long long):void {
+    tracei_atomic_store(tracei_slot_addr(),value);
+}
+function tracei_lock_id():long long {
+    let addr=tracei_lock_addr();
+    while true {
+        let state=tracei_atomic_add(addr,0);
+        if state>=2 {return state-2;}
+        if state==0 {
+            let old=tracei_atomic_add(addr,1);
+            if old==0 {
+                let id:int=0;
+                unsafe {id=nx2_lock_new(1);}
+                tracei_atomic_store(addr,(long long)id+2);
+                return (long long)id;
+            }
+        }
+    }
+    return -1;
+}
+function tracei_lock_reset():void {
+    let addr=tracei_lock_addr();
+    let state=tracei_atomic_add(addr,0);
+    if state>=2 {
+        unsafe {let _r=nx2_lock_free((int)(state-2));}
+    }
+    tracei_atomic_store(addr,0);
+}
+function tracei_lock():void {
+    unsafe {
+        let _r=nx2_lock_acquire((int)tracei_lock_id(),-1);
+    }
+}
+function tracei_unlock():void {
+    unsafe {
+        let _r=nx2_lock_release((int)tracei_lock_id());
+    }
+}
+function tracei_box_new(value:TraceGlobal):long long {
+    let box=Option<TraceGlobal>();
+    box.replace(move value);
+    let slot:long long=0;
+    unsafe {
+        let addr=(long long)addr_of(box);
+        slot=nx2_word_read(addr,0);
+        let _a=nx2_word_write(addr,0,0);
+        let _b=nx2_word_write(addr,8,0);
+        let _c=nx2_word_write(addr,16,0);
+    }
+    return slot;
+}
+function tracei_global_take():TraceGlobal {
+    if tracei_slot_load()==0 {
+        tracei_slot_store(tracei_box_new(TraceGlobal()));
+    }
+    let box=Option<TraceGlobal>();
+    unsafe {
+        let addr=(long long)addr_of(box);
+        let _a=nx2_word_write(addr,0,tracei_slot_load());
+        let _b=nx2_word_write(addr,8,1);
+        let _c=nx2_word_write(addr,16,1);
+    }
+    tracei_slot_store(0);
+    return box.take();
+}
+function tracei_global_put(value:TraceGlobal):void {
+    tracei_slot_store(tracei_box_new(move value));
+}
+function trace_shutdown_global():void {
+    if tracei_slot_load()==0 {return;}
+    tracei_lock();
+    let global=tracei_global_take();
+    drop(global);
+    tracei_unlock();
+    tracei_lock_reset();
+}
+function tracei_provider_queue(span:TraceSpan):bool {
+    if span.provider_id<0 {return false;}
+    tracei_lock();
+    let global=tracei_global_take();
+    let queued=false;
+    if span.provider_id<global.services.length() {
+        let id=span.provider_id;
+        let token_text=pyi_i64_text(span.token);
+        let needle=String.from(",");
+        needle.append_owned(token_text.clone());
+        needle.append(",");
+        let ended=global.ended_tokens.at(id);
+        if pyi_find(ended,needle.to_string(),0)>=0 {
+            queued=false;
+        }else {
+            let record=String.from(ended);
+            if record.length()==0 {record.append(",");}
+            record.append_owned(token_text.clone());
+            record.append(",");
+            global.ended_tokens.set(id,record.to_string());
+            if global.shutdowns.at(id)!=0
+                    || global.queue_counts.at(id)
+                        >=global.max_queues.at(id) {
+                global.dropped.set(id,
+                    global.dropped.at(id)+1);
+                queued=false;
+            }else {
+                let queue=String.from(global.queues.at(id));
+                queue.append_owned(
+                    tracei_span_encode(span.clone()));
+                global.queues.set(id,queue.to_string());
+                global.queue_counts.set(id,
+                    global.queue_counts.at(id)+1);
+                queued=true;
+            }
+        }
+    }
+    tracei_global_put(move global);
+    tracei_unlock();
+    return queued;
+}
+
+// ---- tracer ----
+class Tracer {
+    public let provider_id:long long;
+    public let name:string;
+    public let version:string;
+    public constructor(provider_id:long long,name:string,
+                       version:string) {
+        self.provider_id=provider_id;
+        self.name=name;
+        self.version=version;
+    }
+    public const function clone():Tracer {
+        return Tracer(self.provider_id,self.name,self.version);
+    }
+    public function start(name:string):TraceSpan {
+        return self.start_kind(name,trace_KIND_INTERNAL());
+    }
+    public function start_kind(name:string,
+            kind:long long):TraceSpan {
+        return tracei_start_span(self.clone(),name,kind,
+            trace_invalid_context(),false,TraceBaggage());
+    }
+    public function start_child(name:string,kind:long long,
+            parent:TraceSpanContext):TraceSpan {
+        return tracei_start_span(self.clone(),name,kind,
+            move parent,true,TraceBaggage());
+    }
+    public function start_extracted(name:string,
+            kind:long long,
+            extracted:TraceExtracted):TraceSpan {
+        return tracei_start_span(self.clone(),name,kind,
+            extracted.context.clone(),true,
+            extracted.baggage.clone());
+    }
+    public function start_ctx(name:string,kind:long long,
+            ctx:Context):TraceSpan {
+        let parent=trace_span_context_from_context(ctx.clone());
+        let baggage=trace_baggage_from_context(move ctx);
+        if parent.is_some() {
+            return tracei_start_span(self.clone(),name,kind,
+                parent.take(),true,move baggage);
+        }
+        return tracei_start_span(self.clone(),name,kind,
+            trace_invalid_context(),false,move baggage);
+    }
+}
+class TracerProvider {
+    public let id:long long;
+    public constructor(id:long long) {self.id=id;}
+    public const function clone():TracerProvider {
+        return TracerProvider(self.id);
+    }
+    public const function tracer(name:string,
+            version:string):Tracer {
+        return Tracer(self.id,name,version);
+    }
+    public function set_sampler(kind:long long,
+                                ratio:double):void {
+        tracei_lock();
+        let global=tracei_global_take();
+        if self.id>=0 && self.id<global.services.length() {
+            global.sampler_kinds.set(self.id,kind);
+            global.sampler_ratios.set(self.id,ratio);
+        }
+        tracei_global_put(move global);
+        tracei_unlock();
+    }
+    public function set_max_queue(max_queue:long long):void {
+        tracei_lock();
+        let global=tracei_global_take();
+        if self.id>=0 && self.id<global.services.length()
+                && max_queue>0 {
+            global.max_queues.set(self.id,max_queue);
+        }
+        tracei_global_put(move global);
+        tracei_unlock();
+    }
+    public function set_limits(attrs:long long,
+            events:long long,links:long long):void {
+        tracei_lock();
+        let global=tracei_global_take();
+        if self.id>=0 && self.id<global.services.length() {
+            global.limit_attrs.set(self.id,attrs);
+            global.limit_events.set(self.id,events);
+            global.limit_links.set(self.id,links);
+        }
+        tracei_global_put(move global);
+        tracei_unlock();
+    }
+    // Deterministic ids for tests. Seed 0 restores CSPRNG ids.
+    public function set_id_seed(seed:long long):void {
+        tracei_lock();
+        let global=tracei_global_take();
+        if self.id>=0 && self.id<global.services.length() {
+            global.seeds.set(self.id,seed);
+        }
+        tracei_global_put(move global);
+        tracei_unlock();
+    }
+    public function set_resource_attribute(
+            attr:TraceAttr):void {
+        tracei_lock();
+        let global=tracei_global_take();
+        if self.id>=0 && self.id<global.services.length() {
+            let result=tracei_attrs_set(
+                global.resources.at(self.id),attr.clone(),0);
+            global.resources.set(self.id,result.encoded);
+        }
+        tracei_global_put(move global);
+        tracei_unlock();
+    }
+    public const function service_name():string {
+        tracei_lock();
+        let global=tracei_global_take();
+        let name="";
+        if self.id>=0 && self.id<global.services.length() {
+            name=global.services.at(self.id);
+        }
+        tracei_global_put(move global);
+        tracei_unlock();
+        return name;
+    }
+    public const function resource_attributes(
+            ):Vector<TraceAttr> {
+        tracei_lock();
+        let global=tracei_global_take();
+        let encoded="";
+        if self.id>=0 && self.id<global.services.length() {
+            encoded=global.resources.at(self.id);
+        }
+        tracei_global_put(move global);
+        tracei_unlock();
+        return tracei_attrs_decode(encoded);
+    }
+    public const function queued_count():long long {
+        tracei_lock();
+        let global=tracei_global_take();
+        let count:long long=0;
+        if self.id>=0 && self.id<global.services.length() {
+            count=global.queue_counts.at(self.id);
+        }
+        tracei_global_put(move global);
+        tracei_unlock();
+        return count;
+    }
+    public const function dropped_count():long long {
+        tracei_lock();
+        let global=tracei_global_take();
+        let count:long long=0;
+        if self.id>=0 && self.id<global.services.length() {
+            count=global.dropped.at(self.id);
+        }
+        tracei_global_put(move global);
+        tracei_unlock();
+        return count;
+    }
+    // Ended spans waiting for export, oldest first. Draining
+    // is the exporter's job; requeue_spans puts a failed batch
+    // back at the front.
+    public function drain_spans():Vector<TraceSpan> {
+        tracei_lock();
+        let global=tracei_global_take();
+        let encoded="";
+        if self.id>=0 && self.id<global.services.length() {
+            encoded=global.queues.at(self.id);
+            global.queues.set(self.id,"");
+            global.queue_counts.set(self.id,0);
+        }
+        tracei_global_put(move global);
+        tracei_unlock();
+        return tracei_spans_decode(encoded);
+    }
+    public function requeue_spans(
+            spans:Vector<TraceSpan>):long long {
+        tracei_lock();
+        let global=tracei_global_take();
+        let accepted:long long=0;
+        if self.id>=0 && self.id<global.services.length() {
+            let room=global.max_queues.at(self.id)
+                -global.queue_counts.at(self.id);
+            let take=spans.length();
+            if take>room {take=room;}
+            if take<0 {take=0;}
+            let front=Vector<TraceSpan>();
+            for i in range(0,take) {
+                front.push(spans.at(i));
+            }
+            let queue=String.from(
+                tracei_spans_encode(move front));
+            queue.append(global.queues.at(self.id));
+            global.queues.set(self.id,queue.to_string());
+            global.queue_counts.set(self.id,
+                global.queue_counts.at(self.id)+take);
+            if spans.length()>take {
+                global.dropped.set(self.id,
+                    global.dropped.at(self.id)
+                    +spans.length()-take);
+            }
+            accepted=take;
+        }
+        tracei_global_put(move global);
+        tracei_unlock();
+        return accepted;
+    }
+    // Returns spans still queued (flush = exporter drain; the
+    // count is what a flush would send).
+    public function force_flush():long long {
+        return self.queued_count();
+    }
+    public function shutdown():long long {
+        tracei_lock();
+        let global=tracei_global_take();
+        let count:long long=0;
+        if self.id>=0 && self.id<global.services.length() {
+            global.shutdowns.set(self.id,1);
+            count=global.queue_counts.at(self.id);
+        }
+        tracei_global_put(move global);
+        tracei_unlock();
+        return count;
+    }
+}
+function trace_new_provider(
+        service_name:string):TracerProvider {
+    tracei_lock();
+    let global=tracei_global_take();
+    global.services.push(service_name);
+    let resource=Vector<TraceAttr>();
+    resource.push(trace_string("service.name",service_name));
+    resource.push(trace_string("telemetry.sdk.name","Nox"));
+    resource.push(trace_string("telemetry.sdk.language",
+                               "Nox"));
+    resource.push(trace_string("telemetry.sdk.version",
+                               "0.96.0"));
+    global.resources.push(tracei_attrs_encode(move resource));
+    global.sampler_kinds.push(trace_SAMPLER_PARENT_BASED());
+    global.sampler_ratios.push(1.0);
+    global.queues.push("");
+    global.queue_counts.push(0);
+    global.max_queues.push(2048);
+    global.dropped.push(0);
+    global.shutdowns.push(0);
+    global.seeds.push(0);
+    global.counters.push(0);
+    global.ended_tokens.push("");
+    global.limit_attrs.push(128);
+    global.limit_events.push(128);
+    global.limit_links.push(128);
+    let id=global.services.length()-1;
+    tracei_global_put(move global);
+    tracei_unlock();
+    return TracerProvider(id);
+}
+function trace_set_default_provider(
+        provider:TracerProvider):void {
+    tracei_lock();
+    let global=tracei_global_take();
+    global.default_provider=provider.id;
+    tracei_global_put(move global);
+    tracei_unlock();
+}
+function trace_default_provider():TracerProvider {
+    tracei_lock();
+    let global=tracei_global_take();
+    let id=global.default_provider;
+    tracei_global_put(move global);
+    tracei_unlock();
+    if id<0 {
+        let provider=trace_new_provider("nix-service");
+        trace_set_default_provider(provider.clone());
+        return move provider;
+    }
+    return TracerProvider(id);
+}
+function trace_has_default_provider():bool {
+    tracei_lock();
+    let global=tracei_global_take();
+    let has=global.default_provider>=0;
+    tracei_global_put(move global);
+    tracei_unlock();
+    return has;
+}
+
+function tracei_hex64(state:long long):String {
+    let hi=(state>>32)&4294967295;
+    let lo=state&4294967295;
+    let out=pyi_hex_text((unsigned long long)hi,8);
+    out.append_owned(pyi_hex_text((unsigned long long)lo,8));
+    return move out;
+}
+function tracei_next_id(seed:long long,counter:long long,
+                        bytes:long long):string {
+    // Deterministic mode derives ids from seed+counter
+    // (xorshift64); seed 0 uses the OS CSPRNG.
+    if seed!=0 {
+        let out=String();
+        let state=seed^(counter<<32)^(counter<<17)^counter;
+        if state==0 {state=88172645463325252;}
+        while out.length()<bytes*2 {
+            state=state^(state<<13);
+            state=state^(state>>7);
+            state=state^(state<<17);
+            out.append_owned(tracei_hex64(state));
+        }
+        let text=out.substring(0,bytes*2);
+        return text.to_string();
+    }
+    let hex_r=secrets_token_hex(bytes);
+    if hex_r.is_ok() {
+        let hex=hex_r.take();
+        return hex.to_string();
+    }
+    // CSPRNG failure: fall back to time+counter mixing rather
+    // than emitting a zero id (labelled in OBSERVABILITY.md).
+    let state=time_time_ns()^(counter<<32)^counter;
+    let out=String();
+    while out.length()<bytes*2 {
+        state=state^(state<<13);
+        state=state^(state>>7);
+        state=state^(state<<17);
+        out.append_owned(tracei_hex64(state));
+    }
+    let text=out.substring(0,bytes*2);
+    return text.to_string();
+}
+function tracei_ratio_sampled(trace_id:string,
+                              ratio:double):bool {
+    if ratio>=1.0 {return true;}
+    if ratio<=0.0 {return false;}
+    let value=0.0;
+    for i in range(0,16) {
+        value=value*16.0+(double)pyi_hex_value(trace_id[i]);
+    }
+    return value<ratio*18446744073709551616.0;
+}
+function tracei_start_span(tracer:Tracer,name:string,
+        kind:long long,parent:TraceSpanContext,
+        has_parent:bool,baggage:TraceBaggage):TraceSpan {
+    let span=TraceSpan();
+    span.provider_id=tracer.provider_id;
+    span.name=name;
+    span.kind=kind;
+    span.tracer_name=tracer.name;
+    span.tracer_version=tracer.version;
+    span.start_ns=time_time_ns();
+    span.baggage_encoded=baggage.encoded;
+    if has_parent && parent.is_valid() {
+        span.trace_id=parent.trace_id;
+        span.parent_span_id=parent.span_id;
+        span.trace_state=parent.trace_state;
+    }
+    tracei_lock();
+    let global=tracei_global_take();
+    let provider=tracer.provider_id;
+    if provider<0 || provider>=global.services.length() {
+        tracei_global_put(move global);
+        tracei_unlock();
+        span.span_id="0000000000000001";
+        if len(span.trace_id)==0 {
+            span.trace_id="00000000000000000000000000000001";
+        }
+        return move span;
+    }
+    let seed=global.seeds.at(provider);
+    if len(span.trace_id)==0 {
+        global.counters.set(provider,
+            global.counters.at(provider)+1);
+        span.trace_id=tracei_next_id(seed,
+            global.counters.at(provider),16);
+    }
+    global.counters.set(provider,
+        global.counters.at(provider)+1);
+    span.span_id=tracei_next_id(seed,
+        global.counters.at(provider),8);
+    span.token=global.counters.at(provider);
+    let sampler=global.sampler_kinds.at(provider);
+    let ratio=global.sampler_ratios.at(provider);
+    let sampled=true;
+    if sampler==trace_SAMPLER_ALWAYS_OFF() {sampled=false;}
+    if sampler==trace_SAMPLER_TRACE_ID_RATIO() {
+        sampled=tracei_ratio_sampled(span.trace_id,ratio);
+    }
+    if sampler==trace_SAMPLER_PARENT_BASED() {
+        if has_parent && parent.is_valid() {
+            sampled=parent.sampled();
+        }else {
+            sampled=tracei_ratio_sampled(span.trace_id,ratio);
+        }
+    }
+    span.sampled=sampled;
+    span.recording=sampled
+        && global.shutdowns.at(provider)==0;
+    span.service_name=global.services.at(provider);
+    span.resource_encoded=global.resources.at(provider);
+    span.limit_attrs=global.limit_attrs.at(provider);
+    span.limit_events=global.limit_events.at(provider);
+    span.limit_links=global.limit_links.at(provider);
+    tracei_global_put(move global);
+    tracei_unlock();
+    return move span;
+}
+
+// ---- context integration ----
+function trace_context_with_span(ctx:Context,
+        span:TraceSpan):Context {
+    let baggage=span.baggage();
+    return trace_context_with_span_context(move ctx,
+        span.context(),move baggage);
+}
+function trace_context_with_span_context(ctx:Context,
+        context:TraceSpanContext,
+        baggage:TraceBaggage):Context {
+    let carrier=trace_inject(context.clone(),baggage.clone());
+    let child=context_with_value(move ctx,
+        "nix.traceparent",carrier.traceparent);
+    let child2=context_with_value(move child,
+        "nix.tracestate",carrier.tracestate);
+    let child3=context_with_value(move child2,
+        "nix.baggage",carrier.baggage);
+    return move child3;
+}
+function trace_span_context_from_context(
+        ctx:Context):Option<TraceSpanContext> {
+    let value=ctx.value("nix.traceparent");
+    if value.is_none() {return none<TraceSpanContext>();}
+    let text=value.take();
+    let parsed=trace_parse_traceparent(text.to_string());
+    if parsed.is_err() {return none<TraceSpanContext>();}
+    let context=parsed.take();
+    context.remote=false;
+    let state=ctx.value("nix.tracestate");
+    if state.is_some() {
+        let state_text=state.take();
+        context.trace_state=state_text.to_string();
+    }
+    return some<TraceSpanContext>(move context);
+}
+function trace_baggage_from_context(ctx:Context):TraceBaggage {
+    let value=ctx.value("nix.baggage");
+    if value.is_none() {return TraceBaggage();}
+    let text=value.take();
+    let parsed=trace_parse_baggage(text.to_string());
+    if parsed.is_err() {return TraceBaggage();}
+    return parsed.take();
+}
+function trace_carrier_from_context(ctx:Context):TraceCarrier {
+    let carrier=TraceCarrier();
+    let parent=ctx.value("nix.traceparent");
+    if parent.is_some() {
+        let text=parent.take();
+        carrier.traceparent=text.to_string();
+    }
+    let state=ctx.value("nix.tracestate");
+    if state.is_some() {
+        let text=state.take();
+        carrier.tracestate=text.to_string();
+    }
+    let baggage=ctx.value("nix.baggage");
+    if baggage.is_some() {
+        let text=baggage.take();
+        carrier.baggage=text.to_string();
+    }
+    return move carrier;
+}

@@ -1,0 +1,1199 @@
+// SPDX-License-Identifier: MIT
+// bootstrap/frontend_types.nx -- frontend layer: records/callbacks/enums type tags, target selection, interfaces/generics, annotation, conversion and binary lowering, cleanup emission.
+// Split from frontend.nx in 0.73.0-dev (clean-code tranche);
+// contiguous original lines 543-1444, order preserved, no
+// semantics change. Interface: is_record/is_enum/is_cb, type_name, llvm, configure_target, interface_decl, generic_call/instances, annotation, typed/cast_number, binary/lower_binary, emit_cleanups/transfer_return. Uses core scanner/binding/IR helpers.
+// Imports: none directly; frontend.nx imports layers in order
+// after runtime/text/result/diag/tables. Combined-source globals
+// are shared across layers (same model as diag.nx). Acyclic:
+// a layer may use earlier layers only (checked in tests/modules.py).
+struct Operand { kind:string; value:string; }
+struct BinaryIR { category:int; op:string; left:Operand; right:Operand; output:string; }
+static let enum_tags:string="egiky";static let enum_count:long long=0;
+static let record_tags:string="MNOPRTXZAEGIKSUVWY";
+function record_id(name:string):string {
+    if record_count==0 {return "";}
+    let table=record_bucket(name,"");let idx=find(table,name,false);
+    if idx<0 {return "";}
+    return tag_at(table,idx);
+}
+function record_fields(name:string):string {
+    return lookup_text(record_bucket(name,""),name);
+}
+function register_record(name:string,fields:string):void {
+    let tag=record_tag(record_count);record_count=record_count+1;
+    let back=concat("$",tag);
+    record_bucket(back,join(join("r",back,":"),name,"."));
+    record_bucket(name,join(join(tag,name,":"),fields,"."));
+}
+static let record_count:long long=0;
+function record_tag(n:long long):string {
+    if n<(long long)len(record_tags) {return substr(record_tags,n,n+1);}
+    return join("_",number(n),"_");
+}
+function is_record(k:string):bool {
+    return (len(k)==1 && contains_byte(record_tags,k[0])) || (len(k)>2 && k[0]=='_' && digit(k[1]));
+}
+static let cb_tags:string="BCDFHJLQ";static let cb_count:long long=0;
+function nominal_id(tags:string,prefix:string,n:long long):string {
+    if n<(long long)len(tags) {return substr(tags,n,n+1);}
+    return join(prefix,number(n),"_");
+}
+function is_cb(k:string):bool {return (len(k)==1 && contains_byte(cb_tags,k[0])) || starts_with(k,"_k");}
+function callback_decl():void {
+    if !indexing {while !bad && token!="" && !take(";") {advance();}return;}
+    let name=identifier();need("(");
+    if find(cy_bucket(name,""),name,false)>=0 || record_id(name)!="" ||
+       find(et_bucket(name,""),name,false)>=0 || find(fn_bucket(name,""),name,false)>=0 || name=="invoke" ||
+       builtin_bound(name) || find(ia_bucket(name,""),name,false)>=0 {
+        reject("invalid or duplicate callback type");return;
+    }
+    if cb_count>=65536 {reject("callback type budget exceeded (65536); split the module");return;}
+    let tag=nominal_id(cb_tags,"_k",cb_count);cb_count=cb_count+1;
+    let sig="";let names="";
+    if token!=")" {
+        while !bad {
+            let param=identifier();need(":");let kind=annotation();
+            if listed(names,param) || len(sig)>=32 || !contains_byte("cuvqsfd",kind[0]) {reject("invalid callback parameter");return;}
+            names=join(names,param,"|");sig=concat(sig,kind);
+            if !take(",") {break;}
+        }
+    }
+    need(")");need(":");let result="o";if !take("void") {result=annotation();}
+    if !contains_byte("cuvqofd",result[0]) {reject("invalid callback result");return;}
+    need(";");
+    cn_bucket(tag,join(join("c",tag,":"),name,"."));
+    cy_bucket(name,join(join("c",name,":"),tag,"."));
+    cs_bucket(tag,join(join("c",tag,":"),concat(result,sig),"."));
+}
+function callback_value(k:string):string {advance();need("(");let at_name=start;let key=unit_call(identifier(),at_name);need(")");
+    let at=find(fn_bucket(key,""),key,false);
+    if at<0 || entry_marker(fn_bucket(key,""),at)!='f' || find(tpl_bucket(key,""),key,false)>=0 || payload(fn_bucket(key,""),at)!=payload(cs_bucket(k,""),find(cs_bucket(k,""),k,false)) {
+        reject("callback signature mismatch");return "0";
+    }
+    let result=fresh(concat("%",k));
+    line(join(result,concat(" = select i1 true, ptr",function_prefix),concat(key,", ptr null")));
+    return result;
+}
+// ---- Closures (0.77) ----
+// Named closure types and inferred closure environments are record
+// types with metadata in cm_bucket, keyed by type name. Meta fields
+// are mode|kind|signature|borrow|rec|captures|params where mode is
+// f (Fn), m (FnMut) or o (FnOnce), kind is n (named erased) or e
+// (inferred environment), signature is result tag + parameter tags,
+// borrow is 0/1/2 (none/shared/exclusive captures), rec is the
+// recursive named type or -, captures are name:mode:tag entries
+// separated by ; and params are comma-separated names. The named
+// erased value is the fat record {call, cleanup, env, own}; an
+// inferred literal is the environment record inline, no allocation.
+static let closure_escape:bool=false;static let closure_seen:bool=false;
+static let closure_in_env:bool=false;static let closure_rec_pending:string="";
+static let closure_erased_list:string="";
+function closure_meta(ty:string):string {if !closure_seen {return "";}return lookup_text(cm_bucket(ty,""),ty);}
+function closure_meta_of(k:string):string {
+    if !is_record(k) {return "";}
+    return closure_meta(type_name(k));
+}
+function closure_field(meta:string,n:long long):string {
+    let i=0;let limit=(long long)len(meta);
+    for j in range(0,n) {
+        while i<limit && text_byte(meta,i,limit)!='|' {i=i+1;}
+        i=i+1;
+    }
+    let begin=i;
+    while i<limit && text_byte(meta,i,limit)!='|' {i=i+1;}
+    return text_part(meta,begin,i,limit);
+}
+function closure_mode_rank(mode:string):long long {
+    if mode=="f" {return 0;}
+    if mode=="m" {return 1;}
+    return 2;
+}
+function closure_mode_name(mode:string):string {
+    if mode=="f" {return "Fn";}
+    if mode=="m" {return "FnMut";}
+    return "FnOnce";
+}
+function closure_compatible(from_meta:string,to_meta:string):bool {
+    return closure_field(from_meta,2)==closure_field(to_meta,2) &&
+        closure_mode_rank(closure_field(from_meta,0))<=closure_mode_rank(closure_field(to_meta,0));
+}
+function closure_env_copyable(meta:string):bool {
+    if closure_field(meta,1)!="e" || closure_field(meta,0)!="f" {return false;}
+    let caps=closure_field(meta,5);let i=0;let limit=(long long)len(caps);
+    while i<limit {
+        let begin=i;
+        while i<limit && text_byte(caps,i,limit)!=';' {i=i+1;}
+        let entry=text_part(caps,begin,i,limit);
+        let first=split_at(entry,':');
+        let rest=substr(entry,first+1,len(entry));
+        let second=split_at(rest,':');
+        let cap_mode=substr(rest,0,second);
+        let tag=substr(rest,second+1,len(rest));
+        if cap_mode!="copy" && cap_mode!="borrow" {return false;}
+        if resource_kind(tag) {return false;}
+        i=i+1;
+    }
+    return true;
+}
+function closure_rec_index(meta:string):long long {
+    let caps=closure_field(meta,5);let i=0;let index=0;let limit=(long long)len(caps);
+    while i<limit {
+        let begin=i;
+        while i<limit && text_byte(caps,i,limit)!=';' {i=i+1;}
+        let entry=text_part(caps,begin,i,limit);
+        let first=split_at(entry,':');
+        let rest=substr(entry,first+1,len(entry));
+        if substr(rest,0,split_at(rest,':'))=="rec" {return index;}
+        index=index+1;i=i+1;
+    }
+    return -1;
+}
+// Erase an inferred environment value into a named closure value:
+// one heap allocation for the environment, indirect call/cleanup
+// through per-environment trampolines. A rec capture is patched to
+// a non-owning copy of the erased value, so cleanup runs once.
+function closure_erase(v:string,from:string,to:string):string {
+    if freestanding && !custom_heap {reject("erased closures require a hosted or custom allocator");return "0";}
+    heap_used=true;
+    let env_ty=type_name(from);let named_ty=type_name(to);
+    if !listed(closure_erased_list,env_ty) {closure_erased_list=join(closure_erased_list,env_ty,"|");}
+    let size_ptr=fresh("%p");let size=fresh("%v");
+    line(join(size_ptr," = getelementptr %rec_",join(env_ty,", ptr null, i32 1","")));
+    line(join(size," = ptrtoint ptr ",join(size_ptr," to i64","")));
+    let env_ptr=fresh("%p");
+    line(join(env_ptr," = call ptr @",join(abi_name("calloc"),"(i64 1, i64 ",concat(size,")"))));
+    let null_check=fresh("%t");
+    line(join(null_check," = icmp eq ptr ",concat(env_ptr,", null")));guard_reason(null_check,"null closure environment");
+    store_value(env_ptr,Operand(from,v));
+    let env_addr=fresh("%v");
+    line(join(env_addr," = ptrtoint ptr ",join(env_ptr," to i64","")));
+    let call_addr=fresh("%v");let clean_addr=fresh("%v");
+    line(join(call_addr," = ptrtoint ptr @mini___nx_tramp_",join(env_ty," to i64","")));
+    line(join(clean_addr," = ptrtoint ptr @mini___nx_clean_",join(env_ty," to i64","")));
+    let agg=fresh(concat("%",to));
+    line(join(agg," = insertvalue %rec_",join(named_ty," zeroinitializer, i64 ",join(call_addr,", 0",""))));
+    let agg2=fresh(concat("%",to));
+    line(join(agg2," = insertvalue %rec_",join(named_ty," ",join(agg,", i64 ",join(clean_addr,", 1","")))));
+    let agg3=fresh(concat("%",to));
+    line(join(agg3," = insertvalue %rec_",join(named_ty," ",join(agg2,", i64 ",join(env_addr,", 2","")))));
+    let agg4=fresh(concat("%",to));
+    line(join(agg4," = insertvalue %rec_",join(named_ty," ",join(agg3,", i1 true, 3",""))));
+    let meta=closure_meta(env_ty);
+    let rec_at=closure_rec_index(meta);
+    if rec_at>=0 {
+        let self_agg=fresh(concat("%",to));
+        line(join(self_agg," = insertvalue %rec_",join(named_ty," ",join(agg3,", i1 false, 3",""))));
+        let field_ptr=fresh("%field");
+        line(join(field_ptr," = getelementptr %rec_",join(env_ty,", ptr ",join(env_ptr,", i32 0, i32 ",number(rec_at)))));
+        store_value(field_ptr,Operand(to,self_agg));
+    }
+    closure_rec_pending="";
+    return agg4;
+}
+function is_enum(k:string):bool {return (len(k)==1 && contains_byte(enum_tags,k[0])) || starts_with(k,"_e");}
+function enum_type():void {
+    resolve_value();
+    let name=identifier();
+    if find(cy_bucket(name,""),name,false)>=0 || find(et_bucket(name,""),name,false)>=0 || record_id(name)!="" || builtin_bound(name) || find(ia_bucket(name,""),name,false)>=0 {reject("duplicate type");return;}
+    if enum_count>=32768 {reject("enum type budget exceeded (32768); split the module");return;}
+    let tag=nominal_id(enum_tags,"_e",enum_count);
+    if report_layout {print(concat(name," i32"));}
+    enum_count=enum_count+1;et_bucket(name,join(join("E",name,":"),tag,"."));
+    en_bucket(tag,join(join("E",tag,":"),name,"."));
+    need("{");let size=0;let names="";
+    while !bad && token!="}" {
+        let raw_name=identifier();let member=concat(tag,raw_name);if names!="" {names=concat(names,",");}names=concat(names,raw_name);
+        if find(ev_bucket(member,""),member,false)>=0 {reject("duplicate enum member");return;}
+        if size>=64 {reject("enum member limit");return;}
+        ev_bucket(member,join(join("E",member,":"),number(size),"."));size=size+1;
+        if !take(",") {break;}
+    }
+    need("}");take(";");
+    if size==0 {reject("empty enum");return;}
+    es_bucket(tag,join(join("E",tag,":"),join(number(size),"|",names),"."));
+}
+function enum_member(tag:string):string {
+    need(".");let key=concat(tag,identifier());let at=find(ev_bucket(key,""),key,false);
+    if at<0 {reject("unknown enum member");return "0";}
+    return payload(ev_bucket(key,""),at);
+}
+function type_name(k:string):string {
+    if is_cb(k) {return payload(cn_bucket(k,""),find(cn_bucket(k,""),k,false));}
+    if is_record(k) {return record_fields(concat("$",k));}
+    if is_enum(k) {return payload(en_bucket(k,""),find(en_bucket(k,""),k,false));}
+    if k=="s" {return "string";}
+    if k=="b" {return "bool";}
+    if k=="o" {return "void";}
+    if k=="f" {return "f32";}
+    if k=="d" {return "f64";}
+    if uns(k) {return concat("u",width_of(k));}
+    return concat("i",width_of(k));
+}
+function trace_ir(text:string):void {if show_tir && writing && !bad {print(text);}}
+static let returning:string="v";
+static let allocations:string="";
+static let alloc_big:string="";
+static let alloc_chunks:string="";
+function kind_of(v:string):string {
+    if v=="true" || v=="false" { return "b"; }
+    if starts_with(v,"@str") || starts_with(v,"@fstr") ||
+        starts_with(v,"@ffmt") || starts_with(v,"@nx.p") { return "s"; }
+    if starts_with(v,"%") { return tag_at(v,1); }
+    return "n";
+}
+function boolean(v:string):bool { return kind_of(v)=="b"; } function real(k:string):bool {return k=="f" || k=="d";}
+function uns(k:string):bool {return k=="j" || k=="w" || k=="u" || k=="q";} function width_of(k:string):string {return number(scalar_width(k));}
+function llvm(k:string):string {
+    if in_interrupt && real(k) {reject("floating point in interrupt handler");return "i32";}
+    if is_cb(k) {return "ptr";} if is_record(k) {return concat("%rec_",type_name(k));}
+    if is_enum(k) {return "i32";} if k=="o" {return "void";} if k=="b" {return "i1";}
+    if k=="s" {return "ptr";} if k=="f" {return "float";} if k=="d" {return "double";}
+    return concat("i",width_of(k));
+}
+static let unsigned_char_target:bool=false;static let llp64_target:bool=false;
+static let target_triple:string="x86_64-unknown-linux-gnu";static let libc_flavor:string="";
+function select_target(target:string):bool {
+    // Plain char unsigned on AArch64/ARM/RISC-V, signed x86-64; Windows LLP64 (long 32-bit, ptr/size_t 64-bit).
+    // arm32 = 32-bit-pointer ABI flag shared by armv7+wasm32 (size_t/long/ptr width): abi.* wrappers and
+    // size_t/long/ptr-size sites keyed on arm32 apply to both; ARM-specific sites gate on the triple.
+    // Item 19: avr/msp430 (16-bit ptr, ptr16) + cortex-m (thumbv7em) join arm32 (long=32-bit, as in their C ABIs; ptr16 size_t=16-bit). Char signed avr/msp430, unsigned cortex-m. Nox int stays 32-bit (= C long on avr/msp430, not C int). Triples final: tiny is freestanding-only.
+    ptr16=target=="avr" || target=="msp430";tiny_target=ptr16 || target=="cortex-m";
+    arm32=target=="armv7" || target=="wasm32" || tiny_target;llp64_target=target=="windows";
+    unsigned_char_target=target=="aarch64" || target=="armv7" || target=="riscv64" || target=="macos-arm64" || target=="cortex-m";
+    if target=="avr" {target_triple="avr-unknown-unknown";return true;} if target=="msp430" {target_triple="msp430-unknown-unknown";return true;}
+    if target=="cortex-m" {target_triple="thumbv7em-none-eabihf";return true;}
+    if target=="armv7" {target_triple="armv7-unknown-linux-gnueabihf";if libc_flavor=="musl" {target_triple="armv7-unknown-linux-musleabihf";}return true;}
+    if target=="aarch64" {target_triple="aarch64-unknown-linux-gnu";if libc_flavor=="musl" {target_triple="aarch64-unknown-linux-musl";}return true;}
+    if target=="riscv64" {target_triple="riscv64-unknown-linux-gnu";if libc_flavor=="musl" {target_triple="riscv64-unknown-linux-musl";}return true;}
+    if target=="windows" {target_triple="x86_64-pc-windows-gnu";return true;} if target=="macos" {target_triple="x86_64-apple-darwin";return true;}
+    if target=="macos-arm64" {target_triple="arm64-apple-darwin";return true;} if target=="wasm32" {target_triple="wasm32-wasip1";return true;}
+    if target=="x86_64" && libc_flavor=="musl" {target_triple="x86_64-unknown-linux-musl";}return target=="x86_64";
+}
+static let freestanding:bool=false;static let function_prefix:string=" @mini_";static let function_end:string=") {";
+static let audit_heap:bool=false;static let race_mode:bool=false;static let strict_threads:bool=false;
+static let heap_used:bool=false;static let grow_used:bool=false;static let memset_used:bool=false;
+function profile_option(option:string):bool {
+    if option=="--unit-layout" {report_layout=true;return true;} if option=="--separate" {separate_units=true;return true;}
+    if option=="--freestanding" {freestanding=true;library_mode=true;return true;} if option=="--strict-threads" {strict_threads=true;return true;}
+    if option=="--audit-send-sync" {ss_audit=true;return true;}
+    if option=="--audit-heap" {audit_heap=true;return true;} if option=="--race" {race_mode=true;return true;}
+    if option=="--custom-allocator" {custom_heap=true;return true;} if option=="--lib" {library_mode=true;return true;}
+    if option=="-g" {debug_info=true;return true;} if option=="--diag-json" {diag_json=true;return true;}
+    return false;
+}
+function configure_target(target:string):bool {
+    if !select_target(target) {print("unknown target");return false;}
+    if audit_heap {
+        if library_mode || custom_heap {print("heap audit requires hosted executable mode with default allocator");return false;}
+        custom_heap=true;
+    }
+    if target=="wasm32" && libc_flavor!="" {print("--libc does not apply to the wasm32 target (WASI runtime is bundled)");return false;}
+    if tiny_target { // Item 19: obj/asm/lib only; no libc/heap/threads/link.
+        if libc_flavor!="" {print("--libc does not apply to avr/msp430/cortex-m targets (freestanding only, no libc)");return false;}
+        if !freestanding {print("avr/msp430/cortex-m targets are freestanding-only; pass --freestanding (obj/asm/lib, no hosted libc or executable link)");return false;}
+        if custom_heap {print("heap/custom allocator is not supported on avr/msp430/cortex-m targets (no allocator in the item 19 backend)");return false;}
+        if race_mode || strict_threads {print("--race/--strict-threads are not supported on avr/msp430/cortex-m targets (no threads or TSan runtime)");return false;}
+        if separate_units {print("--separate is not supported on avr/msp430/cortex-m targets");return false;}
+    }
+    if freestanding {
+        if target=="windows" || target=="macos" || target=="macos-arm64" {print("freestanding is not defined for windows/macos targets");return false;}
+        if target=="wasm32" {print("freestanding is not defined for the wasm32 target (build is a WASI command; obj/lib emit a hosted wasm object)");return false;}
+        if target=="x86_64" {target_triple="x86_64-unknown-none-elf";} if target=="aarch64" {target_triple="aarch64-none-elf";}
+        if target=="armv7" {target_triple="armv7-none-eabi";} if target=="riscv64" {target_triple="riscv64-unknown-elf";}
+        function_prefix=" @nx_";
+        function_end=") noredzone nounwind \"no-builtins\"=\"true\" {";
+        // cortex-m: generic TM soft-floats f32/libcalls sdiv; pin M4 per function (AVR ignores target-cpu; MSP430 has no named CPU).
+        if target=="cortex-m" {function_end=") noredzone nounwind \"no-builtins\"=\"true\" \"target-cpu\"=\"cortex-m4\" {";}
+    }
+    return true;
+}
+static let type_names:string="";static let actuals:string="";static let pending:string="";
+static let emitted_count:long long=0;static let active_generic:string="";
+function builtin_bound(name:string):bool {
+    return listed("Numeric|Integer|Signed|Unsigned|Float|Send|Sync|",name);
+}
+static let interface_count:long long=0;
+function interface_decl():void {
+    let key=identifier();need("{");
+    if indexing && (builtin_bound(key) || find(ia_bucket(key,""),key,false)>=0 || find(et_bucket(key,""),key,false)>=0 || find(cy_bucket(key,""),key,false)>=0 || record_id(key)!="") {reject("duplicate interface or type name");return;}
+    if indexing {interface_count=interface_count+1;if interface_count>32768 {reject("interface budget exceeded (32768); split the module");return;}}
+    let seen="";let requirements="";
+    while !bad && token!="}" {
+        let access="m";if take("const") {access="c";}
+        need("function");let method=identifier();need("(");
+        if token=="Self" && seen=="" && access=="m" {
+            advance();let tag="u";
+            if take(",") {need("Self");tag="d";}
+            need(")");need(":");need("Self");need(";");need("}");
+            if indexing {ia_bucket(key,join(join(tag,key,":"),method,"."));}
+            return;
+        }
+        if listed(seen,method) {reject("duplicate interface method");return;}
+        seen=join(seen,method,"|");let args="";
+        if token!=")" {
+            while !bad {
+                identifier();need(":");args=concat(args,annotation());
+                if tag_count(args)>32 {reject("parameter limit");return;}
+                if !take(",") {break;}
+            }
+        }
+        need(")");need(":");let result="o";if !take("void") {result=annotation();}
+        need(";");
+        requirements=join(requirements,join(access,method,","),join(result,args,"|"));
+    }
+    need("}");
+    if requirements=="" {reject("empty interface");return;}
+    if indexing {ia_bucket(key,join(join("i",key,":"),requirements,"."));}
+}
+function verify_methods(owner:string,contract:string):void {
+    let at=find(ia_bucket(contract,""),contract,false);
+    if at<0 || entry_marker(ia_bucket(contract,""),at)!='i' {reject(concat("unknown method interface ",contract));return;}
+    let rest=payload(ia_bucket(contract,""),at);
+    while !bad && rest!="" {
+        let comma=split_at(rest,',');let end=split_at(rest,'|');
+        let name=substr(rest,1,comma);let id=member_id(method_owner(owner,name),name);
+        id=arity_key(id,tag_count(substr(rest,comma+1,end))-1);
+        let pos=find(mm_bucket(id,""),id,false);let fn=find(fn_bucket(id,""),id,false);
+        if pos<0 || fn<0 || find(tpl_bucket(id,""),id,false)>=0 || entry_marker(mm_bucket(id,""),pos)!=rest[0] || find(pm_bucket(id,""),id,false)>=0 || find(pi_bucket(id,""),id,false)>=0 ||
+           payload(fn_bucket(id,""),fn)!=substr(rest,comma+1,end) {
+            reject(join(join(owner," does not satisfy ",contract),": expected public method ",name));return;
+        }
+        rest=substr(rest,end+1,len(rest));
+    }
+}
+function read_bounds():string {
+    let rules="";
+    while !bad {
+        let rule=identifier();
+        if !builtin_bound(rule) && find(ia_bucket(rule,""),rule,false)<0 {reject("unknown type constraint");return "";}
+        if listed(rules,rule) {reject("duplicate type constraint");return "";}
+        rules=join(rules,rule,"|");
+        if !take("&") {break;}
+    }
+    return rules;
+}
+function verify_bounds(rules:string,k:string):void {
+    let rest=rules;
+    while !bad && rest!="" {
+        let end=split_at(rest,'|');resolve_bound(substr(rest,0,end),k);
+        rest=substr(rest,end+1,len(rest));
+    }
+}
+function constraint_at(key:string,index:string):string {
+    let ckey=join(key,"$",index);
+    let at=find(co_bucket(ckey,""),ckey,false);
+    if at<0 {return "";}
+    return payload(co_bucket(ckey,""),at);
+}
+function resolve_bound(name:string,k:string):string {
+    if name=="Send" || name=="Sync" {
+        let offender=ss_check(k,name,"",0);
+        if offender!="" {
+            reject(join(join(ss_display(k)," does not satisfy ",name),
+                ": ",offender));
+        }
+        return "";
+    }
+    let at=find(ia_bucket(name,""),name,false);
+    if at>=0 {
+        if entry_marker(ia_bucket(name,""),at)=='i' {verify_methods(type_name(k),name);return "";}
+        let method=join(payload(ia_bucket(name,""),at),"_",type_name(k));
+        let sig=concat(k,k);if entry_marker(ia_bucket(name,""),at)=='d' {sig=concat(sig,k);}
+        let idx=find(fn_bucket(method,""),method,false);
+        if idx<0 || entry_marker(fn_bucket(method,""),idx)!='f' || find(tpl_bucket(method,""),method,false)>=0 || payload(fn_bucket(method,""),idx)!=sig {
+            reject(join("interface ",name,concat(" requires matching function ",method)));return "";
+        }
+        return method;
+    }
+    let integer=contains_byte("hjlwcuvq",k[0]);
+    if name=="Numeric" && (integer || real(k)) {return "";}
+    if name=="Integer" && integer {return "";}
+    if name=="Signed" && integer && !uns(k) {return "";}
+    if name=="Unsigned" && uns(k) {return "";}
+    if name=="Float" && real(k) {return "";}
+    reject(join(type_name(k)," does not satisfy ",name));return "";
+}
+function static_dispatch():string {
+    need("(");let param=identifier();let at=find(type_names,param,false);
+    if at<0 || actuals=="" {reject("dispatch requires an interface type parameter");return "0";}
+    let index=payload(type_names,at);let rules=constraint_at(active_generic,index);let bound_name="";
+    while !bad && rules!="" {
+        let end=split_at(rules,'|');let name=substr(rules,0,end);rules=substr(rules,end+1,len(rules));
+        let pos=find(ia_bucket(name,""),name,false);
+        if pos>=0 && entry_marker(ia_bucket(name,""),pos)!='i' {
+            if bound_name!="" {reject("ambiguous dispatch bound");return "0";}
+            bound_name=name;
+        }
+    }
+    let rule=find(ia_bucket(bound_name,""),bound_name,false);
+    if rule<0 || entry_marker(ia_bucket(bound_name,""),rule)=='i' {reject("dispatch requires an interface bound");return "0";}
+    let n=(long long)index[0]-'0';
+    let method=resolve_bound(bound_name,nth_tag(actuals,n));need(",");
+    if bad {return "0";}
+    return invoke_direct(method,start,"value");
+}
+static let template_frames:string="";
+static let template_frames_big:string="";
+static let template_frames_chunks:string="";
+static let template_frames_tail:string="";
+static let template_frames_len:long long=0;
+function append_template_frame(text:string):void {
+    if len(template_frames_tail)>2048 {if len(template_frames_chunks)>65536 {template_frames_big=concat(template_frames_big,template_frames_chunks);template_frames_chunks="";}template_frames_chunks=concat(template_frames_chunks,template_frames_tail);template_frames_tail="";}
+    template_frames_tail=concat(template_frames_tail,text);
+    template_frames_len=template_frames_len+(long long)len(text);
+}
+function flatten_template_frames():void {
+    if template_frames_big!="" || template_frames_chunks!="" || template_frames_tail!="" {
+        template_frames=join(join(template_frames,template_frames_big,template_frames_chunks),template_frames_tail,"");
+        template_frames_big="";template_frames_chunks="";template_frames_tail="";
+    }
+}
+function concrete_signature(key:string,meta:string,kinds:string):string {
+    let save_start=start;let save_token=token;let save_cursor=cursor;let save_mark=mark;
+    let save_types=type_names;let save_args=actuals;let save_env=record_env;
+    mark=0;read_number(meta);cursor=read_number(meta);advance();
+    type_names="";actuals=kinds;record_env="";
+    let frame=lookup_text(to_bucket(key,""),key);
+    if frame!="" {flatten_template_frames();mark=0;mark=read_number(frame);read_part(template_frames);record_env=read_part(template_frames);}
+    identifier();need("<");let n=0;
+    while !bad {
+        let p=identifier();
+        if take(":") {read_bounds();}
+        type_names=join(join("t",p,":"),number(n),concat(".",type_names));n=n+1;
+        if !take(",") {break;}
+    }
+    need(">");need("(");let args="";
+    if token!=")" {
+        while !bad {
+            identifier();need(":");args=concat(args,annotation());
+            if !take(",") {break;}
+        }
+    }
+    need(")");need(":");let result="o";if !take("void") {result=annotation();}
+    start=save_start;cursor=save_cursor;token=save_token;mark=save_mark;
+    type_names=save_types;actuals=save_args;record_env=save_env;
+    return concat(result,args);
+}
+function inferred_kind():string {
+    if token=="true" || token=="false" {return "b";}
+    if starts_with(token,"\"") {return "s";}
+    let pos=find_binding(token,false);if pos<0 {return "";}
+    let data=binding_payload(pos);
+    if contains_byte("rR&^",binding_tag_byte(pos)) {return substr(data,split_at(data,',')+1,len(data));}
+    if contains_byte("+-",binding_tag_byte(pos)) {return tag_at(data,0);}
+    let k=lower_tag(substr(binding_tag(pos),0,1));
+    if contains_byte("bcdfhjlqsuwv",k[0]) {return k;}
+    return "";
+}
+function infer_types(key:string,arity:long long):string {
+    let pattern=lookup_text(fn_bucket(key,""),key);let i=tag_end(pattern,0);
+    let saved=start;let bindings="";need("(");
+    while !bad && token!=")" && i<(long long)len(pattern) {
+        let param=tag_at(pattern,i);i=tag_end(pattern,i);
+        let k=inferred_kind();advance();
+        if token!="," && token!=")" {break;}
+        if digit(param[0]) && k!="" {
+            let prev=lookup_text(bindings,param);
+            if prev!="" && prev!=k {reject("conflicting inferred types");return "";}
+            bindings=join(join("t",param,":"),k,concat(".",bindings));
+        }
+        if !take(",") {break;}
+    }
+    cursor=saved;advance();let kinds="";
+    for j in range(0,arity) {
+        let k=lookup_text(bindings,number(j));
+        if k=="" {reject("explicit type arguments required");return "";}
+        kinds=concat(kinds,k);
+    }
+    return kinds;
+}
+function generic_call(key:string):string {
+    let pos=find(tpl_bucket(key,""),key,false);
+    if pos<0 {return key;}
+    let meta=payload(tpl_bucket(key,""),pos);mark=0;let arity=read_number(meta);
+    let kinds="";
+    if take("<") {
+        while !bad {
+            kinds=concat(kinds,annotation());
+            if !take(",") {break;}
+        }
+        type_close();
+    }else {kinds=infer_types(key,arity);}
+    if bad {return key;}
+    if arity!=tag_count(kinds) {reject("wrong generic argument count");return key;}
+    for i in range(0,arity) {
+        let rule=constraint_at(key,number(i));
+        if rule!="" {verify_bounds(rule,nth_tag(kinds,i));if bad {return key;}}
+    }
+    let name=join(key,"$",kinds);
+    if find(fn_bucket(name,""),name,false)>=0 {return name;}
+    if emitted_count>=512 {reject("generic instance limit");return key;}
+    let pattern=payload(fn_bucket(key,""),find(fn_bucket(key,""),key,false));let signature="";
+    if contains_byte(pattern,'?') {
+        signature=concrete_signature(key,meta,kinds);if bad {return key;}
+    }else {
+        let i=0;
+        while i<(long long)len(pattern) {
+            let item=tag_at(pattern,i);i=i+(long long)len(item);
+            if digit(item[0]) {item=nth_tag(kinds,(long long)item[0]-'0');}
+            signature=concat(signature,item);
+        }
+    }
+    fn_bucket(name,join(join("f",name,":"),signature,"."));
+    append_pending(join(join(key,"|",join(kinds,"|",field(statement_at))),"|",""));emitted_count=emitted_count+1;
+    return name;
+}
+function instances():void {
+    let i=0;let job=0;let closure_job=0;
+    flatten_record_jobs();
+    while !bad && (i<pending_len || job<record_jobs_len || closure_job<closure_jobs_len()) {
+        if closure_job<closure_jobs_len() {closure_job=lower_closure_job(closure_job);continue;}
+        if job<record_jobs_len {flatten_record_jobs();job=lower_record_job(job);continue;}
+        if i>=(long long)len(pending) {flatten_pending();}
+        let at=i;while pending[i]!='|' {i=i+1;}
+        let key=substr(pending,at,i);i=i+1;at=i;
+        while pending[i]!='|' {i=i+1;}
+        actuals=substr(pending,at,i);i=i+1;at=i;
+        while pending[i]!='|' {i=i+1;}
+        mark=at;generic_site=read_number(pending);generic_name=key;i=i+1;
+        let meta=payload(tpl_bucket(key,""),find(tpl_bucket(key,""),key,false));mark=0;
+        read_number(meta);cursor=read_number(meta);node_pos=read_number(meta);
+        let frame=lookup_text(to_bucket(key,""),key);flatten_statements();let saved=statements;let saved_len=statements_len;
+        if frame!="" {
+            mark=0;let offset=read_number(frame);mark=offset;
+            flatten_template_frames();enclosing_type=read_part(template_frames);record_env=read_part(template_frames);
+            statements=read_part(template_frames);statements_len=(long long)len(statements);node_pos=0;
+            let pos=find(mm_bucket(key,""),key,false);method_mode=substr(mm_bucket(key,""),pos,pos+1);
+            method_modifier="";protected_member=false;
+        }
+        advance();definition(false);actuals="";type_names="";generic_site=0;generic_name="";
+        statements=saved;statements_len=saved_len;record_env="";enclosing_type="";method_mode="";
+    }
+}
+function optional_type():string {
+    resolve_value();
+    if record_env!="" {
+        let p=find(record_env,token,false);
+        if p>=0 {advance();return payload(record_env,p);}
+    }
+    if find(rec_bucket(token,""),token,false)>=0 {
+        let at=start;let base=identifier();let name=record_use(base);
+        if bad {return "";}
+        if token=="(" || token=="." {cursor=at;advance();return "";}
+        if name=="?" {return "?";}
+        return record_id(name);
+    }
+    if type_names!="" {
+        let idx=find(type_names,token,false);
+        if idx>=0 {
+            let code=payload(type_names,idx);advance();
+            if indexing {return code;}
+            let n=(long long)code[0]-'0';return nth_tag(actuals,n);
+        }
+    }
+    let cb=find(cy_bucket(token,""),token,false);
+    if cb>=0 {
+        let after=scan_space_n(source,cursor,source_size);
+        if after>=source_size || text_byte(source,after,source_size)!='(' {let tag=payload(cy_bucket(token,""),cb);advance();return tag;}
+    }
+    let rec=record_id(token);
+    if rec!="" {
+        let after=scan_space_n(source,cursor,source_size);
+        if after>=source_size || (text_byte(source,after,source_size)!='(' && text_byte(source,after,source_size)!='.') {advance();return rec;}
+    }
+    let named=find(et_bucket(token,""),token,false);
+    if named>=0 {
+        let after=scan_space_n(source,cursor,source_size);
+        if after>=source_size || text_byte(source,after,source_size)!='.' {let tag=payload(et_bucket(token,""),named);advance();return tag;}
+    }
+    if take("bool") || take("_Bool") {return "b";}
+    if take("string") {return "s";}
+    if take("float") { // Item 19: no FPU on avr/msp430; cortex-m M4 keeps f32.
+        if ptr16 {reject("float is not supported on avr/msp430 (no FPU; soft-float libcalls are not linked); use integer arithmetic");} return "f";
+    }
+    if take("double") {
+        if tiny_target {reject("double is not supported on avr/msp430/cortex-m (no hardware f64; soft-float libcalls are not linked); use float on cortex-m or integer arithmetic");} return "d";
+    }
+    if take("size_t") || take("uintptr_t") {if ptr16 {return "w";}if arm32 {return "u";}return "q";}
+    if take("intptr_t") || take("ptrdiff_t") {if ptr16 {return "l";}if arm32 {return "c";}return "v";}
+    if take("uint64_t") || take("u64") {return "q";}
+    if take("int64_t") || take("i64") {return "v";}
+    if take("uint32_t") || take("u32") {return "u";}
+    if take("int32_t") || take("i32") {return "c";}
+    if take("uint16_t") || take("u16") {return "w";}
+    if take("int16_t") || take("i16") {return "l";}
+    if take("uint8_t") || take("u8") {return "j";}
+    if take("int8_t") || take("i8") {return "h";}
+    let u=take("unsigned");let marked=u || take("signed");
+    if take("char") {if u || (!marked && unsigned_char_target) {return "j";}return "h";}
+    if take("short") {take("int");if u {return "w";}return "l";}
+    if take("long") {let wide=take("long");take("int");if (arm32 || llp64_target) && !wide {if u {return "u";}return "c";}if u {return "q";}return "v";}
+    if take("int") || marked {if u {return "u";}return "c";}
+    return "";
+}
+function annotation():string {
+    let k=optional_type();
+    if k=="" {reject("expected type");return "v";}
+    return k;
+}
+function maximum(k:string):string {
+    if k=="j" {return "255";} if k=="h" {return "127";}
+    if k=="l" {return "32767";} if k=="w" {return "65535";}
+    if k=="c" {return "2147483647";} if k=="u" {return "4294967295";}
+    if k=="q" {return "18446744073709551615";} return "9223372036854775807";
+}
+function bound(k:string):string {
+    if k=="j" {return "256";} if k=="h" {return "128";}
+    if k=="l" {return "32768";} if k=="w" {return "65536";}
+    if k=="c" {return "2147483648";} if k=="u" {return "4294967296";}
+    if k=="q" {return "18446744073709551616";} return "9223372036854775808";
+}
+function exceeds(v:string,limit:string):bool {
+    if len(v)!=len(limit) {return len(v)>len(limit);}
+    for i in range(0,len(v)) {if v[i]!=limit[i] {return v[i]>limit[i];}}
+    return false;
+}
+function typed(v:string,k:string):Operand { v=literal_materialize(v);
+    let from=kind_of(v);
+    if from=="n" && !is_record(k) && !is_cb(k) && !is_enum(k) && k!="b" && k!="s" && !real(k) {
+        let digits=v;let limit=maximum(k);
+        if starts_with(v,"-") {
+            if uns(k) {reject("negative unsigned literal");}
+            digits=substr(v,1,len(v));limit=bound(k);
+        }
+        if exceeds(digits,limit) {reject("literal out of range");}
+    } else {if from!=k && !bad {
+        let from_meta=closure_meta_of(from);let to_meta=closure_meta_of(k);
+        if from_meta!="" && to_meta!="" && closure_field(to_meta,1)=="n" {
+            if closure_field(from_meta,3)!="0" {
+                reject("borrowed closure cannot escape to a named closure type; drop it or capture by copy/move");
+                return Operand(k,v);
+            }
+            if closure_field(from_meta,4)!="-" && closure_field(from_meta,4)!=type_name(k) {
+                reject("recursive closure must be assigned to its named closure type");
+                return Operand(k,v);
+            }
+            if !ss_closure_flags_ok(from,k) {return Operand(k,v);}
+            if !closure_compatible(from_meta,to_meta) {
+                reject(join("closure signature or mode mismatch, expected ",closure_mode_name(closure_field(to_meta,0)),concat(" ",type_name(k))));
+                return Operand(k,v);
+            }
+            if closure_field(from_meta,1)=="e" {return Operand(k,closure_erase(v,from,k));}
+            let f0=fresh("%v");let f1=fresh("%v");let f2=fresh("%v");let f3=fresh("%b");
+            if !ir_off() {line(join(f0," = extractvalue %rec_",join(type_name(from)," ",join(v,", 0",""))));}
+            if !ir_off() {line(join(f1," = extractvalue %rec_",join(type_name(from)," ",join(v,", 1",""))));}
+            if !ir_off() {line(join(f2," = extractvalue %rec_",join(type_name(from)," ",join(v,", 2",""))));}
+            if !ir_off() {line(join(f3," = extractvalue %rec_",join(type_name(from)," ",join(v,", 3",""))));}
+            let agg=fresh(concat("%",k));
+            if !ir_off() {line(join(agg," = insertvalue %rec_",join(type_name(k)," zeroinitializer, i64 ",join(f0,", 0",""))));}
+            let agg2=fresh(concat("%",k));
+            if !ir_off() {line(join(agg2," = insertvalue %rec_",join(type_name(k)," ",join(agg,", i64 ",join(f1,", 1","")))));}
+            let agg3=fresh(concat("%",k));
+            if !ir_off() {line(join(agg3," = insertvalue %rec_",join(type_name(k)," ",join(agg2,", i64 ",join(f2,", 2","")))));}
+            let agg4=fresh(concat("%",k));
+            if !ir_off() {line(join(agg4," = insertvalue %rec_",join(type_name(k)," ",join(agg3,", i1 ",join(f3,", 3","")))));}
+            return Operand(k,agg4);
+        }
+        if from_meta!="" && closure_field(from_meta,3)!="0" {
+            reject("borrowed closure cannot escape its scope (return, field or collection store); drop it or capture by copy/move");
+            return Operand(k,v);
+        }
+        let got="integer literal";if from!="n" {got=literal_type_label(from);}
+        reject(join("type mismatch, expected ",literal_type_label(k),concat(", got ",got)));
+    } else {if from==k && closure_escape && !bad {
+        let meta=closure_meta_of(k);
+        if meta!="" && closure_field(meta,3)!="0" {
+            reject("borrowed closure cannot escape its scope (return, field or collection store); drop it or capture by copy/move");
+        }
+        if meta!="" && closure_field(meta,4)!="-" {
+            reject("recursive closure must be assigned to its named closure type");
+        }
+    }}}
+    return Operand(k,v);
+}
+function require_type(v:string,flag:bool):void {
+    if flag!=boolean(v) {reject("type mismatch");}
+}
+function translate(tag:string,a:string,b:string):string {
+    for i in range(0,len(a)) {if tag==substr(a,i,i+1) {return substr(b,i,i+1);}}
+    return tag;
+}
+function lower_tag(tag:string):string {return translate(tag,"BCDFHJLQSUWVEGIKY","bcdfhjlqsuwvegiky");}
+function upper_tag(tag:string):string {return translate(tag,"bcdfhjlqsuwvegiky","BCDFHJLQSUWVEGIKY");}
+function extend(k:string):string {if uns(k) || k=="b" {return "zext";}return "sext";}
+function conversion(result:string,op:string,from:string,v:string,to:string):void {
+    if !ir_off() {line(join(result," = ",join(op," ",join(from," ",join(v," to ",to)))));}
+}
+function cast_number(v:string,k:string):string {
+    let src=kind_of(v);
+    if is_cb(k) || is_record(k) || is_cb(src) || is_record(src) || is_enum(k) || src=="s" || k=="s" {reject("expected numeric cast");return "0";}
+    if is_enum(src) {src="c";} // enum underlying type is int (SEMANTICS.md S2.7)
+    if src=="n" {src="v";typed(v,src);}
+    if src==k && kind_of(v)!="n" {return v;}
+    let to=llvm(k);let from=llvm(src);let r=fresh(concat("%",k));
+    if k=="b" {
+        if real(src) {if !ir_off() {line(join(r," = fcmp une ",join(from," ",concat(v,", 0.0"))));}}
+        else {if !ir_off() {line(join(r," = icmp ne ",join(from," ",concat(v,", 0"))));}}
+    } else {
+        if real(k) {
+            let op="sitofp";if uns(src) || src=="b" {op="uitofp";}
+            if src=="d" {op="fptrunc";} if src=="f" {op="fpext";}
+            conversion(r,op,from,v,to);
+        } else {
+            if real(src) {
+                // In double precision, the interval (-129,128) truncates into i8.
+                // For i64 no double represents a value between MIN-1 and MIN.
+                let d=v;if src=="f" {d=cast_number(v,"d");}
+                let low="-1.0";let pred="ule";
+                if k=="h" {low="-129.0";} if k=="l" {low="-32769.0";}
+                if k=="c" {low="-2147483649.0";}
+                if k=="v" {low="-9223372036854775808.0";pred="ult";}
+                let lo=fresh("%t");let hi=fresh("%t");
+                if !ir_off() {line(join(lo," = fcmp ",join(pred," double ",join(d,", ",low))));}guard_reason(lo,"cast out of range");
+                if !ir_off() {line(join(hi," = fcmp uge double ",join(d,", ",concat(bound(k),".0"))));}guard_reason(hi,"cast out of range");
+                let op="fptosi";if uns(k) {op="fptoui";}
+                conversion(r,op,"double",d,to);
+            } else {
+                let wide=fresh("%t");let back=fresh("%t");let lost=fresh("%t");
+                conversion(wide,extend(src),from,v,"i128");
+                conversion(r,"trunc","i128",wide,to);
+                conversion(back,extend(k),to,r,"i128");
+                if !ir_off() {line(join(lost," = icmp ne i128 ",join(back,", ",wide)));}guard_reason(lost,"cast out of range");
+            }
+        }
+    }
+    return r;
+}
+function float_binary(op:string,k:string,args:string):string {
+    // Inferred literals: same item 19 float rule as optional_type.
+    if ptr16 || (tiny_target && k=="d") {reject("floating point is not supported on this target (no hardware float; soft-float libcalls are not linked)");return "0";}
+    let code="";
+    if op=="+" {code="fadd";} if op=="-" {code="fsub";}
+    if op=="*" {code="fmul";} if op=="/" {code="fdiv";}
+    if op=="==" {code="fcmp oeq";} if op=="!=" {code="fcmp une";}
+    if op=="<" {code="fcmp olt";} if op==">" {code="fcmp ogt";}
+    if op=="<=" {code="fcmp ole";} if op==">=" {code="fcmp oge";}
+    if code=="" {reject("invalid floating operator");return "0";}
+    let kind=k;if starts_with(code,"fcmp") {kind="b";}
+    let r=fresh(concat("%",kind));let ty=llvm(k);if !ir_off() {line(join(r," = ",join(code," ",join(ty," ",args))));}return r;
+}
+// ---- DWARF variable types (0.84) ----
+// Build DIType metadata bodies for dbg_declare_var (core owns ids
+function dbg_align_up(value:long long,align:long long):long long {
+    if align<=1 {return value;}return ((value+align-1)/align)*align;
+}
+function dbg_size_of(k:string,depth:long long):long long {
+    if is_record(k) {
+        if depth>8 {return 8;}
+        let fields=record_fields(type_name(k));let i=0;let offset=0;let largest=0;
+        let is_packed=find(pk_bucket(type_name(k),""),type_name(k),false)>=0;
+        let overlap=find(un_bucket(type_name(k),""),type_name(k),false)>=0;
+        while i<(long long)len(fields) {
+            let tag=tag_at(fields,i);i=tag_end(fields,i);
+            while i<(long long)len(fields) && fields[i]!=',' {i=i+1;}
+            i=i+1;
+            let size=dbg_size_of(tag,depth+1);
+            if size>largest {largest=size;}
+            if !overlap {
+                let align=size;if align>8 {align=8;}
+                if is_packed {align=1;}
+                offset=dbg_align_up(offset,align)+size;
+            }
+        }
+        if overlap {return largest;}
+        let align=largest;if align>8 {align=8;}
+        if is_packed {align=1;}
+        return dbg_align_up(offset,align);
+    }
+    if k=="b" || k=="h" || k=="j" {return 1;}
+    if k=="l" || k=="w" {return 2;}
+    if k=="c" || k=="u" || k=="f" || is_enum(k) {return 4;}
+    return 8;
+}
+function dbg_basic(name:string,size_bits:long long,encoding:string):long long {
+    return dbg_type_id(concat(join("!DIBasicType(name: \"",dbg_escape(name),"\""),
+        join(", size: ",number(size_bits),join(", encoding: ",encoding,")"))));
+}
+function dbg_pointer_type(base_id:long long,name:string):long long {
+    return dbg_type_id(concat(join("!DIDerivedType(tag: DW_TAG_pointer_type, name: \"",
+        dbg_escape(name),"\""),
+        join(", baseType: !",number(base_id),", size: 64)")));
+}
+function dbg_type_of(k:string,depth:long long):long long {
+    if is_record(k) {
+        let name=type_name(k);
+        if depth>8 {return dbg_type_id(concat(join("distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"",dbg_escape(name),"\""),", flags: DIFlagFwdDecl)"));}
+        let fields=record_fields(name);let i=0;let offset=0;let members="";
+        let is_packed=find(pk_bucket(name,""),name,false)>=0;
+        let overlap=find(un_bucket(name,""),name,false)>=0;
+        while i<(long long)len(fields) {
+            let tag=tag_at(fields,i);i=tag_end(fields,i);
+            let begin=i;while i<(long long)len(fields) && fields[i]!=',' {i=i+1;}
+            let field=substr(fields,begin,i);i=i+1;
+            let size=dbg_size_of(tag,depth+1);
+            let align=size;if align>8 {align=8;}
+            if is_packed || overlap {align=1;}
+            if !overlap {offset=dbg_align_up(offset,align);}
+            let member_offset=offset;if overlap {member_offset=0;}
+            let member_id=dbg_type_id(concat(join("!DIDerivedType(tag: DW_TAG_member, name: \"",
+                dbg_escape(field),"\""),
+                join(", baseType: !",number(dbg_type_of(tag,depth+1)),
+                join(", size: ",number(size*8),
+                join(", offset: ",number(member_offset*8),")")))));
+            if members!="" {members=concat(members,", ");}
+            members=join(members,"!",number(member_id));
+            if !overlap {offset=offset+size;}
+        }
+        let total=dbg_size_of(k,depth);
+        return dbg_type_id(concat(join("distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"",
+            dbg_escape(name),"\""),
+            join(", size: ",number(total*8),
+            join(", elements: !{",members,"})"))));
+    }
+    if is_enum(k) {return dbg_basic(type_name(k),32,"DW_ATE_signed");}
+    if is_cb(k) {return dbg_pointer_type(dbg_basic("void",0,"DW_ATE_address"),type_name(k));}
+    if k=="s" {return dbg_pointer_type(dbg_basic("char",8,"DW_ATE_signed_char"),"string");}
+    if k=="b" {return dbg_basic("bool",8,"DW_ATE_boolean");}
+    if k=="f" {return dbg_basic("float",32,"DW_ATE_float");}
+    if k=="d" {return dbg_basic("double",64,"DW_ATE_float");}
+    if k=="o" {return dbg_basic("void",0,"DW_ATE_address");}
+    let encoding="DW_ATE_signed";if uns(k) {encoding="DW_ATE_unsigned";}
+    return dbg_basic(type_name(k),scalar_width(k),encoding);
+}
+function dbg_declare_binding(key:string,tag:string,ptr:string):void {
+    if !debug_info || !writing || dbg_current<0 {return;}
+    if contains_byte(key,'$') {return;}
+    if starts_with(ptr,"%this,") {
+        let record=substr(ptr,6,len(ptr));
+        dbg_declare_var(key,"%this",dbg_pointer_type(dbg_type_of(record,0),type_name(record)));
+        return;
+    }
+    let comma=split_at(ptr,',');
+    if comma<(long long)len(ptr) && starts_with(ptr,"%slot") {
+        let record=substr(ptr,comma+1,len(ptr));
+        dbg_declare_var(key,substr(ptr,0,comma),dbg_type_of(record,0));
+        return;
+    }
+    let percent=split_at(ptr,'%');
+    if percent>=(long long)len(ptr) {return;}
+    let slot=substr(ptr,percent,len(ptr));
+    if !starts_with(slot,"%slot") {return;}
+    let kind=substr(ptr,0,percent);
+    if kind=="" {
+        kind=translate(tag,"BCDFHJLQSUWVEGIKY","bcdfhjlqsuwvegiky");
+        if len(kind)!=1 {return;}
+    }
+    dbg_declare_var(key,slot,dbg_type_of(kind,0));
+}
+function declare_slot_root(key:string,tag:string,ptr:string,root:string):void {
+    if key=="super" && enclosing_type!="" {reject("super is reserved in methods");return;}
+    if key=="self" && enclosing_type!="" && !starts_with(ptr,"%this,") {reject("self is reserved in methods");return;}
+    if indexing_globals {if find(mod_bucket(key,""),key,false)>=0 {reject("duplicate variable");return;}}
+    else {if find_binding(key,true)>=0 {reject("duplicate variable");return;}}
+    register_binding(key,tag,ptr,root);
+    dbg_declare_binding(key,tag,ptr);
+}
+function declare_slot(key:string,tag:string,ptr:string):void {declare_slot_root(key,tag,ptr,"");}
+function store_value(ptr:string,item:Operand):void {
+    if show_tir {trace_ir(join("store ",type_name(item.kind),join(" ",item.value,concat(" -> ",ptr))));}
+    let ty=llvm(item.kind);let addr=memory_address(ptr);if !ir_off() {line(join(join("store ",ty," "),item.value,concat(", ptr ",addr)));}
+}
+function allocate(ty:string):string {
+    let ptr=concat("%slot",number(slots));slots=slots+1;if ir_off() {return ptr;}
+    if len(allocations)>2048 {if len(alloc_chunks)>65536 {alloc_big=concat(alloc_big,alloc_chunks);alloc_chunks="";}alloc_chunks=concat(alloc_chunks,allocations);allocations="";}
+    allocations=join(allocations,ptr,join(" = alloca ",ty,"\n"));
+    return ptr;
+}
+function bind(key:string,item:Operand,fixed:bool):void {
+    let tag=item.kind;
+    if is_cb(tag) || is_enum(tag) {
+        let ptr=allocate(llvm(tag));let mode="+";if fixed {mode="-";}
+        declare_slot(key,mode,concat(tag,ptr));store_value(ptr,item);return;
+    }
+    if is_record(tag) {
+        let mode="r";if fixed {mode="R";} if resource_kind(tag) {mode="&";if fixed {mode="^";}}
+        let ptr=literal_pending_slot_for(item);if ptr=="" {ptr=allocate(llvm(tag));store_value(ptr,item);}
+        declare_slot(key,mode,join(ptr,",",tag));
+        must_use_track(key,tag);return;
+    }
+    if fixed {tag=upper_tag(tag);}
+    let ptr=allocate(llvm(item.kind));
+    declare_slot(key,tag,ptr);store_value(ptr,item);
+}
+function load_slot(k:string,ptr:string):string {
+    let value=fresh(concat("%",k));
+    if show_tir {trace_ir(join(value," = load ",join(type_name(k)," ",ptr)));}
+    let ty=llvm(k);let addr=memory_address(ptr);if !ir_off() {line(join(value," = load ",join(ty,", ptr ",addr)));}return value;
+}
+function widen(v:string):string {
+    let k=kind_of(v);
+    if is_cb(k) || is_record(k) || k=="s" || k=="b" || real(k) {reject("integer expected");return "0";}
+    if k=="n" {typed(v,"v");return v;}
+    if llvm(k)=="i64" {return v;}
+    let out=fresh("%v");conversion(out,extend(k),llvm(k),v,"i64");return out;
+}
+function checked_binary(op:string,a:string,b:string):BinaryIR {
+    let k=kind_of(a);if k=="n" {k=kind_of(b);} if k=="n" {k="v";}
+    if is_cb(k) || is_record(k) {reject("invalid aggregate or callback operation");}
+    if is_enum(k) && op!="==" && op!="!=" {reject("enum supports equality only");}
+    let x=typed(a,k);let y=typed(b,k);let category=binary_class(k,op);
+    if category==0 {reject("invalid operator for operand type");}
+    let result=k;
+    if precedence(op)==6 || precedence(op)==7 {result="b";}
+    return BinaryIR(category,op,x,y,result);
+}
+static let hidden_method:bool=false;
+function arity_key(id:string,count:long long):string {
+    let first=find(fn_bucket(id,""),id,false);
+    if first<0 || tag_count(payload(fn_bucket(id,""),first))==count+1 {return id;}
+    return join(id,"$",number(count));
+}
+function choose_method(id:string):string {
+    if find(ov_bucket(id,""),id,false)<0 {return id;}
+    // Count complete expressions, including nested generic calls and match arms.
+    let resume=start;let count=0;
+    if token!=")" {
+        while !bad {
+            parse_tree();count=count+1;
+            if !take(",") {break;}
+        }
+    }
+    if bad {return id;}
+    cursor=resume;advance();
+    let key=arity_key(id,count);
+    if find(mm_bucket(key,""),key,false)<0 {reject("no overload for this argument count");}
+    return key;
+}
+function operator_name(op:string):string {
+    if op=="+" {return "$add";}
+    if op=="-" {return "$sub";}
+    if op=="*" {return "$mul";}
+    if op=="/" {return "$div";}
+    if op=="==" {return "$eq";}
+    if op=="!=" {return "$ne";}
+    if op==">" {return "$gt";}
+    if op=="<" {return "$lt";}
+    if op==">=" {return "$ge";}
+    if op=="<=" {return "$le";}
+    return "";
+}
+function record_binary(op:string,a:string,b:string):string {
+    if in_interrupt {reject("interrupt handler must be a leaf");return "0";}
+    let k=kind_of(a);let owner=type_name(k);let name=operator_name(op);
+    let id=member_id(owner,name);let at=find(fn_bucket(id,""),id,false);
+    if name=="" || at<0 || kind_of(b)!=k {reject("no matching record operator");return "0";}
+    if !visible_member(owner,name) {return "0";}
+    let sig=payload(fn_bucket(id,""),at);let result=tag_at(sig,0);
+    let ptr=allocate(llvm(k));store_value(ptr,Operand(k,a));
+    let out=fresh(concat("%",result));
+    let rty=llvm(result);let kty=llvm(k);if !ir_off() {let head=join(out," = call ",join(rty,function_prefix,id));
+    line(join(head,join("(ptr ",ptr,", "),join(kty," ",concat(b,")"))));}
+    return out;
+}
+function binary(op:string,a:string,b:string):string {
+    if is_record(kind_of(a)) {return record_binary(op,a,b);}
+    let ir=checked_binary(op,a,b);
+    if bad {return "0";}
+    let out=lower_binary(ir);
+    if show_tir {
+        let x=ir.left;
+        trace_ir(join(join(out," : ",type_name(ir.output))," = ",join(type_name(x.kind)," ",join(a,join(" ",op," "),b))));
+    }
+    return out;
+}
+function lower_binary(node:BinaryIR):string {
+    let x=node.left;let y=node.right;let k=x.kind;
+    let op=node.op;let a=x.value;let b=y.value;
+    let args="";if !ir_off() {args=join(a,", ",b);}let ty=llvm(k);
+    if node.category==2 {return float_binary(op,k,args);}
+    let unsigned_op=uns(k);let sign="s";if unsigned_op {sign="u";}
+    if node.category==1 {
+        let pred="eq";
+        if op=="!=" {pred="ne";}
+        if op=="<" {pred=concat(sign,"lt");}
+        if op==">" {pred=concat(sign,"gt");}
+        if op=="<=" {pred=concat(sign,"le");}
+        if op==">=" {pred=concat(sign,"ge");}
+        if k=="b" && precedence(op)==7 {reject("ordered comparison requires integers");}
+        if k=="s" {
+            if freestanding {reject("string comparison requires hosted mode");return "0";}
+            let cmp=fresh("%t");
+            if !ir_off() {line(join(cmp," = call i32 @strcmp(ptr ",join(a,", ptr ",concat(b,")"))));args=concat(cmp,", 0");}ty="i32";
+        }
+        let flag=fresh("%b");
+        if !ir_off() {line(join(flag," = icmp ",join(pred,join(" ",ty," "),args)));}return flag;
+    }
+    if k=="b" || k=="s" {reject("arithmetic requires integers");return "0";}
+    let result=fresh(concat("%",k));let suffix="";if !ir_off() {suffix=join(" ",ty," ");}
+    let width=width_of(k);let minimum="";if !ir_off() {minimum=concat("-",bound(k));}
+    if node.category==4 || node.category==5 {
+        let kind="and";
+        if op=="|" {kind="or";} if op=="^" {kind="xor";}
+        if node.category==5 {
+            if !(const_small(b) && const_value>=0 && const_value<scalar_width(k)) {
+            let outside=fresh("%t");
+            if !ir_off() {line(join(outside," = icmp uge",join(suffix,b,concat(", ",width))));}guard_reason(outside,"shift count out of range");}
+            kind="shl";
+            if op==">>" {kind="ashr";if unsigned_op {kind="lshr";}}
+        }
+        if !ir_off() {line(join(result," = ",join(kind,suffix,args)));}return result;
+    }
+    if node.category==6 {
+        // Item 19: 64-bit div/rem = __divdi3 libcall, none linked; reject located. Checked add/sub/mul stay (inline overflow + panic).
+        if tiny_target && scalar_width(k)==64 {reject("64-bit division/remainder is not supported on avr/msp430/cortex-m (would require a __divdi3-class libcall and none is linked); use 32-bit division");return "0";}
+        if !(const_small(b) && const_value!=0 && (unsigned_op || const_value!=-1)) {
+        let zero=fresh("%t");
+        if !ir_off() {line(join(zero," = icmp eq",join(suffix,b,", 0")));}guard_reason(zero,"division by zero");
+        if !unsigned_op {
+            let minval=fresh("%t");let neg=fresh("%t");let overflow=fresh("%t");
+            if !ir_off() {line(join(minval," = icmp eq",join(suffix,a,concat(", ",minimum))));}
+            if !ir_off() {line(join(neg," = icmp eq",join(suffix,b,", -1")));}
+            if !ir_off() {line(join(overflow," = and i1 ",join(minval,", ",neg)));}guard_reason(overflow,"division overflow");
+        }}
+        let kind="div";if op=="%" {kind="rem";}
+        if !ir_off() {line(join(result," = ",join(concat(sign,kind),suffix,args)));}return result;
+    }
+    let kind="add";if op=="-" {kind="sub";} if op=="*" {kind="mul";}
+    if arith_proven(op,a,b,scalar_width(k),unsigned_op) || (op=="+" && k=="v" && statement_at==step_no_overflow_at) {if !ir_off() {line(join(result," = ",join(kind,suffix,args)));}return result;}
+    let pair=fresh("%pair");let flag=fresh("%t");
+    if !ir_off() {let tuple=join("{",ty,",i1} ");
+    let intrinsic=join(concat(sign,kind),".with.overflow.",ty);
+    let call=join(pair," = call ",join(tuple,"@llvm.",intrinsic));
+    line(join(call,"(",join(join(ty," ",a),", ",join(ty," ",concat(b,")")))));
+    line(join(result," = extractvalue ",join(tuple,pair,", 0")));
+    line(join(flag," = extractvalue ",join(tuple,pair,", 1")));}guard_reason(flag,"arithmetic overflow");return result;
+}
+function split_at(text:string,sep:unsigned char):long long {
+    let i=0;
+    while i<(long long)len(text) && text[i]!=sep {i=i+1;}
+    return i;
+}
+function array_decl(key:string,k:string,fixed:bool):void {
+    if in_interrupt {reject("local arrays in interrupt handler");return;}
+    if is_cb(k) || is_record(k) || is_enum(k) || k=="s" || k=="" {reject("expected numeric or bool array");return;}
+    let n=token;
+    if n=="" || len(n)>5 {reject("invalid array length");return;}
+    let count=0;
+    for i in range(0,len(n)) {
+        if !digit(n[i]) {reject("expected array length");return;}
+        count=count*10+((long long)n[i]-'0');
+    }
+    if count<1 || count>65536 {reject("array length outside 1..65536");return;}
+    advance();need("]");need("=");need("[");
+    let ty=llvm(k);let layout=join("[",number(count),join(" x ",ty,"]"));
+    let ptr=allocate(layout);
+    // Huge aggregate zeroinitializer store crashes LLVM SelectionDAG at
+    // 65536 elements; zero large arrays with llvm.memset (seed mirrors).
+    if count>=4096 {
+        memset_used=true;let elem_bytes=scalar_width(k)/8;if k=="b" {elem_bytes=1;}
+        if !ir_off() {line(join("call void @llvm.memset.p0.i64(ptr align ",number(elem_bytes),join(" ",ptr,join(", i8 0, i64 ",number(count*elem_bytes),", i1 false)"))));}
+    }else {if !ir_off() {line(join("store ",layout,concat(" zeroinitializer, ptr ",ptr)));}}
+    let j=0;
+    if token!="]" {
+        while !bad {
+            if j>=count {reject("excess initializer");return;}
+            let value=typed(expression(k),k);
+            let p=fresh("%p");
+            if !ir_off() {line(join(p," = getelementptr ",join(ty,", ptr ",join(ptr,", i64 ",number(j)))));}
+            store_value(p,value);j=j+1;
+            if !take(",") {break;}
+        }
+    }
+    need("]");need(";");
+    let tag="a";if fixed {tag="A";}
+    declare_slot(key,tag,join(k,ptr,concat(",",number(count))));
+}
+static let record_ir:string="";static let layout_big:string="";static let layout_chunks:string="";
+static let table_ir_big:string="";
+static let table_ir_chunks:string="";
+static let table_ir_tail:string="";
+function append_table_ir(text:string):void {if ir_off() {return;}
+    if len(table_ir_tail)>2048 {if len(table_ir_chunks)>65536 {table_ir_big=concat(table_ir_big,table_ir_chunks);table_ir_chunks="";}table_ir_chunks=concat(table_ir_chunks,table_ir_tail);table_ir_tail="";}
+    table_ir_tail=concat(table_ir_tail,text);
+}
+function flatten_layout():void {
+    if layout_big!="" || layout_chunks!="" {
+        record_ir=join(join(layout_big,layout_chunks,record_ir),"","");
+        layout_big="";layout_chunks="";
+    }
+    if table_ir_big!="" || table_ir_chunks!="" || table_ir_tail!="" {
+        table_ir=join(join(table_ir,table_ir_big,table_ir_chunks),table_ir_tail,"");
+        table_ir_big="";table_ir_chunks="";table_ir_tail="";
+    }
+}
+static let enclosing_type:string="";
+static let owner_site:long long=-1;
+function resource_kind(k:string):bool {
+    return is_record(k) && find(rn_bucket(type_name(k),""),type_name(k),false)>=0;
+}
+function destroy_object(data:string):void {
+    let sep=split_at(data,',');let k=substr(data,sep+1,len(data));
+    if !ir_off() {line(join(join("call void @cleanup$",type_name(k),"(ptr "),substr(data,0,sep),")"));}
+}
+function emit_cleanups():void {
+    dbg_current=-1;
+    for n in range(0,record_count) {
+        let k=record_tag(n);
+        if !resource_kind(k) {continue;}
+        let ty=type_name(k);let name=member_id(ty,"destructor");
+        panic_register_symbol(join("cleanup$",ty,""),join(ty,".destructor",""));
+        line(join("define internal void @cleanup$",ty,"(ptr %root) {"));
+        install_table(ty,"%root");
+        if find(mm_bucket(name,""),name,false)>=0 {
+            line(join(join("call void",function_prefix,name),"(ptr %root)",""));
+        }
+        let fields=record_fields(ty);
+        let i=0;let j=0;let cleanup="";
+        while i<(long long)len(fields) {
+            let item=tag_at(fields,i);
+            if resource_kind(item) && !matches(fields,tag_end(fields,i),split_at(substr(fields,i,len(fields)),',')+i,"$storage") {
+                let ptr=field_pointer(ty,"%root",j);
+                cleanup=join(join("call void @cleanup$",type_name(item),"(ptr "),ptr,concat(")\n",cleanup));
+            }
+            while fields[i]!=',' {i=i+1;}
+            i=i+1;j=j+1;
+        }
+        line(cleanup);
+        if find(st_bucket(ty,""),ty,false)>=0 {
+            let elem=lookup_text(st_bucket(ty,""),ty);
+            if resource_kind(elem) {
+                line("%dcnt = alloca i64");
+                let base=get_ptr("%root");
+                let len_ptr=fresh("%p");line(concat(len_ptr," = getelementptr {ptr,i64,i64}, ptr %root, i32 0, i32 1"));
+                destroy_range(elem,base,load_slot("v",len_ptr),"%dcnt");
+            }
+            free_collection("x%root");
+        }
+        line("ret void\n}");
+    }
+}
+function transfer_return():void {
+    let key=identifier();need(";");let at=find_binding(key,false);
+    if at>=0 && binding_state(at)!="" && consumed(at,key) {return;}
+    if at<0 || unsafe_depth!=0 {
+        reject("return move requires an unborrowed owner");return;
+    }
+    let v="";
+    if contains_byte("&^",binding_tag_byte(at)) {
+        let data=binding_payload(at);let sep=split_at(data,',');
+        if substr(data,sep+1,len(data))!=returning {reject("resource return type mismatch");return;}
+        if listed(exposed_slots,binding_root(at)) || listed(live_slots,binding_root(at)) {reject("resource address exposed");return;}
+        record_sensitive(key,at);
+        v=load_slot(returning,substr(data,0,sep));
+    }else {
+        // Copyable value: move is a no-op transfer of the copy.
+        let place=location(key,false);
+        if place.kind!=returning {reject("return move type mismatch");return;}
+        v=load_slot(returning,place.value);
+    }
+    // Only this exit edge transfers ownership. Other branches still own it.
+    let saved=binding_capture();
+    set_binding_state(at,"return");
+    release(true);binding_restore(saved);
+    abi_emit_return(returning,v);
+}
+static let method_mode:string="";
+static let ctor_fields:string="";
+static let ctor_ptr:string="";
+static let ctor_index:long long=0;

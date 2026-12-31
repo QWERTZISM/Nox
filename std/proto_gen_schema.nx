@@ -1,0 +1,873 @@
+// SPDX-License-Identifier: MIT
+// nx-proto: standalone .proto -> Nox codec generator
+// (item 13 tranche D, bproto depth). Pure Nox; the
+// Python tools/proto_codegen.py remains for the older
+// subset. nx-proto adds what that generator rejects:
+// map fields (deterministic PdMap encoding), oneof
+// (last-one-wins, case tracking, setters), reserved
+// range/name validation, and duplicate field
+// number/name detection. Generated services validate
+// call metadata through std/grpc_depth.nx.
+//
+//   nx-proto input.proto -o output.nx
+//            [--import-prefix std:web/]
+//   nx-proto --check input.proto
+//   nx-proto --version | --help
+//
+// Subset: syntax proto3 (proto2 labels accepted),
+// package, import (accepted; types must be defined in
+// this file), message (nested), enum, oneof,
+// map<K,V> with K in string/bool/int32/int64/uint32/
+// uint64, repeated/optional/required, reserved,
+// service/rpc with streaming. Field options are
+// accepted; only [packed=true/false] is honoured,
+// the rest are ignored (labelled in generated code).
+// Unsupported with a clear error, never silently
+// dropped: groups, extensions/extend, custom option
+// semantics, well-known-type imports, editions.
+// Map values are accessed through PdMap raw accessors
+// (put_s_varint/get_s_len/...); sint values need
+// pb_zigzag32/64 conversion by the caller, message
+// values are entry payloads decoded with Msg.decode.
+// Exit codes: 0 ok, 1 parse/generate/IO error,
+// 2 usage.
+import "string.nx";
+import "fs.nx";
+import "nx/sys.nx";
+
+class GField {
+    public let label:string;
+    public let typ:string;
+    public let name:string;
+    public let number:long long;
+    public let packed:long long;
+    public let oneof_name:string;
+    public let is_map:bool;
+    public let map_key:string;
+    public let map_value:string;
+    public constructor() {
+        self.label="";
+        self.typ="";
+        self.name="";
+        self.number=0;
+        self.packed=-1;
+        self.oneof_name="";
+        self.is_map=false;
+        self.map_key="";
+        self.map_value="";
+    }
+    public const function clone():GField {
+        let out=GField();
+        out.label=self.label;
+        out.typ=self.typ;
+        out.name=self.name;
+        out.number=self.number;
+        out.packed=self.packed;
+        out.oneof_name=self.oneof_name;
+        out.is_map=self.is_map;
+        out.map_key=self.map_key;
+        out.map_value=self.map_value;
+        return move out;
+    }
+}
+class GMessage {
+    public let name:string;
+    public let nix_name:string;
+    public let fields:Vector<GField>;
+    public let oneofs:Vector<string>;
+    public let reserved_lo:Vector<long long>;
+    public let reserved_hi:Vector<long long>;
+    public let reserved_names:Vector<string>;
+    public constructor(name:string,nix_name:string) {
+        self.name=name;
+        self.nix_name=nix_name;
+        self.fields=Vector<GField>();
+        self.oneofs=Vector<string>();
+        self.reserved_lo=Vector<long long>();
+        self.reserved_hi=Vector<long long>();
+        self.reserved_names=Vector<string>();
+    }
+    public function clone():GMessage {
+        let out=GMessage(self.name,self.nix_name);
+        for i in range(0,self.fields.length()) {
+            let field_copy=self.fields.at(i);
+            out.fields.push(field_copy.clone());
+        }
+        for i in range(0,self.oneofs.length()) {
+            out.oneofs.push(self.oneofs.at(i));
+        }
+        for i in range(0,self.reserved_lo.length()) {
+            out.reserved_lo.push(self.reserved_lo.at(i));
+            out.reserved_hi.push(self.reserved_hi.at(i));
+        }
+        for i in range(0,self.reserved_names.length()) {
+            out.reserved_names.push(
+                self.reserved_names.at(i));
+        }
+        return move out;
+    }
+}
+class GEnum {
+    public let name:string;
+    public let nix_name:string;
+    public let values:Vector<string>;
+    public let numbers:Vector<long long>;
+    public constructor(name:string,nix_name:string) {
+        self.name=name;
+        self.nix_name=nix_name;
+        self.values=Vector<string>();
+        self.numbers=Vector<long long>();
+    }
+    public function clone():GEnum {
+        let out=GEnum(self.name,self.nix_name);
+        for i in range(0,self.values.length()) {
+            out.values.push(self.values.at(i));
+            out.numbers.push(self.numbers.at(i));
+        }
+        return move out;
+    }
+}
+class GRpc {
+    public let name:string;
+    public let req:string;
+    public let resp:string;
+    public let req_stream:bool;
+    public let resp_stream:bool;
+    public constructor() {
+        self.name="";
+        self.req="";
+        self.resp="";
+        self.req_stream=false;
+        self.resp_stream=false;
+    }
+    public const function clone():GRpc {
+        let out=GRpc();
+        out.name=self.name;
+        out.req=self.req;
+        out.resp=self.resp;
+        out.req_stream=self.req_stream;
+        out.resp_stream=self.resp_stream;
+        return move out;
+    }
+}
+class GService {
+    public let name:string;
+    public let rpcs:Vector<GRpc>;
+    public constructor(name:string) {
+        self.name=name;
+        self.rpcs=Vector<GRpc>();
+    }
+    public function clone():GService {
+        let out=GService(self.name);
+        for i in range(0,self.rpcs.length()) {
+            let rpc_copy=self.rpcs.at(i);
+            out.rpcs.push(rpc_copy.clone());
+        }
+        return move out;
+    }
+}
+class GSchema {
+    public let package_name:string;
+    public let syntax_name:string;
+    public let messages:Vector<GMessage>;
+    public let enums:Vector<GEnum>;
+    public let services:Vector<GService>;
+    public constructor() {
+        self.package_name="";
+        self.syntax_name="";
+        self.messages=Vector<GMessage>();
+        self.enums=Vector<GEnum>();
+        self.services=Vector<GService>();
+    }
+    public function field_count():long long {
+        let total:long long=0;
+        let n=self.messages.length();
+        for i in range(0,n) {
+            let msg=self.messages.remove(0);
+            total=total+msg.fields.length();
+            self.messages.push(move msg);
+        }
+        return total;
+    }
+}
+
+// ---- tokenizer ----
+class GTokenStream {
+    public let tokens:Vector<string>;
+    public let lines:Vector<long long>;
+    public constructor() {
+        self.tokens=Vector<string>();
+        self.lines=Vector<long long>();
+    }
+}
+function g_is_ident_start(b:unsigned char):bool {
+    return (b>=97 && b<=122) || (b>=65 && b<=90)
+        || b==95;
+}
+function g_is_ident_char(b:unsigned char):bool {
+    return g_is_ident_start(b) || (b>=48 && b<=57);
+}
+function g_tokenize(text:String):GTokenStream {
+    let out=GTokenStream();
+    let i:long long=0;
+    let line:long long=1;
+    while i<text.length() {
+        let b=text.byte_at(i);
+        if b==10 {line=line+1;i=i+1;continue;}
+        if b==32 || b==9 || b==13 {i=i+1;continue;}
+        if b==47 && i+1<text.length()
+                && text.byte_at(i+1)==47 {
+            while i<text.length()
+                    && text.byte_at(i)!=10 {
+                i=i+1;
+            }
+            continue;
+        }
+        if b==47 && i+1<text.length()
+                && text.byte_at(i+1)==42 {
+            i=i+2;
+            while i+1<text.length()
+                    && !(text.byte_at(i)==42
+                         && text.byte_at(i+1)==47) {
+                if text.byte_at(i)==10 {
+                    line=line+1;
+                }
+                i=i+1;
+            }
+            i=i+2;
+            continue;
+        }
+        if b==34 {
+            let start=i;
+            i=i+1;
+            while i<text.length()
+                    && text.byte_at(i)!=34 {
+                if text.byte_at(i)==92 {i=i+1;}
+                if i<text.length()
+                        && text.byte_at(i)==10 {
+                    line=line+1;
+                }
+                i=i+1;
+            }
+            i=i+1;
+            let token=text.substring(start,i);
+            out.tokens.push(token.to_string());
+            out.lines.push(line);
+            continue;
+        }
+        if g_is_ident_start(b) {
+            let start=i;
+            while i<text.length()
+                    && (g_is_ident_char(text.byte_at(i))
+                        || (text.byte_at(i)==46
+                            && i+1<text.length()
+                            && g_is_ident_start(
+                                text.byte_at(i+1)))) {
+                i=i+1;
+            }
+            let token=text.substring(start,i);
+            out.tokens.push(token.to_string());
+            out.lines.push(line);
+            continue;
+        }
+        if (b>=48 && b<=57)
+                || (b==45 && i+1<text.length()
+                    && text.byte_at(i+1)>=48
+                    && text.byte_at(i+1)<=57) {
+            let start=i;
+            i=i+1;
+            while i<text.length()
+                    && text.byte_at(i)>=48
+                    && text.byte_at(i)<=57 {
+                i=i+1;
+            }
+            let token=text.substring(start,i);
+            out.tokens.push(token.to_string());
+            out.lines.push(line);
+            continue;
+        }
+        let token=text.substring(i,i+1);
+        out.tokens.push(token.to_string());
+        out.lines.push(line);
+        i=i+1;
+    }
+    return move out;
+}
+function g_unquote(token:string):string {
+    if len(token)>=2 && token[0]==34 {
+        return substr(token,1,(long long)len(token)-1);
+    }
+    return token;
+}
+function g_parse_int(text:string):long long {
+    let parsed=pyi_parse_i64(text);
+    if parsed.is_err() {return 0;}
+    return parsed.unwrap();
+}
+
+// ---- parser ----
+class GParser {
+    public let stream:GTokenStream;
+    public let pos:long long;
+    public let error:String;
+    public let schema:GSchema;
+    public let packed_seen:long long;
+    public let last_oneof_name:string;
+    public let pending_fields:Vector<GField>;
+    public let pending_reserved:Vector<long long>;
+    public let pending_reserved_names:Vector<string>;
+    public constructor(stream:GTokenStream) {
+        self.stream=move stream;
+        self.pos=0;
+        self.error=String();
+        self.schema=GSchema();
+        self.packed_seen=-1;
+        self.last_oneof_name="";
+        self.pending_fields=Vector<GField>();
+        self.pending_reserved=Vector<long long>();
+        self.pending_reserved_names=Vector<string>();
+    }
+    public const function peek():string {
+        if self.pos>=self.stream.tokens.length() {
+            return "";
+        }
+        return self.stream.tokens.at(self.pos);
+    }
+    public function next():string {
+        let token=self.peek();
+        self.pos=self.pos+1;
+        return token;
+    }
+    public function fail(message:string):bool {
+        if self.error.length()==0 {
+            let line:long long=1;
+            if self.pos<self.stream.lines.length() {
+                line=self.stream.lines.at(self.pos);
+            }
+            self.error.append("line ");
+            self.error.append_i64(line);
+            self.error.append(": ");
+            self.error.append(message);
+        }
+        return false;
+    }
+    public function expect(token:string):bool {
+        let got=self.next();
+        if got!=token {
+            let message=String.from("expected ");
+            message.append(token);
+            message.append(", got ");
+            message.append(got);
+            return self.fail(message.to_string());
+        }
+        return true;
+    }
+    public function skip_to_semicolon():bool {
+        while self.peek()!="" && self.peek()!=";" {
+            if self.peek()=="{" {
+                if !self.skip_block() {return false;}
+            }else {
+                let _skipped=self.next();
+            }
+        }
+        return self.expect(";");
+    }
+    public function skip_block():bool {
+        if !self.expect("{") {return false;}
+        let depth:long long=1;
+        while depth>0 {
+            let token=self.next();
+            if token=="" {
+                return self.fail("unterminated block");
+            }
+            if token=="{" {depth=depth+1;}
+            if token=="}" {depth=depth-1;}
+        }
+        return true;
+    }
+    public function parse():bool {
+        while self.peek()!="" {
+            let token=self.peek();
+            if token=="syntax" {
+                let _skipped=self.next();
+                if !self.expect("=") {return false;}
+                self.schema.syntax_name=
+                    g_unquote(self.next());
+                if self.schema.syntax_name!="proto3"
+                        && self.schema.syntax_name
+                            !="proto2" {
+                    return self.fail(
+                        "unsupported syntax (proto3/proto2 only)");
+                }
+                if !self.expect(";") {return false;}
+            }else {
+                if token=="package" {
+                    let _skipped=self.next();
+                    self.schema.package_name=self.next();
+                    if !self.expect(";") {return false;}
+                }else {
+                    if token=="import"
+                            || token=="option" {
+                        if !self.skip_to_semicolon() {
+                            return false;
+                        }
+                    }else {
+                        if token=="message" {
+                            let _skipped=self.next();
+                            if !self.parse_message("") {
+                                return false;
+                            }
+                        }else {
+                            if token=="enum" {
+                                let _skipped=self.next();
+                                if !self.parse_enum("") {
+                                    return false;
+                                }
+                            }else {
+                                if token=="service" {
+                                    let _skipped=self.next();
+                                    if !self.parse_service() {
+                                        return false;
+                                    }
+                                }else {
+                                    if token==";" {
+                                        let _skipped=
+                                            self.next();
+                                    }else {
+                                        let message=
+                                            String.from(
+                                            "unexpected token ");
+                                        message.append(token);
+                                        return self.fail(
+                                            message.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return self.validate_schema();
+    }
+    public function parse_enum(prefix:string):bool {
+        let name=self.next();
+        let enum_value=GEnum(name,concat(prefix,name));
+        if !self.expect("{") {return false;}
+        while self.peek()!="}" {
+            let token=self.peek();
+            if token=="" {
+                return self.fail("unterminated enum");
+            }
+            if token=="option" || token=="reserved" {
+                if !self.skip_to_semicolon() {
+                    return false;
+                }
+                continue;
+            }
+            let value_name=self.next();
+            if !self.expect("=") {return false;}
+            let number=g_parse_int(self.next());
+            if self.peek()=="[" {
+                if !self.skip_options() {return false;}
+            }
+            if !self.expect(";") {return false;}
+            enum_value.values.push(value_name);
+            enum_value.numbers.push(number);
+        }
+        let _closing=self.next();
+        if self.peek()==";" {
+            let _semi=self.next();
+        }
+        self.schema.enums.push(move enum_value);
+        return true;
+    }
+    public function skip_options():bool {
+        // Consume [ ... ] and report packed= via return
+        // channel packed_seen (-1/0/1) on the parser.
+        if !self.expect("[") {return false;}
+        let joined=String();
+        while self.peek()!="]" {
+            if self.peek()=="" {
+                return self.fail("unterminated options");
+            }
+            joined.append(self.next());
+        }
+        let _closing=self.next();
+        let text=joined.to_string();
+        if pyi_find(text,"packed=true",0)>=0 {
+            self.packed_seen=1;
+        }
+        if pyi_find(text,"packed=false",0)>=0 {
+            self.packed_seen=0;
+        }
+        return true;
+    }
+    public function parse_message(prefix:string):bool {
+        let name=self.next();
+        let msg=GMessage(name,concat(prefix,name));
+        if !self.expect("{") {return false;}
+        while self.peek()!="}" {
+            let token=self.peek();
+            if token=="" {
+                return self.fail("unterminated message");
+            }
+            if token=="message" {
+                let _skipped=self.next();
+                let nested_prefix=concat(msg.nix_name,"_");
+                if !self.parse_message(nested_prefix) {
+                    return false;
+                }
+                continue;
+            }
+            if token=="enum" {
+                let _skipped=self.next();
+                let nested_prefix=concat(msg.nix_name,"_");
+                if !self.parse_enum(nested_prefix) {
+                    return false;
+                }
+                continue;
+            }
+            if token=="oneof" {
+                if !self.parse_oneof() {
+                    return false;
+                }
+                // parse_oneof appended into a clone;
+                // merge it back below via last_oneof.
+                let merged=self.take_last_oneof_fields();
+                while merged.length()>0 {
+                    msg.fields.push(merged.remove(0));
+                }
+                msg.oneofs.push(self.last_oneof_name);
+                continue;
+            }
+            if token=="reserved" {
+                if !self.parse_reserved() {
+                    return false;
+                }
+                let ranges=self.take_reserved();
+                while ranges.length()>0 {
+                    msg.reserved_lo.push(
+                        ranges.remove(0));
+                    msg.reserved_hi.push(
+                        ranges.remove(0));
+                }
+                let names=self.take_reserved_names();
+                while names.length()>0 {
+                    msg.reserved_names.push(
+                        names.remove(0));
+                }
+                continue;
+            }
+            if token=="option" {
+                if !self.skip_to_semicolon() {
+                    return false;
+                }
+                continue;
+            }
+            if token=="group" || token=="extend"
+                    || token=="extensions" {
+                let message=String.from(token);
+                message.append(
+                    " is not supported by nx-proto");
+                return self.fail(message.to_string());
+            }
+            let field_r=self.parse_field("");
+            if field_r.is_none() {return false;}
+            msg.fields.push(field_r.take());
+        }
+        let _closing=self.next();
+        if self.peek()==";" {
+            let _semi=self.next();
+        }
+        self.schema.messages.push(move msg);
+        return true;
+    }
+    public function take_last_oneof_fields()
+            :Vector<GField> {
+        let out=Vector<GField>();
+        while self.pending_fields.length()>0 {
+            out.push(self.pending_fields.remove(0));
+        }
+        return move out;
+    }
+    public function take_reserved():Vector<long long> {
+        let out=Vector<long long>();
+        while self.pending_reserved.length()>0 {
+            out.push(self.pending_reserved.remove(0));
+        }
+        return move out;
+    }
+    public function take_reserved_names()
+            :Vector<string> {
+        let out=Vector<string>();
+        while self.pending_reserved_names.length()>0 {
+            out.push(self.pending_reserved_names.remove(0));
+        }
+        return move out;
+    }
+    public function parse_oneof():bool {
+        let _skipped=self.next();
+        let name=self.next();
+        self.last_oneof_name=name;
+        if !self.expect("{") {return false;}
+        while self.peek()!="}" {
+            let token=self.peek();
+            if token=="" {
+                return self.fail("unterminated oneof");
+            }
+            if token=="option" {
+                if !self.skip_to_semicolon() {
+                    return false;
+                }
+                continue;
+            }
+            let field_r=self.parse_field(name);
+            if field_r.is_none() {return false;}
+            let field=field_r.take();
+            if field.label!="" {
+                return self.fail(
+                    "oneof fields cannot have labels");
+            }
+            if field.is_map {
+                return self.fail(
+                    "oneof fields cannot be maps");
+            }
+            self.pending_fields.push(field.clone());
+        }
+        let _closing=self.next();
+        if self.peek()==";" {
+            let _semi=self.next();
+        }
+        return true;
+    }
+    public function parse_reserved():bool {
+        let _skipped=self.next();
+        while true {
+            let token=self.peek();
+            if len(token)>0 && token[0]==34 {
+                self.pending_reserved_names.push(
+                    g_unquote(self.next()));
+            }else {
+                let lo=g_parse_int(self.next());
+                let hi=lo;
+                if self.peek()=="to" {
+                    let _to_token=self.next();
+                    if self.peek()=="max" {
+                        let _max_token=self.next();
+                        hi=536870911;
+                    }else {
+                        hi=g_parse_int(self.next());
+                    }
+                }
+                self.pending_reserved.push(lo);
+                self.pending_reserved.push(hi);
+            }
+            if self.peek()=="," {
+                let _comma=self.next();
+                continue;
+            }
+            break;
+        }
+        return self.expect(";");
+    }
+    public function parse_field(oneof_name:string)
+            :Option<GField> {
+        let field=GField();
+        field.oneof_name=oneof_name;
+        let token=self.peek();
+        if token=="optional" || token=="repeated"
+                || token=="required" {
+            field.label=self.next();
+            token=self.peek();
+        }
+        if token=="map" {
+            let _skipped=self.next();
+            if !self.expect("<") {
+                return none<GField>();
+            }
+            field.is_map=true;
+            field.map_key=self.next();
+            if !self.expect(",") {
+                return none<GField>();
+            }
+            field.map_value=self.next();
+            if !self.expect(">") {
+                return none<GField>();
+            }
+            field.typ="map";
+        }else {
+            field.typ=self.next();
+            if field.typ=="group" {
+                let failed=self.fail(
+                    "group is not supported by nx-proto");
+                return none<GField>();
+            }
+            let typ_text=field.typ;
+            if len(typ_text)>0 && typ_text[0]==46 {
+                field.typ=substr(typ_text,1,
+                    (long long)len(typ_text));
+            }
+        }
+        field.name=self.next();
+        if !self.expect("=") {return none<GField>();}
+        field.number=g_parse_int(self.next());
+        self.packed_seen=-1;
+        if self.peek()=="[" {
+            if !self.skip_options() {
+                return none<GField>();
+            }
+            field.packed=self.packed_seen;
+        }
+        if !self.expect(";") {return none<GField>();}
+        if field.number<=0 || field.number>536870911
+                || (field.number>=19000
+                    && field.number<=19999) {
+            let message=String.from(
+                "invalid field number ");
+            message.append_i64(field.number);
+            let failed=self.fail(message.to_string());
+            return none<GField>();
+        }
+        if field.is_map && field.label!="" {
+            let failed=self.fail(
+                "map fields cannot have labels");
+            return none<GField>();
+        }
+        return some<GField>(field.clone());
+    }
+    public function parse_service():bool {
+        let name=self.next();
+        let service=GService(name);
+        if !self.expect("{") {return false;}
+        while self.peek()!="}" {
+            let token=self.peek();
+            if token=="option" {
+                if !self.skip_to_semicolon() {
+                    return false;
+                }
+                continue;
+            }
+            if token!="rpc" {
+                return self.fail("expected rpc");
+            }
+            let _skipped=self.next();
+            let rpc=GRpc();
+            rpc.name=self.next();
+            if !self.expect("(") {return false;}
+            if self.peek()=="stream" {
+                let _stream_token=self.next();
+                rpc.req_stream=true;
+            }
+            rpc.req=self.next();
+            if !self.expect(")") {return false;}
+            if self.next()!="returns" {
+                return self.fail("expected returns");
+            }
+            if !self.expect("(") {return false;}
+            if self.peek()=="stream" {
+                let _stream_token=self.next();
+                rpc.resp_stream=true;
+            }
+            rpc.resp=self.next();
+            if !self.expect(")") {return false;}
+            if self.peek()=="{" {
+                if !self.skip_block() {return false;}
+            }else {
+                if !self.expect(";") {return false;}
+            }
+            service.rpcs.push(rpc.clone());
+        }
+        let _closing=self.next();
+        if self.peek()==";" {
+            let _semi=self.next();
+        }
+        self.schema.services.push(move service);
+        return true;
+    }
+    public function take_schema():GSchema {
+        let out=GSchema();
+        out.package_name=self.schema.package_name;
+        out.syntax_name=self.schema.syntax_name;
+        while self.schema.messages.length()>0 {
+            out.messages.push(
+                self.schema.messages.remove(0));
+        }
+        while self.schema.enums.length()>0 {
+            out.enums.push(self.schema.enums.remove(0));
+        }
+        while self.schema.services.length()>0 {
+            out.services.push(
+                self.schema.services.remove(0));
+        }
+        return move out;
+    }
+    public function validate_schema():bool {
+        let n=self.schema.messages.length();
+        for i in range(0,n) {
+            let msg=self.schema.messages.remove(0);
+            let ok=self.validate_message(msg.clone());
+            self.schema.messages.push(move msg);
+            if !ok {return false;}
+        }
+        return true;
+    }
+    public function validate_message(msg:GMessage)
+            :bool {
+        for i in range(0,msg.fields.length()) {
+            let field=msg.fields.at(i);
+            for j in range(i+1,msg.fields.length()) {
+                let other=msg.fields.at(j);
+                if field.number==other.number {
+                    let message=String.from(
+                        "duplicate field number ");
+                    message.append_i64(field.number);
+                    message.append(" in ");
+                    message.append(msg.name);
+                    return self.fail(message.to_string());
+                }
+                if field.name==other.name {
+                    let message=String.from(
+                        "duplicate field name ");
+                    message.append(field.name);
+                    return self.fail(message.to_string());
+                }
+            }
+            for r in range(0,msg.reserved_lo.length()) {
+                if field.number>=msg.reserved_lo.at(r)
+                        && field.number
+                            <=msg.reserved_hi.at(r) {
+                    let message=String.from(
+                        "field uses reserved number ");
+                    message.append_i64(field.number);
+                    return self.fail(message.to_string());
+                }
+            }
+            for r in range(0,
+                    msg.reserved_names.length()) {
+                if field.name
+                        ==msg.reserved_names.at(r) {
+                    let message=String.from(
+                        "field uses reserved name ");
+                    message.append(field.name);
+                    return self.fail(message.to_string());
+                }
+            }
+            if field.is_map {
+                let key=field.map_key;
+                let key_ok=key=="string" || key=="bool"
+                    || key=="int32" || key=="int64"
+                    || key=="uint32" || key=="uint64";
+                if !key_ok {
+                    let message=String.from(
+                        "unsupported map key type ");
+                    message.append(key);
+                    message.append(
+                        " (string/bool/int32/int64/uint32/uint64)");
+                    return self.fail(message.to_string());
+                }
+            }
+        }
+        return true;
+    }
+}

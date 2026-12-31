@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT
+// P2 item 1: the bridge interface is explicit -- kind 0=asm, 1=obj,
+// 2=link executable; threads/tracked/host/nx_host select runtime objects.
+// Mode decoding lives here, not in C. IR accumulation stays in the
+// C bridge: moving it to Nox was measured at +118MiB self-build
+// peak RSS (arena-retained concat intermediates) and rejected.
+extern function bridge_append(text:string):int;
+extern function bridge_backend():int;
+extern function bridge_host_target():int;
+extern function bridge_finish(path:string,triple:string,kind:int,opt:int,threads:int,tracked:int,host:int,nx_host:int,cpu:string,libc:string,race:int,debug:int):int;
+static let streaming:bool=false;
+function emit_ir(text:string):void {
+    if show_tir {return;}
+    if streaming {print(text);return;}
+    if !bad {
+        unsafe {if bridge_append(text)!=0 {reject("out of memory accumulating IR");}}
+    }
+}
+function usage():void {
+    print("usage: nxc check|ast|tir|ir|cfg source.nx [--target arch]");
+    print("nxc build|obj|lib|asm source.nx -o output [-O0|-O2] [--target x86_64|aarch64|armv7|riscv64|windows|macos|macos-arm64|wasm32|avr|msp430|cortex-m]");
+    print("options: --separate --lib --freestanding --custom-allocator --strict-threads --audit-heap --audit-send-sync --race --diag-json -g [--cpu generic|x86-64-v2|x86-64-v3|x86-64-v4] [--libc glibc|musl|mingw|libsystem|system]");
+    set_exit_code(2);
+}
+function driver():void {
+    if argc()==2 && arg(1)=="--version" {
+        let backend:int=0;
+        unsafe {backend=bridge_backend();}
+        if backend==0 {print("Nox driver 0.122.0 (LLVM not loaded; place libLLVM beside the driver or set NIX_LLVM_LIB)");return;}
+        let major=backend/10000;let minor=(backend/100)%100;let patch=backend%100;
+        let text=join("Nox driver 0.122.0 (LLVM ",number((long long)major),".");
+        text=join(text,number((long long)minor),".");
+        print(join(text,number((long long)patch),")"));
+        return;
+    }
+    if argc()==2 && arg(1)=="--targets" {print("x86_64\naarch64\narmv7\nriscv64\nwindows\nmacos\nmacos-arm64\nwasm32\navr\nmsp430\ncortex-m");return;}
+    if argc()==2 && (arg(1)=="--help" || arg(1)=="-h") {
+        usage();set_exit_code(0);return;
+    }
+    if argc()<3 {usage();return;}
+    let cmd=arg(1);check_only=cmd=="check";show_tree=cmd=="ast";streaming=cmd=="ir";
+    library_mode=cmd=="lib";show_tir=cmd=="tir";show_cfg=cmd=="cfg";
+    let inspect=check_only || show_tree || streaming || show_tir || show_cfg;
+    let mode:int=1;
+    if cmd=="build" {mode=2;}else {if cmd=="asm" {mode=0;}else {if !inspect && cmd!="obj" && !library_mode {usage();return;}}}
+    let out="";let target="x86_64";let opt:int=2;let cpu="";let libc="";
+    // Item 24: default to the host target so a native macOS
+    // (or Windows/aarch64 Linux) driver builds for itself
+    // without --target; explicit --target still wins below.
+    let host_target:int=0;
+    unsafe {host_target=bridge_host_target();}
+    if host_target==1 {target="macos";}else {if host_target==2 {target="macos-arm64";}else {if host_target==3 {target="windows";}else {if host_target==4 {target="aarch64";}}}}
+    let i:int=3;
+    while i<argc() {
+        let option=arg(i);i=i+1;
+        if profile_option(option) {continue;}
+        if inspect && option!="--target" && option!="--libc" {usage();return;}
+        if option=="-O0" {opt=0;continue;}
+        if option=="-O2" {opt=2;continue;}
+        if i>=argc() {usage();return;}
+        if option=="-o" {out=arg(i);}else {
+            if option=="--target" {target=arg(i);}else {
+                if option=="--cpu" {cpu=arg(i);}else {
+                    if option=="--libc" {libc=arg(i);libc_flavor=libc;}else {usage();return;}
+                }
+            }
+        }
+        i=i+1;
+    }
+    if (!inspect && out=="") || (mode==2 && library_mode) {usage();return;}
+    if mode==2 && custom_heap {print("use obj and link your allocator separately");set_exit_code(2);return;}
+    if !configure_target(target) {set_exit_code(2);return;}
+    process_file(arg(2));
+    if !inspect && !bad {
+        let threads:int=0;let tracked:int=0;let host:int=0;let nx_host:int=0;
+        if mode==2 && threads_used {threads=1;}
+        if mode==2 && audit_heap {tracked=1;}
+        if mode==2 && host_used {host=1;}
+        if mode==2 && nx_host_used {nx_host=1;}
+        let race:int=0;
+        if race_mode {race=1;}
+        // debug=1 (-g) keeps the symbol table/DWARF at link time;
+        // otherwise executables link stripped (the panic runtime
+        // symbolizes from its embedded table, not .symtab).
+        let debug:int=0;
+        if debug_info {debug=1;}
+        unsafe {set_exit_code(bridge_finish(out,target_triple,mode,opt,threads,tracked,host,nx_host,cpu,libc,race,debug));}
+    }
+}

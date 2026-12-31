@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: MIT
+import "math.nx";
+import "generic.nx";
+import "vector.nx";
+import "outcome.nx";
+
+function gcd(a:unsigned long long,b:unsigned long long):unsigned long long {
+    let x=a;
+    let y=b;
+    while y!=0 {
+        let r=x%y;
+        x=y;
+        y=r;
+    }
+    return x;
+}
+function int_power(base:long long,exponent:unsigned int):long long {
+    let b=base;
+    let n=exponent;
+    let result=1;
+    while n>0 {
+        if n%2==1 {result=result*b;}
+        n=n/2;
+        if n>0 {b=b*b;}
+    }
+    return result;
+}
+function integer_sqrt(n:unsigned long long):unsigned long long {
+    let lo:unsigned long long=0;
+    let hi:unsigned long long=4294967296;
+    while hi-lo>1 {
+        let mid=lo+(hi-lo)/2;
+        if mid<=n/mid {lo=mid;}
+        else {hi=mid;}
+    }
+    return lo;
+}
+
+// ---- Field-bench Phase 4 (numerics, 24 Dec 2026) ---- xoshiro256** (Blackman & Vigna): fast non-
+// cryptographic RNG for simulation/Monte Carlo. State arithmetic is wrapping by design (the
+// algorithm is defined modulo 2^64); ordinary checked arithmetic elsewhere is unchanged. Seeding
+// uses splitmix64 so any seed, including 0, gives a non-zero state. Not for secrets: use
+// std/nx/secrets.nx for cryptographic randomness.
+function numeric_splitmix64(state:unsigned long long):unsigned long long {
+    let z=wrapping_add(state,11400714819323198485);
+    z=wrapping_mul(z ^ (z>>30),13787848793156543929);
+    z=wrapping_mul(z ^ (z>>27),10723151780598845931);
+    return z ^ (z>>31);
+}
+function numeric_rotl64(x:unsigned long long,k:unsigned long long):unsigned long long {
+    return (x<<k) | (x>>(64-k));
+}
+class Xoshiro256 {
+    private let s0:unsigned long long;
+    private let s1:unsigned long long;
+    private let s2:unsigned long long;
+    private let s3:unsigned long long;
+    public constructor(seed:unsigned long long) {
+        self.s0=numeric_splitmix64(seed);
+        self.s1=numeric_splitmix64(
+            wrapping_add(seed,11400714819323198485));
+        self.s2=numeric_splitmix64(
+            wrapping_add(seed,4354685564936845354));
+        self.s3=numeric_splitmix64(
+            wrapping_add(seed,15755400384260043839));
+    }
+    public function next_u64():unsigned long long {
+        let result=wrapping_mul(
+            numeric_rotl64(wrapping_mul(self.s1,5),7),9);
+        let t=self.s1<<17;
+        self.s2=self.s2 ^ self.s0;
+        self.s3=self.s3 ^ self.s1;
+        self.s1=self.s1 ^ self.s2;
+        self.s0=self.s0 ^ self.s3;
+        self.s2=self.s2 ^ t;
+        self.s3=numeric_rotl64(self.s3,45);
+        return result;
+    }
+    // Uniform double in [0,1) from the top 53 bits.
+    public function next_double():double {
+        return (double)(self.next_u64()>>11)
+            *(1.0/9007199254740992.0);
+    }
+}
+// Count of n uniform points in the unit quarter circle; pi is approximately 4*count/n. The counter
+// increment uses wrapping_add: inside <= iterations <= n <= LLONG_MAX, so it can never actually
+// wrap, and the explicit form lets LLVM if-convert the data-dependent branch (checked conditional
+// increment measured 410 ms vs 137 ms branchless for 30M points in field-bench Phase 4, C/Rust at
+// 135 ms). Safety is kept by the bound, not by giving up the check where it can fire.
+function monte_carlo_pi_count(n:long long,seed:unsigned long long):long long {
+    if n<=0 {return 0;}
+    let rng=Xoshiro256(seed);
+    let inside:long long=0;
+    let i:long long=0;
+    while i<n {
+        let x=rng.next_double();
+        let y=rng.next_double();
+        if x*x+y*y<=1.0 {inside=wrapping_add(inside,1);}
+        i=i+1;
+    }
+    return inside;
+}
+
+// ---- Vector<i32> ergonomics audit + helpers (P6 G, 1.5) ---- Audit of explicit sized Vector<int>
+// (int is the 32-bit lane; int32_t names the same width) against what a user reaching for
+// Vector<i32> in a Rust/Go-shaped spelling would expect: Works today, verified in
+// tests/p6_numeric.py: - literal construction: let v:Vector<int>=[1,2,3]; (empty needs the
+// annotation: let e:Vector<int>=[];) - push/at/set/length, sort()/index()/count() builtin methods,
+// clone(), view(lo,hi)+at(view,i) borrowed subranges with no copy and no consumption. Friction,
+// labelled not hidden: - There is no i32 type name; the sized spelling is int (or int32_t).
+// Vector<int> is the explicit-sized form. - No implicit widening anywhere: v.at(0)+1 is i32
+// checked arithmetic and panics on overflow; a sum that may exceed i32 must widen explicitly per
+// element (helpers below). - A Vector<int> parameter consumes the vector (move-only owner);
+// retaining it across a call costs v.clone(), the same convention as bn_* in std/nx/bignum.nx.
+// Borrowed views avoid the clone only while an owner receiver is in scope, which is why
+// std/blas.nx/std/fft.nx are arena classes rather than free functions over Vector<double>. - No
+// range/fill/widen/narrow constructors and no sum/dot reductions existed; the helpers below fill
+// exactly that gap. They follow the consuming-parameter convention: pass v.clone() to keep v.
+// Checked helpers panic on i32 overflow like scalar checked math; *_i64 helpers widen first and
+// are exact for any length that fits memory (length * 2^31 stays far inside i64).
+function i32vec_filled(n:long long,value:int):Vector<int> {
+    let out=Vector<int>();
+    out.reserve(n);
+    for i in range(0,n) {out.push(value);}
+    return move out;
+}
+// [0, 1, ..., n-1]; n must fit i32 lanes, checked by cast.
+function i32vec_range(n:long long):Vector<int> {
+    let out=Vector<int>();
+    out.reserve(n);
+    for i in range(0,n) {out.push((int)i);}
+    return move out;
+}
+function i32vec_sum_checked(v:Vector<int>):int {
+    let sum:int=0;
+    for i in range(0,v.length()) {sum=sum+v.at(i);}
+    return sum;
+}
+function i32vec_sum_i64(v:Vector<int>):long long {
+    let sum:long long=0;
+    for i in range(0,v.length()) { sum=sum+(long long)v.at(i); }
+    return sum;
+}
+// Exact widening dot; err(1) on length mismatch.
+function i32vec_dot_i64(a:Vector<int>,b:Vector<int>)
+        :Result<long long,int> {
+    if a.length()!=b.length() { return Result<long long,int>.err(1); }
+    let sum:long long=0;
+    for i in range(0,a.length()) { sum=sum+(long long)a.at(i)*(long long)b.at(i); }
+    return Result<long long,int>.ok(sum);
+}
+// err(1) on empty input.
+function i32vec_min(v:Vector<int>):Result<int,int> {
+    if v.length()==0 {return Result<int,int>.err(1);}
+    let best=v.at(0);
+    for i in range(1,v.length()) { if v.at(i)<best {best=v.at(i);} }
+    return Result<int,int>.ok(best);
+}
+function i32vec_max(v:Vector<int>):Result<int,int> {
+    if v.length()==0 {return Result<int,int>.err(1);}
+    let best=v.at(0);
+    for i in range(1,v.length()) { if v.at(i)>best {best=v.at(i);} }
+    return Result<int,int>.ok(best);
+}
+function i32vec_to_i64(v:Vector<int>):Vector<long long> {
+    let out=Vector<long long>();
+    out.reserve(v.length());
+    for i in range(0,v.length()) { out.push((long long)v.at(i)); }
+    return move out;
+}
+// Checked narrowing: err(1) if any lane is outside i32 range (no partial result escapes; the input
+// is consumed either way, pass a clone to retry).
+function i32vec_from_i64(v:Vector<long long>)
+        :Result<Vector<int>,int> {
+    let out=Vector<int>();
+    out.reserve(v.length());
+    for i in range(0,v.length()) {
+        let x=v.at(i);
+        if x<-2147483648 || x>2147483647 { return Result<Vector<int>,int>.err(1); }
+        out.push((int)x);
+    }
+    return Result<Vector<int>,int>.ok(move out);
+}
+// Elementwise checked add of a scalar, new vector out.
+function i32vec_add_scalar_checked(v:Vector<int>,delta:int)
+        :Vector<int> {
+    let out=Vector<int>();
+    out.reserve(v.length());
+    for i in range(0,v.length()) {out.push(v.at(i)+delta);}
+    return move out;
+}

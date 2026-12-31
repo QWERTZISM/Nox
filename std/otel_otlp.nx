@@ -1,0 +1,1022 @@
+// SPDX-License-Identifier: MIT
+// OTLP/JSON encoding for spans, metrics and logs
+// (item 13 tranche D), on std/otel_depth.nx.
+// Proto3 JSON mapping: int64/uint64/nano times as
+// strings, enum values as numbers, non-finite doubles
+// as "NaN"/"Infinity"/"-Infinity" strings. Validation
+// rejects shapes a collector would reject (histogram
+// bucket/count mismatch, non-increasing bounds,
+// severity out of 1..24, invalid ids) with 4205/4206/
+// 4208 instead of emitting them.
+import "otel_depth.nx";
+
+function od_any_value_json(attr:TraceAttr):String {
+    let out=String.from("{");
+    if attr.kind==0 {
+        out.append("\"stringValue\":");
+        out.append_owned(slog_json_string(attr.text));
+    }
+    if attr.kind==1 || attr.kind==4 || attr.kind==5 {
+        out.append("\"intValue\":");
+        let text=pyi_i64_text(attr.num);
+        out.append_owned(slog_json_string(
+            text.to_string()));
+    }
+    if attr.kind==2 {
+        out.append("\"doubleValue\":");
+        out.append_owned(odi_double_json(attr.fnum));
+    }
+    if attr.kind==3 {
+        out.append("\"boolValue\":");
+        if attr.flag {
+            out.append("true");
+        }else {
+            out.append("false");
+        }
+    }
+    if attr.kind==7 {
+        out.append("\"arrayValue\":{\"values\":[");
+        let values=Vector<string>();
+        if len(attr.text)>0 {
+            let array_text=attr.text;
+            let start:long long=0;
+            let n=(long long)len(array_text);
+            for i in range(0,n+1) {
+                if i==n || array_text[i]==31 {
+                    values.push(substr(array_text,start,i));
+                    start=i+1;
+                }
+            }
+        }
+        for i in range(0,values.length()) {
+            if i>0 {out.append(",");}
+            out.append("{\"stringValue\":");
+            out.append_owned(slog_json_string(
+                values.at(i)));
+            out.append("}");
+        }
+        out.append("]}");
+    }
+    out.append("}");
+    return move out;
+}
+function odi_double_json(value:double):String {
+    if value!=value {return String.from("\"NaN\"");}
+    if !slogi_float_is_finite(value) {
+        if value>0.0 {
+            return String.from("\"Infinity\"");
+        }
+        return String.from("\"-Infinity\"");
+    }
+    return slog_float_json(value);
+}
+function od_attrs_json(attrs:Vector<TraceAttr>)
+        :String {
+    let out=String.from("[");
+    for i in range(0,attrs.length()) {
+        if i>0 {out.append(",");}
+        let attr=attrs.at(i);
+        out.append("{\"key\":");
+        out.append_owned(slog_json_string(attr.key));
+        out.append(",\"value\":");
+        out.append_owned(od_any_value_json(attr.clone()));
+        out.append("}");
+    }
+    out.append("]");
+    return move out;
+}
+// ---- spans ----
+class OdSpanEvent {
+    public let time_ns:long long;
+    public let name:string;
+    public let attrs:Vector<TraceAttr>;
+    public constructor(time_ns:long long,name:string) {
+        self.time_ns=time_ns;
+        self.name=name;
+        self.attrs=Vector<TraceAttr>();
+    }
+    public function clone():OdSpanEvent {
+        let out=OdSpanEvent(self.time_ns,self.name);
+        for i in range(0,self.attrs.length()) {
+            let attr_copy=self.attrs.at(i);
+            out.attrs.push(attr_copy.clone());
+        }
+        return move out;
+    }
+}
+class OdSpanLink {
+    public let trace_id:string;
+    public let span_id:string;
+    public let trace_state:string;
+    public let attrs:Vector<TraceAttr>;
+    public constructor(trace_id:string,span_id:string) {
+        self.trace_id=trace_id;
+        self.span_id=span_id;
+        self.trace_state="";
+        self.attrs=Vector<TraceAttr>();
+    }
+    public function clone():OdSpanLink {
+        let out=OdSpanLink(self.trace_id,self.span_id);
+        out.trace_state=self.trace_state;
+        for i in range(0,self.attrs.length()) {
+            let attr_copy=self.attrs.at(i);
+            out.attrs.push(attr_copy.clone());
+        }
+        return move out;
+    }
+}
+class OdSpan {
+    public let trace_id:string;
+    public let span_id:string;
+    public let parent_span_id:string;
+    public let trace_state:string;
+    public let name:string;
+    public let kind:long long;
+    public let start_ns:long long;
+    public let end_ns:long long;
+    public let attrs:Vector<TraceAttr>;
+    public let events:Vector<OdSpanEvent>;
+    public let links:Vector<OdSpanLink>;
+    public let status_code:long long;
+    public let status_message:string;
+    public let sampled:bool;
+    public let has_remote_parent:bool;
+    public let remote_parent:bool;
+    public let dropped_attrs:long long;
+    public let dropped_events:long long;
+    public let dropped_links:long long;
+    public constructor(trace_id:string,span_id:string,
+                       name:string) {
+        self.trace_id=trace_id;
+        self.span_id=span_id;
+        self.parent_span_id="";
+        self.trace_state="";
+        self.name=name;
+        self.kind=1;
+        self.start_ns=0;
+        self.end_ns=0;
+        self.attrs=Vector<TraceAttr>();
+        self.events=Vector<OdSpanEvent>();
+        self.links=Vector<OdSpanLink>();
+        self.status_code=0;
+        self.status_message="";
+        self.sampled=true;
+        self.has_remote_parent=false;
+        self.remote_parent=false;
+        self.dropped_attrs=0;
+        self.dropped_events=0;
+        self.dropped_links=0;
+    }
+    public function clone():OdSpan {
+        let out=OdSpan(self.trace_id,self.span_id,
+                       self.name);
+        out.parent_span_id=self.parent_span_id;
+        out.trace_state=self.trace_state;
+        out.kind=self.kind;
+        out.start_ns=self.start_ns;
+        out.end_ns=self.end_ns;
+        for i in range(0,self.attrs.length()) {
+            let attr_copy=self.attrs.at(i);
+            out.attrs.push(attr_copy.clone());
+        }
+        let ne=self.events.length();
+        for i in range(0,ne) {
+            let event=self.events.remove(0);
+            out.events.push(event.clone());
+            self.events.push(move event);
+        }
+        let nl=self.links.length();
+        for i in range(0,nl) {
+            let link=self.links.remove(0);
+            out.links.push(link.clone());
+            self.links.push(move link);
+        }
+        out.status_code=self.status_code;
+        out.status_message=self.status_message;
+        out.sampled=self.sampled;
+        out.has_remote_parent=self.has_remote_parent;
+        out.remote_parent=self.remote_parent;
+        out.dropped_attrs=self.dropped_attrs;
+        out.dropped_events=self.dropped_events;
+        out.dropped_links=self.dropped_links;
+        return move out;
+    }
+    public const function valid():bool {
+        if !odi_valid_id(self.trace_id,32) {
+            return false;
+        }
+        if !odi_valid_id(self.span_id,16) {
+            return false;
+        }
+        if len(self.parent_span_id)>0
+                && !odi_valid_id(self.parent_span_id,
+                                 16) {
+            return false;
+        }
+        if self.kind<0 || self.kind>5 {return false;}
+        if self.status_code<0 || self.status_code>2 {
+            return false;
+        }
+        if self.end_ns<self.start_ns {return false;}
+        return true;
+    }
+    // Span flags: low byte trace flags (sampled bit),
+    // 0x100 = has remote parent info, 0x200 = remote.
+    public const function flags():long long {
+        let value:long long=0;
+        if self.sampled {value=value+1;}
+        if self.has_remote_parent {
+            value=value+256;
+            if self.remote_parent {value=value+512;}
+        }
+        return value;
+    }
+    public function encode_json()
+            :Result<String,int> {
+        if !self.valid() {
+            return Result<String,int>.err(4208);
+        }
+        let out=String.from("{\"traceId\":");
+        out.append_owned(slog_json_string(self.trace_id));
+        out.append(",\"spanId\":");
+        out.append_owned(slog_json_string(self.span_id));
+        if len(self.parent_span_id)>0 {
+            out.append(",\"parentSpanId\":");
+            out.append_owned(slog_json_string(
+                self.parent_span_id));
+        }
+        if len(self.trace_state)>0 {
+            out.append(",\"traceState\":");
+            out.append_owned(slog_json_string(
+                self.trace_state));
+        }
+        out.append(",\"name\":");
+        out.append_owned(slog_json_string(self.name));
+        out.append(",\"kind\":");
+        out.append_i64(self.kind);
+        out.append(",\"startTimeUnixNano\":");
+        let start_text=pyi_i64_text(self.start_ns);
+        out.append_owned(slog_json_string(
+            start_text.to_string()));
+        out.append(",\"endTimeUnixNano\":");
+        let end_text=pyi_i64_text(self.end_ns);
+        out.append_owned(slog_json_string(
+            end_text.to_string()));
+        out.append(",\"attributes\":");
+        out.append_owned(od_attrs_json(
+            self.attrs.clone()));
+        if self.dropped_attrs>0 {
+            out.append(",\"droppedAttributesCount\":");
+            out.append_i64(self.dropped_attrs);
+        }
+        if self.events.length()>0 {
+            out.append(",\"events\":[");
+            let n=self.events.length();
+            for i in range(0,n) {
+                let event=self.events.remove(0);
+                if i>0 {out.append(",");}
+                out.append("{\"timeUnixNano\":");
+                let at_text=pyi_i64_text(event.time_ns);
+                out.append_owned(slog_json_string(
+                    at_text.to_string()));
+                out.append(",\"name\":");
+                out.append_owned(slog_json_string(
+                    event.name));
+                out.append(",\"attributes\":");
+                out.append_owned(od_attrs_json(
+                    event.attrs.clone()));
+                out.append("}");
+                self.events.push(move event);
+            }
+            out.append("]");
+        }
+        if self.dropped_events>0 {
+            out.append(",\"droppedEventsCount\":");
+            out.append_i64(self.dropped_events);
+        }
+        if self.links.length()>0 {
+            out.append(",\"links\":[");
+            let n=self.links.length();
+            for i in range(0,n) {
+                let link=self.links.remove(0);
+                if i>0 {out.append(",");}
+                out.append("{\"traceId\":");
+                out.append_owned(slog_json_string(
+                    link.trace_id));
+                out.append(",\"spanId\":");
+                out.append_owned(slog_json_string(
+                    link.span_id));
+                if len(link.trace_state)>0 {
+                    out.append(",\"traceState\":");
+                    out.append_owned(slog_json_string(
+                        link.trace_state));
+                }
+                out.append(",\"attributes\":");
+                out.append_owned(od_attrs_json(
+                    link.attrs.clone()));
+                out.append("}");
+                self.links.push(move link);
+            }
+            out.append("]");
+        }
+        if self.dropped_links>0 {
+            out.append(",\"droppedLinksCount\":");
+            out.append_i64(self.dropped_links);
+        }
+        out.append(",\"status\":{\"code\":");
+        out.append_i64(self.status_code);
+        if len(self.status_message)>0 {
+            out.append(",\"message\":");
+            out.append_owned(slog_json_string(
+                self.status_message));
+        }
+        out.append("},\"flags\":");
+        out.append_i64(self.flags());
+        out.append("}");
+        return Result<String,int>.ok(move out);
+    }
+}
+function od_otlp_traces_json(
+        resource_attrs:Vector<TraceAttr>,
+        scope_name:string,scope_version:string,
+        spans:Vector<OdSpan>):Result<String,int> {
+    let inner=String.from("[");
+    let n=spans.length();
+    for i in range(0,n) {
+        let span=spans.remove(0);
+        let encoded=span.encode_json();
+        spans.push(move span);
+        if encoded.is_err() {
+            return Result<String,int>.err(
+                encoded.unwrap_err());
+        }
+        if i>0 {inner.append(",");}
+        inner.append_owned(encoded.take());
+    }
+    inner.append("]");
+    let out=String.from("{\"resourceSpans\":[");
+    out.append("{\"resource\":");
+    let resource_json=String.from("{\"attributes\":");
+    resource_json.append_owned(od_attrs_json(
+        resource_attrs.clone()));
+    resource_json.append("}");
+    out.append_owned(move resource_json);
+    out.append(",\"scopeSpans\":[");
+    let scope_entry=String.from("{\"scope\":{\"name\":");
+    scope_entry.append_owned(slog_json_string(scope_name));
+    if len(scope_version)>0 {
+        scope_entry.append(",\"version\":");
+        scope_entry.append_owned(slog_json_string(
+            scope_version));
+    }
+    scope_entry.append("},\"spans\":");
+    scope_entry.append_owned(inner.clone());
+    scope_entry.append("}");
+    out.append_owned(move scope_entry);
+    out.append("]}]}");
+    return Result<String,int>.ok(move out);
+}
+
+// ---- metrics ----
+function od_metric_gauge():long long {return 0;}
+function od_metric_sum():long long {return 1;}
+function od_metric_histogram():long long {return 2;}
+function od_temporality_delta():long long {return 1;}
+function od_temporality_cumulative():long long {
+    return 2;
+}
+class OdNumberPoint {
+    public let attrs:Vector<TraceAttr>;
+    public let start_ns:long long;
+    public let time_ns:long long;
+    public let is_double:bool;
+    public let int_value:long long;
+    public let double_value:double;
+    public let flags:long long;
+    public constructor(time_ns:long long) {
+        self.attrs=Vector<TraceAttr>();
+        self.start_ns=0;
+        self.time_ns=time_ns;
+        self.is_double=false;
+        self.int_value=0;
+        self.double_value=0.0;
+        self.flags=0;
+    }
+    public function clone():OdNumberPoint {
+        let out=OdNumberPoint(self.time_ns);
+        for i in range(0,self.attrs.length()) {
+            let attr_copy=self.attrs.at(i);
+            out.attrs.push(attr_copy.clone());
+        }
+        out.start_ns=self.start_ns;
+        out.is_double=self.is_double;
+        out.int_value=self.int_value;
+        out.double_value=self.double_value;
+        out.flags=self.flags;
+        return move out;
+    }
+    public function encode_json():String {
+        let out=String.from("{\"attributes\":");
+        out.append_owned(od_attrs_json(
+            self.attrs.clone()));
+        if self.start_ns>0 {
+            out.append(",\"startTimeUnixNano\":");
+            let text=pyi_i64_text(self.start_ns);
+            out.append_owned(slog_json_string(
+                text.to_string()));
+        }
+        out.append(",\"timeUnixNano\":");
+        let time_text=pyi_i64_text(self.time_ns);
+        out.append_owned(slog_json_string(
+            time_text.to_string()));
+        if self.is_double {
+            out.append(",\"asDouble\":");
+            out.append_owned(odi_double_json(
+                self.double_value));
+        }else {
+            out.append(",\"asInt\":");
+            let text=pyi_i64_text(self.int_value);
+            out.append_owned(slog_json_string(
+                text.to_string()));
+        }
+        if self.flags!=0 {
+            out.append(",\"flags\":");
+            out.append_i64(self.flags);
+        }
+        out.append("}");
+        return move out;
+    }
+}
+class OdHistogramPoint {
+    public let attrs:Vector<TraceAttr>;
+    public let start_ns:long long;
+    public let time_ns:long long;
+    public let count:unsigned long long;
+    public let sum:double;
+    public let has_sum:bool;
+    public let bucket_counts:Vector<unsigned long long>;
+    public let bounds:Vector<double>;
+    public let min_value:double;
+    public let max_value:double;
+    public let has_min_max:bool;
+    public constructor(time_ns:long long) {
+        self.attrs=Vector<TraceAttr>();
+        self.start_ns=0;
+        self.time_ns=time_ns;
+        self.count=0;
+        self.sum=0.0;
+        self.has_sum=false;
+        self.bucket_counts=Vector<unsigned long long>();
+        self.bounds=Vector<double>();
+        self.min_value=0.0;
+        self.max_value=0.0;
+        self.has_min_max=false;
+    }
+    public function clone():OdHistogramPoint {
+        let out=OdHistogramPoint(self.time_ns);
+        for i in range(0,self.attrs.length()) {
+            let attr_copy=self.attrs.at(i);
+            out.attrs.push(attr_copy.clone());
+        }
+        out.start_ns=self.start_ns;
+        out.count=self.count;
+        out.sum=self.sum;
+        out.has_sum=self.has_sum;
+        out.bucket_counts.clear();
+        for i in range(0,self.bucket_counts.length()) {
+            out.bucket_counts.push(
+                self.bucket_counts.at(i));
+        }
+        out.bounds.clear();
+        for i in range(0,self.bounds.length()) {
+            out.bounds.push(self.bounds.at(i));
+        }
+        out.min_value=self.min_value;
+        out.max_value=self.max_value;
+        out.has_min_max=self.has_min_max;
+        return move out;
+    }
+    public const function valid():bool {
+        if self.bucket_counts.length()
+                !=self.bounds.length()+1 {
+            return false;
+        }
+        for i in range(1,self.bounds.length()) {
+            if !(self.bounds.at(i)
+                    >self.bounds.at(i-1)) {
+                return false;
+            }
+        }
+        let total:unsigned long long=0;
+        for i in range(0,self.bucket_counts.length()) {
+            total=total+self.bucket_counts.at(i);
+        }
+        if total!=self.count {return false;}
+        if self.has_min_max
+                && self.min_value>self.max_value {
+            return false;
+        }
+        return true;
+    }
+    public function encode_json():String {
+        let out=String.from("{\"attributes\":");
+        out.append_owned(od_attrs_json(
+            self.attrs.clone()));
+        if self.start_ns>0 {
+            out.append(",\"startTimeUnixNano\":");
+            let text=pyi_i64_text(self.start_ns);
+            out.append_owned(slog_json_string(
+                text.to_string()));
+        }
+        out.append(",\"timeUnixNano\":");
+        let time_text=pyi_i64_text(self.time_ns);
+        out.append_owned(slog_json_string(
+            time_text.to_string()));
+        out.append(",\"count\":");
+        let count_text=pyi_u64_text(self.count);
+        out.append_owned(slog_json_string(
+            count_text.to_string()));
+        if self.has_sum {
+            out.append(",\"sum\":");
+            out.append_owned(odi_double_json(self.sum));
+        }
+        out.append(",\"bucketCounts\":[");
+        for i in range(0,self.bucket_counts.length()) {
+            if i>0 {out.append(",");}
+            let text=pyi_u64_text(
+                self.bucket_counts.at(i));
+            out.append_owned(slog_json_string(
+                text.to_string()));
+        }
+        out.append("],\"explicitBounds\":[");
+        for i in range(0,self.bounds.length()) {
+            if i>0 {out.append(",");}
+            out.append_owned(odi_double_json(
+                self.bounds.at(i)));
+        }
+        out.append("]");
+        if self.has_min_max {
+            out.append(",\"min\":");
+            out.append_owned(odi_double_json(
+                self.min_value));
+            out.append(",\"max\":");
+            out.append_owned(odi_double_json(
+                self.max_value));
+        }
+        out.append("}");
+        return move out;
+    }
+}
+class OdMetric {
+    public let name:string;
+    public let description:string;
+    public let unit:string;
+    public let kind:long long;
+    public let temporality:long long;
+    public let monotonic:bool;
+    public let number_points:Vector<OdNumberPoint>;
+    public let histogram_points:
+        Vector<OdHistogramPoint>;
+    public constructor(name:string,kind:long long) {
+        self.name=name;
+        self.description="";
+        self.unit="";
+        self.kind=kind;
+        self.temporality=2;
+        self.monotonic=false;
+        self.number_points=Vector<OdNumberPoint>();
+        self.histogram_points=Vector<OdHistogramPoint>();
+    }
+    public function clone():OdMetric {
+        let out=OdMetric(self.name,self.kind);
+        out.description=self.description;
+        out.unit=self.unit;
+        out.temporality=self.temporality;
+        out.monotonic=self.monotonic;
+        let nn=self.number_points.length();
+        for i in range(0,nn) {
+            let point=self.number_points.remove(0);
+            out.number_points.push(point.clone());
+            self.number_points.push(move point);
+        }
+        let nh=self.histogram_points.length();
+        for i in range(0,nh) {
+            let point=self.histogram_points.remove(0);
+            out.histogram_points.push(point.clone());
+            self.histogram_points.push(move point);
+        }
+        return move out;
+    }
+    public function valid():bool {
+        if len(self.name)==0 {return false;}
+        if self.kind<0 || self.kind>2 {return false;}
+        if self.kind!=0 {
+            if self.temporality!=1
+                    && self.temporality!=2 {
+                return false;
+            }
+        }
+        if self.kind==2 {
+            if self.number_points.length()>0 {
+                return false;
+            }
+            let n=self.histogram_points.length();
+            let ok=true;
+            for i in range(0,n) {
+                let point=self.histogram_points.remove(0);
+                if !point.valid() {ok=false;}
+                self.histogram_points.push(move point);
+            }
+            return ok;
+        }
+        return self.histogram_points.length()==0;
+    }
+    public function encode_json()
+            :Result<String,int> {
+        if !self.valid() {
+            return Result<String,int>.err(4205);
+        }
+        let out=String.from("{\"name\":");
+        out.append_owned(slog_json_string(self.name));
+        if len(self.description)>0 {
+            out.append(",\"description\":");
+            out.append_owned(slog_json_string(
+                self.description));
+        }
+        if len(self.unit)>0 {
+            out.append(",\"unit\":");
+            out.append_owned(slog_json_string(self.unit));
+        }
+        if self.kind==0 {
+            out.append(",\"gauge\":{\"dataPoints\":[");
+            let n=self.number_points.length();
+            for i in range(0,n) {
+                let point=self.number_points.remove(0);
+                if i>0 {out.append(",");}
+                out.append_owned(point.encode_json());
+                self.number_points.push(move point);
+            }
+            out.append("]}");
+        }
+        if self.kind==1 {
+            out.append(",\"sum\":{\"dataPoints\":[");
+            let n=self.number_points.length();
+            for i in range(0,n) {
+                let point=self.number_points.remove(0);
+                if i>0 {out.append(",");}
+                out.append_owned(point.encode_json());
+                self.number_points.push(move point);
+            }
+            out.append("],\"aggregationTemporality\":");
+            out.append_i64(self.temporality);
+            out.append(",\"isMonotonic\":");
+            if self.monotonic {
+                out.append("true");
+            }else {
+                out.append("false");
+            }
+            out.append("}");
+        }
+        if self.kind==2 {
+            out.append(",\"histogram\":{\"dataPoints\":[");
+            let n=self.histogram_points.length();
+            for i in range(0,n) {
+                let point=self.histogram_points.remove(0);
+                if i>0 {out.append(",");}
+                out.append_owned(point.encode_json());
+                self.histogram_points.push(move point);
+            }
+            out.append("],\"aggregationTemporality\":");
+            out.append_i64(self.temporality);
+            out.append("}");
+        }
+        out.append("}");
+        return Result<String,int>.ok(move out);
+    }
+}
+function od_otlp_metrics_json(
+        resource_attrs:Vector<TraceAttr>,
+        scope_name:string,scope_version:string,
+        metrics:Vector<OdMetric>):Result<String,int> {
+    let inner=String.from("[");
+    let n=metrics.length();
+    for i in range(0,n) {
+        let metric=metrics.remove(0);
+        let encoded=metric.encode_json();
+        metrics.push(move metric);
+        if encoded.is_err() {
+            return Result<String,int>.err(
+                encoded.unwrap_err());
+        }
+        if i>0 {inner.append(",");}
+        inner.append_owned(encoded.take());
+    }
+    inner.append("]");
+    let out=String.from("{\"resourceMetrics\":[{");
+    out.append("\"resource\":{\"attributes\":");
+    out.append_owned(od_attrs_json(
+        resource_attrs.clone()));
+    out.append("},\"scopeMetrics\":[{\"scope\":{\"name\":");
+    out.append_owned(slog_json_string(scope_name));
+    if len(scope_version)>0 {
+        out.append(",\"version\":");
+        out.append_owned(slog_json_string(scope_version));
+    }
+    out.append("},\"metrics\":");
+    out.append_owned(inner.clone());
+    out.append("}]}]}");
+    return Result<String,int>.ok(move out);
+}
+
+// ---- logs ----
+function od_severity_name(number:long long):string {
+    if number>=1 && number<=4 {return "TRACE";}
+    if number>=5 && number<=8 {return "DEBUG";}
+    if number>=9 && number<=12 {return "INFO";}
+    if number>=13 && number<=16 {return "WARN";}
+    if number>=17 && number<=20 {return "ERROR";}
+    if number>=21 && number<=24 {return "FATAL";}
+    return "";
+}
+function od_severity_number(name:string):long long {
+    if name=="TRACE" {return 1;}
+    if name=="DEBUG" {return 5;}
+    if name=="INFO" {return 9;}
+    if name=="WARN" {return 13;}
+    if name=="WARNING" {return 13;}
+    if name=="ERROR" {return 17;}
+    if name=="FATAL" {return 21;}
+    return 0;
+}
+class OdLogRecord {
+    public let time_ns:long long;
+    public let observed_ns:long long;
+    public let severity_number:long long;
+    public let severity_text:string;
+    public let body_kind:long long;
+    public let body_text:string;
+    public let body_int:long long;
+    public let body_double:double;
+    public let body_bool:bool;
+    public let attrs:Vector<TraceAttr>;
+    public let trace_id:string;
+    public let span_id:string;
+    public let flags:long long;
+    public let dropped_attrs:long long;
+    public constructor(time_ns:long long,
+                       body_text:string) {
+        self.time_ns=time_ns;
+        self.observed_ns=0;
+        self.severity_number=9;
+        self.severity_text="";
+        self.body_kind=0;
+        self.body_text=body_text;
+        self.body_int=0;
+        self.body_double=0.0;
+        self.body_bool=false;
+        self.attrs=Vector<TraceAttr>();
+        self.trace_id="";
+        self.span_id="";
+        self.flags=0;
+        self.dropped_attrs=0;
+    }
+    public function clone():OdLogRecord {
+        let out=OdLogRecord(self.time_ns,self.body_text);
+        out.observed_ns=self.observed_ns;
+        out.severity_number=self.severity_number;
+        out.severity_text=self.severity_text;
+        out.body_kind=self.body_kind;
+        out.body_int=self.body_int;
+        out.body_double=self.body_double;
+        out.body_bool=self.body_bool;
+        for i in range(0,self.attrs.length()) {
+            let attr_copy=self.attrs.at(i);
+            out.attrs.push(attr_copy.clone());
+        }
+        out.trace_id=self.trace_id;
+        out.span_id=self.span_id;
+        out.flags=self.flags;
+        out.dropped_attrs=self.dropped_attrs;
+        return move out;
+    }
+    public const function valid():bool {
+        if self.severity_number<0
+                || self.severity_number>24 {
+            return false;
+        }
+        if len(self.trace_id)>0
+                && !odi_valid_id(self.trace_id,32) {
+            return false;
+        }
+        if len(self.span_id)>0
+                && !odi_valid_id(self.span_id,16) {
+            return false;
+        }
+        if self.body_kind<0 || self.body_kind>3 {
+            return false;
+        }
+        return true;
+    }
+    public function encode_json()
+            :Result<String,int> {
+        if !self.valid() {
+            return Result<String,int>.err(4206);
+        }
+        let out=String.from("{\"timeUnixNano\":");
+        let time_text=pyi_i64_text(self.time_ns);
+        out.append_owned(slog_json_string(
+            time_text.to_string()));
+        if self.observed_ns>0 {
+            out.append(",\"observedTimeUnixNano\":");
+            let text=pyi_i64_text(self.observed_ns);
+            out.append_owned(slog_json_string(
+                text.to_string()));
+        }
+        if self.severity_number>0 {
+            out.append(",\"severityNumber\":");
+            out.append_i64(self.severity_number);
+        }
+        let severity=self.severity_text;
+        if len(severity)==0 {
+            severity=od_severity_name(
+                self.severity_number);
+        }
+        if len(severity)>0 {
+            out.append(",\"severityText\":");
+            out.append_owned(slog_json_string(severity));
+        }
+        out.append(",\"body\":");
+        if self.body_kind==0 {
+            out.append("{\"stringValue\":");
+            out.append_owned(slog_json_string(
+                self.body_text));
+            out.append("}");
+        }
+        if self.body_kind==1 {
+            out.append("{\"intValue\":");
+            let text=pyi_i64_text(self.body_int);
+            out.append_owned(slog_json_string(
+                text.to_string()));
+            out.append("}");
+        }
+        if self.body_kind==2 {
+            out.append("{\"doubleValue\":");
+            out.append_owned(odi_double_json(
+                self.body_double));
+            out.append("}");
+        }
+        if self.body_kind==3 {
+            out.append("{\"boolValue\":");
+            if self.body_bool {
+                out.append("true");
+            }else {
+                out.append("false");
+            }
+            out.append("}");
+        }
+        out.append(",\"attributes\":");
+        out.append_owned(od_attrs_json(
+            self.attrs.clone()));
+        if self.dropped_attrs>0 {
+            out.append(",\"droppedAttributesCount\":");
+            out.append_i64(self.dropped_attrs);
+        }
+        if self.flags!=0 {
+            out.append(",\"flags\":");
+            out.append_i64(self.flags);
+        }
+        if len(self.trace_id)>0 {
+            out.append(",\"traceId\":");
+            out.append_owned(slog_json_string(
+                self.trace_id));
+        }
+        if len(self.span_id)>0 {
+            out.append(",\"spanId\":");
+            out.append_owned(slog_json_string(
+                self.span_id));
+        }
+        out.append("}");
+        return Result<String,int>.ok(move out);
+    }
+}
+function od_otlp_logs_json(
+        resource_attrs:Vector<TraceAttr>,
+        scope_name:string,scope_version:string,
+        records:Vector<OdLogRecord>)
+        :Result<String,int> {
+    let inner=String.from("[");
+    let n=records.length();
+    for i in range(0,n) {
+        let record=records.remove(0);
+        let encoded=record.encode_json();
+        records.push(move record);
+        if encoded.is_err() {
+            return Result<String,int>.err(
+                encoded.unwrap_err());
+        }
+        if i>0 {inner.append(",");}
+        inner.append_owned(encoded.take());
+    }
+    inner.append("]");
+    let out=String.from("{\"resourceLogs\":[{");
+    out.append("\"resource\":{\"attributes\":");
+    out.append_owned(od_attrs_json(
+        resource_attrs.clone()));
+    out.append("},\"scopeLogs\":[{\"scope\":{\"name\":");
+    out.append_owned(slog_json_string(scope_name));
+    if len(scope_version)>0 {
+        out.append(",\"version\":");
+        out.append_owned(slog_json_string(scope_version));
+    }
+    out.append("},\"logRecords\":");
+    out.append_owned(inner.clone());
+    out.append("}]}]}");
+    return Result<String,int>.ok(move out);
+}
+
+// ---- partial success ----
+// Scanner for {"partialSuccess":{"rejectedSpans":"2",
+// "errorMessage":"..."}} and the metrics/logs field
+// names. Labelled: targeted scan, not a JSON parser;
+// string values are unescaped for the common escapes.
+class OdPartialSuccess {
+    public let found:bool;
+    public let rejected:long long;
+    public let error_message:String;
+    public constructor() {
+        self.found=false;
+        self.rejected=0;
+        self.error_message=String();
+    }
+    public function clone():OdPartialSuccess {
+        let out=OdPartialSuccess();
+        out.found=self.found;
+        out.rejected=self.rejected;
+        out.error_message.append_owned(
+            self.error_message.clone());
+        return move out;
+    }
+}
+function odi_scan_json_string(body:String,
+        key:string):Option<String> {
+    let needle=String.from("\"");
+    needle.append(key);
+    needle.append("\"");
+    let at=body.find(needle.to_string());
+    if at<0 {return none<String>();}
+    let i=at+needle.length();
+    while i<body.length()
+            && (body.byte_at(i)==32
+                || body.byte_at(i)==58
+                || body.byte_at(i)==9) {
+        i=i+1;
+    }
+    if i>=body.length() || body.byte_at(i)!=34 {
+        return none<String>();
+    }
+    i=i+1;
+    let out=String();
+    while i<body.length() {
+        let b=body.byte_at(i);
+        if b==34 {
+            return some<String>(move out);
+        }
+        if b==92 && i+1<body.length() {
+            let esc=body.byte_at(i+1);
+            if esc==110 {out.append_byte(10);}
+            if esc==114 {out.append_byte(13);}
+            if esc==116 {out.append_byte(9);}
+            if esc==34 {out.append_byte(34);}
+            if esc==92 {out.append_byte(92);}
+            if esc==47 {out.append_byte(47);}
+            i=i+2;
+            continue;
+        }
+        out.append_byte(b);
+        i=i+1;
+    }
+    return none<String>();
+}
+function od_parse_partial_success(body:String,
+        signal:string):OdPartialSuccess {
+    let out=OdPartialSuccess();
+    let key="rejectedSpans";
+    if signal=="metrics" {key="rejectedDataPoints";}
+    if signal=="logs" {key="rejectedLogRecords";}
+    let rejected=odi_scan_json_string(body.clone(),key);
+    if rejected.is_some() {
+        out.found=true;
+        let text=rejected.take();
+        let parsed=pyi_parse_i64(text.to_string());
+        if parsed.is_ok() {
+            out.rejected=parsed.unwrap();
+        }
+    }
+    let message=odi_scan_json_string(body.clone(),
+                                     "errorMessage");
+    if message.is_some() {
+        out.found=true;
+        out.error_message.append_owned(message.take());
+    }
+    return move out;
+}

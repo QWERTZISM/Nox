@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: MIT
+// Tape-based property testing (item 12): import
+// "std/testing_property.nx"; not pulled in by the
+// std/testing.nx facade. A property body draws every
+// choice from a Draw and returns 0 (pass) or a
+// non-zero failure code (the std/fuzz.nx shape).
+// Each draw consumes one u64 from a tape: generation
+// fills/records it from a seeded xorshift stream,
+// replay reads a fixed tape (past the end: minimal
+// 0, overrun flagged). The tape is the whole input,
+// so failures shrink by editing it alone — ShortLex
+// order (shorter, then lexicographically smaller),
+// ddmin deletion + per-draw simplification toward
+// 0 — accepting only candidates reproducing the
+// exact same failure code (identity locking). The
+// shrunk case is a replay token
+// "nixprop1:<seed>:<count>:<draws>" for prop_replay.
+// Deterministic: same seed+body, same cases, first
+// failure, shrunk tape, token. Bodies must be pure
+// functions of their draws; a panic kills the
+// process. Draw is a shared-state handle (Mutex
+// inside, clone shares, like TestT). Runners
+// consume the body closure; pass a fresh literal
+// or factory result per run/replay.
+import "outcome.nx";
+import "string.nx";
+import "sync.nx";
+import "vector.nx";
+
+// Bit reinterpretation: plain casts trap out of range.
+function prop_bits_of_i64(value:long long):unsigned long long {
+    if value>=0 {return (unsigned long long)value;}
+    let limit:unsigned long long=18446744073709551615;
+    return limit-(unsigned long long)(-(value+1));
+}
+function prop_i64_of_bits(value:unsigned long long):long long {
+    let max:unsigned long long=9223372036854775807;
+    if value<=max {return (long long)value;}
+    let limit:unsigned long long=18446744073709551615;
+    return -(long long)(limit-value)-1;
+}
+// ---- replay token codec ----
+class PropToken {
+    public let seed:long long; public let tape:Vector<unsigned long long>;
+    public constructor() {
+        self.seed=0; self.tape=Vector<unsigned long long>();
+    }
+}
+function prop_token_encode(seed:long long, tape:Vector<unsigned long long>):String {
+    let out=String.from("nixprop1:");
+    out.append_i64(seed); out.append(":");
+    out.append_i64(tape.length()); out.append(":");
+    for i in range(0,tape.length()) {
+        if i>0 {out.append(",");}
+        out.append_u64(tape.at(i));
+    }
+    return move out;
+}
+class PropParse {
+    public let value:unsigned long long; public let next:long long;
+    public let ok:bool;
+    public constructor() {self.value=0;self.next=0;self.ok=false;}
+}
+// Unsigned decimal at start; stops at first non-digit.
+// ok=false on no digits or overflow.
+function prop_parse_unsigned(text:String,start:long long):PropParse {
+    let result=PropParse(); let pos=start;
+    let value:unsigned long long=0; let digits:long long=0;
+    while pos<text.length() {
+        let byte_value=(long long)text.byte_at(pos);
+        if byte_value<48 || byte_value>57 {break;}
+        let digit=(unsigned long long)(byte_value-48);
+        let limit:unsigned long long=18446744073709551615;
+        if value>(limit-digit)/10 {result.next=pos;return move result;}
+        value=value*10+digit; digits=digits+1;
+        pos=pos+1;
+    }
+    result.value=value; result.next=pos;
+    result.ok=digits>0;
+    return move result;
+}
+function prop_byte_is(text:String,pos:long long,byte_value:long long):bool {
+    if pos<0 || pos>=text.length() {return false;}
+    return (long long)text.byte_at(pos)==byte_value;
+}
+// Parse a replay token. Err(22) on any malformation
+// (prefix, seed/count/draw, mismatch, trailing
+// bytes, or over 1000000 draws: a sanity cap).
+function prop_token_decode(token:String):Result<PropToken,int> {
+    if !token.starts_with_text("nixprop1:") { return Result<PropToken,int>.err(22); }
+    let pos:long long=9; let negative=false;
+    if prop_byte_is(token.clone(),pos,45) {negative=true;pos=pos+1;}
+    let seed_parse=prop_parse_unsigned(token.clone(),pos);
+    if !seed_parse.ok {return Result<PropToken,int>.err(22);}
+    let seed_limit:unsigned long long=9223372036854775807;
+    if negative {seed_limit=9223372036854775808;}
+    if seed_parse.value>seed_limit { return Result<PropToken,int>.err(22); }
+    let decoded=PropToken();
+    if negative {
+        decoded.seed=prop_i64_of_bits(wrapping_sub(0,seed_parse.value));
+    }else { decoded.seed=(long long)seed_parse.value; }
+    pos=seed_parse.next;
+    if !prop_byte_is(token.clone(),pos,58) { return Result<PropToken,int>.err(22); }
+    let count_parse=prop_parse_unsigned(token.clone(),pos+1);
+    if !count_parse.ok || count_parse.value>1000000 { return Result<PropToken,int>.err(22); }
+    pos=count_parse.next;
+    if !prop_byte_is(token.clone(),pos,58) { return Result<PropToken,int>.err(22); }
+    pos=pos+1;
+    for i in range(0,(long long)count_parse.value) {
+        if i>0 {
+            if !prop_byte_is(token.clone(),pos,44) { return Result<PropToken,int>.err(22); }
+            pos=pos+1;
+        }
+        let draw_parse=prop_parse_unsigned(token.clone(),pos);
+        if !draw_parse.ok {return Result<PropToken,int>.err(22);}
+        decoded.tape.push(draw_parse.value);
+        pos=draw_parse.next;
+    }
+    if pos!=token.length() {return Result<PropToken,int>.err(22);}
+    return Result<PropToken,int>.ok(move decoded);
+}
+function prop_token_decode_text(token:string):Result<PropToken,int> {
+    return prop_token_decode(String.from(token));
+}
+// ShortLex order: shorter is smaller; equal lengths
+// compare lexicographically. Shrinking only moves
+// down this order, which makes the search terminate.
+function prop_tape_shortlex_less(a:Vector<unsigned long long>,
+        b:Vector<unsigned long long>):bool {
+    if a.length()!=b.length() {return a.length()<b.length();}
+    for i in range(0,a.length()) {
+        if a.at(i)!=b.at(i) {return a.at(i)<b.at(i);}
+    }
+    return false;
+}
+function prop_tape_prefix(tape:Vector<unsigned long long>,
+        count:long long):Vector<unsigned long long> {
+    let out=Vector<unsigned long long>(); let keep=count;
+    if keep>tape.length() {keep=tape.length();}
+    if keep<0 {keep=0;}
+    for i in range(0,keep) {out.push(tape.at(i));}
+    return move out;
+}
+function prop_case_state(seed:long long, case_index:long long):unsigned long long {
+    let z=wrapping_add(prop_bits_of_i64(seed), wrapping_mul((unsigned long long)(case_index+1),
+            11400714819323198485));
+    z=z^(z>>30);
+    z=wrapping_mul(z,13787848793156543929);
+    z=z^(z>>27);
+    z=wrapping_mul(z,10723151780598845931);
+    z=z^(z>>31);
+    if z==0 {z=88172645463325252;}
+    return z;
+}
+
+// ---- Draw: the choice stream a body reads ----
+class DrawState {
+    public let tape:Vector<unsigned long long>; public let pos:long long;
+    public let rng:unsigned long long; public let replay:bool;
+    public let overrun:bool; public let seed:long long;
+    public constructor() {
+        self.tape=Vector<unsigned long long>(); self.pos=0;
+        self.rng=88172645463325252; self.replay=false;
+        self.overrun=false; self.seed=0;
+    }
+}
+class Draw {
+    private let state:Mutex<DrawState>;
+    public constructor(state:Mutex<DrawState>) {self.state=move state;}
+    // Generation mode, case 0 of `seed` (matching
+    // Gen(seed).next_draw()).
+    public static function seeded(seed:long long):Draw {
+        return Draw.for_case(seed,0);
+    }
+    public static function for_case(seed:long long, case_index:long long):Draw {
+        let state=DrawState();
+        state.rng=prop_case_state(seed,case_index); state.seed=seed;
+        return Draw(Mutex<DrawState>.new(move state));
+    }
+    // Replay mode over a fixed tape; draws past the
+    // end return 0 and set overran().
+    public static function from_tape(tape:Vector<unsigned long long>):Draw {
+        let state=DrawState();
+        for i in range(0,tape.length()) {state.tape.push(tape.at(i));}
+        state.replay=true;
+        return Draw(Mutex<DrawState>.new(move state));
+    }
+    public static function from_token(token:String):Result<Draw,int> {
+        let decoded_r=prop_token_decode(token.clone());
+        if decoded_r.is_err() { return Result<Draw,int>.err(decoded_r.unwrap_err()); }
+        let decoded=decoded_r.take();
+        let draw=Draw.from_tape(decoded.tape.clone());
+        let state=draw.take_state();
+        state.seed=decoded.seed;
+        draw.put_state(move state); return Result<Draw,int>.ok(move draw);
+    }
+    public const function clone():Draw {
+        return Draw(self.state.clone());
+    }
+    private const function take_state():DrawState {
+        let locked=self.state.lock(); return self.state.replace(DrawState());
+    }
+    private const function put_state(state:DrawState):void {
+        self.state.set(move state);
+        let unlocked=self.state.unlock();
+    }
+    // One raw choice: generated and recorded, or read
+    // from the replay tape (0 past the end).
+    public function raw():unsigned long long {
+        let state=self.take_state(); let value:unsigned long long=0;
+        if state.replay {
+            if state.pos<state.tape.length() {
+                value=state.tape.at(state.pos);
+            }else { state.overrun=true; }
+        }else {
+            let x=state.rng;
+            x=x^(x<<13);
+            x=x^(x>>7);
+            x=x^(x<<17);
+            state.rng=x;
+            value=x;
+            state.tape.push(value);
+        }
+        state.pos=state.pos+1;
+        self.put_state(move state); return value;
+    }
+    // Inclusive range; lo>hi is swapped. The raw draw
+    // is reduced modulo the span, so shrinking it
+    // toward 0 shrinks the result toward lo.
+    public function int_range(lo:long long,hi:long long):long long {
+        let low=lo; let high=hi;
+        if high<low {let tmp=low;low=high;high=tmp;}
+        let draw=self.raw();
+        let diff=wrapping_sub(prop_bits_of_i64(high), prop_bits_of_i64(low));
+        let limit:unsigned long long=18446744073709551615;
+        if diff==limit {return prop_i64_of_bits(draw);}
+        let offset=draw%(diff+1);
+        let max:unsigned long long=9223372036854775807;
+        if offset<=max {return low+(long long)offset;}
+        return high-(long long)(diff-offset);
+    }
+    // 0 <= result < n; n<=0 returns 0. Still consumes
+    // a draw, so tape positions stay stable.
+    public function int_below(n:long long):long long {
+        if n<=0 {let _draw=self.raw();return 0;}
+        return self.int_range(0,n-1);
+    }
+    public function draw_bool():bool {return (self.raw()&1)==1;}
+    // Index into `count` alternatives; count<=0
+    // returns -1 (still consuming a draw).
+    public function choice(count:long long):long long {
+        if count<=0 {let _draw=self.raw();return -1;}
+        return self.int_range(0,count-1);
+    }
+    public function draw_count(min_len:long long, max_len:long long):long long {
+        let low=min_len; let high=max_len;
+        if high<low {let tmp=low;low=high;high=tmp;}
+        if low<0 {low=0;}
+        if high<0 {high=0;}
+        return self.int_range(low,high);
+    }
+    // Length drawn first, then elements.
+    public function vector_ints(min_len:long long,max_len:long long,
+            lo:long long,hi:long long):Vector<long long> {
+        let count=self.draw_count(min_len,max_len); let out=Vector<long long>();
+        for i in range(0,count) {out.push(self.int_range(lo,hi));}
+        return move out;
+    }
+    // Arbitrary bytes 0..255 (embedded NUL included).
+    public function string_bytes(min_len:long long, max_len:long long):String {
+        let count=self.draw_count(min_len,max_len); let out=String();
+        for i in range(0,count) {
+            out.append_byte((unsigned char)(self.raw()%256));
+        }
+        return move out;
+    }
+    // Printable ASCII bytes 32..126.
+    public function string_ascii(min_len:long long, max_len:long long):String {
+        let count=self.draw_count(min_len,max_len); let out=String();
+        for i in range(0,count) {
+            out.append_byte((unsigned char)(32+self.raw()%95));
+        }
+        return move out;
+    }
+    public const function consumed():long long {
+        let state=self.take_state(); let value=state.pos;
+        self.put_state(move state); return value;
+    }
+    public const function overran():bool {
+        let state=self.take_state(); let value=state.overrun;
+        self.put_state(move state); return value;
+    }
+    public const function is_replay():bool {
+        let state=self.take_state(); let value=state.replay;
+        self.put_state(move state); return value;
+    }
+    // Tape reproducing this case: every generated
+    // draw, or the consumed replay prefix.
+    public const function recorded_tape():Vector<unsigned long long> {
+        let state=self.take_state();
+        let tape=prop_tape_prefix(state.tape.clone(),state.pos);
+        self.put_state(move state); return move tape;
+    }
+}
+// A property body: draw choices, return 0 to pass
+// or a non-zero failure code. Distinct codes per
+// assertion are what identity locking keys on.
+closure PropBody(draw:Draw):long long;
+class Gen {
+    private let seed_value:long long;
+    private let next_case:long long;
+    public constructor(seed:long long) {
+        self.seed_value=seed; self.next_case=0;
+    }
+    public const function seed():long long {return self.seed_value;}
+    public const function cases_started():long long {
+        return self.next_case;
+    }
+    public function next_draw():Draw {
+        let draw=Draw.for_case(self.seed_value,self.next_case);
+        self.next_case=self.next_case+1;
+        return move draw;
+    }
+    public const function draw_for_case(case_index:long long):Draw {
+        return Draw.for_case(self.seed_value,case_index);
+    }
+}
+
+// ---- runner, shrinker, replay ----
+class PropResult {
+    public let passed:bool; public let cases_run:long long;
+    public let failing_case:long long; // -1 when passed
+    public let failure_code:long long; public let seed:long long;
+    public let original_tape:Vector<unsigned long long>;
+    public let shrunk_tape:Vector<unsigned long long>;
+    public let token:String; // empty when passed
+    public let shrink_evals:long long; public let shrink_accepted:long long;
+    public constructor() {
+        self.passed=true; self.cases_run=0; self.failing_case=-1; self.failure_code=0;
+        self.seed=0; self.original_tape=Vector<unsigned long long>();
+        self.shrunk_tape=Vector<unsigned long long>(); self.token=String();
+        self.shrink_evals=0; self.shrink_accepted=0;
+    }
+    public const function report():String {
+        let out=String.from("prop: ");
+        if self.passed {
+            out.append("passed "); out.append_i64(self.cases_run);
+            out.append(" cases (seed "); out.append_i64(self.seed);
+            out.append(")"); return move out;
+        }
+        out.append("FAILED code "); out.append_i64(self.failure_code);
+        out.append(" at case "); out.append_i64(self.failing_case);
+        out.append(" of "); out.append_i64(self.cases_run);
+        out.append(" run (seed "); out.append_i64(self.seed);
+        out.append("), tape "); out.append_i64(self.original_tape.length());
+        out.append(" -> "); out.append_i64(self.shrunk_tape.length());
+        out.append(" draws, token "); out.append_owned(self.token.clone());
+        return move out;
+    }
+}
+class PropEval {
+    public let code:long long; public let consumed:long long;
+    public let overrun:bool;
+    public constructor() {
+        self.code=0;self.consumed=0;self.overrun=false;
+    }
+}
+function prop_eval(body:PropBody, tape:Vector<unsigned long long>):PropEval {
+    let draw=Draw.from_tape(tape.clone()); let result=PropEval();
+    result.code=body(draw.clone()); result.consumed=draw.consumed();
+    result.overrun=draw.overran();
+    return move result;
+}
+// Passing a closure as an argument consumes it, so
+// the shrinker boxes the body, taking/putting it
+// back per evaluation (testing_core TestCase shape).
+function prop_box_body(body:PropBody):Option<PropBody> {
+    let boxed=Option<PropBody>(); boxed.replace(move body);
+    return move boxed;
+}
+class PropBodyBox {
+    public let body:Option<PropBody>;
+    public constructor(body:PropBody) {
+        self.body=prop_box_body(move body);
+    }
+    public function eval(tape:Vector<unsigned long long>):PropEval {
+        let body=self.body.take(); let draw=Draw.from_tape(tape.clone());
+        let result=PropEval();
+        result.code=body(draw.clone()); result.consumed=draw.consumed();
+        result.overrun=draw.overran();
+        self.body.replace(move body);
+        return move result;
+    }
+}
+class PropShrinkResult {
+    public let tape:Vector<unsigned long long>; public let evals:long long;
+    public let accepted:long long;
+    public constructor() {
+        self.tape=Vector<unsigned long long>(); self.evals=0; self.accepted=0;
+    }
+}
+// Shrink a tape failing with `code` down the ShortLex
+// order: ddmin chunk deletion, then each draw
+// simplified toward 0 (linear scan 0..256, then
+// exponential probes, then binary search), until
+// a full pass makes no progress or the evaluation
+// budget runs out. A candidate is accepted only if
+// ShortLex-smaller and reproducing exactly `code`;
+// accepted candidates are truncated to the draws
+// actually consumed. A tape not failing with `code`
+// is returned unchanged.
+function prop_shrink_tape(body:PropBody, tape:Vector<unsigned long long>,code:long long,
+        budget:long long):PropShrinkResult {
+    let result=PropShrinkResult(); let box=PropBodyBox(body);
+    let current=tape.clone();
+    if budget<=0 {
+        for i in range(0,current.length()) {result.tape.push(current.at(i));}
+        return move result;
+    }
+    let first=box.eval(current.clone());
+    result.evals=1;
+    if first.code!=code {
+        for i in range(0,current.length()) {result.tape.push(current.at(i));}
+        return move result;
+    }
+    let truncated=prop_tape_prefix(current.clone(),first.consumed);
+    current.clear();
+    for i in range(0,truncated.length()) {current.push(truncated.at(i));}
+    let changed=true;
+    while changed && result.evals<budget {
+        changed=false;
+        // ddmin-style chunk deletion.
+        let granularity:long long=2;
+        while current.length()>=1 && result.evals<budget {
+            let chunk=(current.length()+granularity-1)/granularity;
+            if chunk<1 {chunk=1;}
+            let reduced=false; let start:long long=0;
+            while start<current.length() && result.evals<budget {
+                let end=start+chunk;
+                if end>current.length() {end=current.length();}
+                let candidate=prop_tape_prefix(current.clone(),start);
+                for i in range(end,current.length()) {
+                    candidate.push(current.at(i));
+                }
+                let trial=box.eval(candidate.clone());
+                result.evals=result.evals+1;
+                let shrunk=prop_tape_prefix(candidate.clone(), trial.consumed);
+                if trial.code==code && prop_tape_shortlex_less(shrunk.clone(),current.clone()) {
+                    current.clear();
+                    for i in range(0,shrunk.length()) {current.push(shrunk.at(i));}
+                    result.accepted=result.accepted+1; changed=true;
+                    reduced=true; granularity=granularity-1;
+                    if granularity<2 {granularity=2;}
+                    break;
+                }
+                start=start+chunk;
+            }
+            if !reduced {
+                if granularity>=current.length() {break;}
+                granularity=granularity*2;
+                if granularity>current.length() { granularity=current.length(); }
+            }
+        }
+        // Per-draw value simplification toward 0.
+        let index:long long=0;
+        while index<current.length() && result.evals<budget {
+            let value=current.at(index);
+            if value>0 {
+                let lo:unsigned long long=0; let hi=value;
+                // Probe small values upward: hi ends
+                // as a known failing value, lo passing.
+                let probe:unsigned long long=0; let searching=true;
+                while searching && result.evals<budget {
+                    let candidate=current.clone(); candidate.set(index,probe);
+                    let trial=box.eval(candidate.clone());
+                    result.evals=result.evals+1;
+                    if trial.code==code {
+                        hi=probe; searching=false;
+                    }else {
+                        lo=probe;
+                        // Linear scan of small values
+                        // first (exact tape-minimal when
+                        // it is <=256, the common case
+                        // for modulo-drawn ranges), then
+                        // exponential probes.
+                        if probe<256 {probe=probe+1;}else {
+                            if probe>=value/2 {
+                                searching=false;
+                            }else {probe=probe*2;}
+                        }
+                        if probe>=value {searching=false;}
+                    }
+                }
+                // Binary search (lo, hi].
+                while hi>lo+1 && result.evals<budget {
+                    let mid=lo+(hi-lo)/2; let candidate=current.clone();
+                    candidate.set(index,mid); let trial=box.eval(candidate.clone());
+                    result.evals=result.evals+1;
+                    if trial.code==code {hi=mid;}else {lo=mid;}
+                }
+                if hi<value {
+                    let candidate=current.clone(); candidate.set(index,hi);
+                    let trial=box.eval(candidate.clone());
+                    result.evals=result.evals+1;
+                    let shrunk=prop_tape_prefix(candidate.clone(), trial.consumed);
+                    if trial.code==code && prop_tape_shortlex_less(shrunk.clone(),current.clone()) {
+                        current.clear();
+                        for i in range(0,shrunk.length()) {current.push(shrunk.at(i));}
+                        result.accepted=result.accepted+1; changed=true;
+                    }
+                }
+            }
+            index=index+1;
+        }
+    }
+    for i in range(0,current.length()) {result.tape.push(current.at(i));}
+    return move result;
+}
+// Run `cases` cases from `seed`; stop at the first
+// failure, shrink its tape within `budget` body
+// evaluations, and emit the replay token.
+function prop_run_budget(body:PropBody,seed:long long,
+        cases:long long,budget:long long):PropResult {
+    let result=PropResult();
+    result.seed=seed;
+    let gen=Gen(seed); let index:long long=0;
+    while index<cases {
+        let draw=gen.next_draw(); let code=body(draw.clone());
+        result.cases_run=index+1;
+        if code!=0 {
+            result.passed=false; result.failing_case=index;
+            result.failure_code=code;
+            let recorded=draw.recorded_tape();
+            for i in range(0,recorded.length()) {result.original_tape.push(recorded.at(i));}
+            let shrunk=prop_shrink_tape(body, result.original_tape.clone(),code,budget);
+            for i in range(0,shrunk.tape.length()) {result.shrunk_tape.push(shrunk.tape.at(i));}
+            result.shrink_evals=shrunk.evals; result.shrink_accepted=shrunk.accepted;
+            result.token.append_owned(prop_token_encode(seed, result.shrunk_tape.clone()));
+            return move result;
+        }
+        index=index+1;
+    }
+    return move result;
+}
+function prop_run(body:PropBody,seed:long long, cases:long long):PropResult {
+    return prop_run_budget(body,seed,cases,20000);
+}
+// Replay a token: run the body once over the exact
+// shrunk tape. Err(22) on a malformed token. The
+// result token is the canonical re-encoding.
+function prop_replay(body:PropBody,token:String)
+        :Result<PropResult,int> {
+    let decoded_r=prop_token_decode(token.clone());
+    if decoded_r.is_err() { return Result<PropResult,int>.err(decoded_r.unwrap_err()); }
+    let decoded=decoded_r.take();
+    let trial=prop_eval(body,decoded.tape.clone()); let result=PropResult();
+    result.seed=decoded.seed; result.cases_run=1;
+    result.failure_code=trial.code; result.passed=trial.code==0;
+    if trial.code!=0 {result.failing_case=0;}
+    for i in range(0,decoded.tape.length()) {
+        result.original_tape.push(decoded.tape.at(i));
+        result.shrunk_tape.push(decoded.tape.at(i));
+    }
+    result.token.append_owned(prop_token_encode(decoded.seed, decoded.tape.clone()));
+    return Result<PropResult,int>.ok(move result);
+}
+function prop_replay_text(body:PropBody,token:string)
+        :Result<PropResult,int> {
+    return prop_replay(body,String.from(token));
+}

@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: MIT
+import "string.nx";
+
+// StringMap<V>: a hash map with owned String keys (0.122).
+//
+// Why this exists beside HashMap<K,V> (std/hashmap.nx):
+// HashMap<string,V> keys are legacy C strings. A dynamically
+// built key (concat, substring, String.to_string()) lives in
+// the monotonic legacy arena and is retained until process
+// exit, so a long-running program that inserts and removes
+// many distinct keys grows without bound even though the map
+// itself stays small. HashMap<String,V> does not compile:
+// String is move-only, and the generic map hashes and copies
+// keys out (key_hash(key) is rejected for a move-only key,
+// and Vector<String> has no borrowed element access to
+// compare a stored key in place).
+//
+// StringMap stores every live key's bytes in one owned blob
+// (a single String) plus dense offset/length/hash vectors,
+// with open addressing over a slot vector, like HashMap.
+// Lookup compares through a BorrowedView of the blob, so no
+// key is copied or arena-allocated to probe. Removing a key
+// leaves dead bytes in the blob; when dead bytes exceed live
+// bytes (and the blob is over 4 KiB) the blob is compacted,
+// and the slot table shrinks when it is mostly empty, so
+// insert/remove churn is bounded by the live set (plus the
+// retained capacities of the dense vectors), not by the
+// number of distinct keys ever seen. clear() releases the
+// key blob outright.
+//
+// Keys may contain NUL bytes and may be empty (owned path).
+// The *_text operations take a legacy string key: no copy is
+// made to look up, and put_text copies the bytes into the
+// blob, so a literal or otherwise already-live legacy key
+// never enters the arena through this map. The owned-key
+// operations consume their String argument (move-only tree
+// idiom), including on a miss or a replacement, where the
+// passed key is freed. V may be move-only (StringMap<String>
+// works): put transfers the value in (a replaced value is
+// destroyed), take transfers it out, and remove/clear and
+// the map destructor destroy it. The copy-out operations
+// get/get_or/value_at and their _text forms copy the value
+// out, so the frontend rejects them at the call site for a
+// move-only V (like HashMap/Vector copy-out); they remain
+// available for copyable V.
+// Iteration order is dense insertion order except that
+// removal swaps the last entry into the hole.
+class StringMap<V> {
+    private let blob:String;
+    private let offsets:Vector<long long>;
+    private let lengths:Vector<long long>;
+    private let hashes:Vector<long long>;
+    private let values:Vector<V>;
+    private let slots:Vector<long long>;
+    private let live_bytes:long long;
+    public constructor() {
+        self.blob=String();
+        self.offsets=Vector<long long>();
+        self.lengths=Vector<long long>();
+        self.hashes=Vector<long long>();
+        self.values=Vector<V>();
+        self.slots=Vector<long long>();
+        self.live_bytes=0;
+    }
+    public const function length():long long {
+        return self.values.length();
+    }
+    public const function is_empty():bool {
+        return self.values.is_empty();
+    }
+    public const function indices():IndexIterator {
+        return self.values.indices();
+    }
+    // Live key bytes vs blob bytes (live + not yet compacted
+    // dead bytes): the churn bound made observable.
+    public const function key_bytes():long long {
+        return self.live_bytes;
+    }
+    public const function stored_key_bytes():long long {
+        return self.blob.length();
+    }
+    // Owned copy of the i-th key (bounds trap like Vector.at).
+    public const function key_at(i:long long):String {
+        let off=self.offsets.at(i);
+        return self.blob.substring(off,off+self.lengths.at(i));
+    }
+    public const function value_at(i:long long):V {
+        return self.values.at(i);
+    }
+    // Same hash as String.hash()/view_hash(), over legacy
+    // text bytes, so text and owned lookups agree.
+    private const function hash_text(text:string):long long {
+        let n=(long long)len(text);
+        let h:long long=-3750763034362895579;
+        h=(h<<5) ^ (h>>27) ^ n;
+        for i in range(0,n) {
+            h=(h<<5) ^ (h>>27)
+                ^ (long long)text_byte(text,i,n);
+            h=h ^ (h<<13);
+        }
+        return h;
+    }
+    private const function slot_of(hash:long long):long long {
+        return (hash & 9223372036854775807)
+            % self.slots.length();
+    }
+    private const function key_equals_text(i:long long,
+            text:string):bool {
+        let off=self.offsets.at(i);
+        let view=self.blob.view(off,off+self.lengths.at(i));
+        return self.blob.view_equals_text(view,text);
+    }
+    // Slot holding text, or the empty slot it would occupy.
+    // Caller guarantees slots is non-empty and not full.
+    private const function probe_text(text:string,
+            hash:long long):long long {
+        let n=self.slots.length();
+        let slot=self.slot_of(hash);
+        while true {
+            let entry=self.slots.at(slot);
+            if entry==0 {return slot;}
+            let i=entry-1;
+            if self.hashes.at(i)==hash
+                    && self.key_equals_text(i,text) {
+                return slot;
+            }
+            slot=(slot+1)%n;
+        }
+        return -1;
+    }
+    private const function index_of_text(text:string)
+            :long long {
+        if self.is_empty() {return -1;}
+        let slot=self.probe_text(text,self.hash_text(text));
+        return self.slots.at(slot)-1;
+    }
+    private function rebuild(n:long long):void {
+        self.slots.clear();
+        for i in range(0,n) {self.slots.push(0);}
+        for i in range(0,self.length()) {
+            let slot=self.slot_of(self.hashes.at(i));
+            while self.slots.at(slot)!=0 {
+                slot=(slot+1)%n;
+            }
+            self.slots.set(slot,i+1);
+        }
+    }
+    private function ensure_capacity():void {
+        let n=self.slots.length();
+        if n==0 {self.rebuild(8);return;}
+        if (self.length()+1)*4>n*3 {self.rebuild(n*2);}
+    }
+    // Pre-size the slot table for `entries` insertions.
+    public function reserve(entries:long long):void {
+        if entries<=0 {return;}
+        let n:long long=8;
+        while n*3<entries*4 {n=n*2;}
+        if n>self.slots.length() {self.rebuild(n);}
+    }
+    public function reserve_key_bytes(total:long long):void {
+        self.blob.reserve(total);
+    }
+    public const function contains_text(text:string):bool {
+        return self.index_of_text(text)>=0;
+    }
+    public const function get_text(text:string):Option<V> {
+        let i=self.index_of_text(text);
+        if i<0 {return none<V>();}
+        return some<V>(self.values.at(i));
+    }
+    public const function get_or_text(text:string,
+            fallback:V):V {
+        let i=self.index_of_text(text);
+        if i<0 {return move fallback;}
+        return self.values.at(i);
+    }
+    // True for insertion, false for replacement.
+    public function put_text(text:string,value:V):bool {
+        self.ensure_capacity();
+        let hash=self.hash_text(text);
+        let slot=self.probe_text(text,hash);
+        let entry=self.slots.at(slot);
+        if entry!=0 {
+            self.values.set(entry-1,move value);
+            return false;
+        }
+        let off=self.blob.length();
+        self.blob.append(text);
+        self.offsets.push(off);
+        self.lengths.push((long long)len(text));
+        self.hashes.push(hash);
+        self.values.push(move value);
+        self.slots.set(slot,self.length());
+        self.live_bytes=self.live_bytes+(long long)len(text);
+        return true;
+    }
+    // Owned-key operations. The key String is consumed; it is
+    // only stored (appended to the blob) on insertion.
+    public function contains(key:String):bool {
+        let hash=key.hash();
+        return self.index_of_owned(move key,hash)>=0;
+    }
+    // Byte compare of dense entry i against a key held by
+    // the caller: inlined at both probe sites because a
+    // String parameter would consume (or clone) the key.
+    private function index_of_owned(key:String,
+            hash:long long):long long {
+        if self.is_empty() {
+            return -1;
+        }
+        let n=self.slots.length();
+        let slot=self.slot_of(hash);
+        while true {
+            let entry=self.slots.at(slot);
+            if entry==0 {
+                    return -1;
+            }
+            let i=entry-1;
+            if self.hashes.at(i)==hash
+                    && self.lengths.at(i)==key.length() {
+                let off=self.offsets.at(i);
+                let equal=true;
+                for j in range(0,key.length()) {
+                    if self.blob.byte_at(off+j)
+                            !=key.byte_at(j) {
+                        equal=false;break;
+                    }
+                }
+                if equal {
+                            return i;
+                }
+            }
+            slot=(slot+1)%n;
+        }
+        return -1;
+    }
+    public function get(key:String):Option<V> {
+        let hash=key.hash();
+        let i=self.index_of_owned(move key,hash);
+        if i<0 {return none<V>();}
+        return some<V>(self.values.at(i));
+    }
+    public function get_or(key:String,fallback:V):V {
+        let hash=key.hash();
+        let i=self.index_of_owned(move key,hash);
+        if i<0 {return move fallback;}
+        return self.values.at(i);
+    }
+    public function put(key:String,value:V):bool {
+        self.ensure_capacity();
+        let hash=key.hash();
+        let key_len=key.length();
+        // Probe inline: the key bytes are still needed for
+        // storage on insertion, so they are not consumed
+        // (or cloned) to compare.
+        let n=self.slots.length();
+        let slot=self.slot_of(hash);
+        while true {
+            let entry=self.slots.at(slot);
+            if entry==0 {break;}
+            let i=entry-1;
+            if self.hashes.at(i)==hash
+                    && self.lengths.at(i)==key.length() {
+                let off=self.offsets.at(i);
+                let equal=true;
+                for j in range(0,key.length()) {
+                    if self.blob.byte_at(off+j)
+                            !=key.byte_at(j) {
+                        equal=false;break;
+                    }
+                }
+                if equal {
+                    self.values.set(i,move value);
+                            return false;
+                }
+            }
+            slot=(slot+1)%n;
+        }
+        let off=self.blob.length();
+        self.blob.append_owned(move key);
+        self.offsets.push(off);
+        self.lengths.push(key_len);
+        self.hashes.push(hash);
+        self.values.push(move value);
+        self.slots.set(slot,self.length());
+        self.live_bytes=self.live_bytes+key_len;
+        return true;
+    }
+    // Slot currently holding dense entry i: scan its probe
+    // chain from home (expected O(cluster), like a lookup).
+    private const function find_slot(i:long long):long long {
+        let n=self.slots.length();
+        let slot=self.slot_of(self.hashes.at(i));
+        while self.slots.at(slot)!=i+1 {
+            slot=(slot+1)%n;
+        }
+        return slot;
+    }
+    // Shared removal: swap the last dense entry into the
+    // hole, then delete the removed entry's slot by
+    // backward-shift (Knuth 6.4R): entries after the hole
+    // whose probe chain crosses it shift back into it, so
+    // no tombstones accumulate and removal is expected
+    // O(cluster), not the O(n) full slot rebuild this
+    // replaced (20k put/get/remove-half took ~8.5 s per
+    // path, quadratic in the live set). Compact/shrink
+    // if mostly dead (amortized: each rebuild at least
+    // halves the dead bytes or the slot table).
+    private function erase_at(i:long long):void {
+        // The value is already swap-removed by the caller,
+        // so dense metadata length is values length + 1 here.
+        let removed_len=self.lengths.at(i);
+        let last=self.offsets.length()-1;
+        let n=self.slots.length();
+        let hole=self.find_slot(i);
+        if i!=last {
+            let moved_slot=self.find_slot(last);
+            self.offsets.set(i,self.offsets.at(last));
+            self.lengths.set(i,self.lengths.at(last));
+            self.hashes.set(i,self.hashes.at(last));
+            self.slots.set(moved_slot,i+1);
+        }
+        let off_gone=self.offsets.pop();
+        let len_gone=self.lengths.pop();
+        let hash_gone=self.hashes.pop();
+        self.live_bytes=self.live_bytes-removed_len;
+        if self.offsets.is_empty() {
+            self.slots.clear();
+        }else {
+            let empty=hole;
+            let scan=hole;
+            while true {
+                scan=(scan+1)%n;
+                let entry=self.slots.at(scan);
+                if entry==0 {break;}
+                let home=self.slot_of(
+                    self.hashes.at(entry-1));
+                // The entry may move into the hole iff its
+                // home is not cyclically in (empty, scan]:
+                // otherwise its probe chain would no longer
+                // reach it before an empty slot.
+                let d_home=(home-empty+n)%n;
+                let d_scan=(scan-empty+n)%n;
+                if d_home==0 || d_home>d_scan {
+                    self.slots.set(empty,entry);
+                    empty=scan;
+                }
+            }
+            self.slots.set(empty,0);
+        }
+        self.maybe_compact();
+    }
+    private function maybe_compact():void {
+        let stored=self.blob.length();
+        let dead=stored-self.live_bytes;
+        if stored>4096 && dead>self.live_bytes {
+            let fresh=String();
+            fresh.reserve(self.live_bytes);
+            for i in range(0,self.length()) {
+                let off=self.offsets.at(i);
+                let klen=self.lengths.at(i);
+                self.offsets.set(i,fresh.length());
+                fresh.append_owned(
+                    self.blob.substring(off,off+klen));
+            }
+            let old=self.blob.take();
+            self.blob.append_owned(move fresh);
+        }
+        let n=self.slots.length();
+        if n>16 && self.length()*8<=n {
+            self.rebuild(n/2);
+        }
+    }
+    // take transfers the value out (move-only V included);
+    // remove destroys it. Both return whether the key was
+    // present (take: some/none).
+    public function take_text(text:string):Option<V> {
+        let i=self.index_of_text(text);
+        if i<0 {return none<V>();}
+        let value=self.values.swap_remove(i);
+        self.erase_at(i);
+        return some<V>(move value);
+    }
+    public function remove_text(text:string):bool {
+        let i=self.index_of_text(text);
+        if i<0 {return false;}
+        let gone=self.values.swap_remove(i);
+        self.erase_at(i);
+        return true;
+    }
+    public function take(key:String):Option<V> {
+        let hash=key.hash();
+        let i=self.index_of_owned(move key,hash);
+        if i<0 {return none<V>();}
+        let value=self.values.swap_remove(i);
+        self.erase_at(i);
+        return some<V>(move value);
+    }
+    public function remove(key:String):bool {
+        let hash=key.hash();
+        let i=self.index_of_owned(move key,hash);
+        if i<0 {return false;}
+        let gone=self.values.swap_remove(i);
+        self.erase_at(i);
+        return true;
+    }
+    // Destroys all values and releases the key blob; the
+    // dense vectors keep their capacity for reuse.
+    public function clear():void {
+        self.values.clear();
+        self.offsets.clear();
+        self.lengths.clear();
+        self.hashes.clear();
+        self.slots.clear();
+        let old=self.blob.take();
+        self.live_bytes=0;
+    }
+}

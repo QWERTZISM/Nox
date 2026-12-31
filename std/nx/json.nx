@@ -1,0 +1,988 @@
+// SPDX-License-Identifier: MIT
+// Python json module (0.62): loads/dumps over owned String.
+// PyJsonValue is a tagged move-only tree (kind 0 null, 1 bool,
+// 2 int, 3 double, 4 string, 5 array, 6 object; object key order
+// preserved, duplicate keys last-wins like Python dict).
+// Parse errors: Result err = byte position + 1 (JSONDecodeError.pos
+// is err-1). Integers beyond i64 become double (documented;
+// Python would keep arbitrary precision). Input is strict
+// UTF-8 JSON text (0.122): invalid UTF-8 anywhere in a string
+// or key (overlong forms, UTF-8-encoded surrogates, stray or
+// truncated sequences), lone/invalid \u surrogate escapes and
+// unescaped control characters (< U+0020) are parse errors,
+// never silently accepted or replaced. This is stricter than
+// Python (which accepts lone-surrogate escapes into str) and
+// than Go encoding/json (which substitutes U+FFFD); valid
+// surrogate pairs decode to their scalar value.
+// Throughput (0.122): objects over 32 keys carry an
+// open-addressing key index (put/get stop being O(n) scans,
+// so parsing a 10k-key object is no longer O(n^2)); integer
+// tokens accumulate inline instead of substring+arena-copy+
+// rescan; escaped strings are decoded in one pass with bulk
+// copies of clean runs instead of a pre-scan plus a
+// byte-at-a-time rebuild; canonical child text for scalars
+// is built directly without a builder/dumps round trip.
+import "common.nx";
+
+// FNV-1a over the escaped key text, for the large-object
+// key index. wrapping_mul: checked arithmetic would trap.
+function pyi_json_key_hash(text:string):unsigned long long {
+    let h:unsigned long long=14695981039346656037;
+    let n=(long long)len(text);
+    for i in range(0,n) {
+        h=wrapping_mul(h^(unsigned long long)text[i],
+                       1099511628211);
+    }
+    return h;
+}
+
+class PyJsonValue {
+    // Children are stored as canonical JSON texts: the compiler
+    // does not support self-referential generic fields
+    // (Vector<PyJsonValue> inside PyJsonValue). Canonical text
+    // contains no raw NUL (controls are escaped), so copyable
+    // legacy strings are safe and at() peeks in O(1) (0.111;
+    // previously Vector<String> drain-and-rebuild per access).
+    // Keys are stored as their escaped JSON string text.
+    // Access re-parses the child text; documented O(child size).
+    public let kind:long long;
+    public let bool_value:bool;
+    public let int_value:long long;
+    public let double_value:double;
+    private let string_value:String;
+    private let items:Vector<string>;
+    private let keys:Vector<string>;
+    // Large-object key index (0.122): empty while the object
+    // has at most 32 keys (linear scan wins there); otherwise
+    // a power-of-two open-addressing table of key position+1
+    // (0 = empty slot), probed by pyi_json_key_hash of the
+    // escaped key text. Maintained by put(), copied by
+    // clone(); keys/items order and semantics are unchanged.
+    private let key_index:Vector<long long>;
+    public constructor(k:long long) {
+        self.kind=k;
+        self.bool_value=false;
+        self.int_value=0;
+        self.double_value=0.0;
+        self.string_value=String();
+        self.items=Vector<string>();
+        self.keys=Vector<string>();
+        self.key_index=Vector<long long>();
+    }
+    public static function null_value():PyJsonValue {return PyJsonValue(0);}
+    public static function from_bool(v:bool):PyJsonValue {
+        let out=PyJsonValue(1);
+        out.bool_value=v;
+        return move out;
+    }
+    public static function from_int(v:long long):PyJsonValue {
+        let out=PyJsonValue(2);
+        out.int_value=v;
+        return move out;
+    }
+    public static function from_double(v:double):PyJsonValue {
+        let out=PyJsonValue(3);
+        out.double_value=v;
+        return move out;
+    }
+    public static function from_string(v:String):PyJsonValue {
+        let out=PyJsonValue(4);
+        out.string_value.append_owned(move v);
+        return move out;
+    }
+    public static function array_value():PyJsonValue {return PyJsonValue(5);}
+    public static function object_value():PyJsonValue {return PyJsonValue(6);}
+    public const function is_null():bool {return self.kind==0;}
+    public const function length():long long {
+        if self.kind==5 || self.kind==6 {return self.items.length();}
+        if self.kind==4 {return self.string_value.length();}
+        return 0;
+    }
+    public const function as_bool():Result<bool,int> {
+        if self.kind!=1 {return Result<bool,int>.err(1);}
+        return Result<bool,int>.ok(self.bool_value);
+    }
+    public const function as_int():Result<long long,int> {
+        if self.kind!=2 {return Result<long long,int>.err(1);}
+        return Result<long long,int>.ok(self.int_value);
+    }
+    public const function as_double():Result<double,int> {
+        if self.kind==3 {return Result<double,int>.ok(self.double_value);}
+        if self.kind==2 {return Result<double,int>.ok((double)self.int_value);}
+        return Result<double,int>.err(1);
+    }
+    public const function as_string():Result<String,int> {
+        if self.kind!=4 {return Result<String,int>.err(1);}
+        return Result<String,int>.ok(self.string_value.clone());
+    }
+    private function text_clone_at(i:long long):String {
+        return String.from(self.items.at(i));
+    }
+    private function key_clone_at(i:long long):String {
+        // Stored escaped; recover the raw key. Fast path
+        // (0.122): no backslash in the stored text means the
+        // raw key is the bytes between the quotes (canonical
+        // escaping escapes every control/non-ASCII byte, so
+        // no other decoding can be hiding in there); one
+        // substring copy instead of a full parse.
+        let stored=self.keys.at(i);
+        let n=(long long)len(stored);
+        let plain=true;
+        for j in range(1,n-1) {
+            if stored[j]==92 {plain=false;break;}
+        }
+        if plain {
+            let whole=String.from(stored);
+            return whole.substring(1,n-1);
+        }
+        let parsed=json_loads(stored);
+        if parsed.is_err() {return String();}
+        let value=parsed.take();
+        let text=value.as_string();
+        if text.is_err() {return String();}
+        return text.take();
+    }
+    // Canonical (ensure-ascii, compact) text of this value,
+    // consuming the string payload of a string value: the
+    // stored-child form append()/put() keep. Scalars are
+    // rendered directly (0.122); containers go through
+    // dumps_inner, whose stored children are already
+    // canonical. Byte-identical to json_dumps of the value.
+    private function canonical_text():string {
+        if self.kind==0 {return "null";}
+        if self.kind==1 {
+            if self.bool_value {return "true";}
+            return "false";
+        }
+        if self.kind==2 {
+            let text=String();
+            text.append_i64(self.int_value);
+            return text.to_string();
+        }
+        if self.kind==3 {
+            let v=self.double_value;
+            if v!=v {return "NaN";}
+            if v>1.7976931348623157e308 {return "Infinity";}
+            if v<-1.7976931348623157e308 {return "-Infinity";}
+            let text=pyi_double_text(v);
+            return text.to_string();
+        }
+        if self.kind==4 {
+            let text=pyi_json_escaped(
+                self.string_value.take(),true);
+            return text.to_string();
+        }
+        let text=self.dumps_inner(true,0,0);
+        return text.to_string();
+    }
+    // Position of escaped_text in keys, or -1. Probes the
+    // key index when built, else the linear scan.
+    private function find_key(escaped_text:string):long long {
+        let cap=self.key_index.length();
+        if cap==0 {
+            for i in range(0,self.keys.length()) {
+                if self.keys.at(i)==escaped_text {return i;}
+            }
+            return -1;
+        }
+        let mask=(unsigned long long)(cap-1);
+        let slot=(long long)(
+            pyi_json_key_hash(escaped_text)&mask);
+        while true {
+            let entry=self.key_index.at(slot);
+            if entry==0 {return -1;}
+            if self.keys.at(entry-1)==escaped_text {
+                return entry-1;
+            }
+            slot=(slot+1)%cap;
+        }
+        return -1;
+    }
+    private function index_insert(pos:long long):void {
+        let cap=self.key_index.length();
+        let mask=(unsigned long long)(cap-1);
+        let slot=(long long)(
+            pyi_json_key_hash(self.keys.at(pos))&mask);
+        while self.key_index.at(slot)!=0 {
+            slot=(slot+1)%cap;
+        }
+        self.key_index.set(slot,pos+1);
+    }
+    private function build_index(cap:long long):void {
+        self.key_index.clear();
+        self.key_index.reserve(cap);
+        for i in range(0,cap) {self.key_index.push(0);}
+        for i in range(0,self.keys.length()) {
+            self.index_insert(i);
+        }
+    }
+    public function append(value:PyJsonValue):void {
+        self.items.push(value.canonical_text());
+    }
+    public function put(key:String,value:PyJsonValue):void {
+        let escaped=pyi_json_escaped(move key,true);
+        // 0.120: hoist to_string() out of the scan; it heap-copies
+        // into the never-freed text arena per comparison otherwise.
+        let escaped_text=escaped.to_string();
+        // Inline scan for the common small object; the
+        // index probe only once an index exists.
+        let found:long long=-1;
+        if self.key_index.length()==0 {
+            for i in range(0,self.keys.length()) {
+                if self.keys.at(i)==escaped_text {
+                    found=i;
+                    break;
+                }
+            }
+        }else {
+            found=self.find_key(escaped_text);
+        }
+        if found>=0 {
+            self.items.set(found,value.canonical_text());
+            return;
+        }
+        self.keys.push(escaped_text);
+        self.items.push(value.canonical_text());
+        // Maintain the large-object index (0.122): build it
+        // once the scan would get long, grow at 70% load.
+        let cap=self.key_index.length();
+        if cap==0 {
+            if self.keys.length()>32 {self.build_index(128);}
+        }else {
+            if self.keys.length()*10>cap*7 {
+                self.build_index(cap*2);
+            }else {
+                self.index_insert(self.keys.length()-1);
+            }
+        }
+    }
+    public function get(key:string):Option<PyJsonValue> {
+        if self.kind!=6 {return none<PyJsonValue>();}
+        let escaped=pyi_json_escaped(String.from(key),true);
+        let escaped_text=escaped.to_string();
+        let found:long long=-1;
+        if self.key_index.length()==0 {
+            for i in range(0,self.keys.length()) {
+                if self.keys.at(i)==escaped_text {
+                    found=i;
+                    break;
+                }
+            }
+        }else {
+            found=self.find_key(escaped_text);
+        }
+        if found<0 {return none<PyJsonValue>();}
+        let parsed=json_loads(self.items.at(found));
+        return some<PyJsonValue>(parsed.take());
+    }
+    public function at(index:long long):Option<PyJsonValue> {
+        if self.kind!=5 {return none<PyJsonValue>();}
+        let idx=index;
+        if idx<0 {idx=idx+self.items.length();}
+        if idx<0 || idx>=self.items.length() {return none<PyJsonValue>();}
+        let parsed=json_loads(self.items.at(idx));
+        return some<PyJsonValue>(parsed.take());
+    }
+    // Value at a position in an array or object, in document
+    // order (0.122): lets encoders walk an object by index
+    // instead of keys_clone()+get(key) per entry, which
+    // re-escaped, re-scanned and re-parsed every key.
+    public function value_at(index:long long):Option<PyJsonValue> {
+        if self.kind!=5 && self.kind!=6 {
+            return none<PyJsonValue>();
+        }
+        let idx=index;
+        if idx<0 {idx=idx+self.items.length();}
+        if idx<0 || idx>=self.items.length() {return none<PyJsonValue>();}
+        let parsed=json_loads(self.items.at(idx));
+        return some<PyJsonValue>(parsed.take());
+    }
+    // Raw key at a position in an object, in document order.
+    public function key_at(index:long long):Option<String> {
+        if self.kind!=6 {return none<String>();}
+        let idx=index;
+        if idx<0 {idx=idx+self.keys.length();}
+        if idx<0 || idx>=self.keys.length() {return none<String>();}
+        return some<String>(self.key_clone_at(idx));
+    }
+    public function keys_clone():Vector<String> {
+        let out=Vector<String>();
+        for i in range(0,self.keys.length()) {
+            out.push(self.key_clone_at(i));
+        }
+        return move out;
+    }
+    public function clone():PyJsonValue {
+        let out=PyJsonValue(self.kind);
+        out.bool_value=self.bool_value;
+        out.int_value=self.int_value;
+        out.double_value=self.double_value;
+        out.string_value.append_owned(self.string_value.clone());
+        for i in range(0,self.items.length()) {
+            out.items.push(self.items.at(i));
+        }
+        for i in range(0,self.keys.length()) {
+            out.keys.push(self.keys.at(i));
+        }
+        for i in range(0,self.key_index.length()) {
+            out.key_index.push(self.key_index.at(i));
+        }
+        return move out;
+    }
+    public function dumps_inner(ensure_ascii:bool,indent:long long,level:long long):String {
+        if self.kind==0 {return String.from("null");}
+        if self.kind==1 {
+            if self.bool_value {return String.from("true");}
+            return String.from("false");
+        }
+        if self.kind==2 {
+            let out=String();
+            out.append_i64(self.int_value);
+            return move out;
+        }
+        if self.kind==3 {
+            let v=self.double_value;
+            if v!=v {return String.from("NaN");}
+            if v>1.7976931348623157e308 {
+                return String.from("Infinity");
+            }
+            if v<-1.7976931348623157e308 {
+                return String.from("-Infinity");
+            }
+            return pyi_double_text(v);
+        }
+        if self.kind==4 {
+            return pyi_json_escaped(
+                self.string_value.clone(),ensure_ascii);
+        }
+        let out=String();
+        if ensure_ascii && indent==0
+            && self.items.length()>=64 {
+            // Stored children are emitted verbatim below, so
+            // the exact output size is known up front: one
+            // allocation, no growth copies (0.122). The
+            // len() scans are over the same bytes the append
+            // then copies. Small containers skip this: their
+            // growth copies are cheaper than the scans, and
+            // canonical_text() renders every parsed object
+            // through here.
+            let total:long long=2;
+            for i in range(0,self.items.length()) {
+                total=total+(long long)len(self.items.at(i))+2;
+            }
+            for i in range(0,self.keys.length()) {
+                total=total+(long long)len(self.keys.at(i))+2;
+            }
+            out.reserve(total);
+        }
+        if self.kind==5 {
+            out.append("[");
+            let n=self.items.length();
+            for i in range(0,n) {
+                if i>0 {out.append(",");}
+                if indent>0 {
+                    out.append("\n");
+                    out.append_repeat(" ",indent*(level+1));
+                }else {
+                    if i>0 {out.append(" ");}
+                }
+                if ensure_ascii && indent==0 {
+                    // Stored child is already canonical
+                    // ensure-ascii dumps (0.111 fast path:
+                    // no re-parse per child).
+                    out.append(self.items.at(i));
+                }else {
+                    let parsed=json_loads(self.items.at(i));
+                    let child=parsed.take();
+                    out.append_owned(child.dumps_inner(
+                        ensure_ascii,indent,level+1));
+                }
+            }
+            if indent>0 && n>0 {
+                out.append("\n");
+                out.append_repeat(" ",indent*level);
+            }
+            out.append("]");
+            return move out;
+        }
+        out.append("{");
+        let n=self.keys.length();
+        for i in range(0,n) {
+            if i>0 {out.append(",");}
+            if indent>0 {
+                out.append("\n");
+                out.append_repeat(" ",indent*(level+1));
+            }else {
+                if i>0 {out.append(" ");}
+            }
+            if ensure_ascii && indent==0 {
+                out.append(self.keys.at(i));
+                out.append(": ");
+                out.append(self.items.at(i));
+            }else {
+                let key=self.key_clone_at(i);
+                out.append_owned(pyi_json_escaped(
+                    move key,ensure_ascii));
+                out.append(": ");
+                let parsed=json_loads(self.items.at(i));
+                let child=parsed.take();
+                out.append_owned(child.dumps_inner(
+                    ensure_ascii,indent,level+1));
+            }
+        }
+        if indent>0 && n>0 {
+            out.append("\n");
+            out.append_repeat(" ",indent*level);
+        }
+        out.append("}");
+        return move out;
+    }
+}
+function json_null():PyJsonValue {return PyJsonValue.null_value();}
+function json_bool(v:bool):PyJsonValue {return PyJsonValue.from_bool(v);}
+function json_int(v:long long):PyJsonValue {return PyJsonValue.from_int(v);}
+function json_double(v:double):PyJsonValue {return PyJsonValue.from_double(v);}
+function json_string(v:String):PyJsonValue {
+    return PyJsonValue.from_string(move v);
+}
+function json_array():PyJsonValue {return PyJsonValue.array_value();}
+function json_object():PyJsonValue {return PyJsonValue.object_value();}
+
+class PyJsonParser {
+    // Cached input length (0.122): the scan loops below
+    // compare against it per byte instead of re-reading
+    // text.length() through the String/Vector layers.
+    private let n:long long;
+    private let text:String;
+    private let pos:long long;
+    public constructor(data:String) {
+        self.n=data.length();
+        self.text=move data;
+        self.pos=0;
+    }
+    private function skip_ws():void {
+        while self.pos<self.n {
+            let b=self.text.byte_at(self.pos);
+            if b==32 || b==9 || b==10 || b==13 {self.pos=self.pos+1;}
+            else {break;}
+        }
+    }
+    private function peek():long long {
+        if self.pos>=self.n {return -1;}
+        return (long long)self.text.byte_at(self.pos);
+    }
+    public function parse():Result<PyJsonValue,long long> {
+        let value=self.parse_value(0);
+        if value.is_err() {return move value;}
+        self.skip_ws();
+        if self.pos!=self.n {
+            return Result<PyJsonValue,long long>.err(self.pos+1);
+        }
+        return move value;
+    }
+    private function parse_value(depth:long long):Result<PyJsonValue,long long> {
+        if depth>512 {
+            return Result<PyJsonValue,long long>.err(self.pos+1);
+        }
+        self.skip_ws();
+        let b=self.peek();
+        if b<0 {return Result<PyJsonValue,long long>.err(self.pos+1);}
+        if b==123 {return self.parse_object(depth);}
+        if b==91 {return self.parse_array(depth);}
+        if b==34 {
+            let s=self.parse_string();
+            if s.is_err() {
+                return Result<PyJsonValue,long long>.err(s.unwrap_err());
+            }
+            return Result<PyJsonValue,long long>.ok(
+                PyJsonValue.from_string(s.take()));
+        }
+        if b==116 {return self.parse_literal("true",PyJsonValue.from_bool(true));}
+        if b==102 {return self.parse_literal("false",PyJsonValue.from_bool(false));}
+        if b==110 {return self.parse_literal("null",PyJsonValue.null_value());}
+        if b==45 || (b>=48 && b<=57) {return self.parse_number();}
+        return Result<PyJsonValue,long long>.err(self.pos+1);
+    }
+    private function parse_literal(word:string,value:PyJsonValue):Result<PyJsonValue,long long> {
+        let n=(long long)len(word);
+        if self.pos+n>self.n {
+            return Result<PyJsonValue,long long>.err(self.pos+1);
+        }
+        for i in range(0,n) {
+            if self.text.byte_at(self.pos+i)!=word[i] {
+                return Result<PyJsonValue,long long>.err(self.pos+i+1);
+            }
+        }
+        self.pos=self.pos+n;
+        return Result<PyJsonValue,long long>.ok(move value);
+    }
+    private function parse_array(depth:long long):Result<PyJsonValue,long long> {
+        self.pos=self.pos+1;
+        let out=PyJsonValue.array_value();
+        self.skip_ws();
+        if self.peek()==93 {
+            self.pos=self.pos+1;
+            return Result<PyJsonValue,long long>.ok(move out);
+        }
+        while true {
+            let item=self.parse_value(depth+1);
+            if item.is_err() {return move item;}
+            out.append(item.take());
+            self.skip_ws();
+            let b=self.peek();
+            if b==44 {self.pos=self.pos+1;continue;}
+            if b==93 {
+                self.pos=self.pos+1;
+                return Result<PyJsonValue,long long>.ok(move out);
+            }
+            return Result<PyJsonValue,long long>.err(self.pos+1);
+        }
+        return Result<PyJsonValue,long long>.err(self.pos+1);
+    }
+    private function parse_object(depth:long long):Result<PyJsonValue,long long> {
+        self.pos=self.pos+1;
+        let out=PyJsonValue.object_value();
+        self.skip_ws();
+        if self.peek()==125 {
+            self.pos=self.pos+1;
+            return Result<PyJsonValue,long long>.ok(move out);
+        }
+        while true {
+            self.skip_ws();
+            if self.peek()!=34 {
+                return Result<PyJsonValue,long long>.err(self.pos+1);
+            }
+            let key=self.parse_string();
+            if key.is_err() {
+                return Result<PyJsonValue,long long>.err(key.unwrap_err());
+            }
+            self.skip_ws();
+            if self.peek()!=58 {
+                return Result<PyJsonValue,long long>.err(self.pos+1);
+            }
+            self.pos=self.pos+1;
+            let value=self.parse_value(depth+1);
+            if value.is_err() {return move value;}
+            out.put(key.take(),value.take());
+            self.skip_ws();
+            let b=self.peek();
+            if b==44 {self.pos=self.pos+1;continue;}
+            if b==125 {
+                self.pos=self.pos+1;
+                return Result<PyJsonValue,long long>.ok(move out);
+            }
+            return Result<PyJsonValue,long long>.err(self.pos+1);
+        }
+        return Result<PyJsonValue,long long>.err(self.pos+1);
+    }
+    private function parse_hex4():Result<long long,long long> {
+        if self.pos+4>self.n {
+            return Result<long long,long long>.err(self.pos+1);
+        }
+        let value:long long=0;
+        for i in range(0,4) {
+            let digit=pyi_hex_value(self.text.byte_at(self.pos+i));
+            if digit<0 {
+                return Result<long long,long long>.err(self.pos+i+1);
+            }
+            value=value*16+digit;
+        }
+        self.pos=self.pos+4;
+        return Result<long long,long long>.ok(value);
+    }
+    // Width of the strict UTF-8 sequence starting at byte
+    // offset `at` (lead byte >= 128), or -1 if invalid:
+    // overlong forms, UTF-8-encoded surrogates, values above
+    // U+10FFFF, stray continuations and truncated sequences
+    // are all invalid (same rules as std/unicode.nx
+    // UnicodeReader; duplicated here so the JSON module does
+    // not pull in the Unicode tables).
+    private function utf8_width_at(at:long long):long long {
+        let b0=(long long)self.text.byte_at(at);
+        let width:long long=0;
+        let lo2:long long=128;
+        let hi2:long long=191;
+        if b0>=194 && b0<=223 {
+            width=2;
+        }else {if b0>=224 && b0<=239 {
+            width=3;
+            if b0==224 {lo2=160;}
+            if b0==237 {hi2=159;}
+        }else {if b0>=240 && b0<=244 {
+            width=4;
+            if b0==240 {lo2=144;}
+            if b0==244 {hi2=143;}
+        }else {return -1;}}}
+        if at+width>self.n {return -1;}
+        let b1=(long long)self.text.byte_at(at+1);
+        if b1<lo2 || b1>hi2 {return -1;}
+        for i in range(2,width) {
+            let b=(long long)self.text.byte_at(at+i);
+            if b<128 || b>191 {return -1;}
+        }
+        return width;
+    }
+    private function parse_string():Result<String,long long> {
+        // Assumes peek() == '"'. Single pass (0.122): scan a
+        // clean run (validating strict UTF-8 as before),
+        // bulk-copy it only when an escape forces building
+        // the result, decode one escape, repeat. A string
+        // with no escapes is still one substring copy; a
+        // string with escapes no longer pays a pre-scan
+        // plus a byte-at-a-time rebuild of every run.
+        // Error offsets are unchanged: err = byte index+1
+        // of the offending byte (control, invalid UTF-8
+        // lead, bad escape letter, lone surrogate tail).
+        self.pos=self.pos+1;
+        let out=PyBuilder();
+        let building=false;
+        while true {
+            let seg=self.pos;
+            let scan=seg;
+            while scan<self.n {
+                let sb=self.text.byte_at(scan);
+                if sb==34 {
+                    self.pos=scan+1;
+                    if !building {
+                        return Result<String,long long>.ok(
+                            self.text.substring(seg,scan));
+                    }
+                    if scan>seg {
+                        out.append_owned(
+                            self.text.substring(seg,scan));
+                    }
+                    return Result<String,long long>.ok(
+                        out.finish());
+                }
+                if sb==92 || sb<32 {break;}
+                if sb>=128 {
+                    let width=self.utf8_width_at(scan);
+                    if width<0 {
+                        return Result<String,long long>
+                            .err(scan+1);
+                    }
+                    scan=scan+width;
+                    continue;
+                }
+                scan=scan+1;
+            }
+            if scan>=self.n {
+                return Result<String,long long>.err(self.n+1);
+            }
+            if self.text.byte_at(scan)<32 {
+                return Result<String,long long>.err(scan+1);
+            }
+            // Escape at scan: flush the clean run first. The
+            // first flush adopts the substring buffer (empty
+            // builder); later short runs are cheaper pushed
+            // byte-wise than allocated as a substring.
+            if scan>seg {
+                if !building || scan-seg>=16 {
+                    out.append_owned(
+                        self.text.substring(seg,scan));
+                }else {
+                    for i in range(seg,scan) {
+                        out.append_byte(self.text.byte_at(i));
+                    }
+                }
+            }
+            building=true;
+            self.pos=scan+1;
+            if self.pos>=self.n {
+                return Result<String,long long>.err(self.pos+1);
+            }
+            let esc=self.text.byte_at(self.pos);
+            self.pos=self.pos+1;
+            if esc==34 {out.append_byte(34);continue;}
+            if esc==92 {out.append_byte(92);continue;}
+            if esc==47 {out.append_byte(47);continue;}
+            if esc==98 {out.append_byte(8);continue;}
+            if esc==102 {out.append_byte(12);continue;}
+            if esc==110 {out.append_byte(10);continue;}
+            if esc==114 {out.append_byte(13);continue;}
+            if esc==116 {out.append_byte(9);continue;}
+            if esc==117 {
+                let first=self.parse_hex4();
+                if first.is_err() {
+                    return Result<String,long long>.err(first.unwrap_err());
+                }
+                let cp=first.unwrap();
+                if cp>=55296 && cp<=56319 {
+                    // High surrogate: require a low surrogate escape.
+                    if self.pos+2<=self.n
+                        && self.text.byte_at(self.pos)==92
+                        && self.text.byte_at(self.pos+1)==117 {
+                        self.pos=self.pos+2;
+                        let second=self.parse_hex4();
+                        if second.is_err() {
+                            return Result<String,long long>.err(second.unwrap_err());
+                        }
+                        let low=second.unwrap();
+                        if low<56320 || low>57343 {
+                            return Result<String,long long>.err(self.pos-3);
+                        }
+                        cp=65536+(cp-55296)*1024+(low-56320);
+                    }else {
+                        return Result<String,long long>.err(self.pos+1);
+                    }
+                }
+                if cp>=56320 && cp<=57343 {
+                    return Result<String,long long>.err(self.pos-3);
+                }
+                out.append_utf8(cp);
+                continue;
+            }
+            return Result<String,long long>.err(self.pos);
+        }
+        return Result<String,long long>.err(self.pos+1);
+    }
+    private function parse_number():Result<PyJsonValue,long long> {
+        // Integer tokens accumulate inline (0.122, negative
+        // accumulation so INT64_MIN is exact): no substring,
+        // no arena copy, no rescan. Overflow and fraction/
+        // exponent tokens keep the previous path (substring
+        // + pyi_parse_double), so beyond-i64 integers still
+        // become double and error offsets are unchanged.
+        let start=self.pos;
+        let negative=false;
+        if self.pos<self.n
+            && self.text.byte_at(self.pos)==45 {
+            negative=true;
+            self.pos=self.pos+1;
+        }
+        let value:long long=0;
+        let overflow=false;
+        if self.pos<self.n
+            && self.text.byte_at(self.pos)==48 {
+            self.pos=self.pos+1;
+        }else {
+            if self.pos>=self.n
+                || self.text.byte_at(self.pos)<49
+                || self.text.byte_at(self.pos)>57 {
+                return Result<PyJsonValue,long long>
+                    .err(self.pos+1);
+            }
+            while self.pos<self.n {
+                let b=self.text.byte_at(self.pos);
+                if b<48 || b>57 {break;}
+                if !overflow {
+                    let d=(long long)b-48;
+                    if value<-922337203685477580
+                        || (value==-922337203685477580
+                            && d>8) {
+                        overflow=true;
+                    }else {
+                        value=value*10-d;
+                    }
+                }
+                self.pos=self.pos+1;
+            }
+        }
+        let is_double=false;
+        if self.pos<self.n
+            && self.text.byte_at(self.pos)==46 {
+            is_double=true;
+            self.pos=self.pos+1;
+            if self.pos>=self.n
+                || self.text.byte_at(self.pos)<48
+                || self.text.byte_at(self.pos)>57 {
+                return Result<PyJsonValue,long long>
+                    .err(self.pos+1);
+            }
+            while self.pos<self.n {
+                let b=self.text.byte_at(self.pos);
+                if b<48 || b>57 {break;}
+                self.pos=self.pos+1;
+            }
+        }
+        if self.pos<self.n
+            && (self.text.byte_at(self.pos)==101
+                || self.text.byte_at(self.pos)==69) {
+            is_double=true;
+            self.pos=self.pos+1;
+            if self.pos<self.n
+                && (self.text.byte_at(self.pos)==43
+                    || self.text.byte_at(self.pos)==45) {
+                self.pos=self.pos+1;
+            }
+            if self.pos>=self.n
+                || self.text.byte_at(self.pos)<48
+                || self.text.byte_at(self.pos)>57 {
+                return Result<PyJsonValue,long long>
+                    .err(self.pos+1);
+            }
+            while self.pos<self.n {
+                let b=self.text.byte_at(self.pos);
+                if b<48 || b>57 {break;}
+                self.pos=self.pos+1;
+            }
+        }
+        if !is_double && !overflow {
+            if negative {
+                return Result<PyJsonValue,long long>.ok(
+                    PyJsonValue.from_int(value));
+            }
+            if value>=-9223372036854775807 {
+                return Result<PyJsonValue,long long>.ok(
+                    PyJsonValue.from_int(-value));
+            }
+            // 9223372036854775808: beyond i64, double below.
+            // (Written as a range check, not a comparison
+            // against INT64_MIN spelled -922337203685477580-8:
+            // that expression panics with arithmetic overflow
+            // in the previous code path, so this exact input
+            // crashed instead of becoming a double.)
+        }
+        let token=self.text.substring(start,self.pos);
+        let parsed_double=pyi_parse_double(token.to_string());
+        if parsed_double.is_err() {
+            return Result<PyJsonValue,long long>.err(start+1);
+        }
+        return Result<PyJsonValue,long long>.ok(
+            PyJsonValue.from_double(parsed_double.unwrap()));
+    }
+}
+function json_loads(text:string):Result<PyJsonValue,long long> {
+    let parser=PyJsonParser(String.from(text));
+    return parser.parse();
+}
+function json_loads_owned(text:String):Result<PyJsonValue,long long> {
+    let parser=PyJsonParser(move text);
+    return parser.parse();
+}
+function pyi_json_escaped(text:String,ensure_ascii:bool):String {
+    // Fast path (0.111): nothing to escape -> quote + copy.
+    // The owned input is consumed directly (0.122: the
+    // previous text.clone() copied it twice), into a
+    // buffer reserved at the exact final size.
+    let clean=true;
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if b==34 || b==92 || b<32
+                || (ensure_ascii && b>=128) {
+            clean=false;
+            break;
+        }
+    }
+    if clean {
+        let quoted=String.with_capacity(text.length()+2);
+        quoted.append_byte(34);
+        quoted.append_owned(move text);
+        quoted.append_byte(34);
+        return move quoted;
+    }
+    let out=String.with_capacity(text.length()+2);
+    out.append_byte(34);
+    let n=text.length();
+    let i:long long=0;
+    while i<n {
+        // Bulk-copy a clean run (0.122) instead of pushing
+        // byte by byte; short runs stay byte-wise, as a
+        // substring allocation would cost more.
+        let run=i;
+        while i<n {
+            let b=text.byte_at(i);
+            if b==34 || b==92 || b<32
+                    || (ensure_ascii && b>=128) {break;}
+            i=i+1;
+        }
+        if i-run>=16 {
+            out.append_owned(text.substring(run,i));
+        }else {
+            for j in range(run,i) {
+                out.append_byte(text.byte_at(j));
+            }
+        }
+        if i>=n {break;}
+        let b=text.byte_at(i);
+        if b==34 {out.append("\\\"");i=i+1;continue;}
+        if b==92 {out.append("\\\\");i=i+1;continue;}
+        if b==8 {out.append("\\b");i=i+1;continue;}
+        if b==12 {out.append("\\f");i=i+1;continue;}
+        if b==10 {out.append("\\n");i=i+1;continue;}
+        if b==13 {out.append("\\r");i=i+1;continue;}
+        if b==9 {out.append("\\t");i=i+1;continue;}
+        if b<32 {
+            out.append("\\u00");
+            let hi=(long long)b/16;
+            let lo=(long long)b%16;
+            if hi<10 {
+                out.append_byte((unsigned char)(48+hi));
+            }else {
+                out.append_byte((unsigned char)(87+hi));
+            }
+            if lo<10 {
+                out.append_byte((unsigned char)(48+lo));
+            }else {
+                out.append_byte((unsigned char)(87+lo));
+            }
+            i=i+1;continue;
+        }
+        // ensure_ascii non-ASCII (the run scan stops only
+        // there or at an escape/control handled above):
+        // decode one UTF-8 sequence and emit \uXXXX
+        // (surrogate pair above the BMP), like Python
+        // ensure_ascii=True. Decoding is unchanged,
+        // including its treatment of invalid sequences in
+        // a built (not parsed) string.
+        let cp:long long=65533;
+        let width:long long=1;
+        if b>=240 && i+3<n {
+            cp=((long long)b%8)*262144
+                +((long long)text.byte_at(i+1)%64)*4096
+                +((long long)text.byte_at(i+2)%64)*64
+                +((long long)text.byte_at(i+3)%64);
+            width=4;
+        }else {
+            if b>=224 && i+2<n {
+                cp=((long long)b%16)*4096
+                    +((long long)text.byte_at(i+1)%64)*64
+                    +((long long)text.byte_at(i+2)%64);
+                width=3;
+            }else {
+                if b>=192 && i+1<n {
+                    cp=((long long)b%32)*64
+                        +((long long)text.byte_at(i+1)%64);
+                    width=2;
+                }
+            }
+        }
+        // Emit \uXXXX directly (0.122: no intermediate
+        // hex String per escape); two parts above the BMP.
+        let parts:long long=1;
+        if cp>65535 {parts=2;}
+        for part in range(0,parts) {
+            let v=cp;
+            if parts==2 {
+                let rest=cp-65536;
+                if part==0 {v=55296+rest/1024;}
+                else {v=56320+rest%1024;}
+            }
+            out.append("\\u");
+            let shift:long long=12;
+            while shift>=0 {
+                let nib=(v>>shift)%16;
+                if nib<10 {
+                    out.append_byte(
+                        (unsigned char)(48+nib));
+                }else {
+                    out.append_byte(
+                        (unsigned char)(87+nib));
+                }
+                shift=shift-4;
+            }
+        }
+        i=i+width;
+    }
+    out.append_byte(34);
+    return move out;
+}
+function json_dumps(value:PyJsonValue):String {
+    return value.dumps_inner(true,0,0);
+}
+function json_dumps_utf8(value:PyJsonValue):String {
+    return value.dumps_inner(false,0,0);
+}
+function json_dumps_indent(value:PyJsonValue,indent:long long):String {
+    return value.dumps_inner(true,indent,0);
+}

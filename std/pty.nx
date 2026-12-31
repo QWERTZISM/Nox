@@ -1,0 +1,946 @@
+// SPDX-License-Identifier: MIT
+import "terminal.nx";
+
+// Pseudo-terminal pairs and child processes on a pty
+// (item 13 tranche D, group 4). Clean-room Nox design;
+// Blood not executed/copied. Linux/glibc only, the same
+// labelled platform scope as std/terminal.nx raw mode
+// and std/watch.nx inotify: other platforms fail at
+// posix_openpt with the libc errno, no fallback yet.
+//
+// pty_open_pair is the openpty equivalent:
+// posix_openpt(O_RDWR|O_NOCTTY) + grantpt + unlockpt
+// + ptsname_r + open(slave, O_RDWR|O_NOCTTY), winsize
+// applied before return. Both fds are FD_CLOEXEC and
+// O_NONBLOCK (labelled: reads go through the timeout
+// APIs below, which is what term_read requires).
+//
+// pty_spawn / pty_spawn_env fork and exec an argv
+// array directly -- never a shell. The child calls
+// setsid, takes the slave as controlling terminal
+// (TIOCSCTTY), dup2s it onto 0/1/2, resets the
+// job-control and termination signals to SIG_DFL
+// (SIGPIPE, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGCHLD,
+// SIGTSTP, SIGTTIN, SIGTTOU), applies cwd, then execve
+// on a candidate list and merged environment prepared
+// BEFORE fork by the host seam (nx2_pty_exec_prepare:
+// PATH search with effective-PATH and ENOEXEC /bin/sh
+// fallback semantics matching execvp, inherited
+// environment plus overrides). Item 26: the child makes
+// only async-signal-safe calls -- no setenv, no execvp
+// PATH search, no getenv, no allocation after fork, so
+// a multithreaded parent cannot deadlock the child on
+// the malloc/environ locks. A CLOEXEC error pipe
+// reports chdir/setenv/exec failure errno back to the
+// parent, so spawn err is the real errno (2 ENOENT for
+// a missing program), not a fake exit 127; the child
+// is reaped before that err returns. Everything the
+// child touches (argv/env pointer arrays, C strings,
+// error buffer, exec candidates) is built before fork;
+// the child path makes no Nox allocations and exits via
+// the nx2_exit_group seam (_exit in C; item 26 replaced
+// the hardcoded x86-64 exit_group syscall number, which
+// is not exit_group on aarch64) because _exit/_Exit are
+// reserved extern names and exit() would flush the
+// parent's duplicated stdio buffers. Master/slave and
+// error-pipe fds are raised above 2 before fork (item
+// 26), so a parent started with a std fd closed cannot
+// lose the child's dup2'ed 0/1/2 to the cleanup closes.
+//
+// Exit status follows the Python subprocess
+// convention: exit code 0..255, or -signal when killed
+// by a signal. wait(timeout_ms) err 110 on timeout
+// (child keeps running), timeout -1 waits forever.
+// read() maps master-side EIO to eof=true (the slave
+// side is closed; that is how a pty master reports
+// end of output on Linux). close() closes the master
+// and makes one WNOHANG reap attempt; it does not
+// kill the child -- closing the master delivers
+// SIGHUP to the foreground process group, and an
+// unreaped child stays a zombie until wait/poll_exit,
+// labelled. The destructor is close() ignoring errors.
+//
+// Remainder, labelled: no signal-mask reset in the
+// child (blocked signals stay blocked), no fd
+// hygiene beyond master/slave/error-pipe (other open
+// fds leak into the child unless CLOEXEC), no
+// window-pixel size (xpixel/ypixel are 0), termios
+// starts at the pty defaults (cooked, echo on) --
+// use pty_set_echo or term_raw_enter(slave_fd) to
+// change it, no utmp/wtmp login records.
+//
+// Composition note: item 26 removed the setenv extern
+// (env overrides now ride the exec-prepare seam), so
+// pty + nx/os no longer collide on it.
+//
+// Unsafe/FFI, narrow and counted: 19 externs declared
+// here (posix_openpt, grantpt, unlockpt, ptsname_r,
+// nx2_open_flags, fork, setsid, dup2, close, waitpid,
+// kill, pipe2, nx2_fcntl_int, chdir, signal,
+// nx2_pty_exec_prepare, nx2_pty_exec_run,
+// nx2_pty_exec_release, nx2_exit_group,
+// nx2_async_ptr_write -- the nx2_* are fixed-arity
+// host-seam shims for the variadic open/fcntl and the
+// fork-child exec path, item 26) plus the 9 imported
+// from
+// std/terminal.nx, and 47 unsafe blocks in this file,
+// each wrapping one extern call (addr_of pointer
+// reads included). Buffers are owned Strings sized
+// before the call, the std/terminal.nx contract.
+extern function posix_openpt(flags:int):int;
+extern function grantpt(fd:int):int;
+extern function unlockpt(fd:int):int;
+extern function ptsname_r(fd:int,buf:long long,
+    buflen:long long):int;
+extern function nx2_open_flags(path:string,flags:int):int;
+extern function fork():int;
+extern function setsid():int;
+extern function dup2(oldfd:int,newfd:int):int;
+extern function close(fd:int):int;
+extern function waitpid(pid:int,status:long long,
+    options:int):int;
+extern function kill(pid:int,sig:int):int;
+extern function pipe2(fds:long long,flags:int):int;
+extern function nx2_fcntl_int(fd:int,cmd:int,arg:int):int;
+extern function chdir(path:string):int;
+extern function signal(sig:int,handler:long long)
+    :long long;
+extern function nx2_pty_exec_prepare(file:string,
+    argv:long long,env:long long,env_count:int):int;
+extern function nx2_pty_exec_run(handle:int):int;
+extern function nx2_pty_exec_release(handle:int):int;
+extern function nx2_exit_group(code:int):int;
+extern function nx2_async_ptr_write(addr:long long,
+    offset:long long,value:long long):int;
+
+// ---- signal numbers (Linux) ----
+function pty_sighup():long long {return 1;}
+function pty_sigint():long long {return 2;}
+function pty_sigquit():long long {return 3;}
+function pty_sigkill():long long {return 9;}
+function pty_sigterm():long long {return 15;}
+function pty_sigcont():long long {return 18;}
+function pty_sigstop():long long {return 19;}
+function pty_sigwinch():long long {return 28;}
+
+// ---- pure wait-status decoding ----
+// Raw status word as waitpid wrote it. Exited when
+// the low 7 bits are 0; signaled when they are a
+// signal number other than 0x7f (stopped, which this
+// module never requests: no WUNTRACED).
+function pty_status_exited(status:long long):bool {
+    return (status&127)==0;
+}
+function pty_status_signaled(status:long long):bool {
+    let low=status&127;
+    return low!=0 && low!=127;
+}
+function pty_status_signal(status:long long):long long {
+    return status&127;
+}
+// Python returncode convention: code, or -signal.
+function pty_status_exit_code(status:long long)
+        :long long {
+    if pty_status_exited(status) {
+        return (status>>8)&255;
+    }
+    return 0-(status&127);
+}
+
+function ptyi_errno():int {
+    let e:int=0;
+    unsafe {e=nx_py_errno();}
+    if e==0 {e=5;}
+    return e;
+}
+function ptyi_close(fd:int):void {
+    if fd>=0 {
+        let rc:int=0;
+        unsafe {rc=close(fd);}
+    }
+}
+// Item 26: ptyi_data_ptr(addr) was an arbitrary-address
+// word read callable from safe code (demonstrated
+// SIGSEGV + disclosure). It is deleted; every former
+// call site now reads the descriptor first word inline
+// inside its own unsafe block, on a local String whose
+// address it just took.
+// FD_CLOEXEC on, plus O_NONBLOCK when asked. Best
+// effort: failure leaves the fd usable but blocking,
+// which the read timeout then cannot honor (the
+// term_read contract); spawn/pair treat it as fatal
+// only through the caller's checks below.
+function ptyi_fd_flags(fd:int,nonblocking:bool):bool {
+    let rc:int=0;
+    unsafe {rc=nx2_fcntl_int(fd,2,1);}
+    if rc<0 {return false;}
+    if nonblocking {
+        let flags:int=0;
+        unsafe {flags=nx2_fcntl_int(fd,3,0);}
+        if flags<0 {return false;}
+        unsafe {rc=nx2_fcntl_int(fd,4,flags|2048);}
+        if rc<0 {return false;}
+    }
+    return true;
+}
+// Raise fd above the std range (F_DUPFD_CLOEXEC=1030,
+// minimum 3), closing the original. Item 26: when the
+// parent was started with a std fd closed, master /
+// slave / error-pipe land on 0-2 and the child's dup2
+// + cleanup closes then closed the child's own stdio.
+// Returns the raised fd, or -1 on failure (errno set).
+function ptyi_raise_above_stdio(fd:int):int {
+    if fd>2 {return fd;}
+    if fd<0 {return -1;}
+    let raised:int=0;
+    unsafe {raised=nx2_fcntl_int(fd,1030,3);}
+    if raised<0 {return -1;}
+    ptyi_close(fd);
+    return raised;
+}
+function ptyi_size_valid(rows:long long,
+        cols:long long):bool {
+    return rows>=1 && cols>=1 && rows<=10000
+        && cols<=10000;
+}
+// TIOCSWINSZ (0x5414). Err is errno, 22 for a size
+// outside 1..10000 (winsize fields are u16; the cap
+// keeps a typo from wrapping).
+function pty_set_winsize(fd:int,rows:long long,
+        cols:long long):Result<long long,int> {
+    if !ptyi_size_valid(rows,cols) {
+        return Result<long long,int>.err(22);
+    }
+    let ws=String();
+    ws.resize(8,0);
+    ws.set_byte(0,(unsigned char)(rows%256));
+    ws.set_byte(1,(unsigned char)(rows/256));
+    ws.set_byte(2,(unsigned char)(cols%256));
+    ws.set_byte(3,(unsigned char)(cols/256));
+    let rc:int=0;
+    unsafe {
+        rc=nx2_ioctl_ptr(fd,21524,
+            nx2_async_ptr_read((long long)addr_of(ws),0));
+    }
+    if rc<0 {
+        return Result<long long,int>.err(ptyi_errno());
+    }
+    return Result<long long,int>.ok(0);
+}
+// TIOCGWINSZ via std/terminal.nx term_size.
+function pty_get_winsize(fd:int)
+        :Result<TermSize,int> {
+    return term_size(fd);
+}
+// ECHO bit (c_lflag offset 12, bit 3) on a tty fd.
+// Only ECHO changes; canonical mode etc. stay as
+// they are, labelled.
+function pty_set_echo(fd:int,on:bool)
+        :Result<long long,int> {
+    let buf=String();
+    buf.resize(256,0);
+    let rc:int=0;
+    unsafe {
+        rc=tcgetattr(fd,
+            nx2_async_ptr_read((long long)addr_of(buf),0));
+    }
+    if rc<0 {
+        return Result<long long,int>.err(ptyi_errno());
+    }
+    let lflag=(long long)buf.byte_at(12);
+    if on {lflag=lflag|8;} else {lflag=lflag&~8;}
+    buf.set_byte(12,(unsigned char)lflag);
+    unsafe {
+        rc=tcsetattr(fd,0,
+            nx2_async_ptr_read((long long)addr_of(buf),0));
+    }
+    if rc<0 {
+        return Result<long long,int>.err(ptyi_errno());
+    }
+    return Result<long long,int>.ok(0);
+}
+function pty_echo_enabled(fd:int):Result<bool,int> {
+    let buf=String();
+    buf.resize(256,0);
+    let rc:int=0;
+    unsafe {
+        rc=tcgetattr(fd,
+            nx2_async_ptr_read((long long)addr_of(buf),0));
+    }
+    if rc<0 {
+        return Result<bool,int>.err(ptyi_errno());
+    }
+    return Result<bool,int>.ok(
+        ((long long)buf.byte_at(12)&8)!=0);
+}
+
+// Open a master/slave pair at rows x cols. Internal
+// helper returning fds through a small class so the
+// spawn path can close the slave after fork.
+class PtyPair {
+    private let master_fd:int;
+    private let slave_fd:int;
+    private let slave_name:String;
+    // Private (item 26): forged PtyPair/PtyChild handles
+    // let safe code close/signal fds and pids it did not
+    // own. Only open_pair()/spawn_env() mint handles.
+    private constructor(master_fd:int,slave_fd:int,
+            slave_name:String) {
+        self.master_fd=master_fd;
+        self.slave_fd=slave_fd;
+        self.slave_name=move slave_name;
+    }
+    public const function master():int {
+        return self.master_fd;
+    }
+    public const function slave():int {
+        return self.slave_fd;
+    }
+    public const function name():String {
+        return self.slave_name.clone();
+    }
+    public function resize(rows:long long,
+            cols:long long):Result<long long,int> {
+        return pty_set_winsize(self.master_fd,
+            rows,cols);
+    }
+    public const function size()
+            :Result<TermSize,int> {
+        return pty_get_winsize(self.master_fd);
+    }
+    public function set_echo(on:bool)
+            :Result<long long,int> {
+        return pty_set_echo(self.slave_fd,on);
+    }
+    // Timeout read on the master; eof=true when the
+    // slave side is closed (EIO) or, for a pair whose
+    // slave was closed locally, likewise.
+    public function read_master(timeout_ms:long long)
+            :Result<TermRead,int> {
+        return ptyi_read(self.master_fd,timeout_ms);
+    }
+    public function write_master(data:String)
+            :Result<long long,int> {
+        return term_write(self.master_fd,move data);
+    }
+    public function read_slave(timeout_ms:long long)
+            :Result<TermRead,int> {
+        return ptyi_read(self.slave_fd,timeout_ms);
+    }
+    public function write_slave(data:String)
+            :Result<long long,int> {
+        return term_write(self.slave_fd,move data);
+    }
+    public function close_master():void {
+        ptyi_close(self.master_fd);
+        self.master_fd=-1;
+    }
+    public function close_slave():void {
+        ptyi_close(self.slave_fd);
+        self.slave_fd=-1;
+    }
+    // Internal: hand the master fd to a PtyChild
+    // without closing it (spawn path).
+    public function take_master_for_spawn():int {
+        let fd=self.master_fd;
+        self.master_fd=-1;
+        return fd;
+    }
+    public function close_all():void {
+        self.close_master();
+        self.close_slave();
+    }
+public static function open_pair(rows:long long,
+            cols:long long)
+        :Result<PtyPair,int> {
+    if !ptyi_size_valid(rows,cols) {
+        return Result<PtyPair,int>.err(22);
+    }
+    let master:int=0;
+    unsafe {master=posix_openpt(258);}
+    if master<0 {
+        return Result<PtyPair,int>.err(ptyi_errno());
+    }
+    let rc:int=0;
+    unsafe {rc=grantpt(master);}
+    if rc<0 {
+        let code=ptyi_errno();
+        ptyi_close(master);
+        return Result<PtyPair,int>.err(code);
+    }
+    unsafe {rc=unlockpt(master);}
+    if rc<0 {
+        let code=ptyi_errno();
+        ptyi_close(master);
+        return Result<PtyPair,int>.err(code);
+    }
+    let namebuf=String();
+    namebuf.resize(128,0);
+    unsafe {
+        rc=ptsname_r(master,
+            nx2_async_ptr_read((long long)addr_of(namebuf),0),
+            128);
+    }
+    if rc!=0 {
+        ptyi_close(master);
+        return Result<PtyPair,int>.err(rc);
+    }
+    let name=String();
+    for i in range(0,128) {
+        let b=namebuf.byte_at(i);
+        if b==0 {break;}
+        name.append_byte(b);
+    }
+    if name.length()==0 {
+        ptyi_close(master);
+        return Result<PtyPair,int>.err(5);
+    }
+    let slave:int=0;
+    unsafe {slave=nx2_open_flags(name.to_string(),258);}
+    if slave<0 {
+        let code=ptyi_errno();
+        ptyi_close(master);
+        return Result<PtyPair,int>.err(code);
+    }
+    let sized=pty_set_winsize(master,rows,cols);
+    if sized.is_err() {
+        let code=sized.take_err();
+        ptyi_close(master);
+        ptyi_close(slave);
+        return Result<PtyPair,int>.err(code);
+    }
+    let sized_ok=sized.take();
+    if !ptyi_fd_flags(master,true)
+            || !ptyi_fd_flags(slave,true) {
+        let code=ptyi_errno();
+        ptyi_close(master);
+        ptyi_close(slave);
+        return Result<PtyPair,int>.err(code);
+    }
+    // Item 26: keep both fds out of the std range so a
+    // later spawn's dup2/cleanup cannot close the
+    // child's stdio (parent started with 0/1/2 closed).
+    master=ptyi_raise_above_stdio(master);
+    if master<0 {
+        let code=ptyi_errno();
+        ptyi_close(slave);
+        return Result<PtyPair,int>.err(code);
+    }
+    slave=ptyi_raise_above_stdio(slave);
+    if slave<0 {
+        let code=ptyi_errno();
+        ptyi_close(master);
+        return Result<PtyPair,int>.err(code);
+    }
+    return Result<PtyPair,int>.ok(
+        PtyPair(master,slave,move name));
+}
+    destructor() {self.close_all();}
+}
+// term_read with pty-master EIO mapped to EOF.
+function ptyi_read(fd:int,timeout_ms:long long)
+        :Result<TermRead,int> {
+    if fd<0 {return Result<TermRead,int>.err(9);}
+    let result=term_read(fd,timeout_ms);
+    if result.is_err() {
+        let code=result.take_err();
+        if code==5 {
+            return Result<TermRead,int>.ok(
+                TermRead(String(),true));
+        }
+        return Result<TermRead,int>.err(code);
+    }
+    return move result;
+}
+function pty_open_pair(rows:long long,cols:long long)
+        :Result<PtyPair,int> {
+    return PtyPair.open_pair(rows,cols);
+}
+class PtyChild {
+    private let master_fd:int;
+    private let child_pid:int;
+    private let finished:bool;
+    private let exit_code:long long;
+    // Private (item 26): PtyChild(-1,pid).signal(9)
+    // killed another handle's child from safe code.
+    // Only spawn_env() mints a child handle.
+    private constructor(master_fd:int,child_pid:int) {
+        self.master_fd=master_fd;
+        self.child_pid=child_pid;
+        self.finished=false;
+        self.exit_code=0;
+    }
+    public const function pid():long long {
+        return (long long)self.child_pid;
+    }
+    public const function master():int {
+        return self.master_fd;
+    }
+    public const function exited():bool {
+        return self.finished;
+    }
+    // Valid only when exited(); 0 before that.
+    public const function exit_code_value():long long {
+        return self.exit_code;
+    }
+    public function read(timeout_ms:long long)
+            :Result<TermRead,int> {
+        return ptyi_read(self.master_fd,timeout_ms);
+    }
+    public function write(data:String)
+            :Result<long long,int> {
+        if self.master_fd<0 {
+            return Result<long long,int>.err(9);
+        }
+        return term_write(self.master_fd,move data);
+    }
+    public function write_text(text:string)
+            :Result<long long,int> {
+        return self.write(String.from(text));
+    }
+    public function resize(rows:long long,
+            cols:long long):Result<long long,int> {
+        return pty_set_winsize(self.master_fd,
+            rows,cols);
+    }
+    public const function size()
+            :Result<TermSize,int> {
+        return pty_get_winsize(self.master_fd);
+    }
+    // Non-blocking reap check. Some(exit_code) once
+    // the child has exited (and on every later call),
+    // none while it runs.
+    public function poll_exit():Option<long long> {
+        if self.finished {
+            return some<long long>(self.exit_code);
+        }
+        let status=String();
+        status.resize(8,0);
+        let wp:int=0;
+        unsafe {
+            wp=waitpid(self.child_pid,
+                nx2_async_ptr_read((long long)addr_of(status),0),1);
+        }
+        if wp==self.child_pid {
+            self.exit_code=pty_status_exit_code(
+                ptyi_status_word(status.clone()));
+            self.finished=true;
+            return some<long long>(self.exit_code);
+        }
+        return none<long long>();
+    }
+    // Wait up to timeout_ms (-1 forever, 0 = poll).
+    // Ok(exit_code); err 110 on timeout, child still
+    // running and still owned by this handle.
+    public function wait(timeout_ms:long long)
+            :Result<long long,int> {
+        let waited:long long=0;
+        while true {
+            let polled=self.poll_exit();
+            if polled.is_some() {
+                return Result<long long,int>.ok(
+                    polled.take());
+            }
+            if timeout_ms>=0 && waited>=timeout_ms {
+                return Result<long long,int>.err(110);
+            }
+            let slice:long long=5;
+            if timeout_ms>=0
+                    && timeout_ms-waited<slice {
+                slice=timeout_ms-waited;
+            }
+            let slept:int=0;
+            unsafe {
+                slept=nx_py_sleep_ns(slice*1000000);
+            }
+            waited=waited+slice;
+        }
+        return Result<long long,int>.err(110);
+    }
+    // Send a signal to the child process (not its
+    // process group; the child is a session leader,
+    // so kill(-pid) group signalling is remainder).
+    // Err 22 bad signal, 3 when already reaped.
+    public function signal(sig:long long)
+            :Result<long long,int> {
+        if sig<1 || sig>64 {
+            return Result<long long,int>.err(22);
+        }
+        if self.finished {
+            return Result<long long,int>.err(3);
+        }
+        let rc:int=0;
+        unsafe {rc=kill(self.child_pid,(int)sig);}
+        if rc<0 {
+            return Result<long long,int>.err(
+                ptyi_errno());
+        }
+        return Result<long long,int>.ok(0);
+    }
+    public function terminate():Result<long long,int> {
+        return self.signal(15);
+    }
+    public function kill_child():Result<long long,int> {
+        return self.signal(9);
+    }
+    // Close the master (SIGHUP to the foreground
+    // group) and make one reap attempt. Does not
+    // kill or block; see the module header.
+    public function close():void {
+        ptyi_close(self.master_fd);
+        self.master_fd=-1;
+        if !self.finished {
+            let polled=self.poll_exit();
+            if polled.is_some() {
+                let code=polled.take();
+            }
+        }
+    }
+// Spawn argv on a fresh pty at rows x cols. cwd ""
+// inherits; env is name/value pairs applied over the
+// inherited environment. Err is errno (22 for bad
+// argv/env/size, the exec/chdir errno from the error
+// pipe, 2 when the program is not found).
+public static function spawn_env(
+            argv:Vector<String>,
+        rows:long long,cols:long long,cwd:string,
+        env:Vector<Vector<String>>)
+        :Result<PtyChild,int> {
+    if argv.length()==0 || argv.length()>256
+            || env.length()>256 {
+        return Result<PtyChild,int>.err(22);
+    }
+    // Validate and build C strings before fork.
+    let cargs=Vector<String>();
+    let file_name="";
+    let count=argv.length();
+    for i in range(0,count) {
+        let item=argv.remove(0);
+        if item.length()>65536 || ptyi_has_nul(
+                item.clone()) {
+            return Result<PtyChild,int>.err(22);
+        }
+        if i==0 {
+            if item.length()==0 {
+                return Result<PtyChild,int>.err(22);
+            }
+            file_name=item.to_string();
+        }
+        let cstr=item.clone();
+        cstr.append_byte(0);
+        cargs.push(move cstr);
+        argv.push(move item);
+    }
+    let env_cstrs=Vector<String>();
+    let env_count=env.length();
+    for i in range(0,env_count) {
+        let pair=env.remove(0);
+        if pair.length()<2 {
+            return Result<PtyChild,int>.err(22);
+        }
+        let name=pair.remove(0);
+        let value=pair.remove(0);
+        if name.length()==0 || name.find_byte(61)>=0
+                || ptyi_has_nul(name.clone())
+                || ptyi_has_nul(value.clone()) {
+            return Result<PtyChild,int>.err(22);
+        }
+        let entry=name.clone();
+        entry.append("=");
+        entry.append_owned(value.clone());
+        entry.append_byte(0);
+        env_cstrs.push(move entry);
+        pair.push(move name);
+        pair.push(move value);
+        env.push(move pair);
+    }
+    let pair_result=pty_open_pair(rows,cols);
+    if pair_result.is_err() {
+        return Result<PtyChild,int>.err(
+            pair_result.take_err());
+    }
+    let pair=pair_result.take();
+    let master=pair.master();
+    let slave=pair.slave();
+    // argv pointer array: count+1 u64 slots in an
+    // owned buffer; slots point into cargs buffers,
+    // which stay alive until after fork.
+    let argvbuf=String();
+    argvbuf.resize((count+1)*8,0);
+    let argv_base:long long=0;
+    unsafe {
+        argv_base=nx2_async_ptr_read((long long)addr_of(argvbuf),0);
+    }
+    for i in range(0,count) {
+        let item=cargs.remove(0);
+        let ptr:long long=0;
+        unsafe {
+            ptr=nx2_async_ptr_read((long long)addr_of(item),0);
+        }
+        let wrote:int=0;
+        unsafe {
+            wrote=nx2_async_ptr_write(argv_base,i*8,ptr);
+        }
+        cargs.push(move item);
+    }
+    let wrote_null:int=0;
+    unsafe {
+        wrote_null=nx2_async_ptr_write(
+            argv_base,count*8,0);
+    }
+    // Env override pointer array, same shape as argv;
+    // slots point into env_cstrs, alive until after fork.
+    let envbuf=String();
+    envbuf.resize((env_count+1)*8,0);
+    let env_base:long long=0;
+    unsafe {
+        env_base=nx2_async_ptr_read(
+            (long long)addr_of(envbuf),0);
+    }
+    for i in range(0,env_count) {
+        let item=env_cstrs.remove(0);
+        let ptr:long long=0;
+        unsafe {
+            ptr=nx2_async_ptr_read(
+                (long long)addr_of(item),0);
+        }
+        let wrote:int=0;
+        unsafe {
+            wrote=nx2_async_ptr_write(env_base,i*8,ptr);
+        }
+        env_cstrs.push(move item);
+    }
+    let wrote_env_null:int=0;
+    unsafe {
+        wrote_env_null=nx2_async_ptr_write(
+            env_base,env_count*8,0);
+    }
+    // Prepare the exec (merged env + PATH candidates)
+    // before fork; the child only calls execve via
+    // nx2_pty_exec_run (item 26, async-signal-safe).
+    let exec_handle:int=0;
+    unsafe {
+        exec_handle=nx2_pty_exec_prepare(file_name,
+            argv_base,env_base,(int)env_count);
+    }
+    if exec_handle<0 {
+        let code=0-exec_handle;
+        pair.close_all();
+        return Result<PtyChild,int>.err(code);
+    }
+    // Error pipe: child writes 4-byte errno on setup
+    // or exec failure; CLOEXEC makes success read EOF.
+    let pipebuf=String();
+    pipebuf.resize(8,0);
+    let pipe_rc:int=0;
+    unsafe {
+        pipe_rc=pipe2(
+            nx2_async_ptr_read((long long)addr_of(pipebuf),0),
+            524288);
+    }
+    if pipe_rc<0 {
+        let code=ptyi_errno();
+        let released:int=0;
+        unsafe {
+            released=nx2_pty_exec_release(exec_handle);
+        }
+        pair.close_all();
+        return Result<PtyChild,int>.err(code);
+    }
+    let err_read=(int)((long long)pipebuf.byte_at(0)
+        +(long long)pipebuf.byte_at(1)*256
+        +(long long)pipebuf.byte_at(2)*65536
+        +(long long)pipebuf.byte_at(3)*16777216);
+    let err_write=(int)((long long)pipebuf.byte_at(4)
+        +(long long)pipebuf.byte_at(5)*256
+        +(long long)pipebuf.byte_at(6)*65536
+        +(long long)pipebuf.byte_at(7)*16777216);
+    // Item 26: error-pipe ends above the std range too,
+    // or the child's dup2 overwrites err_write and the
+    // cleanup closes close the child's stdio.
+    err_read=ptyi_raise_above_stdio(err_read);
+    if err_read<0 {
+        let code=ptyi_errno();
+        ptyi_close(err_write);
+        let released:int=0;
+        unsafe {
+            released=nx2_pty_exec_release(exec_handle);
+        }
+        pair.close_all();
+        return Result<PtyChild,int>.err(code);
+    }
+    err_write=ptyi_raise_above_stdio(err_write);
+    if err_write<0 {
+        let code=ptyi_errno();
+        ptyi_close(err_read);
+        let released:int=0;
+        unsafe {
+            released=nx2_pty_exec_release(exec_handle);
+        }
+        pair.close_all();
+        return Result<PtyChild,int>.err(code);
+    }
+    let errbuf=String();
+    errbuf.resize(4,0);
+    let pid:int=0;
+    unsafe {pid=fork();}
+    if pid<0 {
+        let code=ptyi_errno();
+        let released:int=0;
+        unsafe {
+            released=nx2_pty_exec_release(exec_handle);
+        }
+        ptyi_close(err_read);
+        ptyi_close(err_write);
+        pair.close_all();
+        return Result<PtyChild,int>.err(code);
+    }
+    if pid==0 {
+        // Child: no Nox allocation past this point.
+        let fail:long long=0;
+        let rc:int=0;
+        unsafe {rc=setsid();}
+        if rc<0 {fail=(long long)ptyi_errno();}
+        if fail==0 {
+            unsafe {rc=nx2_ioctl_ptr(slave,21518,0);}
+            if rc<0 {fail=(long long)ptyi_errno();}
+        }
+        if fail==0 {
+            unsafe {rc=dup2(slave,0);}
+            if rc<0 {fail=(long long)ptyi_errno();}
+        }
+        if fail==0 {
+            unsafe {rc=dup2(slave,1);}
+            if rc<0 {fail=(long long)ptyi_errno();}
+        }
+        if fail==0 {
+            unsafe {rc=dup2(slave,2);}
+            if rc<0 {fail=(long long)ptyi_errno();}
+        }
+        ptyi_close(master);
+        ptyi_close(err_read);
+        if slave>2 {ptyi_close(slave);}
+        if fail==0 {
+            // The pair fds are O_NONBLOCK for the
+            // parent's timeout reads; the child's
+            // 0/1/2 must be ordinary blocking fds.
+            let flags:int=0;
+            unsafe {flags=nx2_fcntl_int(0,3,0);}
+            if flags>=0 && (flags&2048)!=0 {
+                unsafe {
+                    rc=nx2_fcntl_int(0,4,flags-2048);
+                }
+            }
+        }
+        if fail==0 {ptyi_reset_signals();}
+        if fail==0 && len(cwd)>0 {
+            unsafe {rc=chdir(cwd);}
+            if rc<0 {fail=(long long)ptyi_errno();}
+        }
+        if fail==0 {
+            // execve on the prebuilt candidates/env;
+            // returns only on failure, with the errno.
+            unsafe {rc=nx2_pty_exec_run(exec_handle);}
+            fail=(long long)rc;
+        }
+        if fail==0 {fail=5;}
+        errbuf.set_byte(0,
+            (unsigned char)(fail%256));
+        errbuf.set_byte(1,
+            (unsigned char)((fail/256)%256));
+        errbuf.set_byte(2,
+            (unsigned char)((fail/65536)%256));
+        errbuf.set_byte(3,
+            (unsigned char)((fail/16777216)%256));
+        let sent:long long=0;
+        unsafe {
+            sent=nx2_fd_write(err_write,
+                (long long)addr_of(errbuf),0,4);
+        }
+        let gone:int=0;
+        unsafe {gone=nx2_exit_group(127);}
+    }
+    // Parent. Release our copy of the exec plan; the
+    // child's copy is independent after fork.
+    let released:int=0;
+    unsafe {
+        released=nx2_pty_exec_release(exec_handle);
+    }
+    pair.close_slave();
+    ptyi_close(err_write);
+    let report=String();
+    while report.length()<4 {
+        let chunk=String();
+        chunk.reserve(64);
+        let n:long long=0;
+        unsafe {
+            n=nx2_fd_read(err_read,
+                (long long)addr_of(chunk),64);
+        }
+        if n<=0 {break;}
+        report.append_owned(move chunk);
+    }
+    ptyi_close(err_read);
+    if report.length()>=4 {
+        let code=(int)ptyi_status_word(
+            report.clone());
+        let status=String();
+        status.resize(8,0);
+        let wp:int=0;
+        unsafe {
+            wp=waitpid(pid,
+                nx2_async_ptr_read((long long)addr_of(status),0),0);
+        }
+        pair.close_master();
+        if code==0 {code=5;}
+        return Result<PtyChild,int>.err(code);
+    }
+    // The pair destructor would close the master;
+    // disown it by handing the fd to the child handle
+    // and clearing the pair's copy.
+    let child=PtyChild(master,pid);
+    pair.close_slave();
+    let disowned=pair.take_master_for_spawn();
+    return Result<PtyChild,int>.ok(move child);
+}
+    destructor() {self.close();}
+}
+function ptyi_status_word(status:String):long long {
+    let word:long long=0;
+    let place:long long=1;
+    for i in range(0,4) {
+        word=word+(long long)status.byte_at(i)*place;
+        place=place*256;
+    }
+    return word;
+}
+// SIG_DFL for the signals a session leader must not
+// inherit as ignored. Runs in the forked child:
+// extern calls only, no allocation.
+function ptyi_reset_signals():void {
+    let old:long long=0;
+    unsafe {old=signal(1,0);}
+    unsafe {old=signal(2,0);}
+    unsafe {old=signal(3,0);}
+    unsafe {old=signal(13,0);}
+    unsafe {old=signal(15,0);}
+    unsafe {old=signal(17,0);}
+    unsafe {old=signal(20,0);}
+    unsafe {old=signal(21,0);}
+    unsafe {old=signal(22,0);}
+}
+function ptyi_has_nul(data:String):bool {
+    return data.find_byte(0)>=0;
+}
+function pty_spawn_env(argv:Vector<String>,
+        rows:long long,cols:long long,cwd:string,
+        env:Vector<Vector<String>>)
+        :Result<PtyChild,int> {
+    return PtyChild.spawn_env(move argv,rows,cols,cwd,
+        move env);
+}
+function pty_spawn(argv:Vector<String>,rows:long long,
+        cols:long long):Result<PtyChild,int> {
+    return pty_spawn_env(move argv,rows,cols,"",
+        Vector<Vector<String>>());
+}

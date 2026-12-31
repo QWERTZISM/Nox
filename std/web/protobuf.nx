@@ -1,0 +1,732 @@
+// SPDX-License-Identifier: MIT
+// Protocol Buffers wire format (0.81 completeness): pure Nox,
+// no FFI beyond the owned String/Vector core. Implements the
+// proto3 wire encoding: varint (incl. 10-byte sign-extended
+// negative int32/int64/enum), zigzag sint32/sint64, fixed32/64,
+// sfixed32/64, float/double (little-endian IEEE value_bits),
+// length-delimited string/bytes/nested messages, packed and
+// unpacked repeated numeric fields, and unknown-field
+// preservation (PbField list round-trips unknown fields; varints
+// are re-encoded canonically, length-delimited and fixed
+// payloads are byte-exact). Groups (wire types 3/4, deprecated)
+// can be skipped, including nesting, but are not produced.
+// Errors are Result err codes: 1 truncated, 2 varint overflow
+// (>10 bytes or value_bits above 64), 3 invalid wire type, 4 field
+// number 0 / out of range, 5 length overruns the buffer,
+// 6 group nesting too deep / unmatched end-group.
+// Generated message code comes from tools/proto_codegen.py.
+import "../string.nx";
+import "../outcome.nx";
+
+function pb_wire_varint():long long {return 0;}
+function pb_wire_fixed64():long long {return 1;}
+function pb_wire_length():long long {return 2;}
+function pb_wire_start_group():long long {return 3;}
+function pb_wire_end_group():long long {return 4;}
+function pb_wire_fixed32():long long {return 5;}
+
+function pb_zigzag32(value:long long):unsigned long long {
+    // (n << 1) ^ (n >> 31) on the low 32 value_bits.
+    let v=value%4294967296;
+    if v<0 {v=v+4294967296;}
+    if value>=0 {return (unsigned long long)(v*2);}
+    return (unsigned long long)((4294967295-v)*2+1);
+}
+function pb_unzigzag32(value:unsigned long long):long long {
+    let v=value%4294967296;
+    if v%2==0 {return (long long)(v/2);}
+    return -((long long)((v-1)/2))-1;
+}
+function pb_zigzag64(value:long long):unsigned long long {
+    if value>=0 {return (unsigned long long)value*2;}
+    // -(value+1) avoids negating INT64_MIN.
+    return (unsigned long long)(-(value+1))*2+1;
+}
+function pb_unzigzag64(value:unsigned long long):long long {
+    if value%2==0 {return (long long)(value/2);}
+    return -((long long)((value-1)/2))-1;
+}
+// Two's-complement bit pattern of a signed value as u64.
+function pb_i64_bits(value:long long):unsigned long long {
+    if value>=0 {return (unsigned long long)value;}
+    let mag=(unsigned long long)(-(value+1))+1;
+    let hi=4294967295-(mag/4294967296);
+    let lo=4294967296-(mag%4294967296);
+    if mag%4294967296==0 {hi=hi+1;lo=0;}
+    return hi*4294967296+lo;
+}
+function pb_bits_i64(value_bits:unsigned long long):long long {
+    let limit:unsigned long long=9223372036854775807;
+    if value_bits<limit+1 {return (long long)value_bits;}
+    let hi=value_bits/4294967296;
+    let lo=value_bits%4294967296;
+    return (long long)(hi-4294967296)*4294967296+(long long)lo;
+}
+function pb_bits_i32(value_bits:unsigned long long):long long {
+    let v=value_bits%4294967296;
+    if v<2147483648 {return (long long)v;}
+    return (long long)v-4294967296;
+}
+
+union PbDoubleBits { uv:uint64_t; dv:double; }
+union PbFloatBits { uv:uint32_t; fv:float; }
+function pb_double_bits(value:double):unsigned long long {
+    let word=PbDoubleBits(0);
+    let out:unsigned long long=0;
+    unsafe {word.dv=value;out=word.uv;}
+    return out;
+}
+function pb_bits_double(value_bits:unsigned long long):double {
+    let word=PbDoubleBits(0);
+    let out:double=0.0;
+    unsafe {word.uv=value_bits;out=word.dv;}
+    return out;
+}
+function pb_float_bits(value:double):unsigned long long {
+    let word=PbFloatBits(0);
+    let out:unsigned long long=0;
+    unsafe {word.fv=(float)value;out=(unsigned long long)word.uv;}
+    return out;
+}
+function pb_bits_float(value_bits:unsigned long long):double {
+    let word=PbFloatBits(0);
+    let out:double=0.0;
+    unsafe {word.uv=(unsigned int)(value_bits%4294967296);out=(double)word.fv;}
+    return out;
+}
+
+class PbWriter {
+    private let buf:String;
+    public constructor() {self.buf=String();}
+    public const function length():long long {
+        return self.buf.length();
+    }
+    public function finish():String {
+        let out=self.buf.clone();
+        self.buf.clear();
+        return move out;
+    }
+    public const function peek():String {return self.buf.clone();}
+    public function raw(data:String):void {
+        self.buf.append_owned(move data);
+    }
+    public function varint(value:unsigned long long):void {
+        let v=value;
+        while true {
+            if v<128 {
+                self.buf.append_byte((unsigned char)v);
+                return;
+            }
+            self.buf.append_byte((unsigned char)(128+(v%128)));
+            v=v/128;
+        }
+    }
+    public function tag(field:long long,wire:long long):void {
+        self.varint((unsigned long long)(field*8+wire));
+    }
+    private function fixed_le(value:unsigned long long,
+                              size:long long):void {
+        for i in range(0,size) {
+            self.buf.append_byte((unsigned char)(
+                (value>>(unsigned long long)(i*8))%256));
+        }
+    }
+    // Field writers. int32/enum negatives sign-extend to 64 value_bits
+    // (10-byte varint), exactly as protoc emits them.
+    public function int32_field(field:long long,
+                                value:long long):void {
+        self.tag(field,0);
+        self.varint(pb_i64_bits(value));
+    }
+    public function int64_field(field:long long,
+                                value:long long):void {
+        self.tag(field,0);
+        self.varint(pb_i64_bits(value));
+    }
+    public function uint32_field(field:long long,
+                                 value:unsigned long long):void {
+        self.tag(field,0);
+        self.varint(value%4294967296);
+    }
+    public function uint64_field(field:long long,
+                                 value:unsigned long long):void {
+        self.tag(field,0);
+        self.varint(value);
+    }
+    public function sint32_field(field:long long,
+                                 value:long long):void {
+        self.tag(field,0);
+        self.varint(pb_zigzag32(value));
+    }
+    public function sint64_field(field:long long,
+                                 value:long long):void {
+        self.tag(field,0);
+        self.varint(pb_zigzag64(value));
+    }
+    public function bool_field(field:long long,value:bool):void {
+        self.tag(field,0);
+        if value {self.varint(1);}else {self.varint(0);}
+    }
+    public function fixed32_field(field:long long,
+                                  value:unsigned long long):void {
+        self.tag(field,5);
+        self.fixed_le(value%4294967296,4);
+    }
+    public function fixed64_field(field:long long,
+                                  value:unsigned long long):void {
+        self.tag(field,1);
+        self.fixed_le(value,8);
+    }
+    public function sfixed32_field(field:long long,
+                                   value:long long):void {
+        self.tag(field,5);
+        self.fixed_le(pb_i64_bits(value)%4294967296,4);
+    }
+    public function sfixed64_field(field:long long,
+                                   value:long long):void {
+        self.tag(field,1);
+        self.fixed_le(pb_i64_bits(value),8);
+    }
+    public function float_field(field:long long,
+                                value:double):void {
+        self.tag(field,5);
+        self.fixed_le(pb_float_bits(value),4);
+    }
+    public function double_field(field:long long,
+                                 value:double):void {
+        self.tag(field,1);
+        self.fixed_le(pb_double_bits(value),8);
+    }
+    public function bytes_field(field:long long,
+                                value:String):void {
+        self.tag(field,2);
+        self.varint((unsigned long long)value.length());
+        self.buf.append_owned(move value);
+    }
+    public function string_field(field:long long,
+                                 value:String):void {
+        self.bytes_field(field,move value);
+    }
+    public function message_field(field:long long,
+                                  value:String):void {
+        self.bytes_field(field,move value);
+    }
+    // Packed repeated numerics (proto3 default for scalar
+    // repeated fields). Empty vectors emit nothing, matching
+    // protoc proto3.
+    public function packed_varints(
+            field:long long,
+            values:Vector<unsigned long long>):void {
+        if values.length()==0 {return;}
+        let inner=PbWriter();
+        for i in range(0,values.length()) {
+            inner.varint(values.at(i));
+        }
+        self.bytes_field(field,inner.finish());
+    }
+    public function packed_sint64(field:long long,
+                                  values:Vector<long long>):void {
+        let raw=Vector<unsigned long long>();
+        for i in range(0,values.length()) {
+            raw.push(pb_zigzag64(values.at(i)));
+        }
+        self.packed_varints(field,move raw);
+    }
+    public function packed_sint32(field:long long,
+                                  values:Vector<long long>):void {
+        let raw=Vector<unsigned long long>();
+        for i in range(0,values.length()) {
+            raw.push(pb_zigzag32(values.at(i)));
+        }
+        self.packed_varints(field,move raw);
+    }
+    public function packed_int64(field:long long,
+                                 values:Vector<long long>):void {
+        let raw=Vector<unsigned long long>();
+        for i in range(0,values.length()) {
+            raw.push(pb_i64_bits(values.at(i)));
+        }
+        self.packed_varints(field,move raw);
+    }
+    public function packed_fixed32(
+            field:long long,
+            values:Vector<unsigned long long>):void {
+        if values.length()==0 {return;}
+        let inner=PbWriter();
+        for i in range(0,values.length()) {
+            inner.fixed_le(values.at(i)%4294967296,4);
+        }
+        self.bytes_field(field,inner.finish());
+    }
+    public function packed_fixed64(
+            field:long long,
+            values:Vector<unsigned long long>):void {
+        if values.length()==0 {return;}
+        let inner=PbWriter();
+        for i in range(0,values.length()) {
+            inner.fixed_le(values.at(i),8);
+        }
+        self.bytes_field(field,inner.finish());
+    }
+    public function packed_double(field:long long,
+                                  values:Vector<double>):void {
+        let raw=Vector<unsigned long long>();
+        for i in range(0,values.length()) {
+            raw.push(pb_double_bits(values.at(i)));
+        }
+        self.packed_fixed64(field,move raw);
+    }
+    public function packed_float(field:long long,
+                                 values:Vector<double>):void {
+        let raw=Vector<unsigned long long>();
+        for i in range(0,values.length()) {
+            raw.push(pb_float_bits(values.at(i)));
+        }
+        self.packed_fixed32(field,move raw);
+    }
+}
+
+class PbTag {
+    public let field:long long;
+    public let wire:long long;
+    public constructor(field:long long,wire:long long) {
+        self.field=field;
+        self.wire=wire;
+    }
+}
+
+class PbReader {
+    private let data:String;
+    private let pos:long long;
+    public constructor(data:String) {
+        self.data=move data;
+        self.pos=0;
+    }
+    public const function position():long long {return self.pos;}
+    public const function remaining():long long {
+        return self.data.length()-self.pos;
+    }
+    public const function eof():bool {
+        return self.pos>=self.data.length();
+    }
+    public const function bytes_between(lo:long long,
+                                        hi:long long):String {
+        return self.data.substring(lo,hi);
+    }
+    public function varint():Result<unsigned long long,int> {
+        let result:unsigned long long=0;
+        let shift:unsigned long long=0;
+        for i in range(0,10) {
+            if self.pos>=self.data.length() {
+                return Result<unsigned long long,int>.err(1);
+            }
+            let b=(unsigned long long)self.data.byte_at(self.pos);
+            self.pos=self.pos+1;
+            if i==9 && b>1 {
+                // 10th byte may only contribute bit 63; a
+                // continuation bit or higher value_bits overflow u64.
+                return Result<unsigned long long,int>.err(2);
+            }
+            result=result+((b%128)<<shift);
+            if b<128 {
+                return Result<unsigned long long,int>.ok(result);
+            }
+            shift=shift+7;
+        }
+        return Result<unsigned long long,int>.err(2);
+    }
+    public function tag():Result<PbTag,int> {
+        let raw=self.varint();
+        if raw.is_err() {
+            return Result<PbTag,int>.err(raw.unwrap_err());
+        }
+        let v=raw.unwrap();
+        let field=(long long)(v/8);
+        let wire=(long long)(v%8);
+        if field==0 || field>536870911 {
+            return Result<PbTag,int>.err(4);
+        }
+        if wire==6 || wire==7 {
+            return Result<PbTag,int>.err(3);
+        }
+        return Result<PbTag,int>.ok(PbTag(field,wire));
+    }
+    private function fixed_le(size:long long)
+            :Result<unsigned long long,int> {
+        if self.remaining()<size {
+            return Result<unsigned long long,int>.err(1);
+        }
+        let value:unsigned long long=0;
+        for i in range(0,size) {
+            let b=(unsigned long long)self.data.byte_at(self.pos+i);
+            value=value+(b<<(unsigned long long)(i*8));
+        }
+        self.pos=self.pos+size;
+        return Result<unsigned long long,int>.ok(value);
+    }
+    public function fixed32():Result<unsigned long long,int> {
+        return self.fixed_le(4);
+    }
+    public function fixed64():Result<unsigned long long,int> {
+        return self.fixed_le(8);
+    }
+    public function float_value():Result<double,int> {
+        let value_bits=self.fixed_le(4);
+        if value_bits.is_err() {
+            return Result<double,int>.err(value_bits.unwrap_err());
+        }
+        return Result<double,int>.ok(pb_bits_float(value_bits.unwrap()));
+    }
+    public function double_value():Result<double,int> {
+        let value_bits=self.fixed_le(8);
+        if value_bits.is_err() {
+            return Result<double,int>.err(value_bits.unwrap_err());
+        }
+        return Result<double,int>.ok(pb_bits_double(value_bits.unwrap()));
+    }
+    public function bytes():Result<String,int> {
+        let len_r=self.varint();
+        if len_r.is_err() {
+            return Result<String,int>.err(len_r.unwrap_err());
+        }
+        let n=len_r.unwrap();
+        if n>(unsigned long long)self.remaining() {
+            return Result<String,int>.err(5);
+        }
+        let count=(long long)n;
+        let out=self.data.substring(self.pos,self.pos+count);
+        self.pos=self.pos+count;
+        return Result<String,int>.ok(move out);
+    }
+    // Skip one field body of the given wire type. Groups are
+    // skipped with nesting (depth cap 100); an end-group at this
+    // level is an error here (callers handling groups consume it
+    // themselves via pb_decode_all).
+    public function skip(wire:long long):Result<long long,int> {
+        return self.skip_depth(wire,0);
+    }
+    private function skip_depth(wire:long long,depth:long long)
+            :Result<long long,int> {
+        if wire==0 {
+            let v=self.varint();
+            if v.is_err() {
+                return Result<long long,int>.err(v.unwrap_err());
+            }
+            return Result<long long,int>.ok(0);
+        }
+        if wire==1 {
+            let v=self.fixed_le(8);
+            if v.is_err() {
+                return Result<long long,int>.err(v.unwrap_err());
+            }
+            return Result<long long,int>.ok(0);
+        }
+        if wire==5 {
+            let v=self.fixed_le(4);
+            if v.is_err() {
+                return Result<long long,int>.err(v.unwrap_err());
+            }
+            return Result<long long,int>.ok(0);
+        }
+        if wire==2 {
+            let v=self.bytes();
+            if v.is_err() {
+                return Result<long long,int>.err(v.unwrap_err());
+            }
+            return Result<long long,int>.ok(0);
+        }
+        if wire==3 {
+            if depth>=100 {
+                return Result<long long,int>.err(6);
+            }
+            while true {
+                if self.eof() {
+                    return Result<long long,int>.err(1);
+                }
+                let t=self.tag();
+                if t.is_err() {
+                    return Result<long long,int>.err(
+                        t.unwrap_err());
+                }
+                let inner=t.take();
+                if inner.wire==4 {
+                    return Result<long long,int>.ok(0);
+                }
+                let skipped=self.skip_depth(inner.wire,depth+1);
+                if skipped.is_err() {return move skipped;}
+            }
+        }
+        return Result<long long,int>.err(3);
+    }
+    // Read a packed-varint payload (already length-delimited
+    // bytes) into raw u64 values.
+    public static function packed_varints(data:String)
+            :Result<Vector<unsigned long long>,int> {
+        let reader=PbReader(move data);
+        let out=Vector<unsigned long long>();
+        while !reader.eof() {
+            let v=reader.varint();
+            if v.is_err() {
+                return Result<Vector<unsigned long long>,int>.err(
+                    v.unwrap_err());
+            }
+            out.push(v.unwrap());
+        }
+        return Result<Vector<unsigned long long>,int>.ok(move out);
+    }
+    public static function packed_fixed32(data:String)
+            :Result<Vector<unsigned long long>,int> {
+        if data.length()%4!=0 {
+            return Result<Vector<unsigned long long>,int>.err(1);
+        }
+        let reader=PbReader(move data);
+        let out=Vector<unsigned long long>();
+        while !reader.eof() {
+            let v=reader.fixed32();
+            if v.is_err() {
+                return Result<Vector<unsigned long long>,int>.err(
+                    v.unwrap_err());
+            }
+            out.push(v.unwrap());
+        }
+        return Result<Vector<unsigned long long>,int>.ok(move out);
+    }
+    public static function packed_fixed64(data:String)
+            :Result<Vector<unsigned long long>,int> {
+        if data.length()%8!=0 {
+            return Result<Vector<unsigned long long>,int>.err(1);
+        }
+        let reader=PbReader(move data);
+        let out=Vector<unsigned long long>();
+        while !reader.eof() {
+            let v=reader.fixed64();
+            if v.is_err() {
+                return Result<Vector<unsigned long long>,int>.err(
+                    v.unwrap_err());
+            }
+            out.push(v.unwrap());
+        }
+        return Result<Vector<unsigned long long>,int>.ok(move out);
+    }
+}
+
+// One decoded field, kept whole so unknown fields survive a
+// decode/encode round trip. Exactly one payload member is
+// meaningful per wire type: varint (0), fixed (1 and 5, stored
+// zero-extended), bytes (2). Group fields (3) keep their raw
+// inner bytes in `bytes` and re-encode as a group.
+class PbField {
+    public let field:long long;
+    public let wire:long long;
+    public let varint:unsigned long long;
+    public let fixed:unsigned long long;
+    public let bytes:String;
+    public constructor(field:long long,wire:long long,
+                       varint:unsigned long long,
+                       fixed:unsigned long long,bytes:String) {
+        self.field=field;
+        self.wire=wire;
+        self.varint=varint;
+        self.fixed=fixed;
+        self.bytes=move bytes;
+    }
+    public const function clone():PbField {
+        return PbField(self.field,self.wire,self.varint,self.fixed,
+                       self.bytes.clone());
+    }
+    public const function as_int64():long long {
+        return pb_bits_i64(self.varint);
+    }
+    public const function as_int32():long long {
+        return pb_bits_i32(self.varint);
+    }
+    public const function as_sint64():long long {
+        return pb_unzigzag64(self.varint);
+    }
+    public const function as_sint32():long long {
+        return pb_unzigzag32(self.varint);
+    }
+    public const function as_bool():bool {return self.varint!=0;}
+    public const function as_double():double {
+        return pb_bits_double(self.fixed);
+    }
+    public const function as_float():double {
+        return pb_bits_float(self.fixed);
+    }
+}
+
+function pb_decode_all(data:String)
+        :Result<Vector<PbField>,int> {
+    let reader=PbReader(move data);
+    let out=Vector<PbField>();
+    while !reader.eof() {
+        let start=reader.position();
+        let tag_r=reader.tag();
+        if tag_r.is_err() {
+            return Result<Vector<PbField>,int>.err(
+                tag_r.unwrap_err());
+        }
+        let tag=tag_r.take();
+        if tag.wire==4 {
+            return Result<Vector<PbField>,int>.err(6);
+        }
+        if tag.wire==0 {
+            let v=reader.varint();
+            if v.is_err() {
+                return Result<Vector<PbField>,int>.err(
+                    v.unwrap_err());
+            }
+            out.push(PbField(tag.field,0,v.unwrap(),0,String()));
+        }else {
+            if tag.wire==1 {
+                let v=reader.fixed64();
+                if v.is_err() {
+                    return Result<Vector<PbField>,int>.err(
+                        v.unwrap_err());
+                }
+                out.push(PbField(tag.field,1,0,v.unwrap(),
+                                 String()));
+            }else {
+                if tag.wire==5 {
+                    let v=reader.fixed32();
+                    if v.is_err() {
+                        return Result<Vector<PbField>,int>.err(
+                            v.unwrap_err());
+                    }
+                    out.push(PbField(tag.field,5,0,v.unwrap(),
+                                     String()));
+                }else {
+                    if tag.wire==2 {
+                        let v=reader.bytes();
+                        if v.is_err() {
+                            return Result<Vector<PbField>,int>.err(
+                                v.unwrap_err());
+                        }
+                        out.push(PbField(tag.field,2,0,0,v.take()));
+                    }else {
+                        // Group: capture raw inner bytes so the
+                        // field re-encodes byte-exactly.
+                        let inner_start=reader.position();
+                        let depth:long long=0;
+                        let inner=String();
+                        let closed=false;
+                        while !reader.eof() {
+                            let tag_start=reader.position();
+                            let inner_tag_r=reader.tag();
+                            if inner_tag_r.is_err() {
+                                return Result<
+                                    Vector<PbField>,int>.err(
+                                    inner_tag_r.unwrap_err());
+                            }
+                            let inner_tag=inner_tag_r.take();
+                            if inner_tag.wire==4 {
+                                if depth==0 {
+                                    inner.clear();
+                                    inner.append_owned(
+                                        reader.bytes_between(
+                                        inner_start,tag_start));
+                                    closed=true;
+                                    break;
+                                }
+                                depth=depth-1;
+                            }else {
+                                if inner_tag.wire==3 {
+                                    depth=depth+1;
+                                    if depth>100 {
+                                        return Result<
+                                            Vector<PbField>,
+                                            int>.err(6);
+                                    }
+                                }else {
+                                    let skipped=reader.skip(
+                                        inner_tag.wire);
+                                    if skipped.is_err() {
+                                        return Result<
+                                            Vector<PbField>,
+                                            int>.err(
+                                            skipped.unwrap_err());
+                                    }
+                                }
+                            }
+                        }
+                        if !closed {
+                            return Result<Vector<PbField>,int>.err(1);
+                        }
+                        out.push(PbField(tag.field,3,0,0,
+                                         move inner));
+                    }
+                }
+            }
+        }
+        if reader.position()<=start {
+            return Result<Vector<PbField>,int>.err(1);
+        }
+    }
+    return Result<Vector<PbField>,int>.ok(move out);
+}
+
+function pb_encode_fields(fields:Vector<PbField>):String {
+    let writer=PbWriter();
+    while fields.length()>0 {
+        let f=fields.remove(0);
+        if f.wire==0 {
+            writer.tag(f.field,0);
+            writer.varint(f.varint);
+        }else {
+            if f.wire==1 {
+                writer.fixed64_field(f.field,f.fixed);
+            }else {
+                if f.wire==5 {
+                    writer.fixed32_field(f.field,f.fixed);
+                }else {
+                    if f.wire==2 {
+                        writer.bytes_field(f.field,f.bytes.clone());
+                    }else {
+                        if f.wire==3 {
+                            writer.tag(f.field,3);
+                            writer.raw(f.bytes.clone());
+                            writer.tag(f.field,4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return writer.finish();
+}
+
+// Convenience one-shot encoders (golden-vector friendly).
+function pb_encode_varint(value:unsigned long long):String {
+    let writer=PbWriter();
+    writer.varint(value);
+    return writer.finish();
+}
+function pb_hex(data:String):String {
+    let digits="0123456789abcdef";
+    let out=String();
+    for i in range(0,data.length()) {
+        let b=(long long)data.byte_at(i);
+        out.append_byte(digits[b/16]);
+        out.append_byte(digits[b%16]);
+    }
+    return move out;
+}
+function pb_from_hex(text:string):String {
+    let n=(long long)len(text);
+    let out=String();
+    let i:long long=0;
+    while i+1<n {
+        let hi=pb_hex_digit(text[i]);
+        let lo=pb_hex_digit(text[i+1]);
+        if hi<0 || lo<0 {return String();}
+        out.append_byte((unsigned char)(hi*16+lo));
+        i=i+2;
+    }
+    return move out;
+}
+function pb_hex_digit(b:unsigned char):long long {
+    if b>=48 && b<=57 {return (long long)b-48;}
+    if b>=97 && b<=102 {return (long long)b-87;}
+    if b>=65 && b<=70 {return (long long)b-55;}
+    return -1;
+}

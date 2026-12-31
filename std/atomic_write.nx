@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MIT
+// Atomic file replacement (item 13, Blood fs_ops row: "no
+// atomic-write helper" was the named gap). Generalises the
+// profile-cli precedent (projects/profile-cli/main.nx) into a
+// stdlib module and closes its two labelled caveats: the
+// directory entry IS fsynced after the rename here, and the
+// replaced file's permissions are preserved (or set
+// explicitly) instead of always landing as mkstemp's 0600.
+//
+// Protocol, in order:
+//   1. A uniquely named temp file is created O_EXCL
+//      (nx2_fs_mkstemp_fd, mode 0600, fd kept open) IN
+//      THE SAME DIRECTORY as
+//      the target, so the final rename stays on one
+//      filesystem and is atomic. The target path itself is
+//      never opened for writing.
+//   2. Permissions are applied to the temp file (fchmod
+//      on the open fd; item 26: the temp is never
+//      reopened or chmodded by path, so a symlink swap
+//      of the temp name cannot redirect the write)
+//      after writing, before the rename, so the target
+//      never exists with the wrong mode and the content
+//      is not readable under a wider mode while it is
+//      being written: mode >= 0 sets exactly mode & 07777;
+//      mode == -1 preserves the existing target's permission
+//      bits (stat mode & 07777, following symlinks for the
+//      stat), or 0644 when the target does not exist yet.
+//      The 0644 default is explicit and does not consult the
+//      process umask.
+//   3. All bytes are written (short writes looped), the temp
+//      file is fsynced, then closed. A close error is a
+//      failure, not ignored.
+//   4. rename(temp, target) atomically replaces the target.
+//      Readers see the old file or the complete new file,
+//      never a partial one. If the target is a symlink, the
+//      LINK ITSELF is replaced by a regular file (POSIX
+//      rename semantics, like os.replace); the link target
+//      is not written through.
+//   5. The containing directory is opened and fsynced so
+//      the rename itself is durable across power loss
+//      (subject to the storage stack honouring fsync).
+//
+// Failure contract: any failure before the rename leaves a
+// pre-existing target byte-for-byte untouched and removes
+// the temp file (no temp leak on handled errors; a hard
+// kill mid-write can still orphan one ".<name>.XXXXXX"
+// file, as with every mkstemp-based scheme). A failure in
+// step 5 is reported as an error even though the new
+// content is already in place: it means durability of the
+// rename could not be confirmed, not that the write was
+// rolled back. Errors are must-use Result err = positive
+// errno (2 ENOENT, 13 EACCES, 21 EISDIR, 22 EINVAL for a
+// bad mode or empty path, 28 ENOSPC, ...), matching
+// std/nx/os.nx. The data String is consumed (move-only
+// tree idiom), including on error paths.
+//
+// Remainder, labelled: ownership (uid/gid), ACLs, xattrs
+// and timestamps of a replaced file are NOT preserved;
+// only permission bits are. Directory fsync is POSIX: on
+// the Windows host seam opening a directory fails, so
+// step 5 reports that error after a successful rename
+// (content replaced, durability unconfirmed) until the
+// seam grows a FlushFileBuffers-on-directory equivalent.
+// There is no streaming variant yet; data is one owned
+// String (profile-cli shows the chunked pattern).
+import "string.nx";
+import "outcome.nx";
+import "fs.nx";
+import "nx/io.nx";
+// Item 28-D: nx2_fd_* come from stream.nx and nx_py_errno
+// from nx/os.nx instead of local redeclarations, so this
+// module co-imports with stream/compress/os (duplicate
+// extern declarations are a compile error in Nox).
+import "stream.nx";
+import "nx/os.nx";
+
+extern function nx2_fs_mkstemp_fd(dir:string,
+    prefix:string):int;
+extern function nx2_fd_chmod(fd:int,mode:int):int;
+
+function aw_out_string():String {
+    let n:long long=0;
+    unsafe {n=nx2_out_len();}
+    let s=String();
+    if n>0 {s.reserve(n);}
+    for i in range(0,n) {
+        let b:int=0;
+        unsafe {b=nx2_out_byte(i);}
+        s.append_byte((unsigned char)b);
+    }
+    return move s;
+}
+// Directory part of path: "." for a bare name, "/" for a
+// root-level file, otherwise everything before the last
+// slash with trailing slashes stripped (except root).
+function aw_dir_of(path:string):String {
+    let n=(long long)len(path);
+    let i=n-1;
+    while i>=0 && path[i]!=47 {i=i-1;}
+    if i<0 {return String.from(".");}
+    if i==0 {return String.from("/");}
+    let m=i;
+    while m>1 && path[m-1]==47 {m=m-1;}
+    return String.from(substr(path,0,m));
+}
+function aw_base_of(path:string):String {
+    let n=(long long)len(path);
+    let i=n-1;
+    while i>=0 && path[i]!=47 {i=i-1;}
+    return String.from(substr(path,i+1,n));
+}
+function aw_errno():int {
+    let e:int=0;
+    unsafe {e=nx_py_errno();}
+    if e==0 {e=5;}
+    return e;
+}
+// fsync a directory so a rename inside it is durable.
+// POSIX: open O_RDONLY (nx2_fd_open mode 0) + fsync.
+function atomic_fsync_dir(dir:string):Result<long long,int> {
+    if len(dir)==0 {return Result<long long,int>.err(22);}
+    let fd:int=0;
+    unsafe {fd=nx2_fd_open(dir,0);}
+    if fd<0 {return Result<long long,int>.err(-fd);}
+    let rc:int=0;
+    unsafe {rc=nx2_fd_sync(fd);}
+    let crc:int=0;
+    unsafe {crc=nx2_fd_close(fd);}
+    if rc<0 {return Result<long long,int>.err(-rc);}
+    if crc<0 {return Result<long long,int>.err(-crc);}
+    return Result<long long,int>.ok(0);
+}
+// Remove the temp file on a failure path; the original
+// error is the one reported, a failed cleanup does not
+// mask it (and cannot be fixed by the caller anyway).
+function aw_cleanup(temp:string):void {
+    let _removed=remove_file(temp);
+}
+function atomic_write_bytes(path:string,data:String,
+        mode:long long):Result<long long,int> {
+    if len(path)==0 || mode<-1 || mode>4095 {
+        return Result<long long,int>.err(22);
+    }
+    let base=aw_base_of(path);
+    if base.length()==0 {
+        // Trailing slash: target names a directory.
+        return Result<long long,int>.err(21);
+    }
+    let dir=aw_dir_of(path);
+    // Decide the final permission bits before creating
+    // anything, so a stat surprise cannot strand a temp.
+    let final_mode:long long=420;
+    if mode>=0 {
+        final_mode=mode;
+    }else {
+        if path_exists(path) {
+            let st_mode:long long=0;
+            unsafe {st_mode=nx_py_stat(path,3);}
+            if st_mode>0 {final_mode=st_mode%4096;}
+        }
+    }
+    // Temp prefix ".<base>." capped so long names stay
+    // under NAME_MAX with the 6 random chars appended.
+    let prefix=String.from(".");
+    let take=base.length();
+    if take>100 {take=100;}
+    prefix.append_slice(move base,0,take);
+    prefix.append(".");
+    // The seam returns the mkstemp fd itself (item 26):
+    // writing/chmodding through it, never reopening by
+    // path, closes the symlink-swap TOCTOU. The temp
+    // path is still reported for the rename/cleanup.
+    let fd:int=0;
+    unsafe {
+        fd=nx2_fs_mkstemp_fd(dir.to_string(),
+            prefix.to_string());
+    }
+    if fd<0 {
+        return Result<long long,int>.err(-fd);
+    }
+    let temp=aw_out_string();
+    let temp_path=temp.to_string();
+    let total=data.length();
+    let done:long long=0;
+    let failure:int=0;
+    while done<total {
+        let wrote:long long=0;
+        unsafe {
+            wrote=nx2_fd_write(fd,(long long)addr_of(data),
+                done,total-done);
+        }
+        if wrote<0 {failure=(int)(0-wrote);break;}
+        if wrote==0 {failure=28;break;}
+        done=done+wrote;
+    }
+    if failure==0 {
+        let crc:int=0;
+        unsafe {crc=nx2_fd_chmod(fd,(int)final_mode);}
+        if crc<0 {failure=-crc;}
+    }
+    if failure==0 {
+        // One fsync after chmod covers data + mode metadata.
+        let src:int=0;
+        unsafe {src=nx2_fd_sync(fd);}
+        if src<0 {failure=-src;}
+    }
+    let close_rc:int=0;
+    unsafe {close_rc=nx2_fd_close(fd);}
+    if failure==0 && close_rc<0 {failure=-close_rc;}
+    if failure!=0 {
+        aw_cleanup(temp_path);
+        return Result<long long,int>.err(failure);
+    }
+    if !rename_path(temp_path,path) {
+        let e=aw_errno();
+        aw_cleanup(temp_path);
+        return Result<long long,int>.err(e);
+    }
+    let synced=atomic_fsync_dir(dir.to_string());
+    if synced.is_err() {
+        // Content is replaced; only durability of the
+        // rename is unconfirmed (see header contract).
+        return Result<long long,int>.err(synced.unwrap_err());
+    }
+    return Result<long long,int>.ok(total);
+}
+// Preserve existing permissions (0644 for a new file).
+function atomic_write_preserve(path:string,
+        data:String):Result<long long,int> {
+    return atomic_write_bytes(path,move data,-1);
+}
+// Text convenience; bytes are written exactly as given
+// (no newline translation, no encoding validation).
+function atomic_write_text(path:string,text:string,
+        mode:long long):Result<long long,int> {
+    return atomic_write_bytes(path,String.from(text),mode);
+}

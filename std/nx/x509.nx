@@ -1,0 +1,1172 @@
+// SPDX-License-Identifier: MIT
+// X.509 certificates (RFC 5280 subset), pure Nox (0.112
+// crypto depth): DER/PEM parsing, fields, SAN and extension
+// extraction, signature verification (RSA PKCS#1 v1.5 and
+// PSS, ECDSA P-256/P-384, Ed25519), chain building and
+// validation against trust anchors, expiry, basic
+// constraints, key usage, and hostname verification
+// (SAN dNSName/IP only, no CN fallback). Certificate
+// issuance for local CAs is included so chains can be built
+// and tested without OpenSSL.
+// Honest limits: no name constraints, policy mapping, CRL or
+// OCSP revocation checking; unknown critical extensions are
+// rejected. TLS handshake verification in std/tls.nx remains
+// the OpenSSL seam; this module verifies certificates
+// obtained as DER/PEM (files, ACME, pinning) in pure Nox.
+// Errors: err 1 malformed, 2 expired/not-yet-valid,
+// 3 bad signature, 4 no trusted path, 5 hostname mismatch,
+// 6 basic-constraints violation, 7 key-usage violation,
+// 8 unknown critical extension / unsupported algorithm.
+import "../string.nx";
+import "../vector.nx";
+import "../outcome.nx";
+import "bignum.nx";
+import "crypto_hash.nx";
+import "ct.nx";
+import "der.nx";
+import "rsa.nx";
+import "ecdsa.nx";
+import "ed25519.nx";
+
+class X509Certificate {
+    public let der:String;
+    public let tbs_der:String;
+    public let serial:String;
+    public let issuer_der:String;
+    public let issuer:String;
+    public let subject_der:String;
+    public let subject:String;
+    public let not_before:long long;
+    public let not_after:long long;
+    public let spki_der:String;
+    public let key_algorithm:String;
+    public let signature_algorithm:String;
+    public let signature_params_der:String;
+    public let signature:String;
+    public let san_dns:String;
+    public let san_ip:String;
+    public let san_email:String;
+    public let san_uri:String;
+    public let is_ca:bool;
+    public let has_basic_constraints:bool;
+    public let path_len:long long;
+    public let key_usage:long long;
+    public let ext_key_usage:String;
+    public let subject_key_id:String;
+    public let authority_key_id:String;
+    public constructor() {
+        self.der=String();self.tbs_der=String();
+        self.serial=String();self.issuer_der=String();
+        self.issuer=String();self.subject_der=String();
+        self.subject=String();self.not_before=0;
+        self.not_after=0;self.spki_der=String();
+        self.key_algorithm=String();
+        self.signature_algorithm=String();
+        self.signature_params_der=String();
+        self.signature=String();self.san_dns=String();
+        self.san_ip=String();self.san_email=String();
+        self.san_uri=String();self.is_ca=false;
+        self.has_basic_constraints=false;self.path_len=0-1;
+        self.key_usage=0-1;self.ext_key_usage=String();
+        self.subject_key_id=String();
+        self.authority_key_id=String();
+    }
+    public const function valid_at(epoch:long long):bool {
+        return epoch>=self.not_before && epoch<=self.not_after;
+    }
+    public const function fingerprint_sha256():String {
+        let digest=crypto_sha256(self.der.clone());
+        return crypto_hex(move digest);
+    }
+}
+function x5i_oid_name(oid:String):String {
+    if oid.equals_text("2.5.4.3") {return String.from("CN");}
+    if oid.equals_text("2.5.4.6") {return String.from("C");}
+    if oid.equals_text("2.5.4.7") {return String.from("L");}
+    if oid.equals_text("2.5.4.8") {return String.from("ST");}
+    if oid.equals_text("2.5.4.10") {return String.from("O");}
+    if oid.equals_text("2.5.4.11") {return String.from("OU");}
+    if oid.equals_text("2.5.4.5") {
+        return String.from("serialNumber");
+    }
+    if oid.equals_text("1.2.840.113549.1.9.1") {
+        return String.from("emailAddress");
+    }
+    return oid.clone();
+}
+function x5i_name_string(name_der:String):String {
+    let out=String();
+    let node_r=der_parse_exact(name_der.clone());
+    if node_r.is_err() {return move out;}
+    let node=node_r.take();
+    let rdns_r=der_children(node.content.clone());
+    if rdns_r.is_err() {return move out;}
+    let rdns=rdns_r.take();
+    let first=true;
+    while rdns.length()>0 {
+        let rdn_der=rdns.remove(0);
+        let rdn_r=der_parse_exact(rdn_der.clone());
+        if rdn_r.is_err() {return move out;}
+        let rdn=rdn_r.take();
+        let atvs_r=der_children(rdn.content.clone());
+        if atvs_r.is_err() {return move out;}
+        let atvs=atvs_r.take();
+        while atvs.length()>0 {
+            let atv_der=atvs.remove(0);
+            let atv_r=der_parse_exact(atv_der.clone());
+            if atv_r.is_err() {return move out;}
+            let atv=atv_r.take();
+            let parts_r=der_children(atv.content.clone());
+            if parts_r.is_err() {return move out;}
+            let parts=parts_r.take();
+            if parts.length()!=2 {return move out;}
+            let oid_node_r=der_parse_exact(parts.remove(0));
+            let val_node_r=der_parse_exact(parts.remove(0));
+            if oid_node_r.is_err() || val_node_r.is_err() {
+                return move out;
+            }
+            let oid_node=oid_node_r.take();
+            let val_node=val_node_r.take();
+            let oid_r=der_oid_value(oid_node.content.clone());
+            if oid_r.is_err() {return move out;}
+            if !first {out.append(",");}
+            first=false;
+            out.append_owned(x5i_oid_name(oid_r.take()));
+            out.append("=");
+            if val_node.tag==30 {
+                // BMPString UTF-16BE: take low bytes (ASCII
+                // range; non-ASCII becomes '?').
+                let i:long long=0;
+                while i+1<val_node.content.length() {
+                    let hi=val_node.content.byte_at(i);
+                    let lo=val_node.content.byte_at(i+1);
+                    if hi==0 {
+                        out.append_byte(lo);
+                    }else {
+                        out.append_byte(63);
+                    }
+                    i=i+2;
+                }
+            }else {
+                out.append_owned(val_node.content.clone());
+            }
+        }
+    }
+    return move out;
+}
+function x5i_alg_oid(alg_der:String):Result<String,int> {
+    let node_r=der_parse_exact(alg_der.clone());
+    if node_r.is_err() {return Result<String,int>.err(1);}
+    let node=node_r.take();
+    if node.tag!=16 {return Result<String,int>.err(1);}
+    let children_r=der_children(node.content.clone());
+    if children_r.is_err() {return Result<String,int>.err(1);}
+    let children=children_r.take();
+    if children.length()<1 {return Result<String,int>.err(1);}
+    let oid_node_r=der_parse_exact(children.remove(0));
+    if oid_node_r.is_err() {return Result<String,int>.err(1);}
+    let oid_node=oid_node_r.take();
+    if oid_node.tag!=6 {return Result<String,int>.err(1);}
+    return der_oid_value(oid_node.content.clone());
+}
+function x5i_join(existing:String,item:String):String {
+    let out=existing.clone();
+    if out.length()>0 {out.append(",");}
+    out.append_owned(move item);
+    return move out;
+}
+function x5i_ip_string(content:String):String {
+    let out=String();
+    if content.length()==4 {
+        for i in range(0,4) {
+            if i>0 {out.append(".");}
+            out.append_owned(deri_long_text(
+                (long long)content.byte_at(i)));
+        }
+        return move out;
+    }
+    if content.length()==16 {
+        for i in range(0,8) {
+            if i>0 {out.append(":");}
+            let v=(long long)content.byte_at(i*2)*256
+                +(long long)content.byte_at(i*2+1);
+            let hex=bn_to_hex(bn_from_long(v));
+            out.append_owned(move hex);
+        }
+        return move out;
+    }
+    return move out;
+}
+function x509_parse_der(der:String)
+        :Result<X509Certificate,int> {
+    let node_r=der_parse_exact(der.clone());
+    if node_r.is_err() {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let node=node_r.take();
+    if node.tag!=16 {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let top_r=der_children(node.content.clone());
+    if top_r.is_err() {return Result<X509Certificate,int>.err(1);}
+    let top=top_r.take();
+    if top.length()!=3 {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let tbs_der=top.remove(0);
+    let alg_der=top.remove(0);
+    let sig_der=top.remove(0);
+    let cert=X509Certificate();
+    cert.der.clear();cert.der.append_owned(der.clone());
+    cert.tbs_der.clear();cert.tbs_der.append_owned(tbs_der.clone());
+    let alg_oid_r=x5i_alg_oid(alg_der.clone());
+    if alg_oid_r.is_err() {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let alg_oid=alg_oid_r.take();
+    cert.signature_algorithm.clear();
+    cert.signature_algorithm.append_owned(alg_oid.clone());
+    cert.signature_params_der.clear();
+    cert.signature_params_der.append_owned(alg_der.clone());
+    let sig_node_r=der_parse_exact(sig_der.clone());
+    if sig_node_r.is_err() {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let sig_node=sig_node_r.take();
+    if sig_node.tag!=3 || sig_node.content.length()==0
+            || sig_node.content.byte_at(0)!=0 {
+        return Result<X509Certificate,int>.err(1);
+    }
+    cert.signature.clear();
+    cert.signature.append_owned(sig_node.content.substring(
+        1,sig_node.content.length()));
+    // TBSCertificate fields.
+    let tbs_r=der_parse_exact(tbs_der.clone());
+    if tbs_r.is_err() {return Result<X509Certificate,int>.err(1);}
+    let tbs=tbs_r.take();
+    if tbs.tag!=16 {return Result<X509Certificate,int>.err(1);}
+    let fields_r=der_children(tbs.content.clone());
+    if fields_r.is_err() {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let fields=fields_r.take();
+    // Optional [0] version, then serial INTEGER.
+    let first_der=fields.remove(0);
+    let first_r=der_parse_exact(first_der.clone());
+    if first_r.is_err() {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let first=first_r.take();
+    let serial_content=first.content.clone();
+    let serial_tag=first.tag;
+    if first.tag==128 {
+        let serial_r=der_parse_exact(fields.remove(0));
+        if serial_r.is_err() {
+            return Result<X509Certificate,int>.err(1);
+        }
+        let serial_node=serial_r.take();
+        serial_tag=serial_node.tag;
+        serial_content.clear();
+        serial_content.append_owned(serial_node.content.clone());
+    }
+    if serial_tag!=2 {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let serial_r=der_integer_value(serial_content.clone());
+    if serial_r.is_err() {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let serial_bytes=bn_to_bytes_min(serial_r.take());
+    cert.serial.clear();
+    cert.serial.append_owned(crypto_hex(move serial_bytes));
+    // signature alg (must match outer), issuer, validity,
+    // subject, spki, optional [1]/[2] unique ids, [3] exts.
+    let tbs_alg_der=fields.remove(0);
+    let tbs_alg_oid_r=x5i_alg_oid(tbs_alg_der.clone());
+    if tbs_alg_oid_r.is_err() {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let tbs_alg_oid=tbs_alg_oid_r.take();
+    if !tbs_alg_oid.equals_owned(alg_oid.clone()) {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let issuer_der=fields.remove(0);
+    cert.issuer_der.clear();
+    cert.issuer_der.append_owned(issuer_der.clone());
+    cert.issuer.clear();
+    cert.issuer.append_owned(x5i_name_string(issuer_der.clone()));
+    let validity_der=fields.remove(0);
+    let validity_r=der_parse_exact(validity_der.clone());
+    if validity_r.is_err() {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let validity=validity_r.take();
+    let times_r=der_children(validity.content.clone());
+    if times_r.is_err() {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let times=times_r.take();
+    if times.length()!=2 {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let nb_r=der_parse_exact(times.remove(0));
+    let na_r=der_parse_exact(times.remove(0));
+    if nb_r.is_err() || na_r.is_err() {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let nb=nb_r.take();
+    let na=na_r.take();
+    let nb_val=der_time_value(nb.tag,nb.content.clone());
+    let na_val=der_time_value(na.tag,na.content.clone());
+    if nb_val.is_err() || na_val.is_err() {
+        return Result<X509Certificate,int>.err(1);
+    }
+    cert.not_before=nb_val.take();
+    cert.not_after=na_val.take();
+    let subject_der=fields.remove(0);
+    cert.subject_der.clear();
+    cert.subject_der.append_owned(subject_der.clone());
+    cert.subject.clear();
+    cert.subject.append_owned(
+        x5i_name_string(subject_der.clone()));
+    let spki_der=fields.remove(0);
+    cert.spki_der.clear();
+    cert.spki_der.append_owned(spki_der.clone());
+    // Key algorithm from SPKI.
+    let spki_r=der_parse_exact(spki_der.clone());
+    if spki_r.is_err() {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let spki=spki_r.take();
+    let spki_children_r=der_children(spki.content.clone());
+    if spki_children_r.is_err() {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let spki_children=spki_children_r.take();
+    if spki_children.length()!=2 {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let key_alg_r=x5i_alg_oid(spki_children.remove(0));
+    if key_alg_r.is_err() {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let key_alg=key_alg_r.take();
+    cert.key_algorithm.clear();
+    cert.key_algorithm.append_owned(key_alg.clone());
+    // Remaining optional fields: extensions in [3].
+    while fields.length()>0 {
+        let field_der=fields.remove(0);
+        let field_r=der_parse_exact(field_der.clone());
+        if field_r.is_err() {
+            return Result<X509Certificate,int>.err(1);
+        }
+        let field=field_r.take();
+        if field.tag==131 {
+            let exts_r=der_parse_exact(field.content.clone());
+            if exts_r.is_err() {
+                return Result<X509Certificate,int>.err(1);
+            }
+            let exts=exts_r.take();
+            if exts.tag!=16 {
+                return Result<X509Certificate,int>.err(1);
+            }
+            let ext_list_r=der_children(exts.content.clone());
+            if ext_list_r.is_err() {
+                return Result<X509Certificate,int>.err(1);
+            }
+            let ext_list=ext_list_r.take();
+            while ext_list.length()>0 {
+                let ext_der=ext_list.remove(0);
+                let ext_r=der_parse_exact(ext_der.clone());
+                if ext_r.is_err() {
+                    return Result<X509Certificate,int>.err(1);
+                }
+                let ext=ext_r.take();
+                let parts_r=der_children(ext.content.clone());
+                if parts_r.is_err() {
+                    return Result<X509Certificate,int>.err(1);
+                }
+                let parts=parts_r.take();
+                if parts.length()<2 || parts.length()>3 {
+                    return Result<X509Certificate,int>.err(1);
+                }
+                let oid_node_r=der_parse_exact(parts.remove(0));
+                if oid_node_r.is_err() {
+                    return Result<X509Certificate,int>.err(1);
+                }
+                let oid_node=oid_node_r.take();
+                let oid_r=der_oid_value(
+                    oid_node.content.clone());
+                if oid_r.is_err() {
+                    return Result<X509Certificate,int>.err(1);
+                }
+                let oid=oid_r.take();
+                let critical=false;
+                let value_der=parts.remove(0);
+                if parts.length()==1 {
+                    // value_der was the critical boolean.
+                    let bool_r=der_parse_exact(value_der.clone());
+                    if bool_r.is_err() {
+                        return Result<X509Certificate,int>.err(1);
+                    }
+                    let bool_node=bool_r.take();
+                    if bool_node.tag!=1 {
+                        return Result<X509Certificate,int>.err(1);
+                    }
+                    critical=bool_node.content.length()>0
+                        && bool_node.content.byte_at(0)!=0;
+                    value_der.clear();
+                    value_der.append_owned(parts.remove(0));
+                }
+                let value_r=der_parse_exact(value_der.clone());
+                if value_r.is_err() {
+                    return Result<X509Certificate,int>.err(1);
+                }
+                let value_node=value_r.take();
+                if value_node.tag!=4 {
+                    return Result<X509Certificate,int>.err(1);
+                }
+                let ext_value=value_node.content.clone();
+                let info_r=x5i_parse_extension(oid.clone(),
+                    ext_value.clone());
+                if info_r.is_err() {
+                    return Result<X509Certificate,int>.err(1);
+                }
+                let info=info_r.take();
+                if !info.known && critical {
+                    return Result<X509Certificate,int>.err(8);
+                }
+                if info.san_dns.length()>0 {
+                    let joined=x5i_join(cert.san_dns.clone(),
+                        info.san_dns.clone());
+                    cert.san_dns.clear();
+                    cert.san_dns.append_owned(move joined);
+                }
+                if info.san_ip.length()>0 {
+                    let joined=x5i_join(cert.san_ip.clone(),
+                        info.san_ip.clone());
+                    cert.san_ip.clear();
+                    cert.san_ip.append_owned(move joined);
+                }
+                if info.san_email.length()>0 {
+                    let joined=x5i_join(cert.san_email.clone(),
+                        info.san_email.clone());
+                    cert.san_email.clear();
+                    cert.san_email.append_owned(move joined);
+                }
+                if info.san_uri.length()>0 {
+                    let joined=x5i_join(cert.san_uri.clone(),
+                        info.san_uri.clone());
+                    cert.san_uri.clear();
+                    cert.san_uri.append_owned(move joined);
+                }
+                if info.has_basic_constraints {
+                    cert.has_basic_constraints=true;
+                    cert.is_ca=info.is_ca;
+                    cert.path_len=info.path_len;
+                }
+                if info.key_usage>=0 {
+                    cert.key_usage=info.key_usage;
+                }
+                if info.ext_key_usage.length()>0 {
+                    cert.ext_key_usage.clear();
+                    cert.ext_key_usage.append_owned(
+                        info.ext_key_usage.clone());
+                }
+                if info.subject_key_id.length()>0 {
+                    cert.subject_key_id.clear();
+                    cert.subject_key_id.append_owned(
+                        info.subject_key_id.clone());
+                }
+                if info.authority_key_id.length()>0 {
+                    cert.authority_key_id.clear();
+                    cert.authority_key_id.append_owned(
+                        info.authority_key_id.clone());
+                }
+            }
+        }
+    }
+    return Result<X509Certificate,int>.ok(move cert);
+}
+class X509ExtInfo {
+    public let known:bool;
+    public let san_dns:String;
+    public let san_ip:String;
+    public let san_email:String;
+    public let san_uri:String;
+    public let has_basic_constraints:bool;
+    public let is_ca:bool;
+    public let path_len:long long;
+    public let key_usage:long long;
+    public let ext_key_usage:String;
+    public let subject_key_id:String;
+    public let authority_key_id:String;
+    public constructor() {
+        self.known=false;self.san_dns=String();
+        self.san_ip=String();self.san_email=String();
+        self.san_uri=String();self.has_basic_constraints=false;
+        self.is_ca=false;self.path_len=0-1;self.key_usage=0-1;
+        self.ext_key_usage=String();
+        self.subject_key_id=String();
+        self.authority_key_id=String();
+    }
+}
+function x5i_parse_extension(oid:String,value:String)
+        :Result<X509ExtInfo,int> {
+    let info=X509ExtInfo();
+    if oid.equals_text("2.5.29.17") {
+        // subjectAltName: SEQUENCE OF GeneralName.
+        info.known=true;
+        let seq_r=der_parse_exact(value.clone());
+        if seq_r.is_err() {return Result<X509ExtInfo,int>.err(1);}
+        let seq=seq_r.take();
+        if seq.tag!=16 {return Result<X509ExtInfo,int>.err(1);}
+        let names_r=der_children(seq.content.clone());
+        if names_r.is_err() {
+            return Result<X509ExtInfo,int>.err(1);
+        }
+        let names=names_r.take();
+        while names.length()>0 {
+            let name_der=names.remove(0);
+            let name_r=der_parse_exact(name_der.clone());
+            if name_r.is_err() {
+                return Result<X509ExtInfo,int>.err(1);
+            }
+            let name_node=name_r.take();
+            if name_node.tag==130 {
+                let joined=x5i_join(info.san_dns.clone(),
+                    name_node.content.clone());
+                info.san_dns.clear();
+                info.san_dns.append_owned(move joined);
+            }
+            if name_node.tag==135 {
+                let joined=x5i_join(info.san_ip.clone(),
+                    x5i_ip_string(name_node.content.clone()));
+                info.san_ip.clear();
+                info.san_ip.append_owned(move joined);
+            }
+            if name_node.tag==129 {
+                let joined=x5i_join(info.san_email.clone(),
+                    name_node.content.clone());
+                info.san_email.clear();
+                info.san_email.append_owned(move joined);
+            }
+            if name_node.tag==134 {
+                let joined=x5i_join(info.san_uri.clone(),
+                    name_node.content.clone());
+                info.san_uri.clear();
+                info.san_uri.append_owned(move joined);
+            }
+        }
+        return Result<X509ExtInfo,int>.ok(move info);
+    }
+    if oid.equals_text("2.5.29.19") {
+        // basicConstraints: SEQUENCE { BOOLEAN?, INTEGER? }
+        info.known=true;
+        info.has_basic_constraints=true;
+        let seq_r=der_parse_exact(value.clone());
+        if seq_r.is_err() {return Result<X509ExtInfo,int>.err(1);}
+        let seq=seq_r.take();
+        if seq.tag!=16 {return Result<X509ExtInfo,int>.err(1);}
+        let parts_r=der_children(seq.content.clone());
+        if parts_r.is_err() {
+            return Result<X509ExtInfo,int>.err(1);
+        }
+        let parts=parts_r.take();
+        while parts.length()>0 {
+            let part_r=der_parse_exact(parts.remove(0));
+            if part_r.is_err() {
+                return Result<X509ExtInfo,int>.err(1);
+            }
+            let part=part_r.take();
+            if part.tag==1 {
+                info.is_ca=part.content.length()>0
+                    && part.content.byte_at(0)!=0;
+            }
+            if part.tag==2 {
+                let v_r=der_integer_value(part.content.clone());
+                if v_r.is_err() {
+                    return Result<X509ExtInfo,int>.err(1);
+                }
+                let v=v_r.take();
+                info.path_len=bn_mod_small(v.clone(),
+                    1000000);
+            }
+        }
+        return Result<X509ExtInfo,int>.ok(move info);
+    }
+    if oid.equals_text("2.5.29.15") {
+        // keyUsage BIT STRING: return first byte bits as
+        // integer bitmask (bit 0 = digitalSignature at MSB).
+        info.known=true;
+        let node_r=der_parse_exact(value.clone());
+        if node_r.is_err() {return Result<X509ExtInfo,int>.err(1);}
+        let node=node_r.take();
+        if node.tag!=3 || node.content.length()<2 {
+            return Result<X509ExtInfo,int>.err(1);
+        }
+        info.key_usage=(long long)node.content.byte_at(1);
+        if node.content.length()>2 {
+            info.key_usage=info.key_usage*256
+                +(long long)node.content.byte_at(2);
+        }
+        return Result<X509ExtInfo,int>.ok(move info);
+    }
+    if oid.equals_text("2.5.29.37") {
+        info.known=true;
+        let seq_r=der_parse_exact(value.clone());
+        if seq_r.is_err() {return Result<X509ExtInfo,int>.err(1);}
+        let seq=seq_r.take();
+        let parts_r=der_children(seq.content.clone());
+        if parts_r.is_err() {
+            return Result<X509ExtInfo,int>.err(1);
+        }
+        let parts=parts_r.take();
+        while parts.length()>0 {
+            let part_r=der_parse_exact(parts.remove(0));
+            if part_r.is_err() {
+                return Result<X509ExtInfo,int>.err(1);
+            }
+            let part=part_r.take();
+            let oid_r=der_oid_value(part.content.clone());
+            if oid_r.is_err() {
+                return Result<X509ExtInfo,int>.err(1);
+            }
+            let joined=x5i_join(info.ext_key_usage.clone(),
+                oid_r.take());
+            info.ext_key_usage.clear();
+            info.ext_key_usage.append_owned(move joined);
+        }
+        return Result<X509ExtInfo,int>.ok(move info);
+    }
+    if oid.equals_text("2.5.29.14") {
+        info.known=true;
+        let node_r=der_parse_exact(value.clone());
+        if node_r.is_err() {return Result<X509ExtInfo,int>.err(1);}
+        let node=node_r.take();
+        if node.tag!=4 {return Result<X509ExtInfo,int>.err(1);}
+        info.subject_key_id.clear();
+        info.subject_key_id.append_owned(
+            crypto_hex(node.content.clone()));
+        return Result<X509ExtInfo,int>.ok(move info);
+    }
+    if oid.equals_text("2.5.29.35") {
+        info.known=true;
+        let seq_r=der_parse_exact(value.clone());
+        if seq_r.is_err() {return Result<X509ExtInfo,int>.err(1);}
+        let seq=seq_r.take();
+        let parts_r=der_children(seq.content.clone());
+        if parts_r.is_err() {
+            return Result<X509ExtInfo,int>.err(1);
+        }
+        let parts=parts_r.take();
+        while parts.length()>0 {
+            let part_r=der_parse_exact(parts.remove(0));
+            if part_r.is_err() {
+                return Result<X509ExtInfo,int>.err(1);
+            }
+            let part=part_r.take();
+            if part.tag==128 {
+                info.authority_key_id.clear();
+                info.authority_key_id.append_owned(
+                    crypto_hex(part.content.clone()));
+            }
+        }
+        return Result<X509ExtInfo,int>.ok(move info);
+    }
+    // Known-but-not-modelled extensions are accepted even when
+    // critical only if listed here; others report unknown.
+    if oid.equals_text("2.5.29.31")
+            || oid.equals_text("2.5.29.32")
+            || oid.equals_text("1.3.6.1.5.5.7.1.1")
+            || oid.equals_text("2.5.29.18") {
+        // CRL DP / policies / AIA / issuerAltName: present,
+        // not enforced (documented limit). Name constraints
+        // (2.5.29.30) is deliberately NOT in this list, so a
+        // critical name-constraints extension is rejected
+        // rather than silently ignored.
+        info.known=true;
+        return Result<X509ExtInfo,int>.ok(move info);
+    }
+    return Result<X509ExtInfo,int>.ok(move info);
+}
+function x509_parse_pem(pem:String)
+        :Result<X509Certificate,int> {
+    let block_r=pem_decode(move pem);
+    if block_r.is_err() {
+        return Result<X509Certificate,int>.err(1);
+    }
+    let block=block_r.take();
+    if !block.label.equals_text("CERTIFICATE") {
+        return Result<X509Certificate,int>.err(1);
+    }
+    return x509_parse_der(block.der.clone());
+}
+// ---- Signature verification ----
+function x5i_sig_hash(oid:String):string {
+    if oid.equals_text("1.2.840.113549.1.1.11") {
+        return "sha256";
+    }
+    if oid.equals_text("1.2.840.113549.1.1.12") {
+        return "sha384";
+    }
+    if oid.equals_text("1.2.840.113549.1.1.13") {
+        return "sha512";
+    }
+    if oid.equals_text("1.2.840.113549.1.1.5") {
+        return "sha1";
+    }
+    if oid.equals_text("1.2.840.10045.4.3.2") {
+        return "sha256";
+    }
+    if oid.equals_text("1.2.840.10045.4.3.3") {
+        return "sha384";
+    }
+    if oid.equals_text("1.2.840.10045.4.3.4") {
+        return "sha512";
+    }
+    return "";
+}
+// Verify cert's signature using issuer SPKI DER.
+function x509_verify_signature(cert:X509Certificate,
+        issuer_spki_der:String):Result<bool,int> {
+    let oid=cert.signature_algorithm.clone();
+    // Ed25519
+    if oid.equals_text("1.3.101.112") {
+        let spki_r=der_parse_exact(issuer_spki_der.clone());
+        if spki_r.is_err() {return Result<bool,int>.err(1);}
+        let spki=spki_r.take();
+        let parts_r=der_children(spki.content.clone());
+        if parts_r.is_err() {return Result<bool,int>.err(1);}
+        let parts=parts_r.take();
+        if parts.length()!=2 {return Result<bool,int>.err(1);}
+        let alg_child=parts.remove(0);
+        let bits_child=parts.remove(0);
+        let bits_r=der_parse_exact(bits_child.clone());
+        if bits_r.is_err() {return Result<bool,int>.err(1);}
+        let bits_node=bits_r.take();
+        if bits_node.tag!=3 || bits_node.content.length()!=33
+                || bits_node.content.byte_at(0)!=0 {
+            return Result<bool,int>.err(1);
+        }
+        let pub=bits_node.content.substring(1,33);
+        return ed25519_verify(move pub,cert.tbs_der.clone(),
+            cert.signature.clone());
+    }
+    // RSA-PSS with parameters from the algorithm identifier.
+    if oid.equals_text("1.2.840.113549.1.1.10") {
+        let pub_r=rsa_parse_spki_der(issuer_spki_der.clone());
+        if pub_r.is_err() {return Result<bool,int>.err(1);}
+        let params_r=x5i_pss_params(
+            cert.signature_params_der.clone());
+        if params_r.is_err() {return Result<bool,int>.err(8);}
+        let params=params_r.take();
+        let hash_text=params.hash_name.clone();
+        return rsa_verify_pss(pub_r.take(),
+            hash_text.to_string(),cert.tbs_der.clone(),
+            cert.signature.clone(),params.salt_len);
+    }
+    let hash_name=x5i_sig_hash(oid.clone());
+    if hash_name=="" {return Result<bool,int>.err(8);}
+    // RSA PKCS#1 v1.5
+    if oid.equals_text("1.2.840.113549.1.1.11")
+            || oid.equals_text("1.2.840.113549.1.1.12")
+            || oid.equals_text("1.2.840.113549.1.1.13")
+            || oid.equals_text("1.2.840.113549.1.1.5") {
+        let pub_r=rsa_parse_spki_der(issuer_spki_der.clone());
+        if pub_r.is_err() {return Result<bool,int>.err(1);}
+        return rsa_verify_pkcs1(pub_r.take(),hash_name,
+            cert.tbs_der.clone(),cert.signature.clone());
+    }
+    // ECDSA
+    let ec_r=ecdsa_parse_spki(issuer_spki_der.clone());
+    if ec_r.is_err() {return Result<bool,int>.err(1);}
+    let ec=ec_r.take();
+    let curve_text=ec.curve_name.clone();
+    return ecdsa_verify(curve_text.to_string(),
+        ec.public_key.clone(),hash_name,cert.tbs_der.clone(),
+        cert.signature.clone());
+}
+function x509_is_self_signed(cert:X509Certificate)
+        :Result<bool,int> {
+    if !cert.issuer_der.equals_owned(cert.subject_der.clone()) {
+        return Result<bool,int>.ok(false);
+    }
+    let spki=cert.spki_der.clone();
+    return x509_verify_signature(move cert,move spki);
+}
+// Hostname verification against SANs (no CN fallback).
+function x5i_lower(text:String):String {
+    let out=String();
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if b>=65 && b<=90 {b=b+32;}
+        out.append_byte(b);
+    }
+    return move out;
+}
+function x5i_dns_match(pattern:String,hostname:String):bool {
+    let pat=x5i_lower(move pattern);
+    let host=x5i_lower(move hostname);
+    if pat.length()>2 && pat.byte_at(0)==42
+            && pat.byte_at(1)==46 {
+        // *.example.com matches one label.
+        let suffix=pat.substring(1,pat.length());
+        if host.length()<=suffix.length() {return false;}
+        let host_suffix=host.substring(
+            host.length()-suffix.length(),host.length());
+        if !host_suffix.equals_owned(suffix.clone()) {
+            return false;
+        }
+        let label=host.substring(0,
+            host.length()-suffix.length());
+        for i in range(0,label.length()) {
+            if label.byte_at(i)==46 {return false;}
+        }
+        return label.length()>0;
+    }
+    return pat.equals_owned(host.clone());
+}
+function x509_verify_hostname(cert:X509Certificate,
+        hostname:String):bool {
+    // IP literal: match IP SANs exactly.
+    let is_ip=true;
+    for i in range(0,hostname.length()) {
+        let b=hostname.byte_at(i);
+        if !((b>=48 && b<=57) || b==46 || b==58
+                || (b>=97 && b<=102) || (b>=65 && b<=70)) {
+            is_ip=false;
+        }
+    }
+    if is_ip && hostname.length()>0 {
+        let start:long long=0;
+        let i:long long=0;
+        while i<=cert.san_ip.length() {
+            if i==cert.san_ip.length()
+                    || cert.san_ip.byte_at(i)==44 {
+                let item=cert.san_ip.substring(start,i);
+                if item.equals_owned(hostname.clone()) {
+                    return true;
+                }
+                start=i+1;
+            }
+            i=i+1;
+        }
+    }
+    let start:long long=0;
+    let i:long long=0;
+    while i<=cert.san_dns.length() {
+        if i==cert.san_dns.length()
+                || cert.san_dns.byte_at(i)==44 {
+            if i>start {
+                let item=cert.san_dns.substring(start,i);
+                if x5i_dns_match(move item,hostname.clone()) {
+                    return true;
+                }
+            }
+            start=i+1;
+        }
+        i=i+1;
+    }
+    return false;
+}
+class X5iPssParams {
+    public let hash_name:String;
+    public let salt_len:long long;
+    public constructor(hash_name:String,salt_len:long long) {
+        self.hash_name=move hash_name;self.salt_len=salt_len;
+    }
+}
+function x5i_hash_oid_name(oid:String):string {
+    if oid.equals_text("2.16.840.1.101.3.4.2.1") {
+        return "sha256";
+    }
+    if oid.equals_text("2.16.840.1.101.3.4.2.2") {
+        return "sha384";
+    }
+    if oid.equals_text("2.16.840.1.101.3.4.2.3") {
+        return "sha512";
+    }
+    if oid.equals_text("1.3.14.3.2.26") {return "sha1";}
+    return "";
+}
+// Parse RSASSA-PSS-params from the AlgorithmIdentifier DER.
+// Defaults per RFC 8017: SHA-1, MGF1-SHA1, salt 20. MGF hash
+// must equal message hash (this implementation's shape);
+// anything else is err 8 upstream.
+function x5i_pss_params(alg_der:String)
+        :Result<X5iPssParams,int> {
+    let hash_name=String.from("sha1");
+    let mgf_hash=String.from("sha1");
+    let salt_len:long long=20;
+    let node_r=der_parse_exact(alg_der.clone());
+    if node_r.is_err() {return Result<X5iPssParams,int>.err(1);}
+    let node=node_r.take();
+    let children_r=der_children(node.content.clone());
+    if children_r.is_err() {
+        return Result<X5iPssParams,int>.err(1);
+    }
+    let children=children_r.take();
+    if children.length()<2 {
+        return Result<X5iPssParams,int>.ok(
+            X5iPssParams(move hash_name,salt_len));
+    }
+    let oid_child=children.remove(0);
+    let params_der=children.remove(0);
+    let params_r=der_parse_exact(params_der.clone());
+    if params_r.is_err() {
+        return Result<X5iPssParams,int>.err(1);
+    }
+    let params=params_r.take();
+    if params.tag==5 {
+        return Result<X5iPssParams,int>.ok(
+            X5iPssParams(move hash_name,salt_len));
+    }
+    if params.tag!=16 {return Result<X5iPssParams,int>.err(1);}
+    let fields_r=der_children(params.content.clone());
+    if fields_r.is_err() {
+        return Result<X5iPssParams,int>.err(1);
+    }
+    let fields=fields_r.take();
+    while fields.length()>0 {
+        let field_r=der_parse_exact(fields.remove(0));
+        if field_r.is_err() {
+            return Result<X5iPssParams,int>.err(1);
+        }
+        let field=field_r.take();
+        if field.tag==128 {
+            let oid_r=x5i_alg_oid(field.content.clone());
+            if oid_r.is_err() {
+                return Result<X5iPssParams,int>.err(1);
+            }
+            let name=x5i_hash_oid_name(oid_r.take());
+            if name=="" {return Result<X5iPssParams,int>.err(1);}
+            hash_name.clear();
+            hash_name.append(name);
+        }
+        if field.tag==129 {
+            // MGF alg: SEQUENCE { OID mgf1, hash alg }
+            let mgf_r=der_parse_exact(field.content.clone());
+            if mgf_r.is_err() {
+                return Result<X5iPssParams,int>.err(1);
+            }
+            let mgf=mgf_r.take();
+            let mgf_parts_r=der_children(mgf.content.clone());
+            if mgf_parts_r.is_err() {
+                return Result<X5iPssParams,int>.err(1);
+            }
+            let mgf_parts=mgf_parts_r.take();
+            if mgf_parts.length()!=2 {
+                return Result<X5iPssParams,int>.err(1);
+            }
+            let mgf_oid_child=mgf_parts.remove(0);
+            let mgf_hash_der=mgf_parts.remove(0);
+            let oid_node_r=der_parse_exact(mgf_oid_child.clone());
+            if oid_node_r.is_err() {
+                return Result<X5iPssParams,int>.err(1);
+            }
+            let oid_node=oid_node_r.take();
+            let oid_val_r=der_oid_value(
+                oid_node.content.clone());
+            if oid_val_r.is_err() {
+                return Result<X5iPssParams,int>.err(1);
+            }
+            let mgf_oid_text=oid_val_r.take();
+            if !mgf_oid_text.equals_text(
+                    "1.2.840.113549.1.1.8") {
+                return Result<X5iPssParams,int>.err(1);
+            }
+            let hash_oid_r=x5i_alg_oid(mgf_hash_der.clone());
+            if hash_oid_r.is_err() {
+                return Result<X5iPssParams,int>.err(1);
+            }
+            let name=x5i_hash_oid_name(hash_oid_r.take());
+            if name=="" {return Result<X5iPssParams,int>.err(1);}
+            mgf_hash.clear();
+            mgf_hash.append(name);
+        }
+        if field.tag==130 {
+            let int_r=der_parse_exact(field.content.clone());
+            if int_r.is_err() {
+                return Result<X5iPssParams,int>.err(1);
+            }
+            let int_node=int_r.take();
+            let v_r=der_integer_value(int_node.content.clone());
+            if v_r.is_err() {
+                return Result<X5iPssParams,int>.err(1);
+            }
+            salt_len=bn_mod_small(v_r.take(),1000000);
+        }
+    }
+    if !hash_name.equals_owned(mgf_hash.clone()) {
+        return Result<X5iPssParams,int>.err(1);
+    }
+    return Result<X5iPssParams,int>.ok(
+        X5iPssParams(move hash_name,salt_len));
+}
+// ---- Chain validation ----
+// Verify leaf against intermediate and trust-anchor PEM
+// bundles (one or more CERTIFICATE blocks each; empty string
+// = none) at epoch, optionally for hostname (empty = skip).
+// Returns ok(true) or an err code (see header). Path building
+// is issuer-name matching with signature verification at each
+// step; anchors are trusted by inclusion but still checked
+// for expiry and CA basic constraints when present.
+function x5i_pem_bundle_ders(pem:String)
+        :Result<Vector<String>,int> {
+    let out=Vector<String>();
+    let offset:long long=0;
+    while offset<pem.length() {
+        let block_r=pem_decode_at(pem.clone(),offset);
+        if block_r.is_err() {
+            if out.length()==0 && pem.length()>0 {
+                // Allow empty/whitespace-only bundle.
+                let only_ws=true;
+                for i in range(0,pem.length()) {
+                    let b=pem.byte_at(i);
+                    if b!=10 && b!=13 && b!=32 && b!=9 {
+                        only_ws=false;
+                    }
+                }
+                if !only_ws {
+                    return Result<Vector<String>,int>.err(1);
+                }
+            }
+            break;
+        }
+        let block=block_r.take();
+        if !block.label.equals_text("CERTIFICATE") {
+            return Result<Vector<String>,int>.err(1);
+        }
+        out.push(block.der.clone());
+        offset=block.next_offset;
+    }
+    return Result<Vector<String>,int>.ok(move out);
+}
+function x509_verify_chain(leaf_der:String,
+        intermediates_pem:String,roots_pem:String,
+        epoch:long long,hostname:String):Result<bool,int> {
+    let leaf_r=x509_parse_der(leaf_der.clone());
+    if leaf_r.is_err() {return Result<bool,int>.err(1);}
+    let leaf=leaf_r.take();
+    if !leaf.valid_at(epoch) {return Result<bool,int>.err(2);}
+    if hostname.length()>0 {
+        let leaf2_r=x509_parse_der(leaf_der.clone());
+        let leaf2=leaf2_r.take();
+        if !x509_verify_hostname(move leaf2,hostname.clone()) {
+            return Result<bool,int>.err(5);
+        }
+    }
+    if leaf.key_usage>=0 {
+        let ku=leaf.key_usage;
+        let ds=(ku&128)!=0;
+        let ke=(ku&32)!=0;
+        if ku>255 {ds=(ku&32768)!=0;ke=(ku&8192)!=0;}
+        if !ds && !ke {return Result<bool,int>.err(7);}
+    }
+    let intermediates_r=x5i_pem_bundle_ders(
+        intermediates_pem.clone());
+    let roots_r=x5i_pem_bundle_ders(roots_pem.clone());
+    if intermediates_r.is_err() || roots_r.is_err() {
+        return Result<bool,int>.err(1);
+    }
+    let intermediates=intermediates_r.take();
+    let roots=roots_r.take();
+    let current_der=leaf_der.clone();
+    let ca_depth:long long=0;
+    let depth:long long=0;
+    while depth<10 {
+        let current_r=x509_parse_der(current_der.clone());
+        if current_r.is_err() {return Result<bool,int>.err(1);}
+        let current=current_r.take();
+        // Trust anchor?
+        let root_count=roots.length();
+        for i in range(0,root_count) {
+            let root_der=roots.remove(0);
+            roots.push(root_der.clone());
+            let root_r=x509_parse_der(root_der.clone());
+            if root_r.is_ok() {
+                let root=root_r.take();
+                if root.der.equals_owned(current.der.clone()) {
+                    return Result<bool,int>.ok(true);
+                }
+                if root.subject_der.equals_owned(
+                        current.issuer_der.clone()) {
+                    if !root.valid_at(epoch) {
+                        return Result<bool,int>.err(2);
+                    }
+                    if root.has_basic_constraints
+                            && !root.is_ca {
+                        return Result<bool,int>.err(6);
+                    }
+                    if root.has_basic_constraints
+                            && root.path_len>=0
+                            && ca_depth>root.path_len {
+                        return Result<bool,int>.err(6);
+                    }
+                    let cur_r=x509_parse_der(
+                        current.der.clone());
+                    let cur=cur_r.take();
+                    let verify_r=x509_verify_signature(
+                        move cur,root.spki_der.clone());
+                    if verify_r.is_err() {
+                        return Result<bool,int>.err(8);
+                    }
+                    if !verify_r.take() {
+                        return Result<bool,int>.err(3);
+                    }
+                    return Result<bool,int>.ok(true);
+                }
+            }
+        }
+        // Intermediate issuer?
+        let found_der=String();
+        let inter_count=intermediates.length();
+        for i in range(0,inter_count) {
+            let cand_der=intermediates.remove(0);
+            intermediates.push(cand_der.clone());
+            let cand_r=x509_parse_der(cand_der.clone());
+            if cand_r.is_ok() {
+                let cand=cand_r.take();
+                if cand.subject_der.equals_owned(
+                        current.issuer_der.clone())
+                        && !cand.der.equals_owned(
+                            current.der.clone()) {
+                    found_der.clear();
+                    found_der.append_owned(cand_der.clone());
+                }
+            }
+        }
+        if found_der.length()==0 {
+            return Result<bool,int>.err(4);
+        }
+        let issuer_r=x509_parse_der(found_der.clone());
+        let issuer=issuer_r.take();
+        if !issuer.valid_at(epoch) {
+            return Result<bool,int>.err(2);
+        }
+        if !issuer.has_basic_constraints || !issuer.is_ca {
+            return Result<bool,int>.err(6);
+        }
+        if issuer.path_len>=0 && ca_depth>issuer.path_len {
+            return Result<bool,int>.err(6);
+        }
+        if issuer.key_usage>=0 {
+            let ku=issuer.key_usage;
+            let cert_sign=(ku&4)!=0;
+            if ku>255 {cert_sign=(ku&1024)!=0;}
+            if !cert_sign {return Result<bool,int>.err(7);}
+        }
+        let cur_r=x509_parse_der(current.der.clone());
+        let cur=cur_r.take();
+        let verify_r=x509_verify_signature(move cur,
+            issuer.spki_der.clone());
+        if verify_r.is_err() {return Result<bool,int>.err(8);}
+        if !verify_r.take() {return Result<bool,int>.err(3);}
+        current_der.clear();
+        current_der.append_owned(found_der.clone());
+        ca_depth=ca_depth+1;
+        depth=depth+1;
+    }
+    return Result<bool,int>.err(4);
+}

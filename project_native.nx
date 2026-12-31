@@ -1,0 +1,391 @@
+import "project_units.nx";
+// Whole-project Linux driver. Only write generated files in a private stage.
+import "project_metadata.nx";
+import "std/host.nx";
+import "std/text.nx";
+static let stage:string="";
+static let home:string="";
+static let roots:string="";
+static let root_base:string="";
+static let target_rows:string="";
+static let inventory:string="";
+static let root_names:string="";
+static let project:string="";
+static let library:bool=false;
+static let frozen:bool=false;
+static let target:string="";
+static let opt:string="-O2";
+static let forward:int=0;
+static let problem:string="";
+function fail(message:string):bool {problem=message;return false;}
+function path(base:string,name:string):string {return cat(base,"/",name);}
+function split(text:string,sep:int):long long {
+    for i in range(0,len(text)) {if (int)text[i]==sep {return i;}}
+    return (long long)len(text);
+}
+function head(text:string):string {return substr(text,0,split(text,'\n'));}
+function tail(text:string):string {
+    let n=split(text,'\n');
+    if n==(long long)len(text) {return "";}
+    return substr(text,n+1,len(text));
+}
+function safe(s:string):bool {
+    for i in range(0,len(s)) {
+        if s[i]<32 || s[i]>126 || s[i]=='\\' || s[i]=='"' {return false;}
+    }
+    return true;
+}
+function source_file(s:string):bool {return len(s)>3 && substr(s,len(s)-3,len(s))==".nx";}
+function clean(dir:string):bool {
+    let ls=list_dir(dir);if !ls.is_ok() {return false;}
+    let names=ls.unwrap();
+    while names!="" {
+        let p=path(dir,head(names));names=tail(names);
+        if path_kind(p)==2 {if !clean(p) {return false;}}
+        else {if !remove_file(p) {return false;}}
+    }
+    return remove_dir(dir);
+}
+function write_new(dest:string,s:string):bool {
+    if path_kind(dest)!=0 {return false;}
+    let r=write_text(dest,s);return r.is_ok();
+}
+// Origin recorded in the lockfile: path of a package relative to the
+// root package, from canonical absolute paths. "." for the root itself.
+function relpath(from:string,to:string):string {
+    if from==to {return ".";}
+    if from=="/" {return substr(to,1,len(to));}
+    let common=0;let i=0;
+    while i<(long long)len(from) && i<(long long)len(to) && from[i]==to[i] {
+        i=i+1;
+        if i<(long long)len(from) && from[i]=='/' {common=i;}
+    }
+    if i==(long long)len(from) && i<(long long)len(to) && to[i]=='/' {common=i;}
+    let ups=0;
+    for k in range(common,len(from)) {if from[k]=='/' {ups=ups+1;}}
+    let result="";
+    for k in range(0,ups) {
+        if result!="" {result=concat(result,"/");}
+        result=concat(result,"..");
+    }
+    let rest="";
+    if common<(long long)len(to) {
+        rest=substr(to,common+1,len(to));
+        if substr(to,common,common+1)!="/" {rest=substr(to,common,len(to));}
+    }
+    if result!="" && rest!="" {return cat(result,"/",rest);}
+    if result!="" {return result;}
+    return rest;
+}
+function register_dir(dir:string):string {
+    let labels="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
+    let canonical=real_path(dir);
+    if canonical=="" || contains_byte(canonical,'\n') {return "";}
+    let rows=roots;let id=0;
+    while rows!="" {
+        if head(rows)==canonical {return substr(labels,id,id+1);}
+        rows=tail(rows);id=id+1;
+    }
+    if id>=32 {return "";}
+    roots=cat(roots,canonical,"\n");return substr(labels,id,id+1);
+}
+// Relative imports may climb to their own package root only.
+function valid_imports(text:string,depth:long long,is_lib:bool):bool {
+    let i=scan_space(text,0);let end=scan_end(text,i);
+    if end<0 {return false;}
+    if substr(text,i,end)=="namespace" {
+        i=scan_space(text,end);end=scan_end(text,i);if end<0 {return false;}
+        i=scan_space(text,end);if i>=(long long)len(text) || text[i]!=';' {return false;}
+        i=scan_space(text,i+1);
+    }else {if is_lib {return false;}}
+    while i<(long long)len(text) {
+        end=scan_end(text,i);if end<0 {return false;}
+        if substr(text,i,end)!="import" {return true;}
+        i=scan_space(text,end);end=scan_end(text,i);
+        if end<i+3 || text[i]!='"' {return false;}
+        let spec=substr(text,i+1,end-1);
+        if spec[0]=='/' || contains_byte(spec,'\\') {return false;}
+        if starts_with(spec,"pkg:") {
+            if !listed(meta_names,substr(spec,4,len(spec))) {return false;}
+        }else {if !starts_with(spec,"std:") {
+            let level=depth;let first=0;
+            for k in range(0,len(spec)) {
+                if spec[k]=='/' {
+                    let part=substr(spec,first,k);first=k+1;
+                    if part==".." {level=level-1;if level<0 {return false;}}
+                    else {if part!="" && part!="." {
+                        if level==0 && part!="src" {return false;}
+                        level=level+1;
+                    }}
+                }
+            }
+            if level==0 && substr(spec,first,len(spec))!="main.nx" {return false;}
+        }}
+        while true {
+            i=scan_space(text,end);end=scan_end(text,i);
+            if end<=i {return false;}
+            if text[i]==';' {break;}
+        }
+        i=scan_space(text,end);
+    }
+    return true;
+}
+static let hashes:string="";
+function snapshot(base:string,dest:string,name:string,depth:long long):bool {
+    let file=path(base,name);
+    if path_kind(file)!=1 {return fail(concat("expected source file ",file));}
+    let read=read_text(file,1048576);
+    if !read.is_ok() {return fail(concat("unreadable source ",file));}
+    let text=read.unwrap();
+    if depth>=0 && !valid_imports(text,depth,meta_kind=="lib") {return fail(concat("invalid namespace or undeclared import in ",file));}
+    let hash=sha256(text);
+    if hash=="" || !write_new(path(dest,name),text) {return fail(concat("cannot stage ",file));}
+    hashes=insert_line(hashes,cat(quote(name),": ",quote(hash)));
+    return true;
+}
+function copy_tree(base:string,dest:string,folder:string,depth:long long):bool {
+    if depth>64 {return fail("directory depth limit");}
+    let dir=path(base,folder);
+    let list=list_dir(dir);
+    if !list.is_ok() || !make_dir(path(dest,folder)) {return fail(concat("cannot stage directory ",dir));}
+    let names=list.unwrap();
+    while names!="" {
+        let name=path(folder,head(names));names=tail(names);
+        let kind=path_kind(path(base,name));
+        if kind<1 || !safe(name) {return fail(concat("unsafe source path ",name));}
+        if kind==2 {
+            // Negative depth marks the staged std tree: import
+            // validation does not apply at any depth below it
+            // (std/nx modules import siblings relatively).
+            let child_depth=depth+1;
+            if depth<0 {child_depth=-1;}
+            if !copy_tree(base,dest,name,child_depth) {return false;}
+        }else {if source_file(name) && !snapshot(base,dest,name,depth) {return false;}}
+    }
+    return true;
+}
+function contains_text(text:string,needle:string):bool {
+    if len(needle)==0 {return true;}
+    for i in range(0,len(text)-len(needle)+1) {
+        if substr(text,i,i+len(needle))==needle {return true;}
+    }
+    return false;
+}
+function sidecar_field(text:string,key:string):string {
+    let marker=cat("\"",key,"\":\"");
+    for i in range(0,len(text)-len(marker)+1) {
+        if substr(text,i,i+len(marker))==marker {
+            let start=i+len(marker);let end=start;
+            while end<len(text) && text[end]!='"' {end=end+1;}
+            return substr(text,start,end);
+        }
+    }
+    return "";
+}
+function package_at(base:string,root:bool):bool {
+    let file=path(base,"nix.toml");
+    if path_kind(file)!=1 {return fail(concat("missing regular manifest ",file));}
+    let read=read_text(file,262144);
+    if !read.is_ok() {return fail(concat("cannot read ",file));}
+    data=read.unwrap();limit=(long long)len(data);pos=0;failed=false;
+    if !manifest() {return fail(concat("unsupported native manifest ",file));}
+    if meta_compiler!="" && !satisfies(tool_version,meta_compiler) {
+        return fail(cat(cat("package ",meta_name," requires compiler "),meta_compiler,cat(", found ",tool_version,"")));
+    }
+    target_rows=cat(target_rows,cat(meta_name,"\t",meta_targets),"\n");
+    let dest=stage;
+    if root {project=meta_name;library=meta_kind=="lib";}
+    else {
+        dest=path(path(stage,"packages"),meta_name);
+        if !make_dir(dest) {return fail(concat("conflicting package ",meta_name));}
+    }
+    hashes=concat("\"nix.toml\": ",concat(quote(sha256(data)),"\n"));
+    if !snapshot(base,dest,"main.nx",0) {return false;}
+    let kind=path_kind(path(base,"src"));
+    if kind!=0 {
+        if kind!=2 {return fail("expected regular src directory");}
+        if !copy_tree(base,dest,"src",1) {return false;}
+    }
+    let map="{";
+    while hashes!="" {
+        map=concat(map,head(hashes));hashes=tail(hashes);
+        if hashes!="" {map=concat(map,", ");}
+    }
+    let digest=sha256(concat(map,"}"));
+    let origin=relpath(root_base,base);
+    if !safe(origin) {return fail(concat("unsafe package origin ",origin));}
+    let record=cat(cat(meta_name,"\t",meta_version),"\t",cat(meta_kind,"\t",digest));
+    record=cat(record,"\t",quote(origin));
+    // Registry provenance sidecar (0.82, tool-generated compact
+    // JSON written by `nx install`): pin envelope hash, signature
+    // and public key in the format-2 lock, warn on yanked pins.
+    let reg_sha="";let reg_sig="";let reg_pub="";let yanked="0";
+    let sidecar=path(base,".nx-registry.json");
+    if path_kind(sidecar)==1 {
+        let read_side=read_text(sidecar,4096);
+        if !read_side.is_ok() {return fail(concat("unreadable registry sidecar ",sidecar));}
+        let text=read_side.unwrap();
+        reg_sha=sidecar_field(text,"sha256");
+        reg_sig=sidecar_field(text,"signature");
+        reg_pub=sidecar_field(text,"public_key");
+        if sidecar_field(text,"name")!=meta_name
+            || sidecar_field(text,"version")!=meta_version
+            || len(reg_sha)!=64 || len(reg_sig)!=128
+            || len(reg_pub)!=64 {
+            return fail(concat("invalid registry sidecar ",sidecar));
+        }
+        if contains_text(text,"\"yanked\":true") {
+            yanked="1";
+            print(concat(concat(concat("warning: ",meta_name),
+                      concat(" ",meta_version)),
+                      " is yanked; it is pinned by this project's lockfile (see PACKAGES.md)"));
+        }
+    }
+    record=cat(record,"\t",reg_sha);
+    record=cat(record,"\t",reg_sig);
+    record=cat(record,"\t",reg_pub);
+    record=cat(record,"\t",yanked);
+    let edges=meta_edges;
+    while edges!="" {
+        let edge=head(edges);edges=tail(edges);
+        let at=split(edge,'\t')+1;
+        at=at+split(substr(edge,at,len(edge)),'\t');
+        let loc=substr(edge,at+1,len(edge));
+        let label=register_dir(path(base,loc));
+        if label=="" || !safe(loc) {return fail(concat("unavailable package path or package limit ",loc));}
+        record=cat(record,"\t",substr(edge,0,at));
+        record=cat(record,"\t",cat(label,"\t",quote(loc)));
+    }
+    inventory=cat(inventory,record,"\n");return true;
+}
+function prepare(action:string):bool {
+    if !make_dir(path(stage,"packages")) || register_dir(".")=="" {return fail("cannot initialize package tree");}
+    root_base=head(roots);
+    inventory=concat(tool_version,"\n");
+    let n=0;
+    while n<(long long)len(roots) {
+        let base=head(substr(roots,n,len(roots)));
+        if !package_at(base,n==0) {return false;}
+        if n==0 {root_names=meta_names;}
+        n=n+(long long)len(base)+1;
+    }
+    data=inventory;limit=(long long)len(data);pos=0;
+    if limit>262144 || !lockfile() {return fail(concat("invalid package graph ",reason));}
+    let lock=concat(output,"\n");let kind=path_kind("nix.lock");
+    if kind==1 {
+        let old=read_text("nix.lock",262144);
+        if old.is_ok() && old.unwrap()==lock {return true;}
+    }
+    if frozen || (kind!=0 && (kind!=1 || action!="lock")) {return fail("missing or stale lock file");}
+    let tmp=path(stage,"nix.lock");
+    if !write_new(tmp,lock) || !rename_path(tmp,"nix.lock") {return fail("cannot install lock file");}
+    return true;
+}
+function command(mode:string,entry:string,out:string):int {
+    if !process_start(path(home,"nxc-self")) || !process_arg(mode) || !process_arg(entry) {return 1;}
+    if mode=="check" {
+        if library && !process_arg("--lib") {return 1;}
+    }else {
+        if !process_arg(opt) || !process_arg("-o") || !process_arg(out) {return 1;}
+    }
+    if target!="" && (!process_arg("--target") || !process_arg(target)) {return 1;}
+    return process_run();
+}
+function run_tests():int {
+    if path_kind("tests")!=2 {print("missing tests directory");return 1;}
+    let ls=list_dir("tests");if !ls.is_ok() {return 1;}
+    let names=ls.unwrap();let any=false;let failed_test=false;
+    while names!="" {
+        let name=head(names);names=tail(names);
+        if !source_file(name) {continue;}
+        any=true;
+        let file=path("tests",name);
+        if path_kind(file)!=1 {return 1;}
+        let text=read_text(file,1048576);
+        if !text.is_ok() || !valid_imports(text.unwrap(),0,false) {print(concat("invalid test ",name));return 1;}
+        let entry=path(stage,"test_entry.nx");let binary=path(stage,"test_program");
+        if !write_new(entry,text.unwrap()) {return 1;}
+        if command("build",entry,binary)==0 && process_start(binary) && process_run()==0 {print(concat("PASS ",name));}
+        else {print(concat("FAIL ",name));failed_test=true;}
+        if !remove_file(entry) {return 1;}
+        if path_kind(binary)==1 && !remove_file(binary) {return 1;}
+    }
+    if !any || failed_test {return 1;}
+    return 0;
+}
+static let result_path:string="";
+function build_project(action:string):int {
+    if !prepare(action) {print(problem);return 1;}
+    if action=="lock" {if frozen {print("Verified nix.lock");}else {print("Locked nix.lock");}return 0;}
+    let arch=target;if arch=="" {arch="x86_64";}
+    let rows=target_rows;
+    while rows!="" {
+        let row_text=head(rows);rows=tail(rows);
+        let at=split(row_text,'\t');
+        let allowed=substr(row_text,at+1,len(row_text));
+        if !target_allowed(allowed,arch) {
+            print(cat(cat("package ",substr(row_text,0,at)," does not support target "),arch,""));
+            return 1;
+        }
+    }
+    hashes="";
+    if !copy_tree(home,stage,"std",-1) {print(problem);return 1;}
+    let entry=path(stage,"main.nx");
+    if action=="test" {meta_names=root_names;return run_tests();}
+    if action=="check" {return command("check",entry,"");}
+    if library && action=="run" {print("run requires an app");return 1;}
+    if separate {return split_build(action);}
+    let mode="build";result_path=concat("build/",project);
+    if target!="" {mode="obj";result_path=cat(result_path,"-",target);}
+    if library {mode="lib";}
+    if mode!="build" {result_path=concat(result_path,".o");}
+    let fresh=path(stage,"product");
+    let status=command(mode,entry,fresh);
+    if status!=0 {return status;}
+    if !rename_path(fresh,result_path) {print("cannot install product");return 1;}
+    if action=="build" {print(result_path);}
+    return 0;
+}
+function main_tool():int {
+    if argc()<2 {return 2;}
+    let action=arg(1);
+    if action=="init" {return init_project();}
+    if action=="sha256" && argc()==3 {
+        let hash=sha256_file(arg(2));if hash=="" {print("cannot hash file");return 1;}
+        print(hash);return 0;
+    }
+    if action!="build" && action!="check" && action!="lock" && action!="run" && action!="test" {return 2;}
+    forward=argc();let i:int=2;
+    while i<argc() {
+        let flag=arg(i);i=i+1;
+        if flag=="--separate" && (action=="build" || action=="run") {separate=true;continue;}
+        if flag=="--rebuild" && (action=="build" || action=="run") {force=true;continue;}
+        if flag=="--locked" {frozen=true;continue;}
+        if flag=="--debug" {opt="-O0";continue;}
+        if flag=="--" && action=="run" {forward=i;break;}
+        if flag=="--target" && (action=="build" || action=="check") && i<argc() {
+            target=arg(i);i=i+1;
+            if !listed("armv7|aarch64|riscv64|x86_64|",target) {return 2;}
+            continue;
+        }
+        return 2;
+    }
+    home=executable_dir();
+    if path_kind("build")==0 {make_dir("build");}
+    if home=="" || path_kind("build")!=2 {print("expected build directory");return 1;}
+    stage=temp_dir("build");if stage=="" {return 1;}
+    let status=build_project(action);
+    process_cancel();
+    if !clean(stage) {print("could not clean stage");return 1;}
+    if status!=0 || action!="run" {return status;}
+    if !process_start(result_path) {return 1;}
+    while forward<argc() {
+        if !process_arg(arg(forward)) {process_cancel();return 1;}
+        forward=forward+1;
+    }
+    return process_run();
+}
+let code=main_tool();
+if code==2 && result_path=="" {print("nx-native init [--lib] [DIR] or lock|check|build|test|run [--separate] [--rebuild] [--locked] [--debug] [--target ARCH] [-- ARGS] or sha256 FILE");}
+if code<0 {code=1;}
+set_exit_code(code);

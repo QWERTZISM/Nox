@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: MIT
+// Benchmarks (0.97): Go `testing.B` parity in Nox shape.
+// A benchmark body receives a BenchB handle, loops b.n()
+// times, and returns a checksum so the work cannot be
+// optimised away (Go relies on side effects; the returned
+// sink is the labelled Nox equivalent and is printed in
+// verbose mode). The runner calibrates like Go: start at
+// n=1, double (with Go's rounding steps) until the run
+// takes at least benchtime (default 1s, set_benchtime_ms)
+// or n hits the cap, then report ns/op, B/op and
+// allocs/op, plus MB/s when b.set_bytes was called.
+//
+// Allocation numbers come from the seam counters
+// (nx2_alloc_count/bytes): weak malloc/calloc/realloc/free
+// interposition on Linux/glibc, counting public allocator
+// calls and forwarding to the next definition (libc, or
+// ThreadSanitizer's allocator under --race). Where the
+// counters are unavailable (Windows, macOS, musl) the
+// report says "allocs n/a" instead of inventing numbers. b.reset_timer/start_timer/stop_timer exclude
+// setup from the measurement like Go; allocation snapshots
+// are taken around the timed section the same way.
+// b.skip/b.fatal mirror TestT. Sub-benchmarks are
+// runner.add with "/" names (Go b.Run shape as data; no
+// closure-typed method for the same forward-reference
+// reason as testing_subtest).
+import "nx/os.nx";
+import "nx/seam.nx";
+import "nx/time.nx";
+import "sync.nx";
+import "testing_core.nx";
+
+class BenchState {
+    public let n:long long;
+    public let bytes_per_op:long long;
+    public let failed:bool;
+    public let skipped:bool;
+    public let message:String;
+    public let timer_running:bool;
+    public let timer_start_ns:long long;
+    public let timer_elapsed_ns:long long;
+    public let alloc_start_count:long long;
+    public let alloc_start_bytes:long long;
+    public let alloc_count:long long;
+    public let alloc_bytes:long long;
+    public constructor() {
+        self.n=1;
+        self.bytes_per_op=0;
+        self.failed=false;
+        self.skipped=false;
+        self.message=String();
+        self.timer_running=false;
+        self.timer_start_ns=0;
+        self.timer_elapsed_ns=0;
+        self.alloc_start_count=-1;
+        self.alloc_start_bytes=-1;
+        self.alloc_count=-1;
+        self.alloc_bytes=-1;
+    }
+}
+
+class BenchB {
+    public let name_text:String;
+    public let state:Mutex<BenchState>;
+    public constructor(name:string,
+                       state:Mutex<BenchState>) {
+        self.name_text=String.from(name);
+        self.state=move state;
+    }
+    public const function clone():BenchB {
+        return BenchB(self.name_text.to_string(),
+                      self.state.clone());
+    }
+    public const function name():String {
+        return self.name_text.clone();
+    }
+    public const function take_state():BenchState {
+        let _locked=self.state.lock();
+        return self.state.replace(BenchState());
+    }
+    public const function put_state(state:BenchState):void {
+        self.state.set(move state);
+        let _unlocked=self.state.unlock();
+    }
+    // Iterations for this calibration run (Go b.N).
+    public const function n():long long {
+        let state=self.take_state();
+        let value=state.n;
+        self.put_state(move state);
+        return value;
+    }
+    public function set_bytes(bytes:long long):void {
+        let state=self.take_state();
+        state.bytes_per_op=bytes;
+        self.put_state(move state);
+    }
+    public function reset_timer():void {
+        let state=self.take_state();
+        state.timer_elapsed_ns=0;
+        state.timer_start_ns=time_monotonic_ns();
+        state.timer_running=true;
+        let count:long long=0;
+        let bytes:long long=0;
+        unsafe {
+            count=nx2_alloc_count();
+            bytes=nx2_alloc_bytes();
+        }
+        state.alloc_start_count=count;
+        state.alloc_start_bytes=bytes;
+        self.put_state(move state);
+    }
+    public function start_timer():void {
+        let state=self.take_state();
+        if !state.timer_running {
+            state.timer_start_ns=time_monotonic_ns();
+            state.timer_running=true;
+            let count:long long=0;
+            let bytes:long long=0;
+            unsafe {
+                count=nx2_alloc_count();
+                bytes=nx2_alloc_bytes();
+            }
+            state.alloc_start_count=count;
+            state.alloc_start_bytes=bytes;
+        }
+        self.put_state(move state);
+    }
+    public function stop_timer():void {
+        let state=self.take_state();
+        if state.timer_running {
+            state.timer_elapsed_ns=state.timer_elapsed_ns
+                +(time_monotonic_ns()-state.timer_start_ns);
+            state.timer_running=false;
+            let count:long long=0;
+            let bytes:long long=0;
+            unsafe {
+                count=nx2_alloc_count();
+                bytes=nx2_alloc_bytes();
+            }
+            if count>=0 && state.alloc_start_count>=0 {
+                if state.alloc_count<0 {
+                    state.alloc_count=0;
+                    state.alloc_bytes=0;
+                }
+                state.alloc_count=state.alloc_count
+                    +(count-state.alloc_start_count);
+                state.alloc_bytes=state.alloc_bytes
+                    +(bytes-state.alloc_start_bytes);
+            }
+        }
+        self.put_state(move state);
+    }
+    public function skip(message:string):bool {
+        let state=self.take_state();
+        state.skipped=true;
+        state.message.clear();
+        state.message.append(message);
+        self.put_state(move state);
+        return false;
+    }
+    public function fatal(message:string):bool {
+        let state=self.take_state();
+        state.failed=true;
+        state.message.clear();
+        state.message.append(message);
+        self.put_state(move state);
+        return false;
+    }
+    public function error(message:string):void {
+        let _failed=self.fatal(message);
+    }
+}
+
+closure send BenchBody(b:BenchB):long long;
+
+class BenchCase {
+    public let name:String;
+    public let body:Option<BenchBody>;
+    public constructor(name:string,body:BenchBody) {
+        self.name=String.from(name);
+        self.body=bench_box_body(move body);
+    }
+    public function take_body():BenchBody {
+        return self.body.take();
+    }
+}
+
+function bench_box_body(body:BenchBody):Option<BenchBody> {
+    let boxed=Option<BenchBody>();
+    boxed.replace(move body);
+    return move boxed;
+}
+
+class BenchResult {
+    public let name:String;
+    public let n:long long;
+    public let ns_per_op:double;
+    public let bytes_per_op:long long;
+    public let allocs_per_op:double;
+    public let alloc_bytes_per_op:double;
+    public let allocs_available:bool;
+    public let mb_per_second:double;
+    public let failed:bool;
+    public let skipped:bool;
+    public let message:String;
+    public let sink:long long;
+    public constructor(name:string) {
+        self.name=String.from(name);
+        self.n=0;
+        self.ns_per_op=0.0;
+        self.bytes_per_op=0;
+        self.allocs_per_op=0.0;
+        self.alloc_bytes_per_op=0.0;
+        self.allocs_available=false;
+        self.mb_per_second=0.0;
+        self.failed=false;
+        self.skipped=false;
+        self.message=String();
+        self.sink=0;
+    }
+    // Go benchmark line:
+    // BenchmarkName-8  12345  678 ns/op  12 B/op  1 allocs/op
+    public const function line(procs:long long):String {
+        let out=String.from("Benchmark");
+        out.append_owned(self.name.clone());
+        out.append("-");
+        out.append_owned(pyi_i64_text(procs));
+        if self.skipped {
+            out.append("\t--- SKIP: ");
+            out.append_owned(self.message.clone());
+            out.append("\n");
+            return move out;
+        }
+        if self.failed {
+            out.append("\t--- FAIL: ");
+            out.append_owned(self.message.clone());
+            out.append("\n");
+            return move out;
+        }
+        out.append("\t");
+        out.append_owned(pyi_i64_text(self.n));
+        out.append("\t");
+        out.append_owned(bench_format_ns(self.ns_per_op));
+        out.append(" ns/op");
+        if self.mb_per_second>0.0 {
+            out.append("\t");
+            out.append_owned(bench_format_fixed(
+                self.mb_per_second,2));
+            out.append(" MB/s");
+        }
+        if self.allocs_available {
+            out.append("\t");
+            out.append_owned(bench_format_fixed(
+                self.alloc_bytes_per_op,0));
+            out.append(" B/op\t");
+            out.append_owned(bench_format_fixed(
+                self.allocs_per_op,2));
+            out.append(" allocs/op");
+        }else {
+            out.append("\tallocs n/a");
+        }
+        out.append("\n");
+        return move out;
+    }
+}
+
+function bench_format_fixed(value:double,
+                            decimals:long long):String {
+    let scale:long long=1;
+    for i in range(0,decimals) {scale=scale*10;}
+    let scaled=(long long)(value*(double)scale+0.5);
+    let out=pyi_i64_text(scaled/scale);
+    if decimals>0 {
+        out.append(".");
+        let fraction=scaled%scale;
+        let divisor=scale/10;
+        while divisor>0 {
+            out.append_owned(pyi_i64_text(fraction/divisor));
+            fraction=fraction%divisor;
+            divisor=divisor/10;
+        }
+    }
+    return move out;
+}
+function bench_format_ns(ns:double):String {
+    if ns<100.0 {return bench_format_fixed(ns,2);}
+    if ns<1000.0 {return bench_format_fixed(ns,1);}
+    return bench_format_fixed(ns,0);
+}
+// Go calibration rounding: 1,2,3,5,10,20,30,50,100,...
+function bench_round_up(n:long long):long long {
+    // Item 28-D: huge n overflowed base*10 and panicked.
+    if n>1000000000000000000 {return n;}
+    let base:long long=1;
+    while base*10<=n {base=base*10;}
+    if n<=base {return base;}
+    if n<=2*base {return 2*base;}
+    if n<=3*base {return 3*base;}
+    if n<=5*base {return 5*base;}
+    return 10*base;
+}
+
+class BenchRunner {
+    public let cases:Vector<BenchCase>;
+    public let benchtime_ms:long long;
+    public let max_n:long long;
+    public let verbose:bool;
+    public constructor() {
+        self.cases=Vector<BenchCase>();
+        self.benchtime_ms=1000;
+        self.max_n=1000000000;
+        self.verbose=false;
+    }
+    public function add(name:string,body:BenchBody):void {
+        self.cases.push(BenchCase(name,move body));
+    }
+    public function set_benchtime_ms(ms:long long):void {
+        self.benchtime_ms=ms;
+    }
+    public function set_max_n(n:long long):void {
+        self.max_n=n;
+    }
+    public function set_verbose(verbose:bool):void {
+        self.verbose=verbose;
+    }
+    public function run():String {
+        let out=self.run_quiet();
+        print(out.to_string());
+        return move out;
+    }
+    public function run_quiet():String {
+        let out=String();
+        let procs=os_cpu_count();
+        if procs<1 {procs=1;}
+        while self.cases.length()>0 {
+            let case_value=self.cases.remove(0);
+            let result=self.run_one(move case_value);
+            out.append_owned(result.line(procs));
+            if self.verbose {
+                out.append("sink=");
+                out.append_owned(pyi_i64_text(result.sink));
+                out.append("\n");
+            }
+        }
+        return move out;
+    }
+    public function run_one(case_value:BenchCase):BenchResult {
+        let name=case_value.name.clone();
+        let body=case_value.take_body();
+        let result=BenchResult(name.to_string());
+        let n:long long=1;
+        while true {
+            let state=BenchState();
+            state.n=n;
+            let b=BenchB(name.to_string(),
+                Mutex<BenchState>.new(move state));
+            b.reset_timer();
+            let sink=body(b.clone());
+            b.stop_timer();
+            let final_state=b.take_state();
+            result.sink=sink;
+            result.n=n;
+            result.bytes_per_op=final_state.bytes_per_op;
+            if final_state.skipped {
+                result.skipped=true;
+                result.message.clear();
+                result.message.append_owned(
+                    final_state.message.clone());
+                b.put_state(move final_state);
+                return move result;
+            }
+            if final_state.failed {
+                result.failed=true;
+                result.message.clear();
+                result.message.append_owned(
+                    final_state.message.clone());
+                b.put_state(move final_state);
+                return move result;
+            }
+            let elapsed_ns=final_state.timer_elapsed_ns;
+            if elapsed_ns<1 {elapsed_ns=1;}
+            result.ns_per_op=(double)elapsed_ns/(double)n;
+            if final_state.alloc_count>=0 {
+                result.allocs_available=true;
+                result.allocs_per_op
+                    =(double)final_state.alloc_count/(double)n;
+                result.alloc_bytes_per_op
+                    =(double)final_state.alloc_bytes/(double)n;
+            }
+            if final_state.bytes_per_op>0
+                && result.ns_per_op>0.0 {
+                result.mb_per_second
+                    =(double)final_state.bytes_per_op
+                    /result.ns_per_op*1000.0;
+            }
+            b.put_state(move final_state);
+            let benchtime_ns=self.benchtime_ms*1000000;
+            if elapsed_ns>=benchtime_ns || n>=self.max_n {
+                return move result;
+            }
+            // Go: predict n for benchtime, round, at least
+            // grow by 20%+1 and at most 100x per step.
+            let predicted=(double)n
+                *(double)benchtime_ns/(double)elapsed_ns;
+            let next=bench_round_up((long long)predicted);
+            let min_next=n+n/5+1;
+            if next<min_next {next=min_next;}
+            if next>n*100 {next=n*100;}
+            if next>self.max_n {next=self.max_n;}
+            if next<=n {next=n+1;}
+            n=next;
+        }
+        return move result;
+    }
+}

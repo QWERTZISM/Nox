@@ -1,0 +1,966 @@
+// SPDX-License-Identifier: MIT
+// Testing core (0.97): Go `testing` parity in Nox shape.
+// A test is a closure value registered with a TestRunner;
+// there is no test discovery (no reflection, no _test.nx
+// scanning by the compiler), so registration is explicit —
+// the labelled divergence from `go test`.
+//
+// TestT is a shared-state handle (Mutex<TestState> inside,
+// clone shares, like std/context): bodies receive it by
+// value and record errors/logs/skips through methods, Go
+// style, with no return-value plumbing. Subtests are the
+// free function testing_subtest(t, name, body) returning
+// bool, not a t.run method, because the frontend has no
+// forward type references: TestT cannot name the TestBody
+// closure type that names TestT. That is the one visible
+// shape divergence from Go.
+//
+// Go semantics kept: t.error records and continues,
+// t.fatal records and stops further assertions (the body
+// should return; there is no runtime.Goexit unwinding, so
+// code after a fatal still runs unless the body returns —
+// require_* returns false to make that one `if`), t.skip
+// marks skipped, a failing subtest fails the parent,
+// t.cleanup runs LIFO after the body and its parallel
+// subtests, t.helper marks helper frames (counted;
+// messages carry no caller location because Nox has no
+// caller introspection — error_at takes file/line
+// explicitly). Parallelism: runner.add_parallel and
+// testing_subtest_parallel run bodies on OS threads
+// (captures are Send-checked by the closure type);
+// sequential tests run first, then parallel ones, like Go.
+// A panic in any test kills the process (0.80 contract) —
+// it is not recovered into a failure, labelled in
+// TESTING.md.
+import "coverage.nx";
+import "fs.nx";
+import "nx/os.nx";
+import "nx/time.nx";
+import "sync.nx";
+import "thread_job.nx";
+
+closure once send CleanupFunc():void;
+
+function testing_PASS():long long {return 0;}
+function testing_FAIL():long long {return 1;}
+function testing_SKIP():long long {return 2;}
+
+class TestState {
+    public let failed:bool;
+    public let skipped:bool;
+    public let stopped:bool;
+    public let verbose:bool;
+    public let depth:long long;
+    public let helper_count:long long;
+    public let log_text:String;
+    public let messages:String;
+    public let message_count:long long;
+    public let cleanups:Vector<CleanupFunc>;
+    public let parallel_handles:Vector<ThreadJobHandle>;
+    public let parallel_sink:Mutex<String>;
+    public let child_report:String;
+    public let child_passed:long long;
+    public let child_failed:long long;
+    public let child_skipped:long long;
+    public let deadline_ms:long long;
+    public let started_ns:long long;
+    public constructor() {
+        self.failed=false;
+        self.skipped=false;
+        self.stopped=false;
+        self.verbose=false;
+        self.depth=0;
+        self.helper_count=0;
+        self.log_text=String();
+        self.messages=String();
+        self.message_count=0;
+        self.cleanups=Vector<CleanupFunc>();
+        self.parallel_handles=Vector<ThreadJobHandle>();
+        self.parallel_sink=Mutex<String>.new(String());
+        self.child_report=String();
+        self.child_passed=0;
+        self.child_failed=0;
+        self.child_skipped=0;
+        self.deadline_ms=0;
+        self.started_ns=time_monotonic_ns();
+    }
+}
+
+class TestT {
+    public let name_text:String;
+    public let state:Mutex<TestState>;
+    public constructor(name:string,
+                       state:Mutex<TestState>) {
+        self.name_text=String.from(name);
+        self.state=move state;
+    }
+    public const function clone():TestT {
+        // The handle is the mutex; clones share the state.
+        return TestT(self.name_text.to_string(),
+                     self.state.clone());
+    }
+    public const function name():String {
+        return self.name_text.clone();
+    }
+    // State access: lock, take out, mutate, put back,
+    // unlock. Every public method goes through here so
+    // parallel subtests sharing a parent handle are safe.
+    public const function take_state():TestState {
+        let locked=self.state.lock();
+        return self.state.replace(TestState());
+    }
+    public const function put_state(state:TestState):void {
+        self.state.set(move state);
+        let unlocked=self.state.unlock();
+    }
+    public const function failed():bool {
+        let state=self.take_state();
+        let value=state.failed || state.child_failed>0;
+        self.put_state(move state);
+        return value;
+    }
+    public const function skipped():bool {
+        let state=self.take_state();
+        let value=state.skipped;
+        self.put_state(move state);
+        return value;
+    }
+    public const function status():long long {
+        let state=self.take_state();
+        let value=testing_PASS();
+        if state.failed || state.child_failed>0 {
+            value=testing_FAIL();
+        }else {
+            if state.skipped {value=testing_SKIP();}
+        }
+        self.put_state(move state);
+        return value;
+    }
+    public function set_verbose(verbose:bool):void {
+        let state=self.take_state();
+        state.verbose=verbose;
+        self.put_state(move state);
+    }
+    public function set_depth(depth:long long):void {
+        let state=self.take_state();
+        state.depth=depth;
+        self.put_state(move state);
+    }
+    public function set_deadline_ms(ms:long long):void {
+        let state=self.take_state();
+        state.deadline_ms=ms;
+        self.put_state(move state);
+    }
+    public function log(message:string):void {
+        let state=self.take_state();
+        state.log_text.append(message);
+        state.log_text.append("\n");
+        self.put_state(move state);
+    }
+    public function helper():void {
+        let state=self.take_state();
+        state.helper_count=state.helper_count+1;
+        self.put_state(move state);
+    }
+    public function error(message:string):void {
+        let state=self.take_state();
+        if !state.stopped {
+            state.failed=true;
+            state.messages.append(message);
+            state.messages.append("\n");
+            state.message_count=state.message_count+1;
+        }
+        self.put_state(move state);
+    }
+    public function error_at(file:string,line:long long,
+                             message:string):void {
+        let text=String.from(file);
+        text.append(":");
+        text.append_owned(pyi_i64_text(line));
+        text.append(": ");
+        text.append(message);
+        self.error(text.to_string());
+    }
+    // Go t.Fatal: record, fail, and stop further assertions.
+    // Returns false so `if !t.fatal(...) {return;}` reads as
+    // the early exit Go performs for you.
+    public function fatal(message:string):bool {
+        self.error(message);
+        let state=self.take_state();
+        state.stopped=true;
+        self.put_state(move state);
+        return false;
+    }
+    public function skip(message:string):bool {
+        let state=self.take_state();
+        if state.failed {
+            self.put_state(move state);
+            return false;
+        }
+        state.skipped=true;
+        state.log_text.append("skip: ");
+        state.log_text.append(message);
+        state.log_text.append("\n");
+        state.stopped=true;
+        self.put_state(move state);
+        return false;
+    }
+    public function skip_if(condition:bool,
+                            message:string):bool {
+        if condition {return self.skip(message);}
+        return true;
+    }
+    public function cleanup(func:CleanupFunc):void {
+        let state=self.take_state();
+        state.cleanups.push(move func);
+        self.put_state(move state);
+    }
+    // Milliseconds left before the runner deadline, -1 when
+    // no deadline is set (Go t.Deadline shape).
+    public const function deadline_remaining_ms():long long {
+        let state=self.take_state();
+        let deadline=state.deadline_ms;
+        let started=state.started_ns;
+        self.put_state(move state);
+        if deadline<=0 {return -1;}
+        let elapsed=(time_monotonic_ns()-started)/1000000;
+        let left=deadline-elapsed;
+        if left<0 {return 0;}
+        return left;
+    }
+    // Go t.TempDir: a fresh directory under /tmp, removed
+    // (when empty) by a registered cleanup. Returns "" on
+    // failure after recording an error.
+    public function temp_dir():String {
+        let path=String.from("/tmp/nix-test-");
+        path.append_owned(pyi_i64_text(os_getpid()));
+        path.append("-");
+        path.append_owned(pyi_i64_text(
+            time_monotonic_ns()%1000000000));
+        let made=os_makedirs(path.to_string());
+        if made.is_err() {
+            self.error("temp_dir: cannot create directory");
+            return String();
+        }
+        let owned=path.clone();
+        self.cleanup(closure once
+            [move owned:String]():void {
+            let _removed=remove_dir(owned.to_string());
+        });
+        return move path;
+    }
+    // Go t.Setenv: set for this test, restore on cleanup.
+    // Not parallel-safe, exactly like Go (which forbids
+    // Setenv in parallel tests).
+    public function setenv(name:string,value:string):void {
+        let previous=os_getenv(name);
+        let set_result=os_putenv(name,value);
+        if set_result.is_err() {
+            self.error("setenv failed");
+            return;
+        }
+        if previous.is_some() {
+            let restore=String.from(name);
+            restore.append_byte(1);
+            restore.append_owned(previous.take());
+            self.cleanup(closure once
+                [move restore:String]():void {
+                let split=restore.find_byte(1);
+                let env_key=restore.substring(0,split);
+                let env_old=restore.substring(
+                    split+1,restore.length());
+                let _restored=os_putenv(
+                    env_key.to_string(),env_old.to_string());
+            });
+        }else {
+            let env_key=String.from(name);
+            self.cleanup(closure once
+                [move env_key:String]():void {
+                let _unset=os_unsetenv(env_key.to_string());
+            });
+        }
+    }
+    // ---- assertions (expect_* record, require_* fatal) ----
+    public function expect_true(value:bool,
+                                message:string):bool {
+        if value {return true;}
+        self.error(message);
+        return false;
+    }
+    public function expect_false(value:bool,
+                                 message:string):bool {
+        if !value {return true;}
+        self.error(message);
+        return false;
+    }
+    public function expect_eq_long(actual:long long,
+                                   expected:long long):bool {
+        if actual==expected {return true;}
+        let text=String.from("got ");
+        text.append_owned(pyi_i64_text(actual));
+        text.append(", want ");
+        text.append_owned(pyi_i64_text(expected));
+        self.error(text.to_string());
+        return false;
+    }
+    public function expect_ne_long(actual:long long,
+                                   unexpected:long long):bool {
+        if actual!=unexpected {return true;}
+        let text=String.from("got ");
+        text.append_owned(pyi_i64_text(actual));
+        text.append(", want anything else");
+        self.error(text.to_string());
+        return false;
+    }
+    public function expect_eq_text(actual:string,
+                                   expected:string):bool {
+        if actual==expected {return true;}
+        let text=String.from("got \"");
+        text.append(actual);
+        text.append("\", want \"");
+        text.append(expected);
+        text.append("\"");
+        self.error(text.to_string());
+        return false;
+    }
+    public function expect_contains(haystack:string,
+                                    needle:string):bool {
+        let text=String.from(haystack);
+        if text.find(needle)>=0 {return true;}
+        let message=String.from("got \"");
+        message.append(haystack);
+        message.append("\", want it to contain \"");
+        message.append(needle);
+        message.append("\"");
+        self.error(message.to_string());
+        return false;
+    }
+    public function expect_near(actual:double,expected:double,
+                                tolerance:double):bool {
+        let diff=actual-expected;
+        if diff<0.0 {diff=-diff;}
+        if diff<=tolerance {return true;}
+        self.error("float values differ beyond tolerance");
+        return false;
+    }
+    public function require_true(value:bool,
+                                 message:string):bool {
+        if value {return true;}
+        return self.fatal(message);
+    }
+    public function require_eq_long(actual:long long,
+                                    expected:long long):bool {
+        if actual==expected {return true;}
+        let text=String.from("got ");
+        text.append_owned(pyi_i64_text(actual));
+        text.append(", want ");
+        text.append_owned(pyi_i64_text(expected));
+        return self.fatal(text.to_string());
+    }
+    public function require_eq_text(actual:string,
+                                    expected:string):bool {
+        if actual==expected {return true;}
+        let text=String.from("got \"");
+        text.append(actual);
+        text.append("\", want \"");
+        text.append(expected);
+        text.append("\"");
+        return self.fatal(text.to_string());
+    }
+}
+
+function testing_new_t(name:string):TestT {
+    return TestT(name,Mutex<TestState>.new(TestState()));
+}
+
+closure send TestBody(t:TestT):void;
+closure send TableBody(t:TestT,input:String):String;
+
+class TestCase {
+    public let name:String;
+    public let body:Option<TestBody>;
+    public let parallel:bool;
+    public constructor(name:string,body:TestBody,
+                       parallel:bool) {
+        self.name=String.from(name);
+        self.body=testing_box_body(move body);
+        self.parallel=parallel;
+    }
+    public function take_body():TestBody {
+        return self.body.take();
+    }
+}
+function testing_box_body(body:TestBody):Option<TestBody> {
+    let boxed=Option<TestBody>();
+    boxed.replace(move body);
+    return move boxed;
+}
+
+class TestOutcome {
+    public let status:long long;
+    public let report:String;
+    public let duration_ms:long long;
+    public constructor(status:long long,report:String,
+                       duration_ms:long long) {
+        self.status=status;
+        self.report=move report;
+        self.duration_ms=duration_ms;
+    }
+}
+
+function testing_seconds_text(duration_ms:long long):String {
+    let out=pyi_i64_text(duration_ms/1000);
+    out.append(".");
+    let hundredths=(duration_ms%1000)/10;
+    if hundredths<10 {out.append("0");}
+    out.append_owned(pyi_i64_text(hundredths));
+    out.append("s");
+    return move out;
+}
+function testing_indent(depth:long long):String {
+    let out=String();
+    for i in range(0,depth) {out.append("    ");}
+    return move out;
+}
+function testing_status_word(status:long long):string {
+    if status==testing_FAIL() {return "FAIL";}
+    if status==testing_SKIP() {return "SKIP";}
+    return "PASS";
+}
+
+// Merge a finished subtest outcome into the parent state.
+function testing_merge_child(t:TestT,
+                             outcome:TestOutcome):bool {
+    let state=t.take_state();
+    state.child_report.append_owned(outcome.report.clone());
+    let ok=true;
+    if outcome.status==testing_FAIL() {
+        state.child_failed=state.child_failed+1;
+        state.failed=true;
+        ok=false;
+    }else {
+        if outcome.status==testing_SKIP() {
+            state.child_skipped=state.child_skipped+1;
+        }else {
+            state.child_passed=state.child_passed+1;
+        }
+    }
+    t.put_state(move state);
+    return ok;
+}
+
+// Subtest, run now (Go t.Run). Returns true on pass; a
+// failing subtest fails the parent.
+function testing_subtest(t:TestT,name:string,
+                         body:TestBody):bool {
+    let state=t.take_state();
+    let verbose=state.verbose;
+    let depth=state.depth;
+    t.put_state(move state);
+    let outcome=testing_run_case(name,move body,verbose,
+                                 depth+1);
+    return testing_merge_child(t.clone(),move outcome);
+}
+// Parallel subtest (Go t.Run + t.Parallel): spawned on an
+// OS thread immediately, joined when the parent case ends.
+// Siblings therefore run concurrently with each other and
+// with the rest of the parent body; shared state must be
+// Sync (captures are Send-checked).
+function testing_subtest_parallel(t:TestT,name:string,
+                                  body:TestBody):void {
+    let state=t.take_state();
+    let sink=state.parallel_sink.clone();
+    let flags=(state.depth+1)*2;
+    if state.verbose {flags=flags+1;}
+    t.put_state(move state);
+    let child_name=String.from(name);
+    let boxed=testing_box_body(move body);
+    let job=closure once
+        [copy flags:long long,move child_name:String,
+         move boxed:Option<TestBody>,
+         move sink:Mutex<String>]():long long {
+        let outcome=testing_run_case(child_name.to_string(),
+            boxed.take(),flags%2==1,flags/2);
+        let locked=sink.lock();
+        let current=sink.replace(String());
+        current.append_owned(outcome.report.clone());
+        sink.set(move current);
+        let unlocked=sink.unlock();
+        return outcome.status;
+    };
+    let spawned=spawn_thread_job(move job);
+    if spawned.is_err() {
+        // Thread creation failed and the body was moved into
+        // the job: record an honest failure.
+        t.error("parallel subtest could not spawn a thread");
+        let failed_state=t.take_state();
+        failed_state.child_failed
+            =failed_state.child_failed+1;
+        t.put_state(move failed_state);
+        return;
+    }
+    let state2=t.take_state();
+    state2.parallel_handles.push(spawned.take());
+    t.put_state(move state2);
+}
+// Join parallel subtests and merge reports/counts.
+function testing_finish_parallel(t:TestT):void {
+    let state=t.take_state();
+    let handles=Vector<ThreadJobHandle>();
+    while state.parallel_handles.length()>0 {
+        handles.push(state.parallel_handles.remove(0));
+    }
+    let sink=state.parallel_sink.clone();
+    t.put_state(move state);
+    let passed:long long=0;
+    let failed:long long=0;
+    let skipped:long long=0;
+    while handles.length()>0 {
+        let handle=handles.remove(0);
+        let rc=handle.join(-1);
+        let status=handle.result();
+        if status==testing_FAIL() {failed=failed+1;}
+        else {
+            if status==testing_SKIP() {skipped=skipped+1;}
+            else {passed=passed+1;}
+        }
+    }
+    let locked=sink.lock();
+    let text=sink.replace(String());
+    let unlocked=sink.unlock();
+    let state2=t.take_state();
+    state2.child_report.append_owned(move text);
+    state2.child_passed=state2.child_passed+passed;
+    state2.child_failed=state2.child_failed+failed;
+    state2.child_skipped=state2.child_skipped+skipped;
+    if failed>0 {state2.failed=true;}
+    t.put_state(move state2);
+}
+
+// Run one case end to end: body, parallel children join,
+// cleanups LIFO, Go-shaped report block.
+function testing_run_case(name:string,body:TestBody,
+        verbose:bool,depth:long long):TestOutcome {
+    let started=time_monotonic_ns();
+    let t=testing_new_t(name);
+    t.set_verbose(verbose);
+    t.set_depth(depth);
+    body(t.clone());
+    let duration_ms=(time_monotonic_ns()-started)/1000000;
+    return testing_finish_case(t.clone(),name,verbose,depth,
+                               duration_ms);
+}
+// Finish a case whose body has run.
+function testing_finish_case(t:TestT,name:string,
+        verbose:bool,depth:long long,
+        duration_ms:long long):TestOutcome {
+    testing_finish_parallel(t.clone());
+    let state=t.take_state();
+    let cleanups=Vector<CleanupFunc>();
+    while state.cleanups.length()>0 {
+        cleanups.push(state.cleanups.remove(0));
+    }
+    t.put_state(move state);
+    while cleanups.length()>0 {
+        let func=cleanups.pop();
+        func();
+    }
+    let final_state=t.take_state();
+    let status=testing_PASS();
+    if final_state.failed || final_state.child_failed>0 {
+        status=testing_FAIL();
+    }else {
+        if final_state.skipped {status=testing_SKIP();}
+    }
+    let report=String();
+    if verbose {
+        report.append_owned(testing_indent(depth));
+        report.append("=== RUN   ");
+        report.append(name);
+        report.append("\n");
+    }
+    report.append_owned(final_state.child_report.clone());
+    if status==testing_FAIL() || verbose {
+        if final_state.log_text.length()>0 {
+            report.append_owned(final_state.log_text.clone());
+        }
+        if final_state.messages.length()>0 {
+            report.append_owned(final_state.messages.clone());
+        }
+    }
+    t.put_state(move final_state);
+    report.append_owned(testing_indent(depth));
+    report.append("--- ");
+    report.append(testing_status_word(status));
+    report.append(": ");
+    report.append(name);
+    report.append(" (");
+    report.append_owned(testing_seconds_text(duration_ms));
+    report.append(")\n");
+    return TestOutcome(status,move report,duration_ms);
+}
+
+class TestParallelResult {
+    public let passed:long long;
+    public let failed:long long;
+    public let skipped:long long;
+    public let report:String;
+    public constructor(passed:long long,failed:long long,
+                       skipped:long long,report:String) {
+        self.passed=passed;
+        self.failed=failed;
+        self.skipped=skipped;
+        self.report=move report;
+    }
+}
+
+// Run cases concurrently on OS threads. Report blocks are
+// appended in completion order (Go interleaves similarly);
+// counts are exact.
+function testing_run_parallel(cases:Vector<TestCase>,
+        verbose:bool,depth:long long):TestParallelResult {
+    let shared=Mutex<String>.new(String());
+    let handles=Vector<ThreadJobHandle>();
+    while cases.length()>0 {
+        let case_value=cases.remove(0);
+        let case_name=case_value.name.clone();
+        let case_body=case_value.take_body();
+        let sink=shared.clone();
+        let flags=depth*2;
+        if verbose {flags=flags+1;}
+        let boxed=testing_box_body(move case_body);
+        let job=closure once
+            [copy flags:long long,move case_name:String,
+             move boxed:Option<TestBody>,
+             move sink:Mutex<String>]():long long {
+            let outcome=testing_run_case(
+                case_name.to_string(),boxed.take(),
+                flags%2==1,flags/2);
+            let locked=sink.lock();
+            let current=sink.replace(String());
+            current.append_owned(outcome.report.clone());
+            sink.set(move current);
+            let unlocked=sink.unlock();
+            return outcome.status;
+        };
+        let spawned=spawn_thread_job(move job);
+        if spawned.is_err() {
+            // Thread creation failed and the body was moved
+            // into the job: count an honest failure rather
+            // than silently dropping the test.
+            handles.push(ThreadJobHandle(-1));
+        }else {
+            handles.push(spawned.take());
+        }
+    }
+    let passed:long long=0;
+    let failed:long long=0;
+    let skipped:long long=0;
+    while handles.length()>0 {
+        let handle=handles.remove(0);
+        if handle.id()<0 {failed=failed+1;continue;}
+        let rc=handle.join(-1);
+        let status=handle.result();
+        if status==testing_FAIL() {failed=failed+1;}
+        else {
+            if status==testing_SKIP() {skipped=skipped+1;}
+            else {passed=passed+1;}
+        }
+    }
+    let locked=shared.lock();
+    let text=shared.replace(String());
+    let unlocked=shared.unlock();
+    return TestParallelResult(passed,failed,skipped,
+                              move text);
+}
+
+// Glob match for -run style filtering: * and ? wildcards,
+// everything else literal (Go uses regexp; labelled subset).
+function testing_glob_match(pattern:string,
+                            name:string):bool {
+    let p=String.from(pattern);
+    let n=String.from(name);
+    return testing_glob_at(p.clone(),0,n.clone(),0);
+}
+function testing_glob_at(pattern:String,pi:long long,
+        name:String,ni:long long):bool {
+    while pi<pattern.length() {
+        let pc=pattern.byte_at(pi);
+        if pc==42 {
+            while pi<pattern.length()
+                && pattern.byte_at(pi)==42 {pi=pi+1;}
+            if pi>=pattern.length() {return true;}
+            let k=ni;
+            while k<=name.length() {
+                if testing_glob_at(pattern.clone(),pi,
+                                   name.clone(),k) {
+                    return true;
+                }
+                k=k+1;
+            }
+            return false;
+        }
+        if ni>=name.length() {return false;}
+        if pc!=63 && pc!=name.byte_at(ni) {return false;}
+        pi=pi+1;
+        ni=ni+1;
+    }
+    return ni>=name.length();
+}
+function testing_filter_matches(pattern:string,
+                                name:string):bool {
+    let p=String.from(pattern);
+    if p.find_byte(42)>=0 || p.find_byte(63)>=0 {
+        return testing_glob_match(pattern,name);
+    }
+    let n=String.from(name);
+    return n.find(pattern)>=0;
+}
+
+class TestReport {
+    public let passed:long long;
+    public let failed:long long;
+    public let skipped:long long;
+    public let output:String;
+    public constructor(passed:long long,failed:long long,
+                       skipped:long long,output:String) {
+        self.passed=passed;
+        self.failed=failed;
+        self.skipped=skipped;
+        self.output=move output;
+    }
+    public const function total():long long {
+        return self.passed+self.failed+self.skipped;
+    }
+    public const function ok():bool {return self.failed==0;}
+    public const function exit_code():long long {
+        if self.failed==0 {return 0;}
+        return 1;
+    }
+}
+
+// Table-driven rows (Go table idiom as data): each row runs
+// as a subtest comparing the body result with expected.
+class TestTable {
+    public let names:Vector<String>;
+    public let inputs:Vector<String>;
+    public let expected:Vector<String>;
+    public constructor() {
+        self.names=Vector<String>();
+        self.inputs=Vector<String>();
+        self.expected=Vector<String>();
+    }
+    public function add(name:string,input:string,
+                        expected:string):void {
+        self.names.push(String.from(name));
+        self.inputs.push(String.from(input));
+        self.expected.push(String.from(expected));
+    }
+    public const function length():long long {
+        return self.names.length();
+    }
+}
+
+class TestRunner {
+    public let cases:Vector<TestCase>;
+    public let table_names:Vector<String>;
+    public let tables:Vector<TestTable>;
+    public let table_bodies:Vector<Option<TableBody>>;
+    public let verbose:bool;
+    public let filter:String;
+    public let shuffle_seed:long long;
+    public let timeout_ms:long long;
+    public constructor() {
+        self.cases=Vector<TestCase>();
+        self.table_names=Vector<String>();
+        self.tables=Vector<TestTable>();
+        self.table_bodies=Vector<Option<TableBody>>();
+        self.verbose=false;
+        self.filter=String();
+        self.shuffle_seed=0;
+        self.timeout_ms=0;
+    }
+    public function add(name:string,body:TestBody):void {
+        self.cases.push(TestCase(name,move body,false));
+    }
+    public function add_parallel(name:string,
+                                 body:TestBody):void {
+        self.cases.push(TestCase(name,move body,true));
+    }
+    // Table test: rows become subtests of one parent test,
+    // executed by the runner (sequential; filter applies to
+    // the parent name).
+    public function add_table(name:string,table:TestTable,
+                              body:TableBody):void {
+        self.table_names.push(String.from(name));
+        self.tables.push(move table);
+        let boxed=Option<TableBody>();
+        boxed.replace(move body);
+        self.table_bodies.push(move boxed);
+    }
+    public function set_verbose(verbose:bool):void {
+        self.verbose=verbose;
+    }
+    // Go -run: glob pattern matched against test names
+    // (unanchored substring when no wildcards, like Go's
+    // regexp search for plain names).
+    public function set_filter(pattern:string):void {
+        self.filter.clear();
+        self.filter.append(pattern);
+    }
+    public function set_shuffle(seed:long long):void {
+        self.shuffle_seed=seed;
+    }
+    // Per-test deadline: measured and reported as a failure
+    // when exceeded. The body is not interrupted (no safe
+    // thread kill); labelled divergence from Go -timeout
+    // panic.
+    public function set_timeout_ms(ms:long long):void {
+        self.timeout_ms=ms;
+    }
+    public function run():TestReport {
+        let report=self.run_quiet();
+        print(report.output.to_string());
+        return move report;
+    }
+    // Select cases for a run: filter, then shuffle.
+    public function select_cases():Vector<TestCase> {
+        let selected=Vector<TestCase>();
+        while self.cases.length()>0 {
+            let case_value=self.cases.remove(0);
+            if self.filter.length()>0
+                && !testing_filter_matches(
+                    self.filter.to_string(),
+                    case_value.name.to_string()) {
+                continue;
+            }
+            selected.push(move case_value);
+        }
+        if self.shuffle_seed!=0 {
+            // Deterministic Fisher-Yates, xorshift64 seeded
+            // (Go -shuffle reproducibility shape).
+            let state=(unsigned long long)self.shuffle_seed;
+            let i=selected.length()-1;
+            while i>0 {
+                state=state^(state<<13);
+                state=state^(state>>7);
+                state=state^(state<<17);
+                let j=(long long)((state>>33)
+                    %(unsigned long long)(i+1));
+                if j!=i {
+                    let a=selected.remove(i);
+                    let b=selected.remove(j);
+                    selected.insert(j,move a);
+                    selected.insert(i,move b);
+                }
+                i=i-1;
+            }
+        }
+        return move selected;
+    }
+    public function run_quiet():TestReport {
+        let selected=self.select_cases();
+        let output=String();
+        let passed:long long=0;
+        let failed:long long=0;
+        let skipped:long long=0;
+        let parallel=Vector<TestCase>();
+        while selected.length()>0 {
+            let case_value=selected.remove(0);
+            if case_value.parallel {
+                parallel.push(move case_value);
+                continue;
+            }
+            let case_name=case_value.name.clone();
+            let outcome=testing_run_case(
+                case_name.to_string(),
+                case_value.take_body(),self.verbose,0);
+            output.append_owned(outcome.report.clone());
+            if self.timeout_ms>0
+                && outcome.duration_ms>self.timeout_ms
+                && outcome.status!=testing_FAIL() {
+                failed=failed+1;
+                output.append("--- FAIL: ");
+                output.append(case_name.to_string());
+                output.append(" exceeded timeout ");
+                output.append_owned(
+                    pyi_i64_text(self.timeout_ms));
+                output.append("ms\n");
+                continue;
+            }
+            if outcome.status==testing_FAIL() {
+                failed=failed+1;
+            }else {
+                if outcome.status==testing_SKIP() {
+                    skipped=skipped+1;
+                }else {
+                    passed=passed+1;
+                }
+            }
+        }
+        while self.tables.length()>0 {
+            let table_name_owned=self.table_names.remove(0);
+            let table_name=table_name_owned.to_string();
+            let table=self.tables.remove(0);
+            let boxed_body=self.table_bodies.remove(0);
+            if self.filter.length()>0
+                && !testing_filter_matches(
+                    self.filter.to_string(),table_name) {
+                continue;
+            }
+            let inner=boxed_body.take();
+            let parent=testing_new_t(table_name);
+            parent.set_verbose(self.verbose);
+            while table.length()>0 {
+                let row_name_owned=table.names.remove(0);
+                let row_name=row_name_owned.to_string();
+                let input=table.inputs.remove(0);
+                let expected=table.expected.remove(0);
+                let sub=testing_new_t(row_name);
+                sub.set_verbose(self.verbose);
+                sub.set_depth(1);
+                let actual=inner(sub.clone(),input.clone());
+                let _checked=sub.expect_eq_text(
+                    actual.to_string(),expected.to_string());
+                let outcome=testing_finish_case(sub.clone(),
+                    row_name,self.verbose,1,0);
+                let _merged=testing_merge_child(
+                    parent.clone(),move outcome);
+            }
+            let outcome=testing_finish_case(parent.clone(),
+                table_name,self.verbose,0,0);
+            output.append_owned(outcome.report.clone());
+            if outcome.status==testing_FAIL() {
+                failed=failed+1;
+            }else {
+                if outcome.status==testing_SKIP() {
+                    skipped=skipped+1;
+                }else {
+                    passed=passed+1;
+                }
+            }
+        }
+        if parallel.length()>0 {
+            let result=testing_run_parallel(move parallel,
+                                            self.verbose,0);
+            output.append_owned(result.report.clone());
+            passed=passed+result.passed;
+            failed=failed+result.failed;
+            skipped=skipped+result.skipped;
+        }else {
+            drop(parallel);
+        }
+        if failed==0 {
+            output.append("PASS\nok  \t");
+        }else {
+            output.append("FAIL\nFAIL\t");
+        }
+        output.append_owned(pyi_i64_text(passed));
+        output.append(" passed, ");
+        output.append_owned(pyi_i64_text(failed));
+        output.append(" failed, ");
+        output.append_owned(pyi_i64_text(skipped));
+        output.append(" skipped\n");
+        return TestReport(passed,failed,skipped,move output);
+    }
+}

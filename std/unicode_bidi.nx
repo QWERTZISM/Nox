@@ -1,0 +1,1124 @@
+// SPDX-License-Identifier: MIT
+// Unicode bidirectional algorithm (UAX #9, tranche D):
+// Bidi_Class lookup, resolved embedding levels, visual
+// order and visual-order reordering, in a separate module
+// so importing std/unicode.nx does not pay this table.
+//
+// Data: Unicode 15.1.0 DerivedBidiClass.txt (including
+// @missing defaults for unassigned codepoints in RTL
+// blocks) and BidiBrackets.txt, generated into
+// std/unicode_bidi_tables.nx by tools/gen_unicode_bidi.py
+// from public UCD data. Note std/unicode.nx case/grapheme
+// tables are 15.0; bidi classes here are 15.1.
+//
+// Algorithm: UAX #9 through rule L2 -- P1 paragraph
+// splitting on B, P2/P3 first-strong base direction,
+// X1-X10 explicit embeddings/overrides/isolates (max
+// depth 125, overflow counters), W1-W7 weak types,
+// N0 bracket pairs (BD16, max 63 openers; overflow means
+// no pairs in that isolating run sequence), N1/N2
+// neutrals, I1/I2 implicit levels, L1 separator/trailing
+// resets, L2 visual reordering. The reference logic was
+// validated offline against the UCD conformance files:
+// BidiTest.txt 770241/770241 cases and
+// BidiCharacterTest.txt 91707/91707 cases (15.1.0);
+// tests/p4_platform.py re-checks samples of both plus
+// curated text through this module.
+//
+// L3/L4 (0.122 tranche E): unicode_bidi_reorder_display
+// applies L2, then L3 (a combining-mark run is emitted
+// immediately after its logical base, so a renderer sees
+// base+marks as one cluster even when L2 reversal put the
+// marks first) and L4 (a mirrored character at an odd
+// level is replaced by its Bidi_Mirroring_Glyph). The
+// plain reorder functions keep the pre-L3/L4 contract
+// (original codepoints, pure L2 order) for conformance
+// and round-tripping. Shaping/joining is still the
+// renderer's job. Honest limits:
+//   - Single line: L1/L2 are applied per paragraph as if
+//     the paragraph were one line. Callers doing line
+//     breaking must reorder per line segment.
+//   - Levels for X9-removed characters (RLE, LRE, RLO,
+//     LRO, PDF, BN) are reported as -1, matching the
+//     conformance files' "x"; they are excluded from
+//     visual order and dropped by reorder. Isolate
+//     initiators and PDI are kept in both.
+//   - No higher-level protocols (no explicit paragraph
+//     direction from markup beyond the base argument, no
+//     FSI-style auto direction except base=-1 P2/P3).
+//
+// Class ids: 0 L, 1 R, 2 AL, 3 EN, 4 ES, 5 ET, 6 AN,
+// 7 CS, 8 B, 9 S, 10 WS, 11 ON, 12 NSM, 13 BN, 14 LRE,
+// 15 RLE, 16 LRO, 17 RLO, 18 PDF, 19 LRI, 20 RLI,
+// 21 FSI, 22 PDI.
+// Base argument: 0 = LTR paragraph, 1 = RTL paragraph,
+// -1 = auto (P2/P3 per paragraph). Errors: Result err is
+// the byte offset of the first invalid UTF-8 sequence, or
+// -2 for an invalid base argument. String parameters are
+// consumed (move-only, tree idiom); clone() first if the
+// input is still needed.
+import "unicode.nx";
+import "unicode_bidi_tables.nx";
+
+// ---- generated-table lookup (hex blobs, binary search) ----
+// Blob lives in a class field, indexed in place with
+// text_byte; never passed by value per codepoint (see the
+// measured warning in std/unicode.nx).
+class BidiTable {
+    private let blob:string;
+    private let blob_len:long long;
+    private let count:long long;
+    private let rec_width:long long;
+    public constructor(blob:string) {
+        self.blob=blob;
+        self.blob_len=(long long)len(blob);
+        self.count=(long long)len(blob)/14;
+        self.rec_width=14;
+    }
+    // Mirror records are cp:6 mirror:6 (width 12).
+    public static function with_width(blob:string,
+            width:long long):BidiTable {
+        let table=BidiTable(blob);
+        table.rec_width=width;
+        table.count=table.blob_len/width;
+        return move table;
+    }
+    private const function hex_at(at:long long,
+            width:long long):long long {
+        let value:long long=0;
+        for i in range(0,width) {
+            let digit=(long long)text_byte(self.blob,at+i,
+                self.blob_len)-48;
+            if digit>9 {digit=digit-39;}
+            value=value*16+digit;
+        }
+        return value;
+    }
+    // Range record (start,end,class): class or 0 (L).
+    public const function class_of(cp:long long)
+            :long long {
+        let lo:long long=0;
+        let hi=self.count;
+        let found:long long=-1;
+        while lo<hi {
+            let mid=(lo+hi)/2;
+            if self.hex_at(mid*14,6)<=cp {
+                found=mid;
+                lo=mid+1;
+            }else {hi=mid;}
+        }
+        if found<0 {return 0;}
+        if cp>self.hex_at(found*14+6,6) {return 0;}
+        return self.hex_at(found*14+12,2);
+    }
+    // Bracket record (cp,paired,kind): packed
+    // paired*2+kind (kind 0 Open, 1 Close), or -1.
+    public const function bracket_of(cp:long long)
+            :long long {
+        let lo:long long=0;
+        let hi=self.count;
+        while lo<hi {
+            let mid=(lo+hi)/2;
+            let key=self.hex_at(mid*14,6);
+            if key<cp {lo=mid+1;}
+            else {if key>cp {hi=mid;}
+            else {
+                return self.hex_at(mid*14+6,6)*2
+                    +self.hex_at(mid*14+12,2);
+            }}
+        }
+        return -1;
+    }
+    // Mirror record (cp,mirror): mirror cp or -1.
+    public const function mirror_of(cp:long long)
+            :long long {
+        let lo:long long=0;
+        let hi=self.count;
+        while lo<hi {
+            let mid=(lo+hi)/2;
+            let key=self.hex_at(mid*self.rec_width,6);
+            if key<cp {lo=mid+1;}
+            else {if key>cp {hi=mid;}
+            else {return self.hex_at(mid*self.rec_width+6,6);}}
+        }
+        return -1;
+    }
+}
+
+function unicode_bidi_class(cp:long long):long long {
+    if !unicode_is_scalar(cp) {return -1;}
+    if cp<128 {
+        // ASCII fast path, from the table: letters L,
+        // digits EN, TAB/VT/US S, LF/CR/FS/GS/RS B,
+        // FF/space WS, + - ES, # $ % ET, , . / : CS,
+        // other controls BN, rest ON.
+        if (cp>=65 && cp<=90) || (cp>=97 && cp<=122) {
+            return 0;
+        }
+        if cp>=48 && cp<=57 {return 3;}
+        if cp==9 || cp==11 || cp==31 {return 9;}
+        if cp==10 || cp==13 || cp==28 || cp==29
+                || cp==30 {return 8;}
+        if cp==12 || cp==32 {return 10;}
+        if cp==43 || cp==45 {return 4;}
+        if cp==35 || cp==36 || cp==37 {return 5;}
+        if cp==44 || cp==46 || cp==47 || cp==58 {return 7;}
+        if cp<32 || cp==127 {return 13;}
+        return 11;
+    }
+    let table=BidiTable(uni_bidi_class_blob());
+    return table.class_of(cp);
+}
+function unicode_bidi_class_name(cp:long long):String {
+    let cls=unicode_bidi_class(cp);
+    if cls<0 {return String();}
+    return unicode_bidi_class_id_name(cls);
+}
+function unicode_bidi_class_id_name(cls:long long):String {
+    if cls==0 {return String.from("L");}
+    if cls==1 {return String.from("R");}
+    if cls==2 {return String.from("AL");}
+    if cls==3 {return String.from("EN");}
+    if cls==4 {return String.from("ES");}
+    if cls==5 {return String.from("ET");}
+    if cls==6 {return String.from("AN");}
+    if cls==7 {return String.from("CS");}
+    if cls==8 {return String.from("B");}
+    if cls==9 {return String.from("S");}
+    if cls==10 {return String.from("WS");}
+    if cls==11 {return String.from("ON");}
+    if cls==12 {return String.from("NSM");}
+    if cls==13 {return String.from("BN");}
+    if cls==14 {return String.from("LRE");}
+    if cls==15 {return String.from("RLE");}
+    if cls==16 {return String.from("LRO");}
+    if cls==17 {return String.from("RLO");}
+    if cls==18 {return String.from("PDF");}
+    if cls==19 {return String.from("LRI");}
+    if cls==20 {return String.from("RLI");}
+    if cls==21 {return String.from("FSI");}
+    if cls==22 {return String.from("PDI");}
+    return String();
+}
+
+// ---- UAX #9 engine over one paragraph ----
+// cps may be empty for class-only input (no N0 brackets).
+class BidiEngine {
+    private let cps:Vector<long long>;
+    private let typ:Vector<long long>;
+    private let orig:Vector<long long>;
+    private let lev:Vector<long long>;
+    private let removed:Vector<long long>;
+    private let match_init:Vector<long long>;
+    private let brackets:BidiTable;
+    private let has_cps:bool;
+    public constructor(cps:Vector<long long>,
+            classes:Vector<long long>,has_cps:bool) {
+        self.cps=move cps;
+        self.typ=classes.clone();
+        self.orig=move classes;
+        self.lev=Vector<long long>();
+        self.removed=Vector<long long>();
+        self.match_init=Vector<long long>();
+        self.brackets=BidiTable(uni_bidi_bracket_blob());
+        self.has_cps=has_cps;
+    }
+    public const function length():long long {
+        return self.orig.length();
+    }
+    public const function level_at(i:long long):long long {
+        if self.removed.at(i)!=0 {return -1;}
+        return self.lev.at(i);
+    }
+    // P2/P3 first strong outside isolates, before any B.
+    public const function auto_base():long long {
+        let depth:long long=0;
+        for i in range(0,self.orig.length()) {
+            let t=self.orig.at(i);
+            if t==19 || t==20 || t==21 {depth=depth+1;}
+            else {if t==22 {
+                if depth>0 {depth=depth-1;}
+            }else {if t==8 {return 0;}
+            else {if depth==0 {
+                if t==0 {return 0;}
+                if t==1 || t==2 {return 1;}
+            }}}}
+        }
+        return 0;
+    }
+    private const function fsi_is_rtl(at:long long):bool {
+        let depth:long long=0;
+        let i=at+1;
+        while i<self.orig.length() {
+            let t=self.orig.at(i);
+            if t==19 || t==20 || t==21 {depth=depth+1;}
+            else {if t==22 {
+                if depth==0 {return false;}
+                depth=depth-1;
+            }else {if depth==0 {
+                if t==0 {return false;}
+                if t==1 || t==2 {return true;}
+            }}}
+            i=i+1;
+        }
+        return false;
+    }
+    // Explicit phase X1-X8 over [lo,hi); fills lev/typ,
+    // removed (X9) and match_init (PDI -> initiator).
+    private function explicit(lo:long long,hi:long long,
+            base:long long):void {
+        let stack_lev=Vector<long long>();
+        let stack_ov=Vector<long long>();
+        let stack_iso=Vector<long long>();
+        let init_stack=Vector<long long>();
+        stack_lev.push(base);
+        stack_ov.push(-1);
+        stack_iso.push(0);
+        let ov_iso:long long=0;
+        let ov_emb:long long=0;
+        let valid_iso:long long=0;
+        for i in range(lo,hi) {
+            let t=self.orig.at(i);
+            let top=stack_lev.length()-1;
+            let cur=stack_lev.at(top);
+            let ov=stack_ov.at(top);
+            if t>=14 && t<=17 {
+                // RLE/LRE/RLO/LRO (ids 14..17 are
+                // LRE,RLE,LRO,RLO; odd for RLE/RLO).
+                self.lev.set(i,cur);
+                let odd=t==15 || t==17;
+                let nl=cur+1;
+                if (nl%2==1)!=odd {nl=nl+1;}
+                if nl<=125 && ov_iso==0 && ov_emb==0 {
+                    stack_lev.push(nl);
+                    if t==16 {stack_ov.push(0);}
+                    else {if t==17 {stack_ov.push(1);}
+                    else {stack_ov.push(-1);}}
+                    stack_iso.push(0);
+                }else {if ov_iso==0 {ov_emb=ov_emb+1;}}
+            }else {if t>=19 && t<=21 {
+                self.lev.set(i,cur);
+                if ov>=0 {self.typ.set(i,ov);}
+                else {self.typ.set(i,11);}
+                let odd=t==20
+                    || (t==21 && self.fsi_is_rtl(i));
+                let nl=cur+1;
+                if (nl%2==1)!=odd {nl=nl+1;}
+                if nl<=125 && ov_iso==0 && ov_emb==0 {
+                    valid_iso=valid_iso+1;
+                    stack_lev.push(nl);
+                    stack_ov.push(-1);
+                    stack_iso.push(1);
+                    init_stack.push(i);
+                }else {ov_iso=ov_iso+1;}
+            }else {if t==22 {
+                if valid_iso>0 {
+                    ov_iso=0;
+                    ov_emb=0;
+                    while stack_iso.at(
+                            stack_iso.length()-1)==0 {
+                        let a=stack_lev.pop();
+                        let b=stack_ov.pop();
+                        let c=stack_iso.pop();
+                    }
+                    let a=stack_lev.pop();
+                    let b=stack_ov.pop();
+                    let c=stack_iso.pop();
+                    valid_iso=valid_iso-1;
+                    if init_stack.length()>0 {
+                        self.match_init.set(i,
+                            init_stack.pop());
+                    }
+                }else {if ov_iso>0 {ov_iso=ov_iso-1;}}
+                let top2=stack_lev.length()-1;
+                self.lev.set(i,stack_lev.at(top2));
+                if stack_ov.at(top2)>=0 {
+                    self.typ.set(i,stack_ov.at(top2));
+                }else {self.typ.set(i,11);}
+            }else {if t==18 {
+                self.lev.set(i,cur);
+                if ov_iso>0 {
+                }else {if ov_emb>0 {ov_emb=ov_emb-1;}
+                else {if stack_iso.at(top)==0
+                        && stack_lev.length()>=2 {
+                    let a=stack_lev.pop();
+                    let b=stack_ov.pop();
+                    let c=stack_iso.pop();
+                }}}
+            }else {if t==8 {
+                // B ends the paragraph: level is the base
+                // level and explicit state resets (X8).
+                self.lev.set(i,base);
+                while stack_lev.length()>1 {
+                    let a=stack_lev.pop();
+                    let b=stack_ov.pop();
+                    let c=stack_iso.pop();
+                }
+                stack_lev.set(0,base);
+                stack_ov.set(0,-1);
+                stack_iso.set(0,0);
+                ov_iso=0;
+                ov_emb=0;
+                valid_iso=0;
+                while init_stack.length()>0 {
+                    let a=init_stack.pop();
+                }
+            }else {
+                self.lev.set(i,cur);
+                if ov>=0 {self.typ.set(i,ov);}
+            }}}}}
+            if t==13 || t==14 || t==15 || t==16
+                    || t==17 || t==18 {
+                self.removed.set(i,1);
+            }
+        }
+    }
+    // W1-W7, N0, N1/N2, I1/I2 over one isolating run
+    // sequence (chars are paragraph indices in order).
+    private function process_seq(chars:Vector<long long>,
+            sos:long long,eos:long long):void {
+        let n=chars.length();
+        if n==0 {return;}
+        // W1: NSM takes previous type (sos first).
+        let prev=sos;
+        for k in range(0,n) {
+            let i=chars.at(k);
+            if self.typ.at(i)==12 {self.typ.set(i,prev);}
+            prev=self.typ.at(i);
+        }
+        // W2: EN after AL strong becomes AN.
+        let strong=sos;
+        for k in range(0,n) {
+            let i=chars.at(k);
+            let t=self.typ.at(i);
+            if t==0 || t==1 || t==2 {strong=t;}
+            else {if t==3 && strong==2 {
+                self.typ.set(i,6);
+            }}
+        }
+        // W3: AL becomes R.
+        for k in range(0,n) {
+            let i=chars.at(k);
+            if self.typ.at(i)==2 {self.typ.set(i,1);}
+        }
+        // W4: single ES between ENs; single CS between
+        // numbers of the same type.
+        for k in range(1,n-1) {
+            let i=chars.at(k);
+            let before=self.typ.at(chars.at(k-1));
+            let after=self.typ.at(chars.at(k+1));
+            if self.typ.at(i)==4 && before==3 && after==3 {
+                self.typ.set(i,3);
+            }else {if self.typ.at(i)==7
+                    && (before==3 || before==6)
+                    && after==before {
+                self.typ.set(i,before);
+            }}
+        }
+        // W5: ET sequence adjacent to EN becomes EN.
+        let k:long long=0;
+        while k<n {
+            if self.typ.at(chars.at(k))==5 {
+                let j=k;
+                while j<n && self.typ.at(chars.at(j))==5 {
+                    j=j+1;
+                }
+                let before=sos;
+                if k>0 {before=self.typ.at(chars.at(k-1));}
+                let after=eos;
+                if j<n {after=self.typ.at(chars.at(j));}
+                if before==3 || after==3 {
+                    for m in range(k,j) {
+                        self.typ.set(chars.at(m),3);
+                    }
+                }
+                k=j;
+            }else {k=k+1;}
+        }
+        // W6: remaining ES/ET/CS become ON.
+        for m in range(0,n) {
+            let i=chars.at(m);
+            let t=self.typ.at(i);
+            if t==4 || t==5 || t==7 {self.typ.set(i,11);}
+        }
+        // W7: EN after L strong becomes L.
+        strong=sos;
+        for m in range(0,n) {
+            let i=chars.at(m);
+            let t=self.typ.at(i);
+            if t==0 || t==1 {strong=t;}
+            else {if t==3 && strong==0 {
+                self.typ.set(i,0);
+            }}
+        }
+        self.bracket_pairs(chars.clone(),sos);
+        // N1/N2: neutral sequences (ON, WS, S, B; isolate
+        // initiators/PDI already carry ON or an override).
+        k=0;
+        while k<n {
+            let t=self.typ.at(chars.at(k));
+            if t==11 || t==10 || t==9 || t==8 {
+                let j=k;
+                while j<n {
+                    let tj=self.typ.at(chars.at(j));
+                    if tj!=11 && tj!=10 && tj!=9 && tj!=8 {
+                        break;
+                    }
+                    j=j+1;
+                }
+                let before=sos;
+                if k>0 {
+                    before=self.strong_of(
+                        self.typ.at(chars.at(k-1)));
+                }
+                let after=eos;
+                if j<n {
+                    after=self.strong_of(
+                        self.typ.at(chars.at(j)));
+                }
+                let fill:long long=0;
+                if (before==0 || before==1)
+                        && before==after {
+                    fill=before;
+                }else {
+                    if self.lev.at(chars.at(k))%2==0 {
+                        fill=0;
+                    }else {fill=1;}
+                }
+                for m in range(k,j) {
+                    self.typ.set(chars.at(m),fill);
+                }
+                k=j;
+            }else {k=k+1;}
+        }
+        // I1/I2: implicit level adjustments.
+        for m in range(0,n) {
+            let i=chars.at(m);
+            let t=self.typ.at(i);
+            if self.lev.at(i)%2==0 {
+                if t==1 {self.lev.set(i,self.lev.at(i)+1);}
+                else {if t==6 || t==3 {
+                    self.lev.set(i,self.lev.at(i)+2);
+                }}
+            }else {
+                if t==0 || t==3 || t==6 {
+                    self.lev.set(i,self.lev.at(i)+1);
+                }
+            }
+        }
+    }
+    private const function strong_of(t:long long)
+            :long long {
+        if t==3 || t==6 {return 1;}
+        return t;
+    }
+    // N0: BD16 bracket-pair identification (stack of at
+    // most 63 openers; overflow discards all pairs in the
+    // sequence) and bracket type resolution. Class-only
+    // input has no bracket identity and skips N0, matching
+    // BidiTest.txt's stated assumption.
+    private function bracket_pairs(
+            chars:Vector<long long>,sos:long long):void {
+        if !self.has_cps {return;}
+        let n=chars.length();
+        let stack_pos=Vector<long long>();
+        let stack_cp=Vector<long long>();
+        let pair_lo=Vector<long long>();
+        let pair_hi=Vector<long long>();
+        let overflow=false;
+        for pos in range(0,n) {
+            let i=chars.at(pos);
+            if self.typ.at(i)!=11 {continue;}
+            let info=self.brackets.bracket_of(
+                self.cps.at(i));
+            if info<0 {continue;}
+            let paired=info/2;
+            let kind=info%2;
+            if kind==0 {
+                if stack_pos.length()>=63 {
+                    overflow=true;
+                    break;
+                }
+                stack_pos.push(pos);
+                stack_cp.push(
+                    self.canon_bracket(self.cps.at(i)));
+            }else {
+                let want=self.canon_bracket(paired);
+                let si=stack_pos.length()-1;
+                while si>=0 {
+                    if stack_cp.at(si)==want {break;}
+                    si=si-1;
+                }
+                if si>=0 {
+                    pair_lo.push(stack_pos.at(si));
+                    pair_hi.push(pos);
+                    while stack_pos.length()>si {
+                        let a=stack_pos.pop();
+                        let b=stack_cp.pop();
+                    }
+                }
+            }
+        }
+        if overflow {return;}
+        // Sort pairs by opening position (insertion sort;
+        // pair counts are small in practice, and BD16
+        // bounds openers at 63 before overflow).
+        for a in range(1,pair_lo.length()) {
+            let lo_v=pair_lo.at(a);
+            let hi_v=pair_hi.at(a);
+            let b=a-1;
+            while b>=0 && pair_lo.at(b)>lo_v {
+                pair_lo.set(b+1,pair_lo.at(b));
+                pair_hi.set(b+1,pair_hi.at(b));
+                b=b-1;
+            }
+            pair_lo.set(b+1,lo_v);
+            pair_hi.set(b+1,hi_v);
+        }
+        let emb:long long=0;
+        if self.lev.at(chars.at(0))%2==1 {emb=1;}
+        let opp=1-emb;
+        for p in range(0,pair_lo.length()) {
+            let a=pair_lo.at(p);
+            let b=pair_hi.at(p);
+            let has_emb=false;
+            let has_opp=false;
+            for m in range(a+1,b) {
+                let st=self.strong_of(
+                    self.typ.at(chars.at(m)));
+                if st==emb {has_emb=true;}
+                if st==opp {has_opp=true;}
+            }
+            let fill:long long=-1;
+            if has_emb {fill=emb;}
+            else {if has_opp {
+                let prev=sos;
+                let m=a-1;
+                while m>=0 {
+                    let st=self.strong_of(
+                        self.typ.at(chars.at(m)));
+                    if st==0 || st==1 {prev=st;break;}
+                    m=m-1;
+                }
+                if prev==opp {fill=opp;}
+                else {fill=emb;}
+            }}
+            if fill<0 {continue;}
+            // Resolve both brackets; NSMs originally
+            // following a resolved bracket match it.
+            let ends=Vector<long long>();
+            ends.push(a);
+            ends.push(b);
+            for e in range(0,2) {
+                let at=ends.at(e);
+                self.typ.set(chars.at(at),fill);
+                let m=at+1;
+                while m<n && self.orig.at(chars.at(m))==12 {
+                    self.typ.set(chars.at(m),fill);
+                    m=m+1;
+                }
+            }
+        }
+    }
+    private const function canon_bracket(cp:long long)
+            :long long {
+        // Canonical-equivalent angle brackets (BD16).
+        if cp==9001 {return 12296;}
+        if cp==9002 {return 12297;}
+        return cp;
+    }
+    // Resolve levels for paragraph [lo,hi) at base level:
+    // explicit phase, isolating run sequences, L1 resets.
+    public function resolve(lo:long long,hi:long long,
+            base:long long):void {
+        self.explicit(lo,hi,base);
+        // Index list with X9-removed characters skipped,
+        // plus each character's position in that list.
+        let idx=Vector<long long>();
+        let pos_in_idx=Vector<long long>();
+        for i in range(0,self.orig.length()) {
+            pos_in_idx.push(-1);
+        }
+        for i in range(lo,hi) {
+            if self.removed.at(i)==0 {
+                pos_in_idx.set(i,idx.length());
+                idx.push(i);
+            }
+        }
+        let explicit_lev=self.lev.clone();
+        // Level runs over idx.
+        let run_start=Vector<long long>();
+        let run_len=Vector<long long>();
+        let run_of=Vector<long long>();
+        for i in range(0,self.orig.length()) {
+            run_of.push(-1);
+        }
+        let p:long long=0;
+        while p<idx.length() {
+            let start=p;
+            let run_lev=self.lev.at(idx.at(p));
+            while p<idx.length()
+                    && self.lev.at(idx.at(p))==run_lev {
+                run_of.set(idx.at(p),run_start.length());
+                p=p+1;
+            }
+            run_start.push(start);
+            run_len.push(p-start);
+        }
+        // Isolating run sequences: a run starting with a
+        // matched PDI chains onto the sequence holding the
+        // run with its isolate initiator.
+        let seq_of_run=Vector<long long>();
+        for r in range(0,run_start.length()) {
+            seq_of_run.push(-1);
+        }
+        let seq_count:long long=0;
+        for r in range(0,run_start.length()) {
+            let first=idx.at(run_start.at(r));
+            let chained:long long=-1;
+            if self.orig.at(first)==22
+                    && self.match_init.at(first)>=0 {
+                chained=seq_of_run.at(run_of.at(
+                    self.match_init.at(first)));
+            }
+            if chained>=0 {
+                seq_of_run.set(r,chained);
+            }else {
+                seq_of_run.set(r,seq_count);
+                seq_count=seq_count+1;
+            }
+        }
+        // Process each sequence in run order.
+        for s in range(0,seq_count) {
+            let chars=Vector<long long>();
+            for r in range(0,run_start.length()) {
+                if seq_of_run.at(r)!=s {continue;}
+                let start=run_start.at(r);
+                for q in range(start,start+run_len.at(r)) {
+                    chars.push(idx.at(q));
+                }
+            }
+            if chars.length()==0 {continue;}
+            let seq_lev=explicit_lev.at(chars.at(0));
+            let pos0=pos_in_idx.at(chars.at(0));
+            let pos1=pos_in_idx.at(
+                chars.at(chars.length()-1));
+            let prev_lev=base;
+            if pos0>0 {
+                prev_lev=explicit_lev.at(idx.at(pos0-1));
+            }
+            let next_lev=base;
+            let last_orig=self.orig.at(
+                chars.at(chars.length()-1));
+            if last_orig>=19 && last_orig<=21 {
+                // Sequence ends inside an isolate: the
+                // following context is after its PDI, or
+                // the paragraph end.
+                next_lev=base;
+            }else {if pos1+1<idx.length() {
+                next_lev=explicit_lev.at(idx.at(pos1+1));
+            }}
+            let sos:long long=0;
+            let higher=seq_lev;
+            if prev_lev>higher {higher=prev_lev;}
+            if higher%2==1 {sos=1;}
+            let eos:long long=0;
+            higher=seq_lev;
+            if next_lev>higher {higher=next_lev;}
+            if higher%2==1 {eos=1;}
+            self.process_seq(move chars,sos,eos);
+        }
+        // L1: S/B reset to base; WS / isolate-formatting
+        // sequences preceding S/B or at paragraph end
+        // reset to base.
+        for q in range(0,idx.length()) {
+            let i=idx.at(q);
+            let t=self.orig.at(i);
+            if t==9 || t==8 {
+                self.lev.set(i,base);
+                let k=q-1;
+                while k>=0 {
+                    let tk=self.orig.at(idx.at(k));
+                    if tk!=10 && tk!=19 && tk!=20
+                            && tk!=21 && tk!=22 {
+                        break;
+                    }
+                    self.lev.set(idx.at(k),base);
+                    k=k-1;
+                }
+            }
+        }
+        let k=idx.length()-1;
+        while k>=0 {
+            let tk=self.orig.at(idx.at(k));
+            if tk!=10 && tk!=19 && tk!=20 && tk!=21
+                    && tk!=22 {
+                break;
+            }
+            self.lev.set(idx.at(k),base);
+            k=k-1;
+        }
+    }
+    // L2 visual order for paragraph [lo,hi): indices of
+    // non-removed characters in visual order.
+    public const function visual_order(lo:long long,
+            hi:long long):Vector<long long> {
+        let order=Vector<long long>();
+        for i in range(lo,hi) {
+            if self.removed.at(i)==0 {order.push(i);}
+        }
+        if order.length()==0 {return move order;}
+        let max_lev:long long=0;
+        let min_odd:long long=-1;
+        for q in range(0,order.length()) {
+            let l=self.lev.at(order.at(q));
+            if l>max_lev {max_lev=l;}
+            if l%2==1 && (min_odd<0 || l<min_odd) {
+                min_odd=l;
+            }
+        }
+        if min_odd<0 {return move order;}
+        let lvl=max_lev;
+        while lvl>=min_odd {
+            let q:long long=0;
+            while q<order.length() {
+                if self.lev.at(order.at(q))>=lvl {
+                    let j=q;
+                    while j<order.length()
+                            && self.lev.at(order.at(j))
+                                >=lvl {
+                        j=j+1;
+                    }
+                    let a=q;
+                    let b=j-1;
+                    while a<b {
+                        let tmp=order.at(a);
+                        order.set(a,order.at(b));
+                        order.set(b,tmp);
+                        a=a+1;
+                        b=b-1;
+                    }
+                    q=j;
+                }else {q=q+1;}
+            }
+            lvl=lvl-1;
+        }
+        return move order;
+    }
+    public const function class_at(i:long long):long long {
+        return self.orig.at(i);
+    }
+    public const function cp_at(i:long long):long long {
+        return self.cps.at(i);
+    }
+    // P1: resolve each paragraph, with the B separator
+    // included in the paragraph it ends (the conformance
+    // model: L1 resets B to base, L2 reorders it with
+    // the paragraph). Callers line-breaking at B should
+    // reorder each line segment separately.
+    public function resolve_all(base:long long):void {
+        if self.lev.length()==0 {
+            for i in range(0,self.orig.length()) {
+                self.lev.push(0);
+                self.removed.push(0);
+                self.match_init.push(-1);
+            }
+        }
+        let n=self.orig.length();
+        let start:long long=0;
+        let i:long long=0;
+        while i<n {
+            if self.orig.at(i)==8 {
+                let para_base=base;
+                if para_base<0 {
+                    para_base=self.auto_base_range(
+                        start,i+1);
+                }
+                self.resolve(start,i+1,para_base);
+                start=i+1;
+            }
+            i=i+1;
+        }
+        if start<n {
+            let para_base=base;
+            if para_base<0 {
+                para_base=self.auto_base_range(start,n);
+            }
+            self.resolve(start,n,para_base);
+        }
+    }
+    private const function auto_base_range(lo:long long,
+            hi:long long):long long {
+        let depth:long long=0;
+        for i in range(lo,hi) {
+            let t=self.orig.at(i);
+            if t==19 || t==20 || t==21 {depth=depth+1;}
+            else {if t==22 {
+                if depth>0 {depth=depth-1;}
+            }else {if depth==0 {
+                if t==0 {return 0;}
+                if t==1 || t==2 {return 1;}
+            }}}
+        }
+        return 0;
+    }
+    // Whole-text visual order across paragraphs; each
+    // B separator reorders with the paragraph it ends
+    // (see resolve_all).
+    public const function visual_order_all()
+            :Vector<long long> {
+        let out=Vector<long long>();
+        let n=self.orig.length();
+        let start:long long=0;
+        let i:long long=0;
+        while i<n {
+            if self.orig.at(i)==8 {
+                let part=self.visual_order(start,i+1);
+                for q in range(0,part.length()) {
+                    out.push(part.at(q));
+                }
+                start=i+1;
+            }
+            i=i+1;
+        }
+        if start<n {
+            let part=self.visual_order(start,n);
+            for q in range(0,part.length()) {
+                out.push(part.at(q));
+            }
+        }
+        return move out;
+    }
+}
+
+function bidi_engine_for(data:String,base:long long)
+        :Result<BidiEngine,long long> {
+    if base<-1 || base>1 {
+        return Result<BidiEngine,long long>.err(-2);
+    }
+    let cps_r=unicode_codepoints(move data);
+    if cps_r.is_err() {
+        return Result<BidiEngine,long long>.err(
+            cps_r.unwrap_err());
+    }
+    let cps=cps_r.take();
+    let classes=Vector<long long>();
+    let table=BidiTable(uni_bidi_class_blob());
+    for i in range(0,cps.length()) {
+        let cp=cps.at(i);
+        if cp<128 {
+            classes.push(unicode_bidi_class(cp));
+        }else {
+            classes.push(table.class_of(cp));
+        }
+    }
+    let engine=BidiEngine(move cps,move classes,true);
+    engine.resolve_all(base);
+    return Result<BidiEngine,long long>.ok(move engine);
+}
+
+// Auto paragraph direction (P2/P3) of the first
+// paragraph: 0 LTR, 1 RTL.
+function unicode_bidi_base_level(data:String)
+        :Result<long long,long long> {
+    let cps_r=unicode_codepoints(move data);
+    if cps_r.is_err() {
+        return Result<long long,long long>.err(
+            cps_r.unwrap_err());
+    }
+    let cps=cps_r.take();
+    let classes=Vector<long long>();
+    for i in range(0,cps.length()) {
+        classes.push(unicode_bidi_class(cps.at(i)));
+    }
+    let engine=BidiEngine(move cps,move classes,true);
+    return Result<long long,long long>.ok(
+        engine.auto_base());
+}
+// Resolved level per codepoint; -1 for X9-removed
+// characters (RLE/LRE/RLO/LRO/PDF/BN).
+function unicode_bidi_levels(data:String,base:long long)
+        :Result<Vector<long long>,long long> {
+    let engine_r=bidi_engine_for(move data,base);
+    if engine_r.is_err() {
+        return Result<Vector<long long>,long long>.err(
+            engine_r.unwrap_err());
+    }
+    let engine=engine_r.take();
+    let out=Vector<long long>();
+    for i in range(0,engine.length()) {
+        out.push(engine.level_at(i));
+    }
+    return Result<Vector<long long>,long long>.ok(
+        move out);
+}
+// Codepoint indices in visual order (X9-removed
+// characters excluded; each B separator reorders with
+// the paragraph it ends, per L1/L2).
+function unicode_bidi_visual_order(data:String,
+        base:long long)
+        :Result<Vector<long long>,long long> {
+    let engine_r=bidi_engine_for(move data,base);
+    if engine_r.is_err() {
+        return Result<Vector<long long>,long long>.err(
+            engine_r.unwrap_err());
+    }
+    let engine=engine_r.take();
+    let order=engine.visual_order_all();
+    return Result<Vector<long long>,long long>.ok(
+        move order);
+}
+// The text in visual order: codepoints reordered by L2,
+// X9-removed characters dropped, no mirroring (L4) and
+// no shaping -- see header limits.
+function unicode_bidi_reorder(data:String,base:long long)
+        :Result<String,long long> {
+    let engine_r=bidi_engine_for(move data,base);
+    if engine_r.is_err() {
+        return Result<String,long long>.err(
+            engine_r.unwrap_err());
+    }
+    let engine=engine_r.take();
+    let order=engine.visual_order_all();
+    let builder=UniBuilder();
+    for q in range(0,order.length()) {
+        builder.append_cp(engine.cp_at(order.at(q)));
+    }
+    return Result<String,long long>.ok(builder.finish());
+}
+function unicode_bidi_reorder_text(text:string,
+        base:long long):Result<string,long long> {
+    let done=unicode_bidi_reorder(String.from(text),base);
+    if done.is_err() {
+        return Result<string,long long>.err(
+            done.unwrap_err());
+    }
+    let value=done.take();
+    return Result<string,long long>.ok(value.to_string());
+}
+// Bidi_Mirroring_Glyph for cp, or -1 when cp is not
+// mirrored (L4 data, Unicode 15.1.0, 428 mappings).
+function unicode_bidi_mirror_cp(cp:long long):long long {
+    if !unicode_is_scalar(cp) {return -1;}
+    let table=BidiTable.with_width(uni_bidi_mirror_blob(),12);
+    return table.mirror_of(cp);
+}
+function unicode_bidi_is_mirrored(cp:long long):bool {
+    return unicode_bidi_mirror_cp(cp)>=0;
+}
+// Display order: L2 visual order, then L3+L4. L3: each
+// NSM run is emitted right after its logical base (the
+// nearest preceding non-NSM, non-X9-removed character;
+// a run with no such base, or whose base is a paragraph
+// separator, stays in its L2 place). L4: a character at
+// an odd resolved level with a mirroring glyph is
+// replaced by that glyph. This is the string a renderer
+// draws left to right; it does not round-trip to logical
+// order (mirroring is lossy) -- use reorder for that.
+function unicode_bidi_reorder_display(data:String,
+        base:long long):Result<String,long long> {
+    let engine_r=bidi_engine_for(move data,base);
+    if engine_r.is_err() {
+        return Result<String,long long>.err(
+            engine_r.unwrap_err());
+    }
+    let engine=engine_r.take();
+    let order=engine.visual_order_all();
+    let mirrors=BidiTable.with_width(
+        uni_bidi_mirror_blob(),12);
+    // base_of[i]: logical index of i's base for NSM i,
+    // else -1. attached[i]=1 when NSM i moves with base.
+    let n=engine.length();
+    let attached=Vector<long long>();
+    for i in range(0,n) {attached.push(0);}
+    for i in range(0,n) {
+        if engine.class_at(i)!=12 {continue;}
+        let j=i-1;
+        while j>=0 && (engine.class_at(j)==12
+                || engine.level_at(j)<0) {j=j-1;}
+        if j>=0 && engine.class_at(j)!=8 {
+            attached.set(i,1);
+        }
+    }
+    let builder=UniBuilder();
+    for q in range(0,order.length()) {
+        let i=order.at(q);
+        if attached.at(i)==1 {continue;}
+        let cp=engine.cp_at(i);
+        if engine.level_at(i)%2==1 {
+            let mirror=mirrors.mirror_of(cp);
+            if mirror>=0 {cp=mirror;}
+        }
+        builder.append_cp(cp);
+        // L3: this character's attached NSM run, in
+        // logical order, skipping X9-removed characters.
+        if engine.class_at(i)!=12 {
+            let j=i+1;
+            while j<n && (engine.class_at(j)==12
+                    || engine.level_at(j)<0) {
+                if attached.at(j)==1 {
+                    builder.append_cp(engine.cp_at(j));
+                }
+                j=j+1;
+            }
+        }
+    }
+    return Result<String,long long>.ok(builder.finish());
+}
+function unicode_bidi_reorder_display_text(text:string,
+        base:long long):Result<string,long long> {
+    let done=unicode_bidi_reorder_display(
+        String.from(text),base);
+    if done.is_err() {
+        return Result<string,long long>.err(
+            done.unwrap_err());
+    }
+    let value=done.take();
+    return Result<string,long long>.ok(value.to_string());
+}
+// Class-sequence form (no bracket identity, so no N0 --
+// the BidiTest.txt assumption). Err is the index of the
+// first invalid class id, or -2 for an invalid base.
+function unicode_bidi_levels_for_classes(
+        classes:Vector<long long>,base:long long)
+        :Result<Vector<long long>,long long> {
+    if base<-1 || base>1 {
+        return Result<Vector<long long>,long long>.err(-2);
+    }
+    for i in range(0,classes.length()) {
+        let t=classes.at(i);
+        if t<0 || t>22 {
+            return Result<Vector<long long>,long long>
+                .err(i);
+        }
+    }
+    let empty=Vector<long long>();
+    let engine=BidiEngine(move empty,move classes,false);
+    engine.resolve_all(base);
+    let out=Vector<long long>();
+    for i in range(0,engine.length()) {
+        out.push(engine.level_at(i));
+    }
+    return Result<Vector<long long>,long long>.ok(
+        move out);
+}
+function unicode_bidi_order_for_classes(
+        classes:Vector<long long>,base:long long)
+        :Result<Vector<long long>,long long> {
+    if base<-1 || base>1 {
+        return Result<Vector<long long>,long long>.err(-2);
+    }
+    for i in range(0,classes.length()) {
+        let t=classes.at(i);
+        if t<0 || t>22 {
+            return Result<Vector<long long>,long long>
+                .err(i);
+        }
+    }
+    let empty=Vector<long long>();
+    let engine=BidiEngine(move empty,move classes,false);
+    engine.resolve_all(base);
+    let order=engine.visual_order_all();
+    return Result<Vector<long long>,long long>.ok(
+        move order);
+}

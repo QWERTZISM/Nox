@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: MIT
+// HTTP/2 (RFC 9113) + HPACK (RFC 7541), pure Nox over the
+// tier-2 socket seam (0.81 completeness). Client and server
+// over h2c (cleartext, prior knowledge) and, since 0.91,
+// over TLS with ALPN via std:web/http_depth (HttpsServer /
+// https_connect / h2_connect_tls; H2Connection.attach_tls
+// carries the TLS transport).
+//
+// Implemented: DATA, HEADERS, PRIORITY (parsed, ignored),
+// RST_STREAM, SETTINGS (+ACK, validation), PUSH_PROMISE
+// (rejected: ENABLE_PUSH=0 is advertised), PING (+ACK),
+// GOAWAY, WINDOW_UPDATE, CONTINUATION reassembly and
+// splitting; HPACK static + dynamic tables with eviction,
+// indexed / literal-incremental / literal-without /
+// never-indexed forms, dynamic table size updates, Huffman
+// encode and decode (RFC 7541 Appendix B, EOS and padding
+// validated); stream multiplexing (interleaved streams on one
+// connection, responses as streams complete); connection and
+// stream flow control with pending-data queues flushed on
+// WINDOW_UPDATE; header validation (lowercase names, no
+// connection-specific fields, TE only "trailers", pseudo-
+// header rules for requests/responses/trailers).
+//
+// Model: synchronous, one connection pumped by the caller.
+// Handlers receive a complete request (headers + body +
+// trailers) and return status/headers/body chunks/trailers;
+// each body chunk is sent as its own DATA frame sequence, so
+// server-streaming message boundaries are preserved on the
+// wire, but a handler computes its chunks before sending
+// (no incremental handler I/O, no reactor integration yet).
+// Errors: Result err is an errno for socket failures (11 =
+// timeout), or 2001 protocol, 2002 HPACK, 2003 flow control,
+// 2004 clean EOF where a frame was required, 2005 header
+// validation, 2006 frame too large. GOAWAY is sent before a
+// protocol error is returned where the RFC requires it.
+import "hpack.nx";
+
+function h2_frame_data():long long {return 0;}
+function h2_frame_headers():long long {return 1;}
+function h2_frame_priority():long long {return 2;}
+function h2_frame_rst():long long {return 3;}
+function h2_frame_settings():long long {return 4;}
+function h2_frame_push():long long {return 5;}
+function h2_frame_ping():long long {return 6;}
+function h2_frame_goaway():long long {return 7;}
+function h2_frame_window():long long {return 8;}
+function h2_frame_continuation():long long {return 9;}
+
+function h2_err_no_error():long long {return 0;}
+function h2_err_protocol():long long {return 1;}
+function h2_err_internal():long long {return 2;}
+function h2_err_flow():long long {return 3;}
+function h2_err_settings_timeout():long long {return 4;}
+function h2_err_stream_closed():long long {return 5;}
+function h2_err_frame_size():long long {return 6;}
+function h2_err_refused():long long {return 7;}
+function h2_err_cancel():long long {return 8;}
+function h2_err_compression():long long {return 9;}
+function h2_err_connect():long long {return 10;}
+function h2_err_enhance_calm():long long {return 11;}
+function h2_err_inadequate_security():long long {return 12;}
+function h2_err_http11_required():long long {return 13;}
+function h2_error_name(code:long long):string {
+    if code==0 {return "NO_ERROR";}
+    if code==1 {return "PROTOCOL_ERROR";}
+    if code==2 {return "INTERNAL_ERROR";}
+    if code==3 {return "FLOW_CONTROL_ERROR";}
+    if code==4 {return "SETTINGS_TIMEOUT";}
+    if code==5 {return "STREAM_CLOSED";}
+    if code==6 {return "FRAME_SIZE_ERROR";}
+    if code==7 {return "REFUSED_STREAM";}
+    if code==8 {return "CANCEL";}
+    if code==9 {return "COMPRESSION_ERROR";}
+    if code==10 {return "CONNECT_ERROR";}
+    if code==11 {return "ENHANCE_YOUR_CALM";}
+    if code==12 {return "INADEQUATE_SECURITY";}
+    if code==13 {return "HTTP_1_1_REQUIRED";}
+    return "UNKNOWN";
+}
+
+// Ordered header list (parallel name/value vectors; names are
+// stored as sent, HPACK requires lowercase on the wire).
+// Header storage is one length-prefixed blob String
+// (u32be name-len, name, u32be value-len, value, repeated):
+// Vector<String> elements are move-only with no copy-out
+// access, while a blob clones and preserves arbitrary bytes.
+function h2_encode_frame(frame_type:long long,flags:long long,
+                         stream_id:long long,
+                         payload:String):String {
+    let out=String();
+    let payload_len=payload.length();
+    out.append_byte((unsigned char)((payload_len>>16)%256));
+    out.append_byte((unsigned char)((payload_len>>8)%256));
+    out.append_byte((unsigned char)(payload_len%256));
+    out.append_byte((unsigned char)(frame_type%256));
+    out.append_byte((unsigned char)(flags%256));
+    out.append_byte((unsigned char)((stream_id>>24)%128));
+    out.append_byte((unsigned char)((stream_id>>16)%256));
+    out.append_byte((unsigned char)((stream_id>>8)%256));
+    out.append_byte((unsigned char)(stream_id%256));
+    out.append_owned(move payload);
+    return move out;
+}
+function h2_u32be(data:String,at:long long):long long {
+    let value:long long=0;
+    for i in range(0,4) {
+        value=value*256+(long long)data.byte_at(at+i);
+    }
+    return value;
+}
+function h2_u32be_bytes(value:long long):String {
+    let out=String();
+    for i in range(0,4) {
+        out.append_byte((unsigned char)(
+            (value>>(24-i*8))%256));
+    }
+    return move out;
+}
+function h2_parse_uint(text:String):long long {
+    // Non-negative decimal; -1 on any non-digit/empty/overflow.
+    if text.length()==0 {return -1;}
+    let value:long long=0;
+    for i in range(0,text.length()) {
+        let byte=(long long)text.byte_at(i);
+        if byte<48 || byte>57 {return -1;}
+        value=value*10+(byte-48);
+        if value>2147483647 {return -1;}
+    }
+    return value;
+}
+function h2_uint_text(value:long long):String {
+    if value==0 {return String.from("0");}
+    let rev=String();
+    let rest=value;
+    while rest>0 {
+        rev.append_byte((unsigned char)(48+(rest%10)));
+        rest=rest/10;
+    }
+    let out=String();
+    let i=rev.length()-1;
+    while i>=0 {
+        out.append_byte(rev.byte_at(i));
+        i=i-1;
+    }
+    return move out;
+}
+
+// Stream states: 1 open, 2 half-closed(remote: peer ended),
+// 3 half-closed(local: we ended), 4 closed.
+class H2Stream {
+    public let stream_id:long long;
+    public let state:long long;
+    public let headers:H2HeaderList;
+    public let trailers:H2HeaderList;
+    public let body:String;
+    public let headers_received:bool;
+    public let trailers_received:bool;
+    public let recv_end:bool;
+    public let sent_end:bool;
+    public let send_window:long long;
+    public let recv_window:long long;
+    public let content_length:long long;
+    public let pending:String;
+    public let pending_end:bool;
+    public let pending_trailers:H2HeaderList;
+    public let has_pending_trailers:bool;
+    public let sent_method:String;
+    public constructor(stream_id:long long,
+                       send_window:long long,
+                       recv_window:long long) {
+        self.stream_id=stream_id;
+        self.state=1;
+        self.headers=H2HeaderList();
+        self.trailers=H2HeaderList();
+        self.body=String();
+        self.headers_received=false;
+        self.trailers_received=false;
+        self.recv_end=false;
+        self.sent_end=false;
+        self.send_window=send_window;
+        self.recv_window=recv_window;
+        self.content_length=-1;
+        self.pending=String();
+        self.pending_end=false;
+        self.pending_trailers=H2HeaderList();
+        self.has_pending_trailers=false;
+        self.sent_method=String();
+    }
+    public const function clone():H2Stream {
+        let out=H2Stream(self.stream_id,self.send_window,
+                         self.recv_window);
+        out.state=self.state;
+        out.headers.assign(self.headers.clone());
+        out.trailers.assign(self.trailers.clone());
+        out.body.append_owned(self.body.clone());
+        out.headers_received=self.headers_received;
+        out.trailers_received=self.trailers_received;
+        out.recv_end=self.recv_end;
+        out.sent_end=self.sent_end;
+        out.content_length=self.content_length;
+        out.sent_method.append_owned(self.sent_method.clone());
+        return move out;
+    }
+    public const function status():long long {
+        let text=self.headers.get(":status");
+        return h2_parse_uint(move text);
+    }
+}
+
+class H2Request {
+    public let stream_id:long long;
+    public let headers:H2HeaderList;
+    public let body:String;
+    public let trailers:H2HeaderList;
+    public constructor(stream_id:long long,
+                       headers:H2HeaderList,body:String,
+                       trailers:H2HeaderList) {
+        self.stream_id=stream_id;
+        self.headers=move headers;
+        self.body=move body;
+        self.trailers=move trailers;
+    }
+    public const function method():String {
+        return self.headers.get(":method");
+    }
+    public const function path():String {
+        return self.headers.get(":path");
+    }
+    public const function authority():String {
+        return self.headers.get(":authority");
+    }
+    public const function header(name:string):String {
+        return self.headers.get(name);
+    }
+}
+
+class H2Response {
+    public let status:long long;
+    public let headers:H2HeaderList;
+    public let body:String;
+    public let chunk_sizes:Vector<long long>;
+    public let trailers:H2HeaderList;
+    public constructor(status:long long,body:String) {
+        self.status=status;
+        self.headers=H2HeaderList();
+        self.body=move body;
+        self.chunk_sizes=Vector<long long>();
+        self.trailers=H2HeaderList();
+    }
+    public static function text(status:long long,
+                                body:string):H2Response {
+        let response=H2Response(status,String.from(body));
+        response.headers.add("content-type",
+                             "text/plain; charset=utf-8");
+        return move response;
+    }
+    // Append one body chunk; chunks are sent as separate DATA
+    // frame sequences (split only by frame size / flow window).
+    public function add_chunk(chunk:String):void {
+        self.chunk_sizes.push(chunk.length());
+        self.body.append_owned(move chunk);
+    }
+}
+
+class H2Handler {
+    public constructor() {}
+    public virtual function handle(request:H2Request)
+            :H2Response {
+        return H2Response.text(404,"not found");
+    }
+}
+
+// Header validation (RFC 9113 8.2/8.3). kind: 0 request,
+// 1 response, 2 trailers. Returns 0 ok, 2005 invalid.
+function h2_validate_headers(headers:H2HeaderList,
+                             kind:long long):long long {
+    let seen_regular=false;
+    let pseudo_count:long long=0;
+    let has_method=false;
+    let has_scheme=false;
+    let has_path=false;
+    let has_status=false;
+    let content_length:long long=-1;
+    for i in range(0,headers.length()) {
+        let name=headers.name_at(i);
+        let value=headers.value_at(i);
+        if name.length()==0 {return 2005;}
+        for j in range(0,name.length()) {
+            let byte=(long long)name.byte_at(j);
+            if byte>=65 && byte<=90 {return 2005;}
+            if byte<=32 || byte>=127 {return 2005;}
+            if byte==40 || byte==41 || byte==60 || byte==62
+                    || byte==64 || byte==44 || byte==59
+                    || byte==58 && j>0 || byte==92
+                    || byte==34 || byte==47 || byte==91
+                    || byte==93 || byte==63 || byte==61
+                    || byte==123 || byte==125 {
+                // ':' is only allowed as pseudo-header prefix.
+                if !(byte==58 && j==0) {return 2005;}
+            }
+        }
+        if value.length()>0 {
+            let first=(long long)value.byte_at(0);
+            let last=(long long)value.byte_at(
+                value.length()-1);
+            if first==32 || first==9 || last==32 || last==9 {
+                return 2005;
+            }
+        }
+        for j in range(0,value.length()) {
+            let byte=(long long)value.byte_at(j);
+            if byte==0 || byte==10 || byte==13 {return 2005;}
+        }
+        let is_pseudo=name.byte_at(0)==58;
+        if is_pseudo {
+            if seen_regular {return 2005;}
+            if kind==2 {return 2005;}
+            pseudo_count=pseudo_count+1;
+            if name.equals_text(":method") {
+                if has_method || kind!=0 {return 2005;}
+                has_method=true;
+            }else {
+                if name.equals_text(":scheme") {
+                    if has_scheme || kind!=0 {return 2005;}
+                    has_scheme=true;
+                }else {
+                    if name.equals_text(":path") {
+                        if has_path || kind!=0 {return 2005;}
+                        has_path=true;
+                        if value.length()==0 {return 2005;}
+                    }else {
+                        if name.equals_text(":authority") {
+                            if kind!=0 {return 2005;}
+                        }else {
+                            if name.equals_text(":status") {
+                                if has_status || kind!=1 {
+                                    return 2005;
+                                }
+                                has_status=true;
+                            }else {return 2005;}
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        seen_regular=true;
+        if name.equals_text("connection")
+                || name.equals_text("keep-alive")
+                || name.equals_text("proxy-connection")
+                || name.equals_text("transfer-encoding")
+                || name.equals_text("upgrade") {
+            return 2005;
+        }
+        if name.equals_text("te")
+                && !value.equals_text("trailers") {
+            return 2005;
+        }
+        if name.equals_text("content-length") {
+            let parsed=h2_parse_uint(value.clone());
+            if parsed<0 {return 2005;}
+            if content_length>=0 && content_length!=parsed {
+                return 2005;
+            }
+            content_length=parsed;
+        }
+    }
+    if kind==0 && !(has_method && has_scheme && has_path) {
+        return 2005;
+    }
+    if kind==1 && !has_status {return 2005;}
+    return 0;
+}
+

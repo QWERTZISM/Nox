@@ -1,0 +1,510 @@
+// SPDX-License-Identifier: MIT
+// Structured logging levels, attributes and rendering
+// helpers (0.96, Go log/slog shape). The handler/logger/
+// default machinery is std/slog.nx, which imports this
+// module; import "std/slog.nx" for the full surface.
+import "nx/time.nx";
+
+// ---- levels (Go slog.Level values) ----
+function slog_LEVEL_DEBUG():long long {return -4;}
+function slog_LEVEL_INFO():long long {return 0;}
+function slog_LEVEL_WARN():long long {return 4;}
+function slog_LEVEL_ERROR():long long {return 8;}
+
+// Go Level.String(): nearest named level at or below the
+// value, signed offset when not exact (DEBUG+2, INFO-1).
+function slog_level_name(level:long long):String {
+    let base="DEBUG";
+    let base_value:long long=-4;
+    if level>=0 && level<4 {base="INFO";base_value=0;}
+    if level>=4 && level<8 {base="WARN";base_value=4;}
+    if level>=8 {base="ERROR";base_value=8;}
+    let out=String.from(base);
+    let offset=level-base_value;
+    if offset>0 {
+        out.append("+");
+        out.append_owned(pyi_i64_text(offset));
+    }
+    if offset<0 {out.append_owned(pyi_i64_text(offset));}
+    return move out;
+}
+// Go Level.UnmarshalText subset: DEBUG/INFO/WARN/ERROR with an
+// optional signed offset, case-insensitive. Err 3801.
+function slog_parse_level(text:string):Result<long long,int> {
+    let upper=pyi_ascii_upper(pyi_trim(text));
+    let names=Vector<string>();
+    names.push("DEBUG");names.push("INFO");
+    names.push("WARN");names.push("ERROR");
+    let values=Vector<long long>();
+    values.push(-4);values.push(0);values.push(4);values.push(8);
+    for i in range(0,names.length()) {
+        let name=names.at(i);
+        if upper==name {
+            return Result<long long,int>.ok(values.at(i));
+        }
+        if pyi_starts_with(upper,name)
+                && (long long)len(upper)>(long long)len(name) {
+            let rest=substr(upper,(long long)len(name),
+                            (long long)len(upper));
+            if len(rest)>0 && (rest[0]==43 || rest[0]==45) {
+                let parsed=pyi_parse_i64(rest);
+                if parsed.is_ok() {
+                    return Result<long long,int>.ok(
+                        values.at(i)+parsed.unwrap());
+                }
+            }
+            return Result<long long,int>.err(3801);
+        }
+    }
+    return Result<long long,int>.err(3801);
+}
+
+// ---- attributes ----
+// Kinds: 0 string, 1 int, 2 float, 3 bool, 4 duration (ns in
+// num), 5 time (unix ns in num), 6 group. All fields are
+// copyable scalars/strings, so attrs clone and vectors of
+// attrs copy freely; group children ride in an encoded string
+// (the compiler has no self-referential generic fields, the
+// same constraint PyJsonValue documents).
+class SlogAttr {
+    public let key:string;
+    public let kind:long long;
+    public let text:string;
+    public let num:long long;
+    public let fnum:double;
+    public let flag:bool;
+    public let group_encoded:string;
+    public constructor(key:string,kind:long long) {
+        self.key=key;
+        self.kind=kind;
+        self.text="";
+        self.num=0;
+        self.fnum=0.0;
+        self.flag=false;
+        self.group_encoded="";
+    }
+    public const function clone():SlogAttr {
+        let copy=SlogAttr(self.key,self.kind);
+        copy.text=self.text;
+        copy.num=self.num;
+        copy.fnum=self.fnum;
+        copy.flag=self.flag;
+        copy.group_encoded=self.group_encoded;
+        return move copy;
+    }
+}
+function slog_string(key:string,value:string):SlogAttr {
+    let attr=SlogAttr(key,0);
+    attr.text=value;
+    return move attr;
+}
+function slog_string_owned(key:string,value:String):SlogAttr {
+    return slog_string(key,value.to_string());
+}
+function slog_int(key:string,value:long long):SlogAttr {
+    let attr=SlogAttr(key,1);
+    attr.num=value;
+    return move attr;
+}
+function slog_float(key:string,value:double):SlogAttr {
+    let attr=SlogAttr(key,2);
+    attr.fnum=value;
+    return move attr;
+}
+function slog_bool(key:string,value:bool):SlogAttr {
+    let attr=SlogAttr(key,3);
+    attr.flag=value;
+    return move attr;
+}
+function slog_duration_ns(key:string,value:long long):SlogAttr {
+    let attr=SlogAttr(key,4);
+    attr.num=value;
+    return move attr;
+}
+function slog_duration_ms(key:string,value:long long):SlogAttr {
+    return slog_duration_ns(key,value*1000000);
+}
+function slog_time_ns(key:string,value:long long):SlogAttr {
+    let attr=SlogAttr(key,5);
+    attr.num=value;
+    return move attr;
+}
+function slog_group(key:string,attrs:Vector<SlogAttr>):SlogAttr {
+    let attr=SlogAttr(key,6);
+    let encoded=slogi_attrs_encode(move attrs);
+    attr.group_encoded=encoded.to_string();
+    return move attr;
+}
+function slog_no_attrs():Vector<SlogAttr> {
+    return Vector<SlogAttr>();
+}
+// Length-prefixed attr encoding, internal:
+// kind,keylen:key,textlen:text,num,fnumtext,flag,grouplen:group;
+function slogi_attr_encode(attr:SlogAttr):String {
+    let out=String();
+    out.append_owned(pyi_i64_text(attr.kind));
+    out.append(",");
+    out.append_owned(pyi_i64_text((long long)len(attr.key)));
+    out.append(":");
+    out.append(attr.key);
+    out.append_owned(pyi_i64_text((long long)len(attr.text)));
+    out.append(":");
+    out.append(attr.text);
+    out.append_owned(pyi_i64_text(attr.num));
+    out.append(",");
+    out.append_owned(pyi_double_text(attr.fnum));
+    out.append(",");
+    if attr.flag {out.append("1,");}
+    else {out.append("0,");}
+    out.append_owned(pyi_i64_text(
+        (long long)len(attr.group_encoded)));
+    out.append(":");
+    out.append(attr.group_encoded);
+    out.append(";");
+    return move out;
+}
+function slogi_attrs_encode(attrs:Vector<SlogAttr>):String {
+    let out=String();
+    for i in range(0,attrs.length()) {
+        out.append_owned(slogi_attr_encode(attrs.at(i)));
+    }
+    return move out;
+}
+class SlogiCursor {
+    public let text:string;
+    public let at:long long;
+    public constructor(text:string) {
+        self.text=text;
+        self.at=0;
+    }
+    public function read_int(delim:unsigned char):long long {
+        let text=self.text;
+        let start=self.at;
+        while self.at<(long long)len(text)
+                && text[self.at]!=delim {
+            self.at=self.at+1;
+        }
+        let piece=substr(text,start,self.at);
+        self.at=self.at+1;
+        let parsed=pyi_parse_i64(piece);
+        if parsed.is_ok() {return parsed.unwrap();}
+        return 0;
+    }
+    public function read_text(count:long long):string {
+        let text=self.text;
+        let piece=substr(text,self.at,self.at+count);
+        self.at=self.at+count;
+        return piece;
+    }
+}
+function slogi_attr_decode(cursor:SlogiCursor):SlogAttr {
+    let kind=cursor.read_int(44);
+    let key_len=cursor.read_int(58);
+    let key=cursor.read_text(key_len);
+    let text_len=cursor.read_int(58);
+    let text=cursor.read_text(text_len);
+    let num=cursor.read_int(44);
+    let cursor_text=cursor.text;
+    let start=cursor.at;
+    while cursor.at<(long long)len(cursor_text)
+            && cursor_text[cursor.at]!=44 {
+        cursor.at=cursor.at+1;
+    }
+    let fnum_text=substr(cursor_text,start,cursor.at);
+    cursor.at=cursor.at+1;
+    let flag=cursor.read_int(44);
+    let group_len=cursor.read_int(58);
+    let group=cursor.read_text(group_len);
+    cursor.at=cursor.at+1;
+    let attr=SlogAttr(key,kind);
+    attr.text=text;
+    attr.num=num;
+    let parsed=pyi_parse_double(fnum_text);
+    if parsed.is_ok() {attr.fnum=parsed.unwrap();}
+    attr.flag=flag!=0;
+    attr.group_encoded=group;
+    return move attr;
+}
+function slogi_attrs_decode(encoded:string):Vector<SlogAttr> {
+    let out=Vector<SlogAttr>();
+    // Decode sequentially; the cursor moves into each decode,
+    // so the next index comes from the canonical re-encoding
+    // length of the attr just read.
+    let index:long long=0;
+    while index<(long long)len(encoded) {
+        let step=SlogiCursor(encoded);
+        step.at=index;
+        let attr=slogi_attr_decode(move step);
+        // Recover the end position by re-encoding: encoding is
+        // canonical, so its length is the consumed length.
+        let reencoded=slogi_attr_encode(attr.clone());
+        index=index+reencoded.length();
+        out.push(move attr);
+    }
+    return move out;
+}
+
+
+// One control byte as a string (no hex escapes in Nox).
+function slogi_sep(byte:unsigned char):string {
+    let text=String();
+    text.append_byte(byte);
+    return text.to_string();
+}
+// ---- time / number rendering ----
+function slogi_pad(value:long long,width:long long):String {
+    let text=pyi_i64_text(value);
+    let out=String();
+    if text.length()<width {
+        out.append_repeat("0",width-text.length());
+    }
+    out.append_owned(move text);
+    return move out;
+}
+// RFC3339Nano in UTC, fractional trailing zeros trimmed.
+function slog_time_text(unix_ns:long long):String {
+    let secs=unix_ns/1000000000;
+    let frac=unix_ns%1000000000;
+    if frac<0 {frac=frac+1000000000;secs=secs-1;}
+    let civil=time_gmtime(secs);
+    let out=String();
+    out.append_owned(slogi_pad(civil.year,4));
+    out.append("-");
+    out.append_owned(slogi_pad(civil.month,2));
+    out.append("-");
+    out.append_owned(slogi_pad(civil.day,2));
+    out.append("T");
+    out.append_owned(slogi_pad(civil.hour,2));
+    out.append(":");
+    out.append_owned(slogi_pad(civil.minute,2));
+    out.append(":");
+    out.append_owned(slogi_pad(civil.second,2));
+    if frac!=0 {
+        let digits=slogi_pad(frac,9);
+        let end:long long=9;
+        while end>0 && digits.byte_at(end-1)==48 {end=end-1;}
+        out.append(".");
+        out.append_owned(digits.substring(0,end));
+    }
+    out.append("Z");
+    return move out;
+}
+// Go time.Duration.String() for the common ranges.
+function slog_duration_text(ns:long long):String {
+    if ns==0 {return String.from("0s");}
+    let out=String();
+    let value=ns;
+    if value<0 {out.append("-");value=-value;}
+    if value<1000 {
+        out.append_owned(pyi_i64_text(value));
+        out.append("ns");
+        return move out;
+    }
+    if value<1000000000 {
+        let unit="ms";
+        let whole=value/1000000;
+        let frac=value%1000000;
+        let width:long long=6;
+        if value<1000000 {
+            unit="us";
+            whole=value/1000;
+            frac=value%1000;
+            width=3;
+        }
+        out.append_owned(pyi_i64_text(whole));
+        if frac!=0 {
+            let digits=slogi_pad(frac,width);
+            let end=width;
+            while end>0 && digits.byte_at(end-1)==48 {
+                end=end-1;
+            }
+            out.append(".");
+            out.append_owned(digits.substring(0,end));
+        }
+        if unit=="us" {
+            out.append_byte(194);
+            out.append_byte(181);
+            out.append("s");
+        }else {
+            out.append(unit);
+        }
+        return move out;
+    }
+    let total_secs=value/1000000000;
+    let frac=value%1000000000;
+    let hours=total_secs/3600;
+    let minutes=(total_secs%3600)/60;
+    let seconds=total_secs%60;
+    if hours>0 {
+        out.append_owned(pyi_i64_text(hours));
+        out.append("h");
+    }
+    if hours>0 || minutes>0 {
+        out.append_owned(pyi_i64_text(minutes));
+        out.append("m");
+    }
+    out.append_owned(pyi_i64_text(seconds));
+    if frac!=0 {
+        let digits=slogi_pad(frac,9);
+        let end:long long=9;
+        while end>0 && digits.byte_at(end-1)==48 {end=end-1;}
+        out.append(".");
+        out.append_owned(digits.substring(0,end));
+    }
+    out.append("s");
+    return move out;
+}
+function slogi_float_is_finite(value:double):bool {
+    return value==value && value<1.7976931348623157e308
+        && value>-1.7976931348623157e308;
+}
+// Go encoding/json float shape: no trailing .0, exponent
+// without zero padding.
+function slog_float_json(value:double):String {
+    let text=pyi_double_text(value);
+    let epos=text.find_byte(101);
+    if epos>=0 {
+        let mant=text.substring(0,epos);
+        if mant.length()>2
+                && mant.byte_at(mant.length()-2)==46
+                && mant.byte_at(mant.length()-1)==48 {
+            let trimmed=mant.substring(0,mant.length()-2);
+            mant.clear();
+            mant.append_owned(move trimmed);
+        }
+        let exp=text.substring(epos+1,text.length());
+        let out=mant.clone();
+        out.append("e");
+        let sign_at:long long=0;
+        if exp.length()>0
+                && (exp.byte_at(0)==43 || exp.byte_at(0)==45) {
+            out.append_byte(exp.byte_at(0));
+            sign_at=1;
+        }else {
+            out.append("+");
+        }
+        let digits=exp.substring(sign_at,exp.length());
+        let start:long long=0;
+        while start+1<digits.length()
+                && digits.byte_at(start)==48 {
+            start=start+1;
+        }
+        out.append_owned(digits.substring(start,digits.length()));
+        return move out;
+    }
+    if text.length()>2
+            && text.byte_at(text.length()-2)==46
+            && text.byte_at(text.length()-1)==48 {
+        return text.substring(0,text.length()-2);
+    }
+    return move text;
+}
+// UTF-8 sequence length at byte offset, 0 when invalid.
+function slogi_utf8_len(text:string,at:long long):long long {
+    let b=(long long)text[at];
+    if b<128 {return 1;}
+    let need:long long=0;
+    let min_value:long long=0;
+    if b>=194 && b<=223 {need=2;min_value=128;}
+    if b>=224 && b<=239 {need=3;min_value=2048;}
+    if b>=240 && b<=244 {need=4;min_value=65536;}
+    if need==0 || at+need>(long long)len(text) {return 0;}
+    let value:long long=0;
+    if need==2 {value=b-192;}
+    if need==3 {value=b-224;}
+    if need==4 {value=b-240;}
+    for i in range(1,need) {
+        let cont=(long long)text[at+i];
+        if cont<128 || cont>191 {return 0;}
+        value=value*64+(cont-128);
+    }
+    if value<min_value || value>1114111 {return 0;}
+    if value>=55296 && value<=57343 {return 0;}
+    return need;
+}
+// JSON string escaping, Go slog shape: quote/backslash/control
+// escaped, <>& left alone, invalid UTF-8 replaced by U+FFFD.
+function slog_json_string(text:string):String {
+    let out=String.from("\"");
+    let n=(long long)len(text);
+    let i:long long=0;
+    while i<n {
+        let b=text[i];
+        if b==34 {out.append("\\\"");i=i+1;continue;}
+        if b==92 {out.append("\\\\");i=i+1;continue;}
+        if b==10 {out.append("\\n");i=i+1;continue;}
+        if b==13 {out.append("\\r");i=i+1;continue;}
+        if b==9 {out.append("\\t");i=i+1;continue;}
+        if b<32 {
+            out.append("\\u00");
+            out.append_owned(pyi_hex_text(
+                (unsigned long long)b,2));
+            i=i+1;
+            continue;
+        }
+        let width=slogi_utf8_len(text,i);
+        if width==0 {
+            out.append_byte(239);
+            out.append_byte(191);
+            out.append_byte(189);
+            i=i+1;
+            continue;
+        }
+        for j in range(0,width) {out.append_byte(text[i+j]);}
+        i=i+width;
+    }
+    out.append("\"");
+    return move out;
+}
+function slog_json_string_owned(text:String):String {
+    return slog_json_string(text.to_string());
+}
+function slogi_needs_quote(text:string):bool {
+    if len(text)==0 {return true;}
+    let n=(long long)len(text);
+    let i:long long=0;
+    while i<n {
+        let b=text[i];
+        if b<=32 || b==61 || b==34 || b==127 {return true;}
+        let width=slogi_utf8_len(text,i);
+        if width==0 {return true;}
+        i=i+width;
+    }
+    return false;
+}
+// Go text handler value: bare when safe, strconv.Quote-like
+// otherwise.
+function slog_text_value(text:string):String {
+    if !slogi_needs_quote(text) {return String.from(text);}
+    let out=String.from("\"");
+    let n=(long long)len(text);
+    let i:long long=0;
+    while i<n {
+        let b=text[i];
+        if b==34 {out.append("\\\"");i=i+1;continue;}
+        if b==92 {out.append("\\\\");i=i+1;continue;}
+        if b==10 {out.append("\\n");i=i+1;continue;}
+        if b==13 {out.append("\\r");i=i+1;continue;}
+        if b==9 {out.append("\\t");i=i+1;continue;}
+        if b<32 || b==127 {
+            out.append("\\x");
+            out.append_owned(pyi_hex_text(
+                (unsigned long long)b,2));
+            i=i+1;
+            continue;
+        }
+        let width=slogi_utf8_len(text,i);
+        if width==0 {
+            out.append("\\x");
+            out.append_owned(pyi_hex_text(
+                (unsigned long long)b,2));
+            i=i+1;
+            continue;
+        }
+        for j in range(0,width) {out.append_byte(text[i+j]);}
+        i=i+width;
+    }
+    out.append("\"");
+    return move out;
+}
+

@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT
+// Item 19 workstream D: LM3S6965 (QEMU lm3s6965evb) HAL.
+// Emulator-verified only; no physical-board claim. The Nox
+// cortex-m target pins Cortex-M4 codegen; QEMU's
+// lm3s6965evb is a Cortex-M3. The integer subset used here
+// (no FPU instructions) runs on the M3; that mismatch is
+// labelled, not hidden.
+//
+// Register addresses (LM3S6965 datasheet / ARMv7-M):
+//   UART0 DR/FR       0x4000C000/0x4000C018 (FR bit5 TXFF)
+//   UART0 IBRD/FBRD   0x4000C024/0x4000C028
+//   UART0 LCRH/CTL    0x4000C02C/0x4000C030
+//   SYSCTL RCGC1/2    0x400FE104/0x400FE108 (UART0/GPIOF clk)
+//   GPIOF base        0x40025000, DIR +0x400, DEN +0x51C,
+//                     masked DATA at base+(mask<<2)
+//   SysTick CTRL/LOAD/VAL 0xE000E010/0xE000E014/0xE000E018
+//
+// hal_timer_start(period) loads SysTick LOAD =
+// period*2000-1: a nominal 40 ms tick at 50 MHz for the
+// demo period 1000 (QEMU's exact SYSCLK differs; the wait
+// sequence in firmware_seq.nx makes the UART trace exact
+// regardless, as long as printing finishes within a tick,
+// which the large LOAD guarantees in the emulator).
+//
+// Tick counter: atomic increment/load, the subset pattern.
+// On cortex-m these lower inline (LDREX/STREX), no libcalls
+// (measured, item19-A).
+
+static let cm_ticks:uint32_t=0;
+
+function hal_board_init():void {
+    unsafe {
+        // Clock UART0 (RCGC1 bit 0) and GPIOF (RCGC2 bit 5).
+        let rcgc1:uint32_t=mmio_read32((uintptr_t)0x400FE104);
+        mmio_write32((uintptr_t)0x400FE104,rcgc1 | (uint32_t)1);
+        let rcgc2:uint32_t=mmio_read32((uintptr_t)0x400FE108);
+        mmio_write32((uintptr_t)0x400FE108,rcgc2 | (uint32_t)32);
+        // Short settle delay for the clock gates.
+        let spin:uint32_t=0;
+        while spin < (uint32_t)100 {
+            spin=spin + (uint32_t)1;
+        }
+        // GPIOF pin 5 output, digital enable.
+        let dir:uint32_t=mmio_read32((uintptr_t)0x40025400);
+        mmio_write32((uintptr_t)0x40025400,dir | (uint32_t)32);
+        let den:uint32_t=mmio_read32((uintptr_t)0x4002551C);
+        mmio_write32((uintptr_t)0x4002551C,den | (uint32_t)32);
+        // UART0: disable, baud divisors (QEMU ignores the
+        // actual baud), 8N1 with FIFO, enable TX/RX.
+        mmio_write32((uintptr_t)0x4000C030,(uint32_t)0);
+        mmio_write32((uintptr_t)0x4000C024,(uint32_t)27);
+        mmio_write32((uintptr_t)0x4000C028,(uint32_t)8);
+        mmio_write32((uintptr_t)0x4000C02C,(uint32_t)112);
+        mmio_write32((uintptr_t)0x4000C030,(uint32_t)769);
+    }
+}
+
+function hal_gpio_write(pin:uint32_t,value:uint32_t):void {
+    unsafe {
+        // Masked DATA register: address encodes the pin mask,
+        // so this write touches only that pin.
+        let bit:uint32_t=(uint32_t)1 << pin;
+        let addr:uintptr_t=(uintptr_t)0x40025000
+                + (uintptr_t)(bit << (uint32_t)2);
+        if value != (uint32_t)0 {
+            mmio_write32(addr,bit);
+        } else {
+            mmio_write32(addr,(uint32_t)0);
+        }
+    }
+}
+
+function hal_uart_putc(byte:uint32_t):void {
+    unsafe {
+        // Poll TXFF (FR bit 5). Blocking: main-loop only.
+        while (mmio_read32((uintptr_t)0x4000C018)
+                & (uint32_t)32) != (uint32_t)0 {
+        }
+        mmio_write32((uintptr_t)0x4000C000,byte);
+    }
+}
+
+function hal_uart_text(text:string):void {
+    unsafe {
+        let base:uintptr_t=string_addr(text);
+        let i:uintptr_t=(uintptr_t)0;
+        while mmio_read8(base + i) != (uint32_t)0 {
+            hal_uart_putc(mmio_read8(base + i));
+            i=i + (uintptr_t)1;
+        }
+    }
+}
+
+function hal_timer_start(period:uint32_t):void {
+    unsafe {
+        // SysTick: LOAD, clear VAL, CTRL = ENABLE|TICKINT|
+        // CLKSOURCE (bits 0,1,2).
+        mmio_write32((uintptr_t)0xE000E014,
+                period * (uint32_t)2000 - (uint32_t)1);
+        mmio_write32((uintptr_t)0xE000E018,(uint32_t)0);
+        mmio_write32((uintptr_t)0xE000E010,(uint32_t)7);
+    }
+}
+
+function hal_timer_ack():void {
+    unsafe {
+        // SysTick COUNTFLAG clears on CTRL read; the VAL
+        // write in timer_start is the only clear needed.
+        // Read CTRL to keep the HAL contract (ack per ISR).
+        let ctrl:uint32_t=mmio_read32((uintptr_t)0xE000E010);
+        if ctrl == (uint32_t)4294967295 {
+            mmio_write32((uintptr_t)0xE000E018,(uint32_t)0);
+        }
+    }
+}
+
+function hal_tick_increment():void {
+    unsafe {
+        let p=&cm_ticks;
+        let previous=atomic_fetch_add(p,(uint32_t)1,relaxed);
+    }
+}
+
+function hal_tick_read():uint32_t {
+    unsafe {
+        let p=&cm_ticks;
+        return atomic_load(p,acquire);
+    }
+}

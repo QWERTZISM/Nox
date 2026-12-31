@@ -1,0 +1,1029 @@
+// SPDX-License-Identifier: MIT
+// bootstrap/frontend_closure.nx -- frontend layer: closures (0.77).
+// Named closure types (`closure [mut|once] Name(params):ret;`) are
+// erased fat records {call, cleanup, env, own} with heap environments
+// and deterministic cleanup; closure literals are unique generated
+// environment records inline (no allocation, direct method call).
+// Capture modes are explicit: copy, move, borrow, borrow_mut, rec.
+// Interface: closure_decl, closure_literal, closure_capture_of,
+// closure_capture_place, closure_capture_location,
+// closure_capture_receiver, closure_store_body, closure_jobs_len,
+// lower_closure_job, closure_emit_synthesized, closure_binding_tag.
+// Uses core+types+records+ownership; expr/stmt/program call into it.
+// Imports: none directly; frontend.nx imports layers in order.
+// Combined-source globals are shared across layers. Acyclic: a layer
+// may use earlier layers only (checked in tests/modules.py).
+struct ClosureSig { names:string; tags:string; result:string; }
+struct ClosureReceiver { ty:string; ptr:string; fixed:bool; found:bool; }
+struct ClosureCaptures { mode:string; caps:string; names:string; borrow_flag:string; rec_name:string; ok:bool; }
+static let closure_bodies:string="";
+static let closure_bodies_tail:string="";
+static let closure_bodies_chunks:string="";
+static let closure_bodies_big:string="";
+static let closure_jobs:string="";
+static let closure_jobs_tail:string="";
+static let closure_jobs_chunks:string="";
+static let closure_jobs_big:string="";
+static let closure_jobs_total:long long=0;
+static let closure_named_list:string="";
+static let closure_env_list:string="";
+static let closure_queued:string="";
+static let closure_env_serial:long long=0;
+function closure_append_body(text:string):void {
+    if len(closure_bodies_tail)>2048 {if len(closure_bodies_chunks)>65536 {closure_bodies_big=concat(closure_bodies_big,closure_bodies_chunks);closure_bodies_chunks="";}closure_bodies_chunks=concat(closure_bodies_chunks,closure_bodies_tail);closure_bodies_tail="";}
+    closure_bodies_tail=concat(closure_bodies_tail,text);
+}
+function closure_flatten_bodies():void {
+    if closure_bodies_big!="" || closure_bodies_chunks!="" || closure_bodies_tail!="" {
+        closure_bodies=join(join(closure_bodies,closure_bodies_big,closure_bodies_chunks),closure_bodies_tail,"");
+        closure_bodies_big="";closure_bodies_chunks="";closure_bodies_tail="";
+    }
+}
+function closure_store_body(site:long long,body_offset:long long,tree:string):void {
+    closure_append_body(join(field(site),field(body_offset),record_part(tree)));
+}
+function closure_body_at(site:long long):string {
+    closure_flatten_bodies();
+    let limit=(long long)len(closure_bodies);mark=0;
+    while mark<limit {
+        let at=read_number_n(closure_bodies,limit);
+        let body_offset=read_number_n(closure_bodies,limit);
+        let tree=read_part_n(closure_bodies,limit);
+        if at==site {return join(field(body_offset),tree,"");}
+    }
+    return "";
+}
+function closure_append_job(text:string):void {
+    if len(closure_jobs_tail)>2048 {if len(closure_jobs_chunks)>65536 {closure_jobs_big=concat(closure_jobs_big,closure_jobs_chunks);closure_jobs_chunks="";}closure_jobs_chunks=concat(closure_jobs_chunks,closure_jobs_tail);closure_jobs_tail="";}
+    closure_jobs_tail=concat(closure_jobs_tail,text);
+    closure_jobs_total=closure_jobs_total+(long long)len(text);
+}
+function closure_flatten_jobs():void {
+    if closure_jobs_big!="" || closure_jobs_chunks!="" || closure_jobs_tail!="" {
+        closure_jobs=join(join(closure_jobs,closure_jobs_big,closure_jobs_chunks),closure_jobs_tail,"");
+        closure_jobs_big="";closure_jobs_chunks="";closure_jobs_tail="";
+    }
+}
+function closure_jobs_len():long long {return closure_jobs_total;}
+function closure_field_tags(fields:string):string {
+    let tags="";let i=0;let limit=(long long)len(fields);
+    while i<limit {
+        let tag=tag_at(fields,i);tags=concat(tags,tag);
+        while i<limit && text_byte(fields,i,limit)!=',' {i=i+1;}
+        i=i+1;
+    }
+    return tags;
+}
+function closure_register_type(name:string,fields:string,layout:string,resource:bool,meta:string):void {
+    closure_seen=true;
+    register_record(name,fields);
+    cl_bucket(name,join("x",name,":."));
+    if resource {rn_bucket(name,join("x",name,":."));}
+    finish_layout(name,fields,layout,false);
+    cm_bucket(name,join(join("c",name,":"),meta,"."));
+    let tag=record_id(name);
+    let ctor=member_id(name,"constructor");
+    fn_bucket(ctor,join(join("f",ctor,":"),concat(tag,closure_field_tags(fields)),"."));
+    mm_bucket(ctor,join(join("k",ctor,":"),".",""));
+    pm_bucket(ctor,join("x",ctor,":."));
+    let call=member_id(name,"call");
+    fn_bucket(call,join(join("f",call,":"),closure_field(meta,2),"."));
+    let call_mode="m";if closure_field(meta,0)=="f" {call_mode="c";}
+    mm_bucket(call,join(join(call_mode,call,":"),".",""));
+    if resource {
+        let dtor=member_id(name,"destructor");
+        fn_bucket(dtor,join(join("f",dtor,":"),"o","."));
+        mm_bucket(dtor,join(join("d",dtor,":"),".",""));
+        pm_bucket(dtor,join("x",dtor,":."));
+    }
+    let i=0;let limit=(long long)len(fields);
+    while i<limit {
+        let begin=tag_end(fields,i);
+        while i<limit && text_byte(fields,i,limit)!=',' {i=i+1;}
+        let field_name=text_part(fields,begin,i,limit);
+        let id=member_id(name,field_name);
+        pm_bucket(id,join("x",id,":."));
+        i=i+1;
+    }
+}
+function closure_parse_params():ClosureSig {
+    need("(");let names="";let tags="";let seen="";
+    if token!=")" {
+        while !bad {
+            let name=identifier();need(":");let tag=annotation();
+            if listed(seen,name) {reject("duplicate closure parameter");return ClosureSig(names,tags,"o");}
+            if name=="self" || name=="super" {reject("closure parameter cannot be named self or super");return ClosureSig(names,tags,"o");}
+            seen=join(seen,name,"|");
+            if names!="" {names=concat(names,",");}
+            names=concat(names,name);tags=concat(tags,tag);
+            if tag_count(tags)>32 {reject("closure parameter limit");return ClosureSig(names,tags,"o");}
+            if !take(",") {break;}
+        }
+    }
+    need(")");need(":");
+    let result="o";if !take("void") {result=annotation();}
+    return ClosureSig(names,tags,result);
+}
+function closure_decl():void {
+    if separate_units {reject("closures are not supported in separate-units mode");return;}
+    let mode="f";
+    if take("mut") {mode="m";}else {if take("once") {mode="o";}}
+    let flags="00";
+    if take("send") {flags="10";}
+    if take("sync") {
+        if flags=="10" {flags="11";}else {flags="01";}
+    }
+    let at=start;let name=identifier();
+    if lookup_text(unit_names,unit_at(at))!="" {reject("closure types in namespace modules are not supported yet");return;}
+    if indexing && (record_id(name)!="" || find(cy_bucket(name,""),name,false)>=0 ||
+        find(et_bucket(name,""),name,false)>=0 || find(fn_bucket(name,""),name,false)>=0 ||
+        find(rec_bucket(name,""),name,false)>=0) {
+        reject("duplicate closure type");return;
+    }
+    let sig=closure_parse_params();need(";");
+    if bad || !indexing {return;}
+    let meta=join(mode,"|n|",concat(sig.result,sig.tags));
+    meta=join(meta,"|0|-|-|",join(sig.names,"|",flags));
+    closure_register_type(name,"v__call,v__clean,v__env,b__own,","i64, i64, i64, i1",true,meta);
+    closure_named_list=join(closure_named_list,name,"|");
+}
+// Closure borrow captures (0.77): entries are
+// root,name,mode,slot,binding-id separated by ;. A pending entry is
+// created by a literal and claimed by the binding that receives it;
+// an entry is active while its closure binding is live, so drop,
+// move-out, once-call and scope exit all end the borrow without
+// explicit removal on every cleanup edge.
+static let closure_borrows:string="";
+static let closure_place_ok:bool=false;
+function closure_borrow_field(entry:string,n:long long):string {
+    let i=0;let limit=(long long)len(entry);
+    for j in range(0,n) {
+        while i<limit && text_byte(entry,i,limit)!=',' {i=i+1;}
+        i=i+1;
+    }
+    let begin=i;
+    while i<limit && text_byte(entry,i,limit)!=',' {i=i+1;}
+    return text_part(entry,begin,i,limit);
+}
+function closure_borrow_active(entry:string):bool {
+    let slot=closure_borrow_field(entry,3);
+    if slot=="pending" {return true;}
+    let at=view_binding_at(closure_borrow_field(entry,4));
+    return at>=0 && binding_state(at)=="";
+}
+function closure_borrow_conflict(root:string,name:string,mode:string):bool {
+    let rest=closure_borrows;
+    while rest!="" {
+        let sep=split_at(rest,';');
+        let entry=substr(rest,0,sep);
+        if closure_borrow_active(entry) && closure_borrow_field(entry,0)==root &&
+            closure_borrow_field(entry,1)==name {
+            let existing=closure_borrow_field(entry,2);
+            if mode=="borrow" && existing=="borrow" {return false;}
+            return true;
+        }
+        if sep>=(long long)len(rest) {rest="";}else {rest=substr(rest,sep+1,len(rest));}
+    }
+    return false;
+}
+function closure_borrow_access(root:string,name:string,write:bool,record:bool):bool {
+    let rest=closure_borrows;
+    while rest!="" {
+        let sep=split_at(rest,';');
+        let entry=substr(rest,0,sep);
+        if closure_borrow_active(entry) && closure_borrow_field(entry,0)==root &&
+            closure_borrow_field(entry,1)==name {
+            if closure_borrow_field(entry,2)=="borrow_mut" {
+                reject(join("binding is exclusively borrowed by a live closure: ",name,"; drop the closure first"));
+                return true;
+            }
+            if write && record {
+                reject(join("binding is borrowed by a live closure: ",name,"; drop the closure first"));
+                return true;
+            }
+        }
+        if sep>=(long long)len(rest) {rest="";}else {rest=substr(rest,sep+1,len(rest));}
+    }
+    return false;
+}
+function closure_borrow_pending(root:string,name:string,mode:string):void {
+    closure_borrows=join(closure_borrows,root,join(",",name,join(",",mode,",pending,-;")));
+}
+function closure_borrow_rewrite(pending_only:bool,old_bid:string,slot:string,bid:string):void {
+    let rest=closure_borrows;let out="";
+    while rest!="" {
+        let sep=split_at(rest,';');
+        let entry=substr(rest,0,sep);
+        let hit=false;
+        if pending_only && closure_borrow_field(entry,3)=="pending" {hit=true;}
+        if !pending_only && old_bid!="" && closure_borrow_field(entry,4)==old_bid {hit=true;}
+        if !pending_only && old_bid=="" && closure_borrow_field(entry,3)==slot {hit=false;}
+        if hit {
+            entry=join(closure_borrow_field(entry,0),",",join(closure_borrow_field(entry,1),",",
+                join(closure_borrow_field(entry,2),",",join(slot,",",bid))));
+        }
+        if !(old_bid=="" && !pending_only && closure_borrow_field(entry,3)==slot) {
+            out=join(out,entry,";");
+        }
+        if sep>=(long long)len(rest) {rest="";}else {rest=substr(rest,sep+1,len(rest));}
+    }
+    closure_borrows=out;
+}
+function closure_borrow_claim(slot:string,bid:string):void {
+    closure_borrow_rewrite(true,"",slot,bid);
+}
+function closure_borrow_clear_pending():void {
+    let rest=closure_borrows;let out="";
+    while rest!="" {
+        let sep=split_at(rest,';');
+        let entry=substr(rest,0,sep);
+        if closure_borrow_field(entry,3)!="pending" {out=join(out,entry,";");}
+        if sep>=(long long)len(rest) {rest="";}else {rest=substr(rest,sep+1,len(rest));}
+    }
+    closure_borrows=out;
+}
+function closure_borrow_clear_slot(slot:string):void {
+    closure_borrow_rewrite(false,"",slot,"-");
+}
+function closure_borrow_rebind(old_bid:string,slot:string,bid:string):void {
+    closure_borrow_rewrite(false,old_bid,slot,bid);
+}
+function closure_borrow_has_pending():bool {
+    let rest=closure_borrows;
+    while rest!="" {
+        let sep=split_at(rest,';');
+        if closure_borrow_field(substr(rest,0,sep),3)=="pending" {return true;}
+        if sep>=(long long)len(rest) {rest="";}else {rest=substr(rest,sep+1,len(rest));}
+    }
+    return false;
+}
+function closure_binding_tag(at:long long):string {
+    let tag=binding_tag(at);let data=binding_payload(at);
+    if contains_byte("rR&^#",tag[0]) {
+        let sep=split_at(data,',');
+        return substr(data,sep+1,len(data));
+    }
+    if contains_byte("+-",tag[0]) {return tag_at(data,0);}
+    if contains_byte("aAxXzm",tag[0]) {return "";}
+    return lower_tag(substr(tag,0,1));
+}
+function closure_binding_place(at:long long):string {
+    let tag=binding_tag(at);let data=binding_payload(at);
+    if contains_byte("rR&^#",tag[0]) {return substr(data,0,split_at(data,','));}
+    if contains_byte("+-",tag[0]) {return substr(data,tag_end(data,0),len(data));}
+    return data;
+}
+function closure_capture_of(name:string):string {
+    if !closure_in_env {return "";}
+    let meta=closure_meta(enclosing_type);
+    if meta=="" || closure_field(meta,1)!="e" {return "";}
+    let caps=closure_field(meta,5);let i=0;let index=0;let limit=(long long)len(caps);
+    while i<limit {
+        let begin=i;
+        while i<limit && text_byte(caps,i,limit)!=';' {i=i+1;}
+        let entry=text_part(caps,begin,i,limit);
+        let first=split_at(entry,':');
+        if substr(entry,0,first)==name {
+            return join(substr(entry,first+1,len(entry)),":",number(index));
+        }
+        index=index+1;i=i+1;
+    }
+    return "";
+}
+function closure_capture_place(name:string,write:bool):Operand {
+    let entry=closure_capture_of(name);
+    let first=split_at(entry,':');
+    let mode=substr(entry,0,first);
+    let rest=substr(entry,first+1,len(entry));
+    let second=split_at(rest,':');
+    let tag=substr(rest,0,second);
+    let index=0;let digits=substr(rest,second+1,len(rest));
+    for i in range(0,len(digits)) {index=index*10+((long long)digits[i]-'0');}
+    let ptr=field_pointer(enclosing_type,"%this",index);
+    if mode=="borrow" || mode=="borrow_mut" {
+        if write && mode=="borrow" {reject("assignment to a borrow capture; use borrow_mut with closure mut");}
+        if write && method_mode=="c" {reject("assignment to a borrow_mut capture requires closure mut");}
+        let addr=load_slot("v",ptr);
+        let place=fresh("%p");
+        line(join(place," = inttoptr i64 ",join(addr," to ptr","")));
+        return Operand(tag,place);
+    }
+    if write && method_mode=="c" {
+        reject("assignment to a capture in an Fn closure; use closure mut");
+    }
+    return Operand(tag,ptr);
+}
+function closure_capture_location(name:string,write:bool):Operand {
+    let place=closure_capture_place(name,write);
+    let k=place.kind;let ptr=place.value;let chained=false;
+    while !bad && take(".") {
+        chained=true;
+        if !is_record(k) {reject("field requires struct");return Operand("v","null");}
+        let field_name=identifier();let ty=field_owner(type_name(k),field_name);
+        if !visible_member(ty,field_name) {return Operand("v","null");}
+        if write && ty!=enclosing_type && find(pr_bucket(member_id(ty,field_name),""),member_id(ty,field_name),false)>=0 {
+            reject("property is read-only outside its class");return Operand("v","null");
+        }
+        let fields=record_fields(ty);let i=0;let j=0;let found=false;
+        while i<(long long)len(fields) {
+            let begin=i;while fields[i]!=',' {i=i+1;}
+            if matches(fields,tag_end(fields,begin),i,field_name) {
+                k=tag_at(fields,begin);ptr=field_pointer(ty,ptr,j);found=true;break;
+            }
+            i=i+1;j=j+1;
+        }
+        if !found {reject("unknown field");return Operand("v","null");}
+    }
+    if resource_kind(k) && !closure_place_ok {reject("resource is move-only");return Operand("v","null");}
+    return Operand(k,ptr);
+}
+function closure_capture_receiver(name:string):ClosureReceiver {
+    let entry=closure_capture_of(name);
+    if entry=="" {return ClosureReceiver("","",false,false);}
+    let place=closure_capture_place(name,false);
+    if !is_record(place.kind) {return ClosureReceiver("","",false,false);}
+    let first=split_at(entry,':');
+    let mode=substr(entry,0,first);
+    let fixed=mode=="borrow" || (method_mode=="c" && mode!="borrow_mut");
+    return ClosureReceiver(type_name(place.kind),place.value,fixed,true);
+}
+function closure_capture_value(name:string,mode:string,tag:string):Operand {
+    if mode=="rec" {
+        let named_tag=record_id(type_name(tag));
+        return Operand(tag,join("zero",named_tag,""));
+    }
+    let outer=closure_capture_of(name);
+    if outer!="" {
+        let first=split_at(outer,':');
+        let outer_mode=substr(outer,0,first);
+        let rest=substr(outer,first+1,len(outer));
+        let outer_tag=substr(rest,0,split_at(rest,':'));
+        if outer_tag!=tag {reject(join("closure capture type mismatch for ",name,""));return Operand(tag,"0");}
+        if mode=="move" {reject("move capture of an outer closure capture is not supported; capture by copy or borrow");return Operand(tag,"0");}
+        if mode=="copy" {
+            if resource_kind(tag) {reject("copy capture of a move-only type; use move");return Operand(tag,"0");}
+            let place=closure_capture_place(name,false);
+            return Operand(tag,load_slot(tag,place.value));
+        }
+        if outer_mode=="borrow" && mode=="borrow_mut" {
+            reject("borrow_mut capture of a shared borrow capture");return Operand("v","0");
+        }
+        let self_at=find_binding("self",false);
+        let root="";if self_at>=0 {root=binding_id_at(self_at);}
+        if closure_borrow_conflict(root,name,mode) {
+            reject(join("closure capture conflicts with a live borrow of ",name,""));return Operand("v","0");
+        }
+        closure_borrow_pending(root,name,mode);
+        if outer_mode=="borrow" || outer_mode=="borrow_mut" {
+            let place=closure_capture_place(name,false);
+            let addr=fresh("%v");
+            line(join(addr," = ptrtoint ptr ",join(place.value," to i64","")));
+            return Operand("v",addr);
+        }
+        let index_text=substr(rest,split_at(rest,':')+1,len(rest));
+        let index=0;
+        for i in range(0,len(index_text)) {index=index*10+((long long)index_text[i]-'0');}
+        let field_ptr=field_pointer(enclosing_type,"%this",index);
+        let addr=fresh("%v");
+        line(join(addr," = ptrtoint ptr ",join(field_ptr," to i64","")));
+        return Operand("v",addr);
+    }
+    let at=find_binding(name,false);
+    if at<0 {reject(join("closure capture requires a live binding: ",name,""));return Operand(tag,"0");}
+    if consumed(at,name) {return Operand(tag,"0");}
+    let source_tag=closure_binding_tag(at);
+    if source_tag=="" {reject("closure capture of an array, buffer, slice or map is not supported");return Operand(tag,"0");}
+    if source_tag!=tag {
+        reject(join("closure capture type mismatch for ",name,join(", expected ",type_name(tag),concat(", got ",type_name(source_tag)))));
+        return Operand(tag,"0");
+    }
+    let fixed=contains_byte("R^XAS",binding_tag_byte(at)) || binding_tag(at)=="-";
+    if (mode=="move" || mode=="borrow_mut") && fixed {
+        reject(join("closure capture requires a mutable binding: ",name,""));return Operand(tag,"0");
+    }
+    let root=binding_root(at);
+    if mode=="copy" {
+        if resource_kind(tag) {reject("copy capture of a move-only type; use move");return Operand(tag,"0");}
+        let place=location(name,false);
+        if bad {return Operand(tag,"0");}
+        return Operand(tag,load_slot(tag,place.value));
+    }
+    if mode=="move" {
+        if at>binding_first_bar() {reject("move capture of a global is not supported");return Operand(tag,"0");}
+        if name=="self" {reject("move capture of self is not supported; capture by borrow");return Operand(tag,"0");}
+        if closure_borrow_conflict(root,name,"move") {
+            reject(join("move capture while a closure borrows ",name,""));return Operand(tag,"0");
+        }
+        if listed(live_slots,root) || listed(exposed_slots,root) {
+            reject(join("move capture while a view or address is live for ",name,""));return Operand(tag,"0");
+        }
+        let value=load_slot(tag,closure_binding_place(at));
+        consume_slot(at,"move into closure capture");
+        return Operand(tag,value);
+    }
+    if closure_borrow_conflict(root,name,mode) {
+        reject(join("closure capture conflicts with a live borrow of ",name,""));return Operand("v","0");
+    }
+    closure_borrow_pending(root,name,mode);
+    let addr=fresh("%v");
+    line(join(addr," = ptrtoint ptr ",join(closure_binding_place(at)," to i64","")));
+    return Operand("v",addr);
+}
+// Capture list of a closure literal: explicit modes in source
+// order. ok=false is exactly the original early return "0"
+// (rejected); a bad flag without ok=false falls through as before.
+function closure_parse_captures(mode:string):ClosureCaptures {
+    let caps="";let cap_names="";let borrow_flag="0";let rec_name="-";
+    let cap_modes="";let cap_tags="";
+    if take("[") {
+        if token!="]" {
+            while !bad {
+                let cap_mode=token;
+                if cap_mode!="copy" && cap_mode!="move" && cap_mode!="borrow" && cap_mode!="borrow_mut" && cap_mode!="rec" {
+                    reject("closure capture requires copy, move, borrow, borrow_mut or rec");return ClosureCaptures(mode,caps,cap_names,borrow_flag,rec_name,false);
+                }
+                advance();
+                let name=identifier();need(":");let tag=annotation();
+                if listed(cap_names,name) {reject("duplicate closure capture");return ClosureCaptures(mode,caps,cap_names,borrow_flag,rec_name,false);}
+                if name=="self" && cap_mode=="move" {reject("move capture of self is not supported; capture by borrow");return ClosureCaptures(mode,caps,cap_names,borrow_flag,rec_name,false);}
+                if cap_mode=="rec" {
+                    let meta=closure_meta_of(tag);
+                    if meta=="" || closure_field(meta,1)!="n" {
+                        reject("rec capture requires a named closure type");return ClosureCaptures(mode,caps,cap_names,borrow_flag,rec_name,false);
+                    }
+                    if rec_name!="-" {reject("closure literal has more than one rec capture");return ClosureCaptures(mode,caps,cap_names,borrow_flag,rec_name,false);}
+                    rec_name=type_name(tag);
+                }
+                if cap_mode=="borrow_mut" {
+                    borrow_flag="2";
+                    if mode=="f" {mode="m";}
+                }else {if cap_mode=="borrow" && borrow_flag=="0" {borrow_flag="1";}}
+                cap_names=join(cap_names,name,"|");
+                if caps!="" {caps=concat(caps,";");}
+                caps=join(caps,name,join(":",cap_mode,concat(":",tag)));
+                cap_modes=join(cap_modes,cap_mode,"|");
+                cap_tags=concat(cap_tags,tag);
+                if !take(",") {break;}
+            }
+        }
+        need("]");
+    }
+    return ClosureCaptures(mode,caps,cap_names,borrow_flag,rec_name,true);
+}
+// First sight of a closure literal at a site: register its
+// environment record and queue the body job, in original order.
+// Returns the env name, or "" for the original early return "0".
+function closure_register_env(site:long long,body_offset:long long,key:string,signature:string,param_names:string,captures:ClosureCaptures):string {
+    let mode=captures.mode;let caps=captures.caps;
+    let borrow_flag=captures.borrow_flag;let rec_name=captures.rec_name;
+    closure_env_serial=closure_env_serial+1;
+    let env_name=join("__nx_env_",number(closure_env_serial),"");
+    let fields="";let layout="";let resource=mode!="f" || borrow_flag!="0";
+    let rest=caps;
+    while rest!="" {
+        let sep=split_at(rest,';');
+        let entry=substr(rest,0,sep);
+        let first=split_at(entry,':');
+        let name=substr(entry,0,first);
+        let tail=substr(entry,first+1,len(entry));
+        let second=split_at(tail,':');
+        let cap_mode=substr(tail,0,second);
+        let tag=substr(tail,second+1,len(tail));
+        let field_tag=tag;
+        if cap_mode=="borrow" || cap_mode=="borrow_mut" {field_tag="v";}
+        if resource_kind(tag) {resource=true;}
+        fields=join(fields,field_tag,concat(name,","));
+        if layout!="" {layout=concat(layout,", ");}
+        layout=concat(layout,llvm(field_tag));
+        if sep>=(long long)len(rest) {rest="";}else {rest=substr(rest,sep+1,len(rest));}
+    }
+    if fields=="" {fields="v__pad,";layout="i64";}
+    let meta=join(mode,"|e|",signature);
+    meta=join(meta,"|",borrow_flag);
+    meta=join(meta,"|",rec_name);
+    meta=join(meta,"|",caps);
+    meta=join(meta,"|",join(param_names,"|","00"));
+    closure_register_type(env_name,fields,layout,resource,meta);
+    ce_bucket(key,join(join("e",key,":"),env_name,"."));
+    closure_env_list=join(closure_env_list,env_name,"|");
+    let stored=closure_body_at(site);
+    if stored=="" {
+        reject("closure literal in an unsupported position");return "";
+    }
+    mark=0;let stored_offset=read_number(stored);
+    let tree=substr(stored,mark,len(stored));
+    if stored_offset!=body_offset {reject("closure literal span mismatch");return "";}
+    if !listed(closure_queued,env_name) {
+        closure_queued=join(closure_queued,env_name,"|");
+        closure_append_job(join(record_part(env_name),record_part(tree),
+            join(record_part(number(body_offset)),record_part(type_names),
+                join(record_part(actuals),record_part(record_env),record_part(record_context)))));
+    }
+    return env_name;
+}
+function closure_literal(hint:string):string {
+    if separate_units {reject("closures are not supported in separate-units mode");return "0";}
+    if in_interrupt {reject("closures are not supported in an interrupt handler");return "0";}
+    let site=start;
+    need("closure");
+    let mode="f";
+    if take("mut") {mode="m";}else {if take("once") {mode="o";}}
+    let captures=closure_parse_captures(mode);
+    if !captures.ok {return "0";}
+    mode=captures.mode;let caps=captures.caps;let cap_names=captures.names;
+    let borrow_flag=captures.borrow_flag;let rec_name=captures.rec_name;
+    let sig=closure_parse_params();
+    if bad {return "0";}
+    let param_names=sig.names;
+    while param_names!="" {
+        let sep=split_at(param_names,',');
+        let param=substr(param_names,0,sep);
+        if listed(cap_names,param) {
+            reject(join("closure parameter shadows a capture: ",param,""));return "0";
+        }
+        if sep>=(long long)len(param_names) {param_names="";}else {param_names=substr(param_names,sep+1,len(param_names));}
+    }
+    if token!="{" {reject("closure literal requires a body");return "0";}
+    let body_offset=start;
+    let signature=concat(sig.result,sig.tags);
+    let key=join(number(site),"|",join(actuals,"|",join(record_context,"|",enclosing_type)));
+    let env_name=lookup_text(ce_bucket(key,""),key);
+    let env_tag="";
+    if env_name=="" {
+        env_name=closure_register_env(site,body_offset,key,signature,sig.names,captures);
+        if env_name=="" {return "0";}
+    }
+    env_tag=record_id(env_name);
+    let slot=allocate(llvm(env_tag));
+    let rest=caps;let index=0;
+    while rest!="" {
+        let sep=split_at(rest,';');
+        let entry=substr(rest,0,sep);
+        let first=split_at(entry,':');
+        let name=substr(entry,0,first);
+        let tail=substr(entry,first+1,len(entry));
+        let second=split_at(tail,':');
+        let cap_mode=substr(tail,0,second);
+        let tag=substr(tail,second+1,len(tail));
+        let value=closure_capture_value(name,cap_mode,tag);
+        if bad {return "0";}
+        let ptr=field_pointer(env_name,slot,index);
+        if cap_mode=="rec" {
+            line(join("store %rec_",type_name(tag),concat(" zeroinitializer, ptr ",ptr)));
+        }else {
+            store_value(ptr,value);
+        }
+        index=index+1;
+        if sep>=(long long)len(rest) {rest="";}else {rest=substr(rest,sep+1,len(rest));}
+    }
+    if caps=="" {
+        store_value(field_pointer(env_name,slot,0),Operand("v","0"));
+    }
+    if rec_name!="-" {closure_rec_pending=rec_name;}
+    need("{");let depth=1;
+    while !bad && depth>0 {
+        if token=="" {reject("unclosed closure body");return "0";}
+        if token=="{" {depth=depth+1;}
+        if token=="}" {depth=depth-1;}
+        advance();
+    }
+    return load_slot(env_tag,slot);
+}
+function lower_closure_job(offset:long long):long long {
+    closure_flatten_jobs();
+    mark=offset;
+    let env_name=read_part_n(closure_jobs,closure_jobs_total);
+    let tree=read_part_n(closure_jobs,closure_jobs_total);
+    let body_offset=0;let offset_text=read_part_n(closure_jobs,closure_jobs_total);
+    for i in range(0,len(offset_text)) {body_offset=body_offset*10+((long long)offset_text[i]-'0');}
+    let saved_type_names=type_names;let saved_actuals=actuals;
+    let saved_record_env=record_env;let saved_record_context=record_context;
+    let job_type_names=read_part_n(closure_jobs,closure_jobs_total);
+    let job_actuals=read_part_n(closure_jobs,closure_jobs_total);
+    let job_record_env=read_part_n(closure_jobs,closure_jobs_total);
+    let job_record_context=read_part_n(closure_jobs,closure_jobs_total);
+    let next=mark;
+    let meta=closure_meta(env_name);
+    let signature=closure_field(meta,2);
+    let result=tag_at(signature,0);
+    let saved_enclosing=enclosing_type;let saved_mode=method_mode;
+    let saved_returning=returning;let saved_inside=inside;
+    let saved_interrupt=in_interrupt;let saved_cursor=cursor;
+    let saved_token=token;let saved_start=start;let saved_mark=mark;
+    flatten_statements();
+    let saved_statements=statements;let saved_statements_len=statements_len;
+    let saved_node_pos=node_pos;let saved_owner_site=owner_site;
+    enclosing_type=env_name;
+    let saved_in_env=closure_in_env;closure_in_env=true;
+    method_mode="m";if closure_field(meta,0)=="f" {method_mode="c";}
+    returning=result;type_names=job_type_names;actuals=job_actuals;
+    record_env=job_record_env;record_context=job_record_context;
+    statements=tree;statements_len=(long long)len(tree);node_pos=0;
+    cursor=body_offset;advance();
+    let params="ptr %this";let index=0;let i=(long long)len(result);
+    while i<(long long)len(signature) {
+        let tag=tag_at(signature,i);
+        params=join(params,", ",join(llvm(tag)," %",join(tag,concat("arg",number(index)),"")));
+        i=i+(long long)len(tag);index=index+1;
+    }
+    let dbg_suffix=dbg_begin(join("mini_",env_name,"$$call"),"closure",body_offset);
+    let end=function_end;
+    if debug_info {end=join(substr(function_end,0,(long long)len(function_end)-2),dbg_suffix," {");}
+    panic_register_symbol(join(substr(function_prefix,2,len(function_prefix)),member_id(env_name,"call"),""),"closure");
+    line(join(join("define internal ",llvm(result),function_prefix),member_id(env_name,"call"),join("(",params,end)));
+    line("br label %alloc\nentry:");
+    statement_at=body_offset;cfg_begin(member_id(env_name,"call"));
+    binding_reset_modules();
+    let self_mode="r";if method_mode=="c" {self_mode="R";}
+    dbg_set_args(1+tag_count(substr(signature,(long long)len(result),(long long)len(signature))));
+    declare_slot("self",self_mode,concat("%this,",record_id(env_name)));
+    let names=closure_field(meta,6);index=0;i=(long long)len(result);
+    while i<(long long)len(signature) {
+        let tag=tag_at(signature,i);
+        let sep=split_at(names,',');
+        let name=substr(names,0,sep);
+        bind(name,Operand(tag,join("%",tag,concat("arg",number(index)))),false);
+        if sep>=(long long)len(names) {names="";}else {names=substr(names,sep+1,len(names));}
+        i=i+(long long)len(tag);index=index+1;
+    }
+    inside=true;in_interrupt=false;
+    let done=block();
+    if !done && !bad {
+        if result=="o" {release(false);line("ret void");}
+        else {reject("missing return in closure body");}
+    }
+    finish_body();
+    enclosing_type=saved_enclosing;method_mode=saved_mode;closure_in_env=saved_in_env;
+    returning=saved_returning;inside=saved_inside;
+    in_interrupt=saved_interrupt;cursor=saved_cursor;
+    token=saved_token;start=saved_start;mark=saved_mark;
+    statements=saved_statements;statements_len=saved_statements_len;
+    node_pos=saved_node_pos;owner_site=saved_owner_site;
+    type_names=saved_type_names;actuals=saved_actuals;
+    record_env=saved_record_env;record_context=saved_record_context;
+    return next;
+}
+function closure_ir_params(signature:string,first:string):string {
+    let params=first;let index=0;let i=(long long)len(tag_at(signature,0));
+    while i<(long long)len(signature) {
+        let tag=tag_at(signature,i);
+        if params!="" {params=concat(params,", ");}
+        params=join(params,llvm(tag)," %carg");
+        params=concat(params,number(index));
+        i=i+(long long)len(tag);index=index+1;
+    }
+    return params;
+}
+function closure_ir_args(signature:string,first:string):string {
+    let args=first;let index=0;let i=(long long)len(tag_at(signature,0));
+    while i<(long long)len(signature) {
+        let tag=tag_at(signature,i);
+        if args!="" {args=concat(args,", ");}
+        args=join(args,llvm(tag)," %carg");
+        args=concat(args,number(index));
+        i=i+(long long)len(tag);index=index+1;
+    }
+    return args;
+}
+function closure_emit_constructor(name:string):void {
+    let fields=record_fields(name);
+    let params="";let index=0;let i=0;let limit=(long long)len(fields);
+    while i<limit {
+        let tag=tag_at(fields,i);
+        if params!="" {params=concat(params,", ");}
+        params=join(params,llvm(tag)," %carg");
+        params=concat(params,number(index));
+        while i<limit && text_byte(fields,i,limit)!=',' {i=i+1;}
+        i=i+1;index=index+1;
+    }
+    panic_register_symbol(join(substr(function_prefix,2,len(function_prefix)),member_id(name,"constructor"),""),"closure.constructor");
+    line(join(join("define internal %rec_",name,function_prefix),member_id(name,"constructor"),join("(",params,") {")));
+    line(join("%slot = alloca %rec_",name,""));
+    i=0;index=0;
+    while i<limit {
+        let tag=tag_at(fields,i);
+        let ptr=fresh("%field");
+        line(join(ptr," = getelementptr %rec_",join(name,", ptr %slot, i32 0, i32 ",number(index))));
+        store_value(ptr,Operand(tag,concat("%carg",number(index))));
+        while i<limit && text_byte(fields,i,limit)!=',' {i=i+1;}
+        i=i+1;index=index+1;
+    }
+    let value=fresh(concat("%",record_id(name)));
+    line(join(value," = load %rec_",join(name,", ptr %slot","")));
+    line(join("ret %rec_",name,concat(" ",value)));
+    line("}");
+}
+function closure_emit_named(name:string):void {
+    let meta=closure_meta(name);
+    let signature=closure_field(meta,2);
+    let result=tag_at(signature,0);
+    closure_emit_constructor(name);
+    panic_register_symbol(join(substr(function_prefix,2,len(function_prefix)),member_id(name,"call"),""),"closure.call");
+    line(join(join("define internal ",llvm(result),function_prefix),member_id(name,"call"),
+        join("(",closure_ir_params(signature,"ptr %this"),") {")));
+    let call_ptr=fresh("%field");let env_ptr=fresh("%field");
+    line(join(call_ptr," = getelementptr %rec_",join(name,", ptr %this, i32 0, i32 0","")));
+    line(join(env_ptr," = getelementptr %rec_",join(name,", ptr %this, i32 0, i32 2","")));
+    let call_addr=load_slot("v",call_ptr);
+    let env_addr=load_slot("v",env_ptr);
+    let fn_ptr=fresh("%p");
+    line(join(fn_ptr," = inttoptr i64 ",join(call_addr," to ptr","")));
+    let args=closure_ir_args(signature,join("i64 ",env_addr,""));
+    if result=="o" {
+        line(join("call void ",join(fn_ptr,"(",concat(args,")")),""));
+        line("ret void");
+    }else {
+        let value=fresh(concat("%",result));
+        line(join(value," = call ",join(llvm(result)," ",join(fn_ptr,"(",concat(args,")")))));
+        line(join("ret ",llvm(result),concat(" ",value)));
+    }
+    line("}");
+    panic_register_symbol(join(substr(function_prefix,2,len(function_prefix)),member_id(name,"destructor"),""),"closure.destructor");
+    line(join(join("define internal void",function_prefix,""),member_id(name,"destructor"),"(ptr %this) {"));
+    let own_ptr=fresh("%field");let clean_ptr=fresh("%field");
+    line(join(own_ptr," = getelementptr %rec_",join(name,", ptr %this, i32 0, i32 3","")));
+    line(join(clean_ptr," = getelementptr %rec_",join(name,", ptr %this, i32 0, i32 1","")));
+    line(join(env_ptr," = getelementptr %rec_",join(name,", ptr %this, i32 0, i32 2","")));
+    let own=load_slot("b",own_ptr);
+    branch(own,"closure_clean","closure_done");
+    label("closure_clean");
+    let clean_addr=load_slot("v",clean_ptr);
+    let clean_fn=fresh("%p");
+    line(join(clean_fn," = inttoptr i64 ",join(clean_addr," to ptr","")));
+    let env_value=load_slot("v",env_ptr);
+    line(join("call void ",join(clean_fn,"(i64 ",concat(env_value,")")),""));
+    jump("closure_done");label("closure_done");
+    line("ret void\n}");
+}
+function closure_emit_env(name:string):void {
+    let meta=closure_meta(name);
+    let signature=closure_field(meta,2);
+    let result=tag_at(signature,0);
+    closure_emit_constructor(name);
+    if resource_kind(record_id(name)) {
+        panic_register_symbol(join(substr(function_prefix,2,len(function_prefix)),member_id(name,"destructor"),""),"closure.destructor");
+    line(join(join("define internal void",function_prefix,""),member_id(name,"destructor"),"(ptr %this) {"));
+        line("ret void\n}");
+    }
+    if !listed(closure_erased_list,name) {return;}
+    panic_register_symbol(join("mini___nx_tramp_",name,""),"closure.trampoline");
+    line(join(join("define internal ",llvm(result)," @mini___nx_tramp_"),name,
+        join("(",closure_ir_params(signature,"i64 %env"),") {")));
+    line("%envptr = inttoptr i64 %env to ptr");
+    let args=closure_ir_args(signature,"ptr %envptr");
+    if result=="o" {
+        line(join(join("call void",function_prefix,member_id(name,"call")),join("(",args,")"),""));
+        line("ret void");
+    }else {
+        let value=fresh(concat("%",result));
+        line(join(value," = call ",join(join(llvm(result),function_prefix,member_id(name,"call")),join("(",args,")"),"")));
+        line(join("ret ",llvm(result),concat(" ",value)));
+    }
+    line("}");
+    panic_register_symbol(join("mini___nx_clean_",name,""),"closure.cleanup");
+    line(join("define internal void @mini___nx_clean_",name,"(i64 %env) {"));
+    line("%envptr = inttoptr i64 %env to ptr");
+    if resource_kind(record_id(name)) {
+        line(join("call void @cleanup$",name,"(ptr %envptr)"));
+    }
+    line(join("call void @",heap_symbol("free"),"(ptr %envptr)"));
+    line("ret void\n}");
+}
+function closure_emit_synthesized():void {
+    if !writing {return;}
+    let rest=closure_named_list;
+    while rest!="" {
+        let sep=split_at(rest,'|');
+        closure_emit_named(substr(rest,0,sep));
+        rest=substr(rest,sep+1,len(rest));
+    }
+    rest=closure_env_list;
+    while rest!="" {
+        let sep=split_at(rest,'|');
+        closure_emit_env(substr(rest,0,sep));
+        rest=substr(rest,sep+1,len(rest));
+    }
+}
+function closure_call_receiver(ty:string,ptr:string,fixed:bool,mode:string,site:long long,consume_at:long long):string {
+    let meta=closure_meta(ty);
+    let id=member_id(ty,"call");
+    let idx=find(mm_bucket(id,""),id,false);
+    if idx<0 {reject(join("value is not callable: ",ty,""));return "0";}
+    if meta!="" && closure_field(meta,0)=="o" {
+        if consume_at==-1 {reject("FnOnce call requires a named binding; move it to a local first");return "0";}
+        if fixed {reject("FnOnce call requires a mutable binding");return "0";}
+    }
+    if fixed && entry_marker(mm_bucket(id,""),idx)!='c' {
+        reject("mutable method requires mutable receiver");return "0";
+    }
+    let result=invoke_with_receiver(id,site,mode,ptr,"");
+    if meta!="" && closure_field(meta,0)=="o" && !bad {
+        destroy_object(join(ptr,",",record_id(ty)));
+        if consume_at>=0 {consume_slot(consume_at,"FnOnce call");}
+    }
+    return result;
+}
+function closure_direct_call(key:string,mode:string,site:long long,invoke_form:bool):string {
+    if invoke_form {
+        if token=="," {advance();}
+        else {if token!=")" {reject("expected , or ) in invoke");return "0";}}
+    }else {need("(");}
+    let capture=closure_capture_receiver(key);
+    if capture.found {
+        return closure_call_receiver(capture.ty,capture.ptr,capture.fixed,mode,site,-1);
+    }
+    let at=find_binding(key,false);
+    if at<0 || !contains_byte("rR&^",binding_tag_byte(at)) {
+        reject(join("value is not callable: ",key,""));return "0";
+    }
+    if consumed(at,key) {return "0";}
+    if closure_borrow_access(binding_root(at),key,true,true) {return "0";}
+    let data=binding_payload(at);let sep=split_at(data,',');
+    let ty=type_name(substr(data,sep+1,len(data)));
+    let fixed=binding_tag(at)=="R" || binding_tag(at)=="^";
+    return closure_call_receiver(ty,substr(data,0,sep),fixed,mode,site,at);
+}
+function closure_field_info(key:string,field_name:string):ClosureReceiver {
+    if !closure_seen {return ClosureReceiver("","",false,false);}
+    let at=find_binding(key,false);
+    if at<0 || !contains_byte("rR&^",binding_tag_byte(at)) {
+        return ClosureReceiver("","",false,false);
+    }
+    let data=binding_payload(at);let sep=split_at(data,',');
+    let owner=type_name(substr(data,sep+1,len(data)));
+    let fields=record_fields(owner);let i=0;let j=0;
+    while i<(long long)len(fields) {
+        let begin=i;while fields[i]!=',' {i=i+1;}
+        if matches(fields,tag_end(fields,begin),i,field_name) {
+            let tag=tag_at(fields,begin);
+            if !is_record(tag) {return ClosureReceiver("","",false,false);}
+            let ty=type_name(tag);
+            if closure_meta(ty)=="" && find(mm_bucket(member_id(ty,"call"),""),member_id(ty,"call"),false)<0 {
+                return ClosureReceiver("","",false,false);
+            }
+            let fixed=binding_tag(at)=="R" || binding_tag(at)=="^";
+            return ClosureReceiver(ty,field_pointer(owner,substr(data,0,sep),j),fixed,true);
+        }
+        i=i+1;j=j+1;
+    }
+    return ClosureReceiver("","",false,false);
+}
+function closure_field_call(key:string,field_name:string,mode:string,site:long long,invoke_form:bool):string {
+    if invoke_form {
+        if token=="," {advance();}
+        else {if token!=")" {reject("expected , or ) in invoke");return "0";}}
+    }else {need("(");}
+    let info=closure_field_info(key,field_name);
+    if !info.found {reject("field is not callable");return "0";}
+    return closure_call_receiver(info.ty,info.ptr,info.fixed,mode,site,-1);
+}
+function closure_callable_binding(key:string):bool {
+    if !closure_seen {return false;}
+    let capture=closure_capture_receiver(key);
+    if capture.found {return true;}
+    let at=find_binding(key,false);
+    if at<0 || !contains_byte("rR&^",binding_tag_byte(at)) {return false;}
+    let data=binding_payload(at);let sep=split_at(data,',');
+    let ty=type_name(substr(data,sep+1,len(data)));
+    return closure_meta(ty)!="" ||
+        find(mm_bucket(member_id(ty,"call"),""),member_id(ty,"call"),false)>=0;
+}
+function closure_invoke(mode:string,site:long long):string {
+    if token=="closure" {
+        let value=closure_literal("");
+        if bad {return "0";}
+        let tag=kind_of(value);
+        let slot=allocate(llvm(tag));
+        store_value(slot,Operand(tag,value));
+        if token=="," {advance();}
+        else {if token!=")" {reject("expected , or ) in invoke");return "0";}}
+        let result=closure_call_receiver(type_name(tag),slot,false,mode,site,-2);
+        closure_borrow_clear_pending();
+        if closure_meta_of(tag)!="" && closure_field(closure_meta_of(tag),0)!="o" && resource_kind(tag) {
+            destroy_object(join(slot,",",tag));
+        }
+        return result;
+    }
+    if token!="" && alpha(token[0]) {
+        let saved_cursor=cursor;let saved_start=start;let saved_token=token;
+        let key=token;advance();
+        if token=="," || token==")" {
+            if closure_callable_binding(key) {
+                return closure_direct_call(key,mode,site,true);
+            }
+        }
+        if token=="." {
+            advance();let field_name=token;advance();
+            let info=closure_field_info(key,field_name);
+            if (token=="," || token==")") && info.found {
+                return closure_field_call(key,field_name,mode,site,true);
+            }
+        }
+        cursor=saved_cursor;start=saved_start;token=saved_token;
+    }
+    return invoke_direct("invoke",site,mode);
+}
+function closure_param_shadow(name:string):bool {
+    if !closure_in_env {return false;}
+    let meta=closure_meta(enclosing_type);
+    if meta=="" || closure_field(meta,1)!="e" {return false;}
+    let names=closure_field(meta,6);
+    while names!="" {
+        let sep=split_at(names,',');
+        if substr(names,0,sep)==name {return true;}
+        if sep>=(long long)len(names) {names="";}else {names=substr(names,sep+1,len(names));}
+    }
+    return false;
+}
+function closure_borrow_slot_active(slot:string):bool {
+    let rest=closure_borrows;
+    while rest!="" {
+        let sep=split_at(rest,';');
+        let entry=substr(rest,0,sep);
+        if closure_borrow_active(entry) && closure_borrow_field(entry,3)==slot {return true;}
+        if sep>=(long long)len(rest) {rest="";}else {rest=substr(rest,sep+1,len(rest));}
+    }
+    return false;
+}
+function closure_skip_literal():bool {
+    if token!="closure" {return false;}
+    let saved_cursor=cursor;let saved_start=start;advance();
+    if token!="mut" && token!="once" && token!="[" && token!="(" {
+        cursor=saved_cursor;start=saved_start;token="closure";return false;
+    }
+    while !bad && token!="{" {
+        if token=="" || token==";" || token=="}" {
+            reject("closure literal requires a body");return true;
+        }
+        advance();
+    }
+    let depth=0;
+    while !bad {
+        if token=="" {reject("unclosed closure body");return true;}
+        if token=="{" {depth=depth+1;}
+        if token=="}" {depth=depth-1;}
+        advance();
+        if depth==0 {break;}
+    }
+    return true;
+}
+
+// Panic statements (0.80): panic/unreachable are terminal like
+// return; assert evaluates its message only on the failure
+// path (token offset recorded, skipped, then lowered inside
+// the failure block with ownership state restored afterwards,
+// because the success path never evaluates it). Messages are
+// legacy string or f-string; String users call .to_string().
+function panic_message():string {
+    let v=expression("s");
+    if kind_of(v)!="s" {reject("panic message must be string");return "null";}
+    return v;
+}
+function statement_panic(kind:string):bool {
+    if in_interrupt {reject("panic/assert/unreachable are not allowed in an interrupt handler");return false;}
+    advance();need("(");
+    if kind=="assert" {
+        let cond=expression("");
+        if kind_of(cond)!="b" {reject("assert requires a bool condition");return false;}
+        let msg_at=-1;let msg_cursor=0;
+        if take(",") {
+            msg_at=start;msg_cursor=cursor;
+            let depth=0;
+            while !bad && token!="" {
+                if token=="(" || token=="[" || token=="{" {depth=depth+1;}
+                if token==")" || token=="]" || token=="}" {
+                    if depth==0 {break;}
+                    depth=depth-1;
+                }
+                advance();
+            }
+        }
+        need(")");need(";");
+        if bad {return false;}
+        let ok=fresh("assert_ok");let fail=fresh("assert_fail");
+        branch(cond,ok,fail);label(fail);
+        let msg="null";
+        if msg_at>=0 {
+            let saved_table=binding_capture();
+            let saved_views=views;let saved_exposed=exposed_slots;
+            let saved_live=live_slots;
+            let resume_cursor=cursor;let resume_start=start;
+            let resume_token=token;
+            cursor=msg_at;advance();
+            msg=panic_message();
+            cursor=resume_cursor;start=resume_start;token=resume_token;
+            binding_restore(saved_table);
+            views=saved_views;exposed_slots=saved_exposed;
+            live_slots=saved_live;
+        }
+        panic_call("assertion failed",msg);
+        label(ok);return false;
+    }
+    let msg="null";
+    if token!=")" {msg=panic_message();}
+    need(")");need(";");
+    if bad {return false;}
+    if kind=="panic" {panic_call("explicit panic",msg);}
+    else {panic_call("unreachable code reached",msg);}
+    return true;
+}

@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: MIT
+// Python zipfile module (0.67 tier 2) subset: read/write ZIP
+// archives (stored + deflate) with pure-Nox container logic;
+// deflate/inflate via the zlib seam (labelled). CRC verified on
+// read. Interoperates with CPython zipfile both ways (tested).
+// Errors: err 1 BadZipFile, 2 unsupported feature (zip64,
+// encryption, multi-disk, unknown method), 27 too large, errno
+// for files. Writestr timestamps default to 1980-01-01 for
+// determinism (Python uses now; documented divergence).
+import "zlib.nx";
+import "io.nx";
+import "os.nx";
+
+function zipfile_ZIP_STORED():long long {return 0;}
+function zipfile_ZIP_DEFLATED():long long {return 8;}
+class PyZipInfo {
+    public let filename:String;
+    public let file_size:long long;
+    public let compress_size:long long;
+    public let crc:unsigned long long;
+    public let compress_type:long long;
+    public let date_year:long long;
+    public let date_month:long long;
+    public let date_day:long long;
+    public constructor(filename:String,file_size:long long,
+                       compress_size:long long,
+                       crc:unsigned long long,
+                       compress_type:long long,year:long long,
+                       month:long long,day:long long) {
+        self.filename=move filename;
+        self.file_size=file_size;
+        self.compress_size=compress_size;
+        self.crc=crc;
+        self.compress_type=compress_type;
+        self.date_year=year;
+        self.date_month=month;
+        self.date_day=day;
+    }
+    public const function clone():PyZipInfo {
+        return PyZipInfo(self.filename.clone(),self.file_size,
+            self.compress_size,self.crc,self.compress_type,
+            self.date_year,self.date_month,self.date_day);
+    }
+    public const function is_dir():bool {
+        return self.filename.length()>0
+            && self.filename.byte_at(self.filename.length()-1)==47;
+    }
+}
+class PyZipWriter {
+    private let names:Vector<String>;
+    private let datas:Vector<String>;
+    private let methods:Vector<long long>;
+    public constructor() {
+        self.names=Vector<String>();
+        self.datas=Vector<String>();
+        self.methods=Vector<long long>();
+    }
+    public function writestr(name:string,data:String,
+                             compress_type:long long):void {
+        self.names.push(String.from(name));
+        self.datas.push(move data);
+        self.methods.push(compress_type);
+    }
+    public function write_file(path:string,arcname:string,
+                               compress_type:long long):Result<long long,int> {
+        let size_r=os_path_getsize(path);
+        if size_r.is_err() {
+            return Result<long long,int>.err(size_r.unwrap_err());
+        }
+        let data_r=io_open_read_bytes(path,size_r.unwrap());
+        if data_r.is_err() {
+            return Result<long long,int>.err(data_r.unwrap_err());
+        }
+        self.writestr(arcname,data_r.take(),compress_type);
+        return Result<long long,int>.ok(0);
+    }
+    public function namelist():Vector<String> {
+        let out=Vector<String>();
+        for i in range(0,self.names.length()) {
+            let item=self.names.remove(0);
+            out.push(item.clone());
+            self.names.push(move item);
+        }
+        return move out;
+    }
+    public function to_bytes():Result<String,int> {
+        if self.names.length()>65535 {
+            return Result<String,int>.err(2);
+        }
+        let out=String();
+        let central=String();
+        for index in range(0,self.names.length()) {
+            let name=self.names.remove(0);
+            self.names.push(name.clone());
+            let data=self.datas.remove(0);
+            self.datas.push(data.clone());
+            let method=self.methods.at(index);
+            let crc=zlib_crc32(data.clone());
+            let compressed=data.clone();
+            if method==zipfile_ZIP_DEFLATED() {
+                let deflated=zlib_raw_deflate(data.clone(),-1);
+                if deflated.is_err() {
+                    return Result<String,int>.err(
+                        deflated.unwrap_err());
+                }
+                compressed.clear();
+                compressed.append_owned(deflated.take());
+            }else {
+                if method!=zipfile_ZIP_STORED() {
+                    return Result<String,int>.err(2);
+                }
+            }
+            let offset=out.length();
+            // Local file header.
+            out.append_owned(pyi2_u32le_bytes(67324752));
+            out.append_owned(pyi2_u16le_bytes(20));
+            out.append_owned(pyi2_u16le_bytes(2048));
+            out.append_owned(pyi2_u16le_bytes(method));
+            out.append_owned(pyi2_u16le_bytes(0));
+            out.append_owned(pyi2_u16le_bytes(33));
+            out.append_owned(pyi2_u32le_bytes(crc));
+            out.append_owned(pyi2_u32le_bytes((unsigned long long)compressed.length()));
+            out.append_owned(pyi2_u32le_bytes((unsigned long long)data.length()));
+            out.append_owned(pyi2_u16le_bytes(name.length()));
+            out.append_owned(pyi2_u16le_bytes(0));
+            out.append_owned(name.clone());
+            out.append_owned(compressed.clone());
+            // Central directory entry.
+            central.append_owned(pyi2_u32le_bytes(33639248));
+            central.append_owned(pyi2_u16le_bytes(20));
+            central.append_owned(pyi2_u16le_bytes(20));
+            central.append_owned(pyi2_u16le_bytes(2048));
+            central.append_owned(pyi2_u16le_bytes(method));
+            central.append_owned(pyi2_u16le_bytes(0));
+            central.append_owned(pyi2_u16le_bytes(33));
+            central.append_owned(pyi2_u32le_bytes(crc));
+            central.append_owned(pyi2_u32le_bytes((unsigned long long)compressed.length()));
+            central.append_owned(pyi2_u32le_bytes((unsigned long long)data.length()));
+            central.append_owned(pyi2_u16le_bytes(name.length()));
+            central.append_owned(pyi2_u16le_bytes(0));
+            central.append_owned(pyi2_u16le_bytes(0));
+            central.append_owned(pyi2_u16le_bytes(0));
+            central.append_owned(pyi2_u16le_bytes(0));
+            central.append_owned(pyi2_u32le_bytes(0));
+            central.append_owned(pyi2_u32le_bytes((unsigned long long)offset));
+            central.append_owned(name.clone());
+        }
+        let central_offset=out.length();
+        out.append_owned(central.clone());
+        out.append_owned(pyi2_u32le_bytes(101010256));
+        out.append_owned(pyi2_u16le_bytes(0));
+        out.append_owned(pyi2_u16le_bytes(0));
+        out.append_owned(pyi2_u16le_bytes(self.names.length()));
+        out.append_owned(pyi2_u16le_bytes(self.names.length()));
+        out.append_owned(pyi2_u32le_bytes((unsigned long long)central.length()));
+        out.append_owned(pyi2_u32le_bytes((unsigned long long)central_offset));
+        out.append_owned(pyi2_u16le_bytes(0));
+        return Result<String,int>.ok(move out);
+    }
+    public function write_to_file(path:string):Result<long long,int> {
+        let bytes=self.to_bytes();
+        if bytes.is_err() {
+            return Result<long long,int>.err(bytes.unwrap_err());
+        }
+        return io_open_write_bytes(path,bytes.take());
+    }
+}
+class PyZipReader {
+    private let data:String;
+    private let infos:Vector<PyZipInfo>;
+    private let offsets:Vector<long long>;
+    public constructor(data:String,infos:Vector<PyZipInfo>,
+                       offsets:Vector<long long>) {
+        self.data=move data;
+        self.infos=move infos;
+        self.offsets=move offsets;
+    }
+    public function namelist():Vector<String> {
+        let out=Vector<String>();
+        for i in range(0,self.infos.length()) {
+            let info=self.infos.remove(0);
+            out.push(info.filename.clone());
+            self.infos.push(move info);
+        }
+        return move out;
+    }
+    public function infolist():Vector<PyZipInfo> {
+        let out=Vector<PyZipInfo>();
+        for i in range(0,self.infos.length()) {
+            let info=self.infos.remove(0);
+            out.push(info.clone());
+            self.infos.push(move info);
+        }
+        return move out;
+    }
+    private function find_info(name:string):long long {
+        let found:long long=-1;
+        for i in range(0,self.infos.length()) {
+            let info=self.infos.remove(0);
+            let matches=info.filename.equals_text(name);
+            self.infos.push(move info);
+            if matches && found<0 {found=i;}
+        }
+        return found;
+    }
+    private function info_at(index:long long):PyZipInfo {
+        for i in range(0,index) {
+            let info=self.infos.remove(0);
+            self.infos.push(move info);
+        }
+        let head=self.infos.remove(0);
+        let copy=head.clone();
+        self.infos.push(move head);
+        for i in range(0,self.infos.length()-index-1) {
+            let info=self.infos.remove(0);
+            self.infos.push(move info);
+        }
+        return move copy;
+    }
+    public function read(name:string):Result<String,int> {
+        let index=self.find_info(name);
+        if index<0 {return Result<String,int>.err(2);}
+        let info=self.info_at(index);
+        let offset=self.offsets.at(index);
+        if offset+30>self.data.length()
+            || pyi2_get_u32le(self.data.clone(),offset)!=67324752 {
+            return Result<String,int>.err(1);
+        }
+        let name_len=pyi2_get_u16le(self.data.clone(),offset+26);
+        let extra_len=pyi2_get_u16le(self.data.clone(),offset+28);
+        let data_start=offset+30+name_len+extra_len;
+        if data_start+info.compress_size>self.data.length() {
+            return Result<String,int>.err(1);
+        }
+        let compressed=self.data.substring(data_start,
+            data_start+info.compress_size);
+        let plain=String();
+        if info.compress_type==zipfile_ZIP_STORED() {
+            plain.append_owned(move compressed);
+        }else {
+            if info.compress_type==zipfile_ZIP_DEFLATED() {
+                let inflated=zlib_raw_inflate(move compressed,
+                    info.file_size);
+                if inflated.is_err() {
+                    return Result<String,int>.err(
+                        inflated.unwrap_err());
+                }
+                plain.append_owned(inflated.take());
+            }else {
+                return Result<String,int>.err(2);
+            }
+        }
+        if plain.length()!=info.file_size {
+            return Result<String,int>.err(1);
+        }
+        if zlib_crc32(plain.clone())!=info.crc {
+            return Result<String,int>.err(1);
+        }
+        return Result<String,int>.ok(move plain);
+    }
+    public function testzip():Option<String> {
+        let names=self.namelist();
+        while names.length()>0 {
+            let name=names.remove(0);
+            let data=self.read(name.to_string());
+            if data.is_err() {
+                return some<String>(move name);
+            }
+        }
+        return none<String>();
+    }
+    public function extract(name:string,
+                            dest_path:string):Result<long long,int> {
+        if pyi_starts_with(name,"/") || pyi_find(name,"../",0)>=0
+            || name==".." {
+            return Result<long long,int>.err(22);
+        }
+        let data=self.read(name);
+        if data.is_err() {
+            return Result<long long,int>.err(data.unwrap_err());
+        }
+        return io_open_write_bytes(dest_path,data.take());
+    }
+}
+function zipfile_open_bytes(data:String):Result<PyZipReader,int> {
+    if data.length()<22 {return Result<PyZipReader,int>.err(1);}
+    // Find end-of-central-directory record.
+    let eocd:long long=-1;
+    let start=data.length()-22;
+    let limit=data.length()-22-65536;
+    if limit<0 {limit=0;}
+    let pos=start;
+    while pos>=limit {
+        if pyi2_get_u32le(data.clone(),pos)==101010256 {
+            eocd=pos;
+            break;
+        }
+        pos=pos-1;
+    }
+    if eocd<0 {return Result<PyZipReader,int>.err(1);}
+    let disk=pyi2_get_u16le(data.clone(),eocd+4);
+    let count=pyi2_get_u16le(data.clone(),eocd+10);
+    let central_size=pyi2_get_u32le(data.clone(),eocd+12);
+    let central_offset=(long long)pyi2_get_u32le(data.clone(),eocd+16);
+    if disk!=0 {return Result<PyZipReader,int>.err(2);}
+    if count==65535 || central_size==4294967295
+        || central_offset==4294967295 {
+        return Result<PyZipReader,int>.err(2);
+    }
+    let infos=Vector<PyZipInfo>();
+    let offsets=Vector<long long>();
+    let cursor=central_offset;
+    for entry in range(0,count) {
+        if cursor+46>data.length()
+            || pyi2_get_u32le(data.clone(),cursor)!=33639248 {
+            return Result<PyZipReader,int>.err(1);
+        }
+        let flags=pyi2_get_u16le(data.clone(),cursor+8);
+        if (flags & 1)!=0 {return Result<PyZipReader,int>.err(2);}
+        let method=pyi2_get_u16le(data.clone(),cursor+10);
+        let dos_time=pyi2_get_u16le(data.clone(),cursor+12);
+        let dos_date=pyi2_get_u16le(data.clone(),cursor+14);
+        let crc=pyi2_get_u32le(data.clone(),cursor+16);
+        let compress_size=(long long)pyi2_get_u32le(
+            data.clone(),cursor+20);
+        let file_size=(long long)pyi2_get_u32le(
+            data.clone(),cursor+24);
+        let name_len=pyi2_get_u16le(data.clone(),cursor+28);
+        let extra_len=pyi2_get_u16le(data.clone(),cursor+30);
+        let comment_len=pyi2_get_u16le(data.clone(),cursor+32);
+        let local_offset=(long long)pyi2_get_u32le(
+            data.clone(),cursor+42);
+        if compress_size==4294967295 || file_size==4294967295
+            || local_offset==4294967295 {
+            return Result<PyZipReader,int>.err(2);
+        }
+        if cursor+46+name_len>data.length() {
+            return Result<PyZipReader,int>.err(1);
+        }
+        let filename=data.substring(cursor+46,cursor+46+name_len);
+        let year=((dos_date/512)%128)+1980;
+        let month=(dos_date/32)%16;
+        let day=dos_date%32;
+        infos.push(PyZipInfo(move filename,file_size,compress_size,
+            crc,method,year,month,day));
+        offsets.push(local_offset);
+        cursor=cursor+46+name_len+extra_len+comment_len;
+    }
+    return Result<PyZipReader,int>.ok(
+        PyZipReader(move data,move infos,move offsets));
+}
+function zipfile_open_file(path:string):Result<PyZipReader,int> {
+    let size_r=os_path_getsize(path);
+    if size_r.is_err() {
+        return Result<PyZipReader,int>.err(size_r.unwrap_err());
+    }
+    let data_r=io_open_read_bytes(path,size_r.unwrap());
+    if data_r.is_err() {
+        return Result<PyZipReader,int>.err(data_r.unwrap_err());
+    }
+    return zipfile_open_bytes(data_r.take());
+}
+function zipfile_is_zipfile_bytes(data:String):bool {
+    let reader=zipfile_open_bytes(move data);
+    return reader.is_ok();
+}

@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: MIT
+// Ecosystem proof (0.99): the Nox twin of ../go/main.go.
+// Same JSON API, same responses (tests/ecosystem.py runs the
+// identical contract against both): std/web routing +
+// id-based middleware + built-in bearer auth, std/sql over
+// SQLite (driver in-tree, no external module), observability
+// /metrics + /healthz. See ECOSYSTEM.md.
+//
+// Build: cd examples/ecosystem/nix && ../../../nx build
+// (the launcher resolves std: imports; a bare nxc-self build
+// needs the entry file at the tree root, as in tests).
+// Usage: service <port> <db-path> <token> [workers]
+import "std:web/web";
+import "std:sql";
+import "std:observability";
+
+// Compact JSON, byte-identical to Go encoding/json for this
+// API's payloads (std json_dumps uses Python spacing, so the
+// body is assembled with std escaping for the string field).
+function item_json(id:long long,name:String,qty:long long):String {
+    let out=String.from("{\"id\":");
+    out.append_owned(pyi_i64_text(id));
+    out.append(",\"name\":");
+    out.append_owned(json_dumps_utf8(json_string(move name)));
+    out.append(",\"qty\":");
+    out.append_owned(pyi_i64_text(qty));
+    out.append("}");
+    return move out;
+}
+function error_json(message:string):String {
+    let out=String.from("{\"error\":");
+    out.append_owned(json_dumps_utf8(
+        json_string(String.from(message))));
+    out.append("}");
+    return move out;
+}
+
+function open_db(db_path:string):SqlDB {
+    let opened=sql_open("sqlite",db_path);
+    let db=opened.take();
+    db.set_max_open_conns(4);
+    return move db;
+}
+
+class Api extends WebApp {
+    public let db:SqlDB;
+    public let db_ready:bool;
+    public let token:String;
+    public constructor(db_path:string,token:string) {
+        super();
+        self.db=open_db(db_path);
+        self.db_ready=false;
+        self.token=String.from(token);
+    }
+    // Schema init is lazy per worker: the supervisor forks
+    // workers from this process, and a pooled connection
+    // opened before the fork would be shared across workers.
+    // sql_open itself opens no connection; the first request
+    // in each worker creates the table on its own pool.
+    public function ensure_db():bool {
+        if self.db_ready {return true;}
+        let wal=self.db.exec("PRAGMA journal_mode=WAL",
+                             sql_args());
+        if wal.is_err() {return false;}
+        let made=self.db.exec(
+            "CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,qty INTEGER NOT NULL)",
+            sql_args());
+        if made.is_err() {return false;}
+        self.db_ready=true;
+        return true;
+    }
+    // Middleware id 1: request-id echo + service header +
+    // bearer auth (Go: the middleware in main.go; health
+    // probes stay open, /metrics requires auth). The
+    // framework also has a built-in auth hook
+    // (app.auth_token); explicit middleware is used here so
+    // the 401 body is byte-identical to the Go twin.
+    // Metrics/health are the observability opt-ins.
+    public override function handle_middleware_before(
+            ctx:WebContext,middleware_id:long long):WebContext {
+        ctx.response_headers.set("X-Service","ecosystem");
+        let request_id=ctx.header("X-Request-Id");
+        if request_id.is_some() {
+            let value=request_id.take();
+            ctx.response_headers.set("X-Request-Id",
+                                     value.to_string());
+        }
+        if ctx.path.equals_text("/healthz")
+                || ctx.path.equals_text("/readyz")
+                || ctx.path.equals_text("/livez")
+                || ctx.path.equals_text("/startupz") {
+            return move ctx;
+        }
+        let expected=String.from("Bearer ");
+        expected.append_owned(self.token.clone());
+        let given=ctx.headers.get_or("Authorization","");
+        if !secrets_compare_digest(expected.clone(),
+                                   given.clone()) {
+            ctx.respond(401,"application/json",
+                        error_json("unauthorized"));
+        }
+        return move ctx;
+    }
+    public function fail(ctx:WebContext,status:long long,
+                         message:string):WebContext {
+        ctx.respond(status,"application/json",
+                    error_json(message));
+        return move ctx;
+    }
+    public override function handle_route(
+            ctx:WebContext):WebContext {
+        if !self.ensure_db() {
+            return self.fail(move ctx,500,"db error");
+        }
+        if ctx.route_id==1 {return self.list_items(move ctx);}
+        if ctx.route_id==2 {return self.create_item(move ctx);}
+        if ctx.route_id==3 {return self.get_item(move ctx);}
+        if ctx.route_id==4 {return self.update_item(move ctx);}
+        if ctx.route_id==5 {return self.delete_item(move ctx);}
+        if ctx.route_id==6 {return self.stats(move ctx);}
+        // Catch-all (route 7): known path, wrong method is
+        // 405; anything else is 404 — same split and bodies
+        // as the Go dispatcher.
+        if ctx.path.equals_text("/api/items")
+                || ctx.path.equals_text("/api/stats")
+                || ctx.path.starts_with_text("/api/items/") {
+            return self.fail(move ctx,405,
+                             "method not allowed");
+        }
+        return self.fail(move ctx,404,"not found");
+    }
+    public function list_items(ctx:WebContext):WebContext {
+        let rows_r=self.db.query(
+            "SELECT id,name,qty FROM items ORDER BY id",
+            sql_args());
+        if rows_r.is_err() {
+            return self.fail(move ctx,500,"db error");
+        }
+        let rows=rows_r.take();
+        let out=String.from("{\"items\":[");
+        let first=true;
+        while rows.next() {
+            if !first {out.append(",");}
+            first=false;
+            let id_r=rows.scan_int(0);
+            let id=id_r.unwrap();
+            let name_r=rows.scan_text(1);
+            let name=name_r.take();
+            let qty_r=rows.scan_int(2);
+            let qty=qty_r.unwrap();
+            out.append_owned(item_json(id,move name,qty));
+        }
+        out.append("]}");
+        ctx.respond(200,"application/json",move out);
+        return move ctx;
+    }
+    // Shared create/update body validation. Returns qty, or
+    // -1 with name cleared when the body is invalid.
+    public function read_item(body:String):String {
+        let parsed=json_loads_owned(move body);
+        if parsed.is_err() {return String();}
+        let value=parsed.take();
+        let name_field=value.get("name");
+        if name_field.is_none() {return String();}
+        let name_value=name_field.take();
+        let name_r=name_value.as_string();
+        if name_r.is_err() {return String();}
+        let name=name_r.take();
+        if name.length()==0 {return String();}
+        let qty_field=value.get("qty");
+        if qty_field.is_none() {return String();}
+        let qty_value=qty_field.take();
+        let qty_r=qty_value.as_int();
+        if qty_r.is_err() {return String();}
+        let qty=qty_r.unwrap();
+        if qty<0 {return String();}
+        // Pack name+qty for the caller: "<qty>\n<name>".
+        let packed=pyi_i64_text(qty);
+        packed.append("\n");
+        packed.append_owned(name.clone());
+        return move packed;
+    }
+    public function unpack_qty(packed:String):long long {
+        let split=packed.find_byte(10);
+        let head=packed.substring(0,split);
+        let parsed=pyi_parse_i64(head.to_string());
+        return parsed.unwrap();
+    }
+    public function unpack_name(packed:String):String {
+        let split=packed.find_byte(10);
+        return packed.substring(split+1,packed.length());
+    }
+    public function create_item(ctx:WebContext):WebContext {
+        let packed=self.read_item(ctx.body.clone());
+        if packed.length()==0 {
+            return self.fail(move ctx,400,"invalid item");
+        }
+        let qty=self.unpack_qty(packed.clone());
+        let name=self.unpack_name(packed.clone());
+        let args=sql_args();
+        args.push(sql_text(name.to_string()));
+        args.push(sql_int(qty));
+        let inserted=self.db.exec(
+            "INSERT INTO items(name,qty) VALUES(?,?)",
+            move args);
+        if inserted.is_err() {
+            return self.fail(move ctx,500,"db error");
+        }
+        let result=inserted.take();
+        ctx.respond(201,"application/json",
+            item_json(result.last_insert_id,move name,qty));
+        return move ctx;
+    }
+    public function item_id(text:String):long long {
+        let parsed=pyi_parse_i64(text.to_string());
+        if parsed.is_err() {return -1;}
+        return parsed.unwrap();
+    }
+    public function get_item(ctx:WebContext):WebContext {
+        let id=self.item_id(ctx.param_or("id",""));
+        if id<0 {
+            return self.fail(move ctx,404,"item not found");
+        }
+        let args=sql_args();
+        args.push(sql_int(id));
+        let rows_r=self.db.query(
+            "SELECT id,name,qty FROM items WHERE id=?",
+            move args);
+        if rows_r.is_err() {
+            return self.fail(move ctx,500,"db error");
+        }
+        let rows=rows_r.take();
+        if !rows.next() {
+            return self.fail(move ctx,404,"item not found");
+        }
+        let name_r=rows.scan_text(1);
+            let name=name_r.take();
+        let qty_r=rows.scan_int(2);
+            let qty=qty_r.unwrap();
+        ctx.respond(200,"application/json",
+                    item_json(id,move name,qty));
+        return move ctx;
+    }
+    public function update_item(ctx:WebContext):WebContext {
+        let id=self.item_id(ctx.param_or("id",""));
+        if id<0 {
+            return self.fail(move ctx,404,"item not found");
+        }
+        let packed=self.read_item(ctx.body.clone());
+        if packed.length()==0 {
+            return self.fail(move ctx,400,"invalid item");
+        }
+        let qty=self.unpack_qty(packed.clone());
+        let name=self.unpack_name(packed.clone());
+        let args=sql_args();
+        args.push(sql_text(name.to_string()));
+        args.push(sql_int(qty));
+        args.push(sql_int(id));
+        let updated=self.db.exec(
+            "UPDATE items SET name=?,qty=? WHERE id=?",
+            move args);
+        if updated.is_err() {
+            return self.fail(move ctx,500,"db error");
+        }
+        let result=updated.take();
+        if result.rows_affected==0 {
+            return self.fail(move ctx,404,"item not found");
+        }
+        ctx.respond(200,"application/json",
+                    item_json(id,move name,qty));
+        return move ctx;
+    }
+    public function delete_item(ctx:WebContext):WebContext {
+        let id=self.item_id(ctx.param_or("id",""));
+        if id<0 {
+            return self.fail(move ctx,404,"item not found");
+        }
+        let args=sql_args();
+        args.push(sql_int(id));
+        let deleted=self.db.exec(
+            "DELETE FROM items WHERE id=?",move args);
+        if deleted.is_err() {
+            return self.fail(move ctx,500,"db error");
+        }
+        let result=deleted.take();
+        if result.rows_affected==0 {
+            return self.fail(move ctx,404,"item not found");
+        }
+        let out=String.from("{\"deleted\":true,\"id\":");
+        out.append_owned(pyi_i64_text(id));
+        out.append("}");
+        ctx.respond(200,"application/json",move out);
+        return move ctx;
+    }
+    public function stats(ctx:WebContext):WebContext {
+        let rows_r=self.db.query(
+            "SELECT COUNT(*),COALESCE(SUM(qty),0) FROM items",
+            sql_args());
+        if rows_r.is_err() {
+            return self.fail(move ctx,500,"db error");
+        }
+        let rows=rows_r.take();
+        let count:long long=0;
+        let total:long long=0;
+        if rows.next() {
+            let count_r=rows.scan_int(0);
+            count=count_r.unwrap();
+            let total_r=rows.scan_int(1);
+            total=total_r.unwrap();
+        }
+        let out=String.from("{\"count\":");
+        out.append_owned(pyi_i64_text(count));
+        out.append(",\"total_qty\":");
+        out.append_owned(pyi_i64_text(total));
+        out.append("}");
+        ctx.respond(200,"application/json",move out);
+        return move ctx;
+    }
+}
+
+let provider=obs_init("ecosystem");
+health_default_register("db",7,true);
+let _db_status=health_default_set_status(
+    "db",health_UP(),"sqlite ok");
+let port_parsed=pyi_parse_i64(arg(1));
+let app=Api(arg(2),arg(3));
+app.get("/api/items",1);
+app.post("/api/items",2);
+app.get("/api/items/:id",3);
+app.put("/api/items/:id",4);
+app.delete_route("/api/items/:id",5);
+app.get("/api/stats",6);
+app.route("*","/*rest",7);
+app.use(1);
+app.metrics_enabled=true;
+app.health_enabled=true;
+app.slog_access_log=false;
+app.service_name.append("ecosystem");
+let config=WebServerConfig();
+config.port=port_parsed.unwrap();
+config.workers=4;
+if argc()>4 {
+    let workers_parsed=pyi_parse_i64(arg(4));
+    config.workers=workers_parsed.unwrap();
+}
+config.reuseport=config.workers>1;
+config.read_header_timeout_ms=10000;
+config.read_timeout_ms=10000;
+config.write_timeout_ms=30000;
+config.idle_timeout_ms=60000;
+let code:long long=0;
+if web_is_worker() {
+    code=web_serve_worker<Api>(move app,move config);
+}else {
+    code=web_serve_supervised<Api>(move app,move config);
+}
+obs_shutdown_globals();
+set_exit_code((int)code);

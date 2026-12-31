@@ -1,0 +1,1039 @@
+// SPDX-License-Identifier: MIT
+// Public arbitrary-precision signed integers and rationals
+// (Xu-queue tranche B), layered on the unsigned limb arithmetic
+// in std/nx/bignum.nx (26-bit limbs, checked arithmetic).
+// Before this module the only public surfaces were the raw
+// unsigned bn_* limb vectors and the i64-bounded PyFraction;
+// BigInt/BigRat are the signed, normalized public types.
+//
+// BigInt is sign (-1/0/1) times a trimmed magnitude; zero is
+// always sign 0 (no negative zero). Division comes in both
+// conventions, labelled: divmod_floor/mod_floor follow Python
+// (remainder takes the divisor's sign), divmod_trunc/mod_trunc
+// follow C (remainder takes the dividend's sign). Shifts are
+// Python-style: shr is arithmetic (floor) for negatives.
+// Errors are Result err codes: 1 invalid argument (bad string,
+// negative exponent/shift, non-invertible), 2 resource cap
+// (result would exceed 4,000,000 bits, input over 100,000
+// digits), 3 division by zero. Nothing here is constant-time;
+// secret-scalar work belongs on the bn_mont_* paths.
+// is_probable_prime is Miller-Rabin: exact for the small
+// cases it trial-divides, probabilistic beyond (labelled).
+//
+// BigRat is a normalized fraction: denominator positive,
+// gcd(|num|, den) == 1, zero is 0/1. Arithmetic is exact.
+import "nx/bignum.nx";
+
+function biginti_norm_sign(sign:long long,
+        limbs:Vector<long long>):long long {
+    if bn_is_zero(move limbs) {return 0;}
+    if sign<0 {return -1;}
+    return 1;
+}
+class BigInt {
+    private let sign_value:long long;
+    private let limbs:Vector<long long>;
+    public constructor(sign:long long,limbs:Vector<long long>) {
+        self.sign_value=biginti_norm_sign(sign,limbs.clone());
+        self.limbs=bn_trim(move limbs);
+    }
+    public static function zero():BigInt {
+        return BigInt(0,bn_zero());
+    }
+    public static function one():BigInt {
+        return BigInt(1,bn_one());
+    }
+    public static function from_long(value:long long):BigInt {
+        if value==0 {return BigInt.zero();}
+        let sign:long long=1;
+        let mag:unsigned long long=0;
+        if value<0 {
+            sign=-1;
+            mag=(unsigned long long)(-(value+1))+1;
+        }else {
+            mag=(unsigned long long)value;
+        }
+        let limbs=Vector<long long>();
+        while mag>0 {
+            limbs.push((long long)(mag&67108863));
+            mag=mag>>26;
+        }
+        return BigInt(sign,move limbs);
+    }
+    public const function clone():BigInt {
+        return BigInt(self.sign_value,self.limbs.clone());
+    }
+    // Replace the value in place (move-only locals cannot be
+    // reassigned in Nox; loops use assign instead).
+    public function assign(other:BigInt):void {
+        self.sign_value=other.sign_value;
+        self.limbs.clear();
+        self.limbs.extend(other.limbs.clone());
+    }
+    public const function signum():long long {
+        return self.sign_value;
+    }
+    public const function is_zero():bool {return self.sign_value==0;}
+    public const function is_one():bool {
+        return self.sign_value==1 && bn_is_one(self.limbs.clone());
+    }
+    public const function is_even():bool {
+        return !bn_is_odd(self.limbs.clone());
+    }
+    public const function is_odd():bool {
+        return bn_is_odd(self.limbs.clone());
+    }
+    public const function bit_length():long long {
+        return bn_bit_length(self.limbs.clone());
+    }
+    public const function abs():BigInt {
+        let sign=self.sign_value;
+        if sign<0 {sign=1;}
+        return BigInt(sign,self.limbs.clone());
+    }
+    public const function neg():BigInt {
+        return BigInt(-self.sign_value,self.limbs.clone());
+    }
+    public const function compare(other:BigInt):long long {
+        if self.sign_value!=other.sign_value {
+            if self.sign_value<other.sign_value {return -1;}
+            return 1;
+        }
+        if self.sign_value==0 {return 0;}
+        let mag=bn_cmp(self.limbs.clone(),other.limbs.clone());
+        if self.sign_value<0 {return -mag;}
+        return mag;
+    }
+    public const function equals(other:BigInt):bool {
+        return self.compare(move other)==0;
+    }
+    public const function add(other:BigInt):BigInt {
+        if self.sign_value==0 {return move other;}
+        if other.sign_value==0 {return self.clone();}
+        if self.sign_value==other.sign_value {
+            return BigInt(self.sign_value,
+                bn_add(self.limbs.clone(),other.limbs.clone()));
+        }
+        let cmp=bn_cmp(self.limbs.clone(),other.limbs.clone());
+        if cmp==0 {return BigInt.zero();}
+        if cmp>0 {
+            return BigInt(self.sign_value,
+                bn_sub(self.limbs.clone(),other.limbs.clone()));
+        }
+        return BigInt(other.sign_value,
+            bn_sub(other.limbs.clone(),self.limbs.clone()));
+    }
+    public const function sub(other:BigInt):BigInt {
+        return self.add(other.neg());
+    }
+    public const function mul(other:BigInt):BigInt {
+        if self.sign_value==0 || other.sign_value==0 {
+            return BigInt.zero();
+        }
+        return BigInt(self.sign_value*other.sign_value,
+            bn_mul(self.limbs.clone(),other.limbs.clone()));
+    }
+    public const function mul_long(value:long long):BigInt {
+        return self.mul(BigInt.from_long(value));
+    }
+    public const function add_long(value:long long):BigInt {
+        return self.add(BigInt.from_long(value));
+    }
+    // Internal: [quotient, remainder] truncated (C convention);
+    // the public pair type is bigint_divmod_trunc below, since
+    // Nox has no forward class references.
+    private const function divmod_trunc_pair(other:BigInt)
+            :Vector<BigInt> {
+        let out=Vector<BigInt>();
+        let dm=bn_divmod(self.limbs.clone(),other.limbs.clone());
+        if dm.is_err() {return move out;}
+        let pair=dm.take();
+        out.push(BigInt(self.sign_value*other.sign_value,
+            pair.q.clone()));
+        out.push(BigInt(self.sign_value,pair.r.clone()));
+        return move out;
+    }
+    private const function divmod_floor_pair(other:BigInt)
+            :Vector<BigInt> {
+        let pair=self.divmod_trunc_pair(other.clone());
+        let out=Vector<BigInt>();
+        if pair.length()<2 {return move out;}
+        pair.reverse();
+        let q=pair.pop();
+        let r=pair.pop();
+        if !r.is_zero() && r.signum()!=other.signum() {
+            out.push(q.sub(BigInt.one()));
+            out.push(r.add(other.clone()));
+            return move out;
+        }
+        out.push(move q);
+        out.push(move r);
+        return move out;
+    }
+    public const function div_floor(other:BigInt)
+            :Result<BigInt,int> {
+        if other.is_zero() {return Result<BigInt,int>.err(3);}
+        let pair=self.divmod_floor_pair(move other);
+        pair.reverse();
+        return Result<BigInt,int>.ok(pair.pop());
+    }
+    public const function mod_floor(other:BigInt)
+            :Result<BigInt,int> {
+        if other.is_zero() {return Result<BigInt,int>.err(3);}
+        let pair=self.divmod_floor_pair(move other);
+        pair.reverse();
+        let q=pair.pop();
+        drop(q);
+        return Result<BigInt,int>.ok(pair.pop());
+    }
+    public const function div_trunc(other:BigInt)
+            :Result<BigInt,int> {
+        if other.is_zero() {return Result<BigInt,int>.err(3);}
+        let pair=self.divmod_trunc_pair(move other);
+        pair.reverse();
+        return Result<BigInt,int>.ok(pair.pop());
+    }
+    public const function mod_trunc(other:BigInt)
+            :Result<BigInt,int> {
+        if other.is_zero() {return Result<BigInt,int>.err(3);}
+        let pair=self.divmod_trunc_pair(move other);
+        pair.reverse();
+        let q=pair.pop();
+        drop(q);
+        return Result<BigInt,int>.ok(pair.pop());
+    }
+    public const function pow(exponent:long long)
+            :Result<BigInt,int> {
+        if exponent<0 {return Result<BigInt,int>.err(1);}
+        if exponent>0 && self.bit_length()>1
+                && exponent>4000000/self.bit_length() {
+            return Result<BigInt,int>.err(2);
+        }
+        let result=BigInt.one();
+        let base=self.clone();
+        let e=exponent;
+        while e>0 {
+            if e%2==1 {
+                let next=result.mul(base.clone());
+                result.assign(move next);
+            }
+            e=e/2;
+            if e>0 {
+                let squared=base.mul(base.clone());
+                base.assign(move squared);
+            }
+        }
+        return Result<BigInt,int>.ok(move result);
+    }
+    // self^exponent mod modulus (Python pow with three args;
+    // result takes the modulus sign). Generic square-and-
+    // multiply with bn_mul/bn_mod: not constant-time.
+    public const function powmod(exponent:BigInt,modulus:BigInt)
+            :Result<BigInt,int> {
+        if modulus.is_zero() {
+            return Result<BigInt,int>.err(3);
+        }
+        if exponent.signum()<0 {
+            return Result<BigInt,int>.err(1);
+        }
+        let mod_mag=modulus.abs();
+        if mod_mag.is_one() {
+            return Result<BigInt,int>.ok(BigInt.zero());
+        }
+        let base_r=self.mod_floor(mod_mag.clone());
+        if base_r.is_err() {
+            return Result<BigInt,int>.err(base_r.unwrap_err());
+        }
+        let base=base_r.take();
+        let result=BigInt.one();
+        let nbits=exponent.bit_length();
+        let i=nbits-1;
+        while i>=0 {
+            let squared=result.mul(result.clone());
+            let red=squared.mod_floor(mod_mag.clone());
+            if red.is_err() {
+                return Result<BigInt,int>.err(red.unwrap_err());
+            }
+            result.assign(red.take());
+            if exponent.test_bit(i) {
+                let prod=result.mul(base.clone());
+                let red2=prod.mod_floor(mod_mag.clone());
+                if red2.is_err() {
+                    return Result<BigInt,int>.err(
+                        red2.unwrap_err());
+                }
+                result.assign(red2.take());
+            }
+            i=i-1;
+        }
+        if modulus.signum()<0 && !result.is_zero() {
+            let adjusted=result.add(modulus.clone());
+            result.assign(move adjusted);
+        }
+        return Result<BigInt,int>.ok(move result);
+    }
+    public const function gcd(other:BigInt):BigInt {
+        return BigInt(1,bn_gcd(self.limbs.clone(),
+            other.limbs.clone()));
+    }
+    public const function lcm(other:BigInt):BigInt {
+        if self.is_zero() || other.is_zero() {
+            return BigInt.zero();
+        }
+        let g=self.gcd(other.clone());
+        let self_abs=self.abs();
+        let divided=self_abs.div_trunc(move g);
+        if divided.is_err() {return BigInt.zero();}
+        let q=divided.take();
+        return q.mul(other.abs());
+    }
+    // Inverse modulo modulus (modulus > 0); err 1 when the
+    // value is not coprime to the modulus.
+    public const function modinv(modulus:BigInt)
+            :Result<BigInt,int> {
+        if modulus.signum()<=0 {
+            return Result<BigInt,int>.err(1);
+        }
+        if modulus.is_one() {
+            return Result<BigInt,int>.ok(BigInt.zero());
+        }
+        let reduced=self.mod_floor(modulus.clone());
+        if reduced.is_err() {
+            return Result<BigInt,int>.err(reduced.unwrap_err());
+        }
+        let base=reduced.take();
+        let inv=bn_modinv(base.limbs.clone(),
+            modulus.limbs.clone());
+        if inv.is_err() {
+            return Result<BigInt,int>.err(1);
+        }
+        return Result<BigInt,int>.ok(BigInt(1,inv.take()));
+    }
+    public const function shl(count:long long)
+            :Result<BigInt,int> {
+        if count<0 {return Result<BigInt,int>.err(1);}
+        if count>4000000 {return Result<BigInt,int>.err(2);}
+        if self.is_zero() {
+            return Result<BigInt,int>.ok(BigInt.zero());
+        }
+        return Result<BigInt,int>.ok(BigInt(self.sign_value,
+            bn_shl_bits(self.limbs.clone(),count)));
+    }
+    // Arithmetic (floor) right shift, Python convention.
+    public const function shr(count:long long)
+            :Result<BigInt,int> {
+        if count<0 {return Result<BigInt,int>.err(1);}
+        if self.sign_value>=0 {
+            return Result<BigInt,int>.ok(BigInt(self.sign_value,
+                bn_shr_bits(self.limbs.clone(),count)));
+        }
+        let mag_minus_one=bn_sub(self.limbs.clone(),bn_one());
+        let shifted=bn_shr_bits(move mag_minus_one,count);
+        let bumped=bn_add_small(move shifted,1);
+        return Result<BigInt,int>.ok(BigInt(-1,move bumped));
+    }
+    // Bit i of the infinite two's-complement representation
+    // (Python int bit semantics for negatives).
+    public const function test_bit(index:long long):bool {
+        if index<0 {return false;}
+        if self.sign_value>=0 {
+            return bn_test_bit(self.limbs.clone(),index);
+        }
+        let mag_minus_one=bn_sub(self.limbs.clone(),bn_one());
+        return !bn_test_bit(move mag_minus_one,index);
+    }
+    public const function to_long():Result<long long,int> {
+        if self.bit_length()>63 {
+            let min_ok=self.sign_value<0
+                && self.bit_length()==64
+                && bn_is_one(bn_shr_bits(self.limbs.clone(),63))
+                && bn_is_zero(bn_sub(self.limbs.clone(),
+                    bn_shl_bits(bn_one(),63)));
+            if !min_ok {
+                return Result<long long,int>.err(2);
+            }
+            return Result<long long,int>.ok(-9223372036854775807-1);
+        }
+        let mag:unsigned long long=0;
+        let i=self.limbs.length()-1;
+        while i>=0 {
+            mag=mag*67108864+(unsigned long long)self.limbs.at(i);
+            i=i-1;
+        }
+        if self.sign_value<0 {
+            return Result<long long,int>.ok(-(long long)mag);
+        }
+        return Result<long long,int>.ok((long long)mag);
+    }
+    public const function to_double():double {
+        if self.is_zero() {return 0.0;}
+        let nbits=self.bit_length();
+        let shift:long long=0;
+        let mag=self.abs();
+        if nbits>53 {
+            shift=nbits-53;
+            let shifted=mag.shr(shift);
+            if shifted.is_err() {return 0.0;}
+            mag.assign(shifted.take());
+        }
+        let value:double=0.0;
+        let i=mag.limbs.length()-1;
+        while i>=0 {
+            value=value*67108864.0+(double)mag.limbs.at(i);
+            i=i-1;
+        }
+        while shift>0 {
+            value=value*2.0;
+            shift=shift-1;
+            if value>1.7976931348623157e308 {break;}
+        }
+        if self.sign_value<0 {return -value;}
+        return value;
+    }
+    public const function to_string():String {
+        if self.is_zero() {return String.from("0");}
+        let chunks=Vector<long long>();
+        let cur=self.limbs.clone();
+        while !bn_is_zero(cur.clone()) {
+            chunks.push(bn_mod_small(cur.clone(),1000000000));
+            let next=bn_div_small(cur.clone(),1000000000);
+            cur.clear();
+            cur.extend(move next);
+        }
+        let out=String();
+        if self.sign_value<0 {out.append("-");}
+        let top=chunks.length()-1;
+        out.append_owned(biginti_u64_text(
+            (unsigned long long)chunks.at(top)));
+        let i=top-1;
+        while i>=0 {
+            let text=biginti_u64_text(
+                (unsigned long long)chunks.at(i));
+            out.append_repeat("0",9-text.length());
+            out.append_owned(move text);
+            i=i-1;
+        }
+        return move out;
+    }
+    public const function to_string_base(base:long long)
+            :Result<String,int> {
+        if base<2 || base>36 {
+            return Result<String,int>.err(1);
+        }
+        if self.is_zero() {
+            return Result<String,int>.ok(String.from("0"));
+        }
+        let digits=String.from("0123456789abcdefghijklmnopqrstuvwxyz");
+        let rev=String();
+        let cur=self.limbs.clone();
+        while !bn_is_zero(cur.clone()) {
+            let rem=bn_mod_small(cur.clone(),base);
+            rev.append_byte(digits.byte_at(rem));
+            let next=bn_div_small(cur.clone(),base);
+            cur.clear();
+            cur.extend(move next);
+        }
+        let out=String();
+        if self.sign_value<0 {out.append("-");}
+        let i=rev.length()-1;
+        while i>=0 {
+            out.append_byte(rev.byte_at(i));
+            i=i-1;
+        }
+        return Result<String,int>.ok(move out);
+    }
+    // Big-endian unsigned bytes, fixed width; err 1 when the
+    // value is negative or does not fit (never truncates).
+    public const function to_bytes_be(width:long long)
+            :Result<String,int> {
+        if self.sign_value<0 {
+            return Result<String,int>.err(1);
+        }
+        return bn_to_bytes(self.limbs.clone(),width);
+    }
+    public static function from_bytes_be(data:String):BigInt {
+        return BigInt(1,bn_from_bytes(move data));
+    }
+    // Miller-Rabin probable-prime test. Trial division by the
+    // first primes, then `rounds` deterministic bases (the
+    // first primes, skipping bases that are multiples of the
+    // candidate). Exact below 3,317,444,064,679,887,385,961,981
+    // with 13 bases (published bound); beyond that the result
+    // is probable, not proven, and is labelled as such.
+    public const function is_probable_prime(rounds:long long)
+            :bool {
+        if self.sign_value<=0 {return false;}
+        if self.is_one() {return false;}
+        let small=Vector<long long>();
+        let primes="2 3 5 7 11 13 17 19 23 29 31 37 41 43 47";
+        let parsed=biginti_parse_small_primes(primes);
+        for i in range(0,parsed.length()) {
+            small.push(parsed.at(i));
+        }
+        for i in range(0,small.length()) {
+            let p=BigInt.from_long(small.at(i));
+            if self.equals(p.clone()) {return true;}
+            let rem=self.mod_floor(move p);
+            if rem.is_err() {return false;}
+            let rem_value=rem.take();
+            if rem_value.is_zero() {return false;}
+        }
+        // Write self-1 = d * 2^s with d odd.
+        let n_minus_one=self.sub(BigInt.one());
+        let d=n_minus_one.clone();
+        let s:long long=0;
+        let dd=d.clone();
+        while dd.is_even() {
+            let halved=dd.shr(1);
+            if halved.is_err() {return false;}
+            dd.assign(halved.take());
+            s=s+1;
+        }
+        let use_rounds=rounds;
+        let r:long long=0;
+        while r<use_rounds && r<small.length() {
+            let base=BigInt.from_long(small.at(r));
+            let x_r=base.powmod(dd.clone(),self.clone());
+            if x_r.is_err() {return false;}
+            let x=x_r.take();
+            if x.is_one() || x.equals(n_minus_one.clone()) {
+                r=r+1;
+                continue;
+            }
+            let composite=true;
+            let j:long long=1;
+            while j<s {
+                let squared=x.mul(x.clone());
+                let red=squared.mod_floor(self.clone());
+                if red.is_err() {return false;}
+                x.assign(red.take());
+                if x.equals(n_minus_one.clone()) {
+                    composite=false;
+                    break;
+                }
+                j=j+1;
+            }
+            if composite {return false;}
+            r=r+1;
+        }
+        return true;
+    }
+    // Parse a decimal integer: optional surrounding whitespace,
+    // sign, digits, single underscores between digits (Python
+    // int(str) surface). Err 1 malformed, err 2 over the digit
+    // cap.
+    public static function from_string(text:string)
+            :Result<BigInt,int> {
+        return BigInt.from_string_base(text,10);
+    }
+    // Parse in base 2..36; a matching 0x/0o/0b prefix is
+    // accepted (Python int(str, base) surface).
+    public static function from_string_base(text:string,
+            base:long long):Result<BigInt,int> {
+        if base<2 || base>36 {
+            return Result<BigInt,int>.err(1);
+        }
+        let n=(long long)len(text);
+        let i:long long=0;
+        while i<n && biginti_is_space(text[i]) {i=i+1;}
+        let sign:long long=1;
+        if i<n && (text[i]==43 || text[i]==45) {
+            if text[i]==45 {sign=-1;}
+            i=i+1;
+        }
+        if i+1<n && text[i]==48 {
+            let marker=text[i+1];
+            let prefix_base:long long=0;
+            if marker==120 || marker==88 {prefix_base=16;}
+            if marker==111 || marker==79 {prefix_base=8;}
+            if marker==98 || marker==66 {prefix_base=2;}
+            if prefix_base==base {
+                i=i+2;
+                if i<n && text[i]==95 {i=i+1;}
+            }
+        }
+        let limbs=bn_zero();
+        let digits:long long=0;
+        let prev_digit=false;
+        while i<n {
+            let b=text[i];
+            if b==95 {
+                if !prev_digit {
+                    return Result<BigInt,int>.err(1);
+                }
+                prev_digit=false;
+                i=i+1;
+                continue;
+            }
+            let value=biginti_digit_value(b);
+            if value<0 || value>=base {break;}
+            let next=bn_add_small(
+                bn_mul_small(limbs.clone(),base),value);
+            limbs.clear();
+            limbs.extend(move next);
+            digits=digits+1;
+            if digits>100000 {
+                return Result<BigInt,int>.err(2);
+            }
+            prev_digit=true;
+            i=i+1;
+        }
+        if digits==0 || !prev_digit {
+            return Result<BigInt,int>.err(1);
+        }
+        while i<n && biginti_is_space(text[i]) {i=i+1;}
+        if i!=n {return Result<BigInt,int>.err(1);}
+        return Result<BigInt,int>.ok(BigInt(sign,move limbs));
+    }
+}
+function biginti_is_space(b:unsigned char):bool {
+    return b==32 || b==9 || b==10 || b==13 || b==11 || b==12;
+}
+function biginti_digit_value(b:unsigned char):long long {
+    if b>=48 && b<=57 {return (long long)b-48;}
+    if b>=97 && b<=122 {return (long long)b-87;}
+    if b>=65 && b<=90 {return (long long)b-55;}
+    return -1;
+}
+function biginti_u64_text(value:unsigned long long):String {
+    if value==0 {return String.from("0");}
+    let rev=String();
+    let v=value;
+    while v>0 {
+        rev.append_byte((unsigned char)(48+v%10));
+        v=v/10;
+    }
+    let out=String();
+    let i=rev.length()-1;
+    while i>=0 {out.append_byte(rev.byte_at(i));i=i-1;}
+    return move out;
+}
+function biginti_parse_small_primes(text:string)
+        :Vector<long long> {
+    let out=Vector<long long>();
+    let n=(long long)len(text);
+    let value:long long=0;
+    let seen=false;
+    for i in range(0,n) {
+        if text[i]==32 {
+            if seen {out.push(value);value=0;seen=false;}
+        }else {
+            value=value*10+((long long)text[i]-48);
+            seen=true;
+        }
+    }
+    if seen {out.push(value);}
+    return move out;
+}
+class BigIntDivMod {
+    private let q:BigInt;
+    private let r:BigInt;
+    public constructor(q:BigInt,r:BigInt) {
+        self.q=move q;self.r=move r;
+    }
+    public const function quotient():BigInt {return self.q.clone();}
+    public const function remainder():BigInt {return self.r.clone();}
+}
+// Public divmod pair functions (see divmod_trunc_pair note).
+function bigint_divmod_trunc(a:BigInt,b:BigInt)
+        :Result<BigIntDivMod,int> {
+    if b.is_zero() {return Result<BigIntDivMod,int>.err(3);}
+    let q=a.div_trunc(b.clone());
+    let r=a.mod_trunc(move b);
+    if q.is_err() || r.is_err() {
+        return Result<BigIntDivMod,int>.err(3);
+    }
+    return Result<BigIntDivMod,int>.ok(
+        BigIntDivMod(q.take(),r.take()));
+}
+function bigint_divmod_floor(a:BigInt,b:BigInt)
+        :Result<BigIntDivMod,int> {
+    if b.is_zero() {return Result<BigIntDivMod,int>.err(3);}
+    let q=a.div_floor(b.clone());
+    let r=a.mod_floor(move b);
+    if q.is_err() || r.is_err() {
+        return Result<BigIntDivMod,int>.err(3);
+    }
+    return Result<BigIntDivMod,int>.ok(
+        BigIntDivMod(q.take(),r.take()));
+}
+function bigint_factorial(n:long long):Result<BigInt,int> {
+    if n<0 {return Result<BigInt,int>.err(1);}
+    if n>100000 {return Result<BigInt,int>.err(2);}
+    let result=BigInt.one();
+    let i:long long=2;
+    while i<=n {
+        let next=result.mul_long(i);
+        result.assign(move next);
+        i=i+1;
+    }
+    return Result<BigInt,int>.ok(move result);
+}
+
+class BigRat {
+    private let num:BigInt;
+    private let den:BigInt;
+    public constructor(num:BigInt,den:BigInt) {
+        self.num=move num;
+        self.den=move den;
+    }
+    // Normalized construction; err 3 for a zero denominator.
+    public static function make(num:BigInt,den:BigInt)
+            :Result<BigRat,int> {
+        if den.is_zero() {return Result<BigRat,int>.err(3);}
+        if num.is_zero() {
+            return Result<BigRat,int>.ok(
+                BigRat(BigInt.zero(),BigInt.one()));
+        }
+        let n=num.clone();
+        let d=den.clone();
+        if d.signum()<0 {
+            n.assign(n.neg());
+            d.assign(d.neg());
+        }
+        let g=n.gcd(d.clone());
+        if !g.is_one() {
+            let nq=n.div_trunc(g.clone());
+            let dq=d.div_trunc(g.clone());
+            if nq.is_err() || dq.is_err() {
+                return Result<BigRat,int>.err(1);
+            }
+            n.assign(nq.take());
+            d.assign(dq.take());
+        }
+        return Result<BigRat,int>.ok(BigRat(move n,move d));
+    }
+    public static function from_long(numerator:long long,
+            denominator:long long):Result<BigRat,int> {
+        return BigRat.make(BigInt.from_long(numerator),
+            BigInt.from_long(denominator));
+    }
+    public static function from_bigint(value:BigInt):BigRat {
+        return BigRat(move value,BigInt.one());
+    }
+    public static function zero():BigRat {
+        return BigRat(BigInt.zero(),BigInt.one());
+    }
+    public static function one():BigRat {
+        return BigRat(BigInt.one(),BigInt.one());
+    }
+    public const function clone():BigRat {
+        return BigRat(self.num.clone(),self.den.clone());
+    }
+    public function assign(other:BigRat):void {
+        self.num.assign(other.num.clone());
+        self.den.assign(other.den.clone());
+    }
+    public const function numerator():BigInt {
+        return self.num.clone();
+    }
+    public const function denominator():BigInt {
+        return self.den.clone();
+    }
+    public const function signum():long long {
+        return self.num.signum();
+    }
+    public const function is_zero():bool {return self.num.is_zero();}
+    public const function is_integer():bool {
+        return self.den.is_one();
+    }
+    public const function neg():BigRat {
+        return BigRat(self.num.neg(),self.den.clone());
+    }
+    public const function abs():BigRat {
+        return BigRat(self.num.abs(),self.den.clone());
+    }
+    public const function reciprocal():Result<BigRat,int> {
+        return BigRat.make(self.den.clone(),self.num.clone());
+    }
+    public const function add(other:BigRat):BigRat {
+        let left=self.num.mul(other.den.clone());
+        let right=other.num.mul(self.den.clone());
+        let n=left.add(move right);
+        let d=self.den.mul(other.den.clone());
+        let made=BigRat.make(move n,move d);
+        if made.is_err() {return BigRat.zero();}
+        return made.take();
+    }
+    public const function sub(other:BigRat):BigRat {
+        return self.add(other.neg());
+    }
+    public const function mul(other:BigRat):BigRat {
+        let n=self.num.mul(other.num.clone());
+        let d=self.den.mul(other.den.clone());
+        let made=BigRat.make(move n,move d);
+        if made.is_err() {return BigRat.zero();}
+        return made.take();
+    }
+    public const function div(other:BigRat):Result<BigRat,int> {
+        if other.is_zero() {
+            return Result<BigRat,int>.err(3);
+        }
+        let n=self.num.mul(other.den.clone());
+        let d=self.den.mul(other.num.clone());
+        return BigRat.make(move n,move d);
+    }
+    public const function compare(other:BigRat):long long {
+        let left=self.num.mul(other.den.clone());
+        let right=other.num.mul(self.den.clone());
+        return left.compare(move right);
+    }
+    public const function equals(other:BigRat):bool {
+        return self.compare(move other)==0;
+    }
+    public const function pow(exponent:long long)
+            :Result<BigRat,int> {
+        if exponent>=0 {
+            let n=self.num.pow(exponent);
+            let d=self.den.pow(exponent);
+            if n.is_err() {
+                return Result<BigRat,int>.err(n.unwrap_err());
+            }
+            if d.is_err() {
+                return Result<BigRat,int>.err(d.unwrap_err());
+            }
+            return BigRat.make(n.take(),d.take());
+        }
+        if self.is_zero() {
+            return Result<BigRat,int>.err(3);
+        }
+        let flipped=self.reciprocal();
+        if flipped.is_err() {return move flipped;}
+        let base=flipped.take();
+        return base.pow(-exponent);
+    }
+    public const function floor():BigInt {
+        let q=self.num.div_floor(self.den.clone());
+        if q.is_err() {return BigInt.zero();}
+        return q.take();
+    }
+    public const function ceil():BigInt {
+        let negated=self.neg();
+        let floored=negated.floor();
+        return floored.neg();
+    }
+    public const function trunc():BigInt {
+        let q=self.num.div_trunc(self.den.clone());
+        if q.is_err() {return BigInt.zero();}
+        return q.take();
+    }
+    // Round half to even (Python round(Fraction)).
+    public const function round_half_even():BigInt {
+        let dm=bigint_divmod_floor(self.num.clone(),
+            self.den.clone());
+        if dm.is_err() {return BigInt.zero();}
+        let pair=dm.take();
+        let q=pair.quotient();
+        let r=pair.remainder();
+        let twice=r.mul_long(2);
+        let cmp=twice.compare(self.den.clone());
+        if cmp>0 {return q.add(BigInt.one());}
+        if cmp<0 {return move q;}
+        if q.is_odd() {return q.add(BigInt.one());}
+        return move q;
+    }
+    public const function to_string():String {
+        if self.den.is_one() {return self.num.to_string();}
+        let out=self.num.to_string();
+        out.append("/");
+        out.append_owned(self.den.to_string());
+        return move out;
+    }
+    public const function to_double():double {
+        if self.is_zero() {return 0.0;}
+        // Scale so the integer quotient carries ~64 bits, then
+        // divide the scale back out in double arithmetic.
+        let shift=self.den.bit_length()-self.num.bit_length()+64;
+        let scaled_num=self.num.abs();
+        let scaled_den=self.den.clone();
+        if shift>=0 {
+            let shifted=scaled_num.shl(shift);
+            if shifted.is_err() {return 0.0;}
+            scaled_num.assign(shifted.take());
+        }else {
+            let shifted=scaled_den.shl(-shift);
+            if shifted.is_err() {return 0.0;}
+            scaled_den.assign(shifted.take());
+        }
+        let q=scaled_num.div_trunc(move scaled_den);
+        if q.is_err() {return 0.0;}
+        let quotient=q.take();
+        let value=quotient.to_double();
+        let scale=shift;
+        while scale>0 {
+            value=value/2.0;
+            scale=scale-1;
+        }
+        while scale<0 {
+            value=value*2.0;
+            scale=scale+1;
+        }
+        if self.signum()<0 {return -value;}
+        return value;
+    }
+    // Closest fraction with denominator <= max_denominator
+    // (continued-fraction convergents, Python
+    // Fraction.limit_denominator semantics).
+    public const function limit_denominator(
+            max_denominator:BigInt):Result<BigRat,int> {
+        if max_denominator.signum()<=0 {
+            return Result<BigRat,int>.err(1);
+        }
+        if self.den.compare(max_denominator.clone())<=0 {
+            return Result<BigRat,int>.ok(self.clone());
+        }
+        let p0=BigInt.zero();
+        let q0=BigInt.one();
+        let p1=BigInt.one();
+        let q1=BigInt.zero();
+        let n=self.num.clone();
+        let d=self.den.clone();
+        while true {
+            let a_r=n.div_floor(d.clone());
+            if a_r.is_err() {
+                return Result<BigRat,int>.err(a_r.unwrap_err());
+            }
+            let a=a_r.take();
+            let q2=q0.add(a.mul(q1.clone()));
+            if q2.compare(max_denominator.clone())>0 {
+                break;
+            }
+            let p2=p0.add(a.mul(p1.clone()));
+            p0.assign(p1.clone());q0.assign(q1.clone());
+            p1.assign(move p2);q1.assign(move q2);
+            let next_d=n.sub(a.mul(d.clone()));
+            n.assign(d.clone());
+            d.assign(move next_d);
+            if d.is_zero() {break;}
+        }
+        // Semiconvergent bound, as in Python: k is the largest
+        // multiplier keeping the denominator within the cap.
+        let k_num=max_denominator.sub(q0.clone());
+        let k_r=k_num.div_floor(q1.clone());
+        if k_r.is_err() {
+            return BigRat.make(p1.clone(),q1.clone());
+        }
+        let k=k_r.take();
+        let bound1=BigRat.make(
+            p0.add(k.mul(p1.clone())),
+            q0.add(k.mul(q1.clone())));
+        let bound2=BigRat.make(p1.clone(),q1.clone());
+        if bound1.is_err() || bound2.is_err() {
+            return Result<BigRat,int>.err(1);
+        }
+        let first=bound1.take();
+        let second=bound2.take();
+        let raw_diff1=self.sub(first.clone());
+        let diff1=raw_diff1.abs();
+        let raw_diff2=self.sub(second.clone());
+        let diff2=raw_diff2.abs();
+        if diff2.compare(move diff1)<=0 {
+            return Result<BigRat,int>.ok(move second);
+        }
+        return Result<BigRat,int>.ok(move first);
+    }
+    // Parse "a/b", an integer, or an exact decimal/scientific
+    // literal (Python Fraction(str) surface, without the
+    // underscore forms). Err 1 malformed, err 3 zero
+    // denominator.
+    public static function from_string(text:string)
+            :Result<BigRat,int> {
+        let n=(long long)len(text);
+        let slash:long long=-1;
+        for i in range(0,n) {
+            if text[i]==47 {slash=i;}
+        }
+        if slash>=0 {
+            let num_text=substr(text,0,slash);
+            let den_text=substr(text,slash+1,n);
+            let num=BigInt.from_string(num_text);
+            let den=BigInt.from_string(den_text);
+            if num.is_err() {
+                return Result<BigRat,int>.err(num.unwrap_err());
+            }
+            if den.is_err() {
+                return Result<BigRat,int>.err(den.unwrap_err());
+            }
+            return BigRat.make(num.take(),den.take());
+        }
+        // Decimal/scientific: digits with optional fraction and
+        // exponent, parsed exactly as digits * 10^scale.
+        let i:long long=0;
+        while i<n && biginti_is_space(text[i]) {i=i+1;}
+        let sign:long long=1;
+        if i<n && (text[i]==43 || text[i]==45) {
+            if text[i]==45 {sign=-1;}
+            i=i+1;
+        }
+        let digits=String();
+        let frac_digits:long long=0;
+        let seen_dot=false;
+        let seen_digit=false;
+        while i<n {
+            let b=text[i];
+            if b==46 {
+                if seen_dot {
+                    return Result<BigRat,int>.err(1);
+                }
+                seen_dot=true;
+                i=i+1;
+                continue;
+            }
+            if b<48 || b>57 {break;}
+            digits.append_byte(b);
+            if seen_dot {frac_digits=frac_digits+1;}
+            seen_digit=true;
+            i=i+1;
+        }
+        if !seen_digit {return Result<BigRat,int>.err(1);}
+        let exponent:long long=0;
+        if i<n && (text[i]==101 || text[i]==69) {
+            i=i+1;
+            let exp_sign:long long=1;
+            if i<n && (text[i]==43 || text[i]==45) {
+                if text[i]==45 {exp_sign=-1;}
+                i=i+1;
+            }
+            let exp_value:long long=0;
+            let exp_digits:long long=0;
+            while i<n && text[i]>=48 && text[i]<=57 {
+                if exp_value<1000000 {
+                    exp_value=exp_value*10+((long long)text[i]-48);
+                }
+                exp_digits=exp_digits+1;
+                i=i+1;
+            }
+            if exp_digits==0 {
+                return Result<BigRat,int>.err(1);
+            }
+            exponent=exp_sign*exp_value;
+        }
+        while i<n && biginti_is_space(text[i]) {i=i+1;}
+        if i!=n {return Result<BigRat,int>.err(1);}
+        if digits.length()>100000 {
+            return Result<BigRat,int>.err(2);
+        }
+        let parsed=BigInt.from_string(digits.to_string());
+        if parsed.is_err() {
+            return Result<BigRat,int>.err(parsed.unwrap_err());
+        }
+        let magnitude=parsed.take();
+        if sign<0 {magnitude.assign(magnitude.neg());}
+        let scale=exponent-frac_digits;
+        if scale>=0 {
+            let ten=BigInt.from_long(10);
+            let factor=ten.pow(scale);
+            if factor.is_err() {
+                return Result<BigRat,int>.err(factor.unwrap_err());
+            }
+            return Result<BigRat,int>.ok(BigRat.from_bigint(
+                magnitude.mul(factor.take())));
+        }
+        let ten=BigInt.from_long(10);
+        let factor=ten.pow(-scale);
+        if factor.is_err() {
+            return Result<BigRat,int>.err(factor.unwrap_err());
+        }
+        return BigRat.make(move magnitude,factor.take());
+    }
+}

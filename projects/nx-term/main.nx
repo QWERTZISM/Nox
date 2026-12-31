@@ -1,0 +1,935 @@
+// SPDX-License-Identifier: MIT
+// nx-term (bterm): a terminal emulator app on
+// std/vt.nx (emulator) + std/tui.nx (header/status
+// chrome) + std/pty.nx (real child on a real pty),
+// item 13 tranche D. No mock controls: every key
+// below is wired.
+//
+//   nx-term [--] [command [args...]]
+//   (default command: /bin/sh; TERM=xterm-256color
+//    and NX_TERM=1 are set for the child)
+//
+//   typing / arrows / F-keys / paste / mouse
+//       forwarded to the child (app-cursor-keys,
+//       bracketed-paste and SGR-mouse modes follow
+//       what the child itself enabled in the vt
+//       emulator; focus in/out forwarded)
+//   Shift+PageUp / Shift+PageDown / Shift+Up/Down
+//       scrollback view (1000 lines captured as
+//       they scroll off the top; plain text, styles
+//       not kept, labelled); any other key returns
+//       to the live screen and is forwarded
+//   mouse wheel
+//       scrollback when the child has not enabled
+//       mouse reporting; forwarded when it has
+//   Ctrl+]  quit (child still running: SIGTERM,
+//       then SIGKILL after 500 ms; child already
+//       exited: nx-term exits with its code)
+//   resize  outer terminal resize is polled and
+//       applied to the emulator and the pty winsize
+//
+// The header row shows the command, the status row
+// shows pid, inner size, scrollback/exited state and
+// the child's OSC title when it sets one. The child
+// gets cols x (rows-2); stty size inside reflects
+// that. After the child exits the final screen stays
+// up until Ctrl+] (labelled), so the exit code and
+// last output remain readable. Outer stdin EOF also
+// quits. Raw mode and the alternate screen are
+// restored on exit and a one-line summary prints.
+//
+// Remainder, labelled: scrollback capture hooks
+// line-feed scrolling only (wrap scrolling, CSI S/T
+// and insert/delete-line scrolls are not captured);
+// no text selection or clipboard integration (OSC 52
+// from the child is counted by std/vt.nx, not
+// applied); SGR mouse is always enabled on the
+// outer terminal, which takes over its native text
+// selection; vt remainders (kitty graphics, sixel,
+// bidi/shaping, reflow) apply as documented there.
+//
+// Build (std: imports are staged, as with the other
+// projects/ apps): copy this file to the repository
+// root, rewrite the imports to "std/vt.nx" etc.,
+// then
+//   ./nxc-self build nx-term.nx -O2 -o /tmp/nx-term
+// tests/item13d_ui_pty.py does exactly this and
+// drives it under a real pty.
+import "std:vt";
+import "std:tui";
+import "std:pty";
+
+function nxterm_esc():String {
+    let out=String();
+    out.append_byte(27);
+    return move out;
+}
+function nxterm_csi():String {
+    let out=nxterm_esc();
+    out.append("[");
+    return move out;
+}
+// xterm modifier parameter: 1 + shift + 2*alt +
+// 4*ctrl. Our event mods are shift=1, alt=2, ctrl=4,
+// so the parameter is mods+1 for those three bits.
+function nxterm_mod_param(mods:long long):long long {
+    return (mods&7)+1;
+}
+function nxterm_csi_tilde(code:long long,
+        mods:long long):String {
+    let out=nxterm_csi();
+    out.append_i64(code);
+    if (mods&7)!=0 {
+        out.append(";");
+        out.append_i64(nxterm_mod_param(mods));
+    }
+    out.append("~");
+    return move out;
+}
+function nxterm_csi_letter(letter:string,
+        mods:long long,app_cursor:bool):String {
+    let out=String();
+    if app_cursor && (mods&7)==0 {
+        out.append_owned(nxterm_esc());
+        out.append("O");
+        out.append(letter);
+        return move out;
+    }
+    out.append_owned(nxterm_esc());
+    out.append("[");
+    if (mods&7)!=0 {
+        out.append("1;");
+        out.append_i64(nxterm_mod_param(mods));
+    }
+    out.append(letter);
+    return move out;
+}
+// Encode one outer input event as the bytes the
+// child should receive. Empty means "not forwarded"
+// (cursor-position reports, mouse on the chrome
+// rows, mouse when the child never enabled it --
+// the caller turns wheel events into scrollback).
+function nxterm_encode(event:TermEvent,
+        app_cursor:bool,bracketed:bool,
+        mouse_mode:long long,inner_h:long long)
+        :String {
+    let out=String();
+    if event.kind==1 {
+        // Char. Ctrl+letter is the control byte;
+        // Alt is ESC prefix; otherwise UTF-8.
+        if (event.mods&2)!=0 {
+            out.append_owned(nxterm_esc());
+        }
+        if (event.mods&4)!=0 {
+            if event.code>=97 && event.code<=122 {
+                out.append_byte((unsigned char)
+                    (event.code-96));
+                return move out;
+            }
+            if event.code>=65 && event.code<=90 {
+                out.append_byte((unsigned char)
+                    (event.code-64));
+                return move out;
+            }
+            if event.code==32 {
+                out.append_byte(0);
+                return move out;
+            }
+        }
+        let encoded=ansi_encode_cp(event.code);
+        out.append_owned(move encoded);
+        return move out;
+    }
+    if event.kind==2 {
+        let mods=event.mods;
+        if event.code==term_key_escape() {
+            out.append_owned(nxterm_esc());
+            return move out;
+        }
+        if event.code==term_key_enter() {
+            if (mods&4)!=0 {out.append("\n");}
+            else {out.append("\r");}
+            return move out;
+        }
+        if event.code==term_key_tab() {
+            if (mods&1)!=0 {
+                out.append_owned(nxterm_csi());
+                out.append("Z");
+            }
+            else {out.append("\t");}
+            return move out;
+        }
+        if event.code==term_key_backspace() {
+            if (mods&4)!=0 {out.append_byte(8);}
+            else {out.append_byte(127);}
+            return move out;
+        }
+        if event.code==term_key_delete() {
+            return nxterm_csi_tilde(3,mods);
+        }
+        if event.code==term_key_insert() {
+            return nxterm_csi_tilde(2,mods);
+        }
+        if event.code==term_key_home() {
+            return nxterm_csi_letter("H",mods,
+                app_cursor);
+        }
+        if event.code==term_key_end() {
+            return nxterm_csi_letter("F",mods,
+                app_cursor);
+        }
+        if event.code==term_key_page_up() {
+            return nxterm_csi_tilde(5,mods);
+        }
+        if event.code==term_key_page_down() {
+            return nxterm_csi_tilde(6,mods);
+        }
+        if event.code==term_key_up() {
+            return nxterm_csi_letter("A",mods,
+                app_cursor);
+        }
+        if event.code==term_key_down() {
+            return nxterm_csi_letter("B",mods,
+                app_cursor);
+        }
+        if event.code==term_key_left() {
+            return nxterm_csi_letter("D",mods,
+                app_cursor);
+        }
+        if event.code==term_key_right() {
+            return nxterm_csi_letter("C",mods,
+                app_cursor);
+        }
+        // F1..F12 are term_key_f(1)..term_key_f(12).
+        let fnum=event.code-term_key_f(1)+1;
+        if fnum>=1 && fnum<=12 {
+            if fnum<=4 {
+                let letters="PQRS";
+                let letter=substr(letters,fnum-1,
+                    fnum);
+                if (mods&7)==0 {
+                    out.append_owned(nxterm_esc());
+                    out.append("O");
+                    out.append(letter);
+                    return move out;
+                }
+                return nxterm_csi_letter(letter,mods,
+                    false);
+            }
+            let codes=Vector<long long>();
+            codes.push(15); codes.push(17);
+            codes.push(18); codes.push(19);
+            codes.push(20); codes.push(21);
+            codes.push(23); codes.push(24);
+            return nxterm_csi_tilde(
+                codes.at(fnum-5),mods);
+        }
+        return move out;
+    }
+    if event.kind==4 {
+        // Bracketed paste, when the child asked.
+        if bracketed {
+            out.append_owned(nxterm_csi());
+            out.append("200~");
+        }
+        out.append_owned(event.text.clone());
+        if bracketed {
+            out.append_owned(nxterm_csi());
+            out.append("201~");
+        }
+        return move out;
+    }
+    if event.kind==3 {
+        if mouse_mode==0 {return move out;}
+        // Outer y is 0-based with the header at 0;
+        // inner rows are 1..inner_h. Chrome rows and
+        // the status row are not forwarded.
+        if event.y<1 || event.y>inner_h {
+            return move out;
+        }
+        let button=event.button;
+        if event.code==term_mouse_motion() {
+            button=button+32;
+        }
+        if (event.mods&1)!=0 {button=button+4;}
+        if (event.mods&2)!=0 {button=button+8;}
+        if (event.mods&4)!=0 {button=button+16;}
+        out.append_owned(nxterm_esc());
+        out.append("[<");
+        out.append_i64(button);
+        out.append(";");
+        out.append_i64(event.x+1);
+        out.append(";");
+        out.append_i64(event.y);
+        if event.code==term_mouse_release() {
+            out.append("m");
+        } else {
+            out.append("M");
+        }
+        return move out;
+    }
+    if event.kind==5 {
+        if event.code==1 {
+            out.append_owned(nxterm_csi());
+            out.append("I");
+        }
+        else {
+            out.append_owned(nxterm_csi());
+            out.append("O");
+        }
+        return move out;
+    }
+    if event.kind==7 {
+        // Unknown sequence: forward it raw.
+        out.append_owned(event.text.clone());
+        return move out;
+    }
+    return move out;
+}
+// Line i of the newline-joined scrollback store.
+function nxterm_history_line(store:String,
+        index:long long):String {
+    let current:long long=0;
+    let start:long long=0;
+    for i in range(0,store.length()) {
+        if store.byte_at(i)==10 {
+            if current==index {
+                return store.substring(start,i);
+            }
+            current=current+1;
+            start=i+1;
+        }
+    }
+    return String();
+}
+
+let command=Vector<String>();
+let arg_start=1;
+if argc()>1 && arg(1)=="--help" {
+    print("usage: nx-term [--] [command [args...]]");
+    print("Ctrl+] quits; Shift+PageUp scrollback.");
+    set_exit_code(0);
+} else {
+    if argc()>1 && arg(1)=="--" {arg_start=2;}
+    for i in range(arg_start,argc()) {
+        command.push(String.from(arg((int)i)));
+    }
+    if command.length()==0 {
+        command.push(String.from("/bin/sh"));
+    }
+    if !term_is_tty(0) || !term_is_tty(1) {
+        print("nx-term: needs a terminal on stdin/stdout");
+        set_exit_code(1);
+    } else {
+        let rows:long long=24;
+        let cols:long long=80;
+        let size_result=term_size(1);
+        if size_result.is_ok() {
+            let size=size_result.take();
+            if size.rows>0 {rows=size.rows;}
+            if size.cols>0 {cols=size.cols;}
+        } else {
+            let dropped=size_result.take_err();
+        }
+        if rows<4 || cols<20 {
+            print("nx-term: terminal too small (need 20x4)");
+            set_exit_code(1);
+        } else {
+            let inner_h=rows-2;
+            let env=Vector<Vector<String>>();
+            let term_pair=Vector<String>();
+            term_pair.push(String.from("TERM"));
+            term_pair.push(String.from("xterm-256color"));
+            env.push(move term_pair);
+            let marker_pair=Vector<String>();
+            marker_pair.push(String.from("NX_TERM"));
+            marker_pair.push(String.from("1"));
+            env.push(move marker_pair);
+            // Command display for the header, built
+            // before spawn consumes the argv vector.
+            let display=String.from("nx-term -- ");
+            for i in range(0,command.length()) {
+                let item=command.remove(0);
+                if i>0 {display.append(" ");}
+                display.append_owned(item.clone());
+                command.push(move item);
+            }
+            display.append("   Ctrl+] quit");
+            display.append("  Shift+PgUp scrollback");
+            let spawn_argv=Vector<String>();
+            for i in range(0,command.length()) {
+                let item=command.remove(0);
+                spawn_argv.push(item.clone());
+                command.push(move item);
+            }
+            let spawned=pty_spawn_env(move spawn_argv,
+                inner_h,cols,"",move env);
+            if spawned.is_err() {
+                let code=spawned.take_err();
+                let note=String.from(
+                    "nx-term: cannot spawn command, errno ");
+                note.append_i64((long long)code);
+                print(note.to_string());
+                set_exit_code(1);
+            } else {
+                let child=spawned.take();
+                let emu_result=vt_new(cols,inner_h);
+                let emu=emu_result.take();
+                let raw_result=term_raw_enter(0);
+                if raw_result.is_err() {
+                    let code=raw_result.take_err();
+                    print("nx-term: cannot enter raw mode");
+                    let killed=child.kill_child();
+                    if killed.is_err() {
+                        let code=killed.take_err();
+                    } else {
+                        let n=killed.take();
+                    }
+                    let waited=child.wait(1000);
+                    if waited.is_err() {
+                        let code=waited.take_err();
+                    } else {
+                        let n=waited.take();
+                    }
+                    set_exit_code(1);
+                } else {
+                    let raw=raw_result.take();
+                    let app=tui_new();
+                    let root=app.root_index();
+                    let sized=app.set_size(cols,rows);
+                    let header=app.add_text(root,
+                        display.clone());
+                    app.set_fixed(header,1);
+                    app.set_wrap(header,false);
+                    let header_color=
+                        ansi_color_ansi16(14);
+                    if header_color.is_ok() {
+                        app.set_style(header,AnsiStyle(
+                            header_color.take(),0,
+                            ansi_attr_bold()));
+                    } else {
+                        let dropped=
+                            header_color.take_err();
+                    }
+                    let body=app.add_text(root,
+                        String());
+                    app.set_flex(body,1);
+                    let status=app.add_text(root,
+                        String.from("starting"));
+                    app.set_fixed(status,1);
+                    app.set_wrap(status,false);
+
+                    let enter=ansi_alt_screen_enter();
+                    enter.append_owned(
+                        ansi_bracketed_paste(true));
+                    enter.append_owned(
+                        ansi_mouse_sgr(true));
+                    enter.append_owned(
+                        ansi_focus_events(true));
+                    enter.append_owned(
+                        ansi_cursor_hide());
+                    let wrote=term_write(1,move enter);
+                    let wrote_ok=wrote.take();
+
+                    let parser=TermInputParser();
+                    let history=String();
+                    let history_count:long long=0;
+                    let scroll_offset:long long=0;
+                    let child_exited=false;
+                    let child_code:long long=0;
+                    let child_eof=false;
+                    let quit=false;
+                    let prev_made=term_screen_new(
+                        cols,rows);
+                    let prev=prev_made.take();
+                    while !quit {
+                        // Drain child output into the
+                        // emulator, capturing lines
+                        // that scroll off on LF.
+                        let drained=0;
+                        while drained<16 {
+                            let read_result=
+                                child.read(0);
+                            if read_result.is_err() {
+                                let code=
+                                    read_result
+                                    .take_err();
+                                child_eof=true;
+                                break;
+                            }
+                            let chunk=
+                                read_result.take();
+                            if chunk.eof {
+                                child_eof=true;
+                                break;
+                            }
+                            if chunk.data.length()==0 {
+                                break;
+                            }
+                            let data=chunk.data.clone();
+                            let start:long long=0;
+                            for i in range(0,
+                                    data.length()) {
+                                if data.byte_at(i)
+                                        ==10 {
+                                    if i>start {
+                                        emu.feed(data
+                                            .substring(
+                                                start,i));
+                                    }
+                                    if !emu
+                                            .in_alt_screen()
+                                            && emu
+                                            .cursor_y()
+                                            ==emu
+                                            .scroll_region_bottom() {
+                                        let line=emu
+                                            .line_text(
+                                                emu
+                                                .scroll_region_top());
+                                        history
+                                            .append_owned(
+                                                move line);
+                                        history
+                                            .append("\n");
+                                        history_count=
+                                            history_count
+                                            +1;
+                                        if history_count
+                                                >1000 {
+                                            let cut=
+                                                history
+                                                .find_byte(
+                                                    10);
+                                            let kept=
+                                                history
+                                                .substring(
+                                                    cut+1,
+                                                    history
+                                                    .length());
+                                            history.clear();
+                                            history
+                                                .append_owned(
+                                                    move kept);
+                                            history_count=
+                                                1000;
+                                        }
+                                    }
+                                    emu.feed(String
+                                        .from("\n"));
+                                    start=i+1;
+                                }
+                            }
+                            if start<data.length() {
+                                emu.feed(data.substring(
+                                    start,
+                                    data.length()));
+                            }
+                            let replies=
+                                emu.take_replies();
+                            if replies.length()>0
+                                    && !child_exited {
+                                let sent=child.write(
+                                    move replies);
+                                if sent.is_err() {
+                                    let code=
+                                        sent.take_err();
+                                } else {
+                                    let n=sent.take();
+                                }
+                            } else {
+                                let dropped=move replies;
+                            }
+                            drained=drained+1;
+                        }
+                        if !child_exited {
+                            let polled=
+                                child.poll_exit();
+                            if polled.is_some() {
+                                child_exited=true;
+                                child_code=polled.take();
+                            }
+                        }
+                        // Status line.
+                        let note=String.from("pid ");
+                        note.append_i64(child.pid());
+                        note.append("  ");
+                        note.append_i64(cols);
+                        note.append("x");
+                        note.append_i64(inner_h);
+                        if scroll_offset>0 {
+                            note.append(
+                                "  scrollback -");
+                            note.append_i64(
+                                scroll_offset);
+                            note.append(
+                                " (any key returns)");
+                        } else {
+                            if child_exited {
+                                note.append(
+                                    "  child exited ");
+                                note.append_i64(
+                                    child_code);
+                                note.append(
+                                    "  Ctrl+] quit");
+                            } else {
+                                note.append(
+                                    "  running");
+                            }
+                        }
+                        let title=emu.title_text();
+                        if title.length()>0 {
+                            note.append("  [");
+                            note.append_owned(
+                                title.clone());
+                            note.append("]");
+                        }
+                        app.set_text(status,move note);
+                        // Compose frame: tui chrome,
+                        // vt cells overlaid on rows
+                        // 1..inner_h.
+                        app.render_frame();
+                        let frame=app.screen_clone();
+                        if scroll_offset==0 {
+                            for y in range(0,inner_h) {
+                                for x in range(0,cols) {
+                                    let cell_opt=
+                                        emu.cell_at(x,y);
+                                    if cell_opt
+                                            .is_some() {
+                                        let cell=
+                                            cell_opt
+                                            .take();
+                                        let placed=frame
+                                            .set_cell(x,
+                                                y+1,cell);
+                                    }
+                                }
+                            }
+                        } else {
+                            let total=history_count
+                                +inner_h;
+                            let end=total
+                                -scroll_offset;
+                            let first=end-inner_h;
+                            for row in range(0,
+                                    inner_h) {
+                                let index=first+row;
+                                if index
+                                        <history_count {
+                                    let line=
+                                        nxterm_history_line(
+                                            history
+                                            .clone(),
+                                            index);
+                                    let placed=frame
+                                        .write_text_at(
+                                            0,row+1,
+                                            move line,
+                                            ansi_style_default());
+                                } else {
+                                    let vy=index
+                                        -history_count;
+                                    for x in range(0,
+                                            cols) {
+                                        let cell_opt=
+                                            emu.cell_at(
+                                                x,vy);
+                                        if cell_opt
+                                                .is_some() {
+                                            let cell=
+                                                cell_opt
+                                                .take();
+                                            let placed=
+                                                frame
+                                                .set_cell(
+                                                    x,
+                                                    row+1,
+                                                    cell);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let diff=frame.diff_encode(
+                            prev.clone());
+                        if diff.length()>0 {
+                            let out=move diff;
+                            if scroll_offset==0
+                                    && emu
+                                    .is_cursor_visible()
+                                    && !child_exited {
+                                out.append_owned(
+                                    ansi_cursor_to(
+                                        emu.cursor_y()+2,
+                                        emu.cursor_x()
+                                        +1));
+                                out.append_owned(
+                                    ansi_cursor_show());
+                            } else {
+                                out.append_owned(
+                                    ansi_cursor_hide());
+                            }
+                            let written=term_write(1,
+                                move out);
+                            if written.is_err() {
+                                let code=
+                                    written.take_err();
+                                quit=true;
+                            } else {
+                                let n=written.take();
+                            }
+                        } else {
+                            let dropped=move diff;
+                        }
+                        prev.copy_from(frame.clone());
+                        // Outer input.
+                        let read_result=term_read(0,20);
+                        if read_result.is_err() {
+                            let code=
+                                read_result.take_err();
+                            quit=true;
+                        } else {
+                            let chunk=read_result.take();
+                            if chunk.eof {quit=true;}
+                            let events=parser.feed(
+                                chunk.data.clone());
+                            if events.length()==0 {
+                                let flushed=
+                                    parser.flush();
+                                events.extend(
+                                    move flushed);
+                            }
+                            while events.length()>0 {
+                                let event=
+                                    events.remove(0);
+                                // Ctrl+] quits.
+                                if event.kind==1
+                                        && event.code==93
+                                        && (event.mods&4)
+                                            !=0 {
+                                    quit=true;
+                                    continue;
+                                }
+                                // Scrollback keys.
+                                let shift=(event.mods&1)
+                                    !=0;
+                                if event.kind==2
+                                        && shift
+                                        && event.code
+                                        ==term_key_page_up() {
+                                    scroll_offset=
+                                        scroll_offset
+                                        +inner_h-1;
+                                    if scroll_offset
+                                            >history_count {
+                                        scroll_offset=
+                                            history_count;
+                                    }
+                                    continue;
+                                }
+                                if event.kind==2
+                                        && shift
+                                        && event.code
+                                        ==term_key_page_down() {
+                                    scroll_offset=
+                                        scroll_offset
+                                        -inner_h+1;
+                                    if scroll_offset<0 {
+                                        scroll_offset=0;
+                                    }
+                                    continue;
+                                }
+                                if event.kind==2
+                                        && shift
+                                        && event.code
+                                        ==term_key_up() {
+                                    scroll_offset=
+                                        scroll_offset+1;
+                                    if scroll_offset
+                                            >history_count {
+                                        scroll_offset=
+                                            history_count;
+                                    }
+                                    continue;
+                                }
+                                if event.kind==2
+                                        && shift
+                                        && event.code
+                                        ==term_key_down() {
+                                    scroll_offset=
+                                        scroll_offset-1;
+                                    if scroll_offset<0 {
+                                        scroll_offset=0;
+                                    }
+                                    continue;
+                                }
+                                // Wheel scrolls when
+                                // the child has no
+                                // mouse mode.
+                                if event.kind==3
+                                        && emu
+                                        .mouse_mode_value()
+                                        ==0
+                                        && (event.button
+                                            ==64
+                                            || event.button
+                                            ==65) {
+                                    if event.button==64 {
+                                        scroll_offset=
+                                            scroll_offset+3;
+                                    } else {
+                                        scroll_offset=
+                                            scroll_offset-3;
+                                    }
+                                    if scroll_offset
+                                            >history_count {
+                                        scroll_offset=
+                                            history_count;
+                                    }
+                                    if scroll_offset<0 {
+                                        scroll_offset=0;
+                                    }
+                                    continue;
+                                }
+                                if scroll_offset>0 {
+                                    scroll_offset=0;
+                                }
+                                let bytes=nxterm_encode(
+                                    event.clone(),
+                                    emu
+                                    .is_app_cursor_keys(),
+                                    emu
+                                    .is_bracketed_paste(),
+                                    emu
+                                    .mouse_mode_value(),
+                                    inner_h);
+                                if bytes.length()>0
+                                        && !child_exited {
+                                    let sent=child
+                                        .write(move bytes);
+                                    if sent.is_err() {
+                                        let code=sent
+                                            .take_err();
+                                    } else {
+                                        let n=sent.take();
+                                    }
+                                } else {
+                                    let dropped=move bytes;
+                                }
+                            }
+                        }
+                        // Resize poll.
+                        let size_now=term_size(1);
+                        if size_now.is_ok() {
+                            let size=size_now.take();
+                            if size.rows>=4
+                                    && size.cols>=20
+                                    && (size.rows!=rows
+                                        || size.cols
+                                        !=cols) {
+                                rows=size.rows;
+                                cols=size.cols;
+                                inner_h=rows-2;
+                                let resized=app
+                                    .set_size(cols,
+                                        rows);
+                                let emu_resized=emu
+                                    .resize(cols,
+                                        inner_h);
+                                let pty_resized=child
+                                    .resize(inner_h,
+                                        cols);
+                                if pty_resized
+                                        .is_err() {
+                                    let code=
+                                        pty_resized
+                                        .take_err();
+                                } else {
+                                    let n=pty_resized
+                                        .take();
+                                }
+                                let blank=
+                                    term_screen_new(
+                                        cols,rows);
+                                prev.copy_from(
+                                    blank.take());
+                            }
+                        } else {
+                            let dropped=
+                                size_now.take_err();
+                        }
+                    }
+                    // Leave the outer terminal clean.
+                    let leave=ansi_focus_events(false);
+                    leave.append_owned(
+                        ansi_mouse_sgr(false));
+                    leave.append_owned(
+                        ansi_bracketed_paste(false));
+                    leave.append_owned(
+                        ansi_cursor_show());
+                    leave.append_owned(
+                        ansi_alt_screen_leave());
+                    let wrote_leave=term_write(1,
+                        move leave);
+                    if wrote_leave.is_ok() {
+                        let n=wrote_leave.take();
+                    } else {
+                        let code=wrote_leave.take_err();
+                    }
+                    let restored=raw.restore();
+                    if restored.is_ok() {
+                        let n=restored.take();
+                    } else {
+                        let code=restored.take_err();
+                    }
+                    if child_exited {
+                        let summary=String.from(
+                            "nx-term: child exited ");
+                        summary.append_i64(child_code);
+                        print(summary.to_string());
+                        if child_code>=0
+                                && child_code<=255 {
+                            set_exit_code(
+                                (int)child_code);
+                        } else {
+                            set_exit_code(1);
+                        }
+                    } else {
+                        let termed=child.terminate();
+                        if termed.is_err() {
+                            let code=termed.take_err();
+                        } else {
+                            let n=termed.take();
+                        }
+                        let waited=child.wait(500);
+                        if waited.is_err() {
+                            let code=waited.take_err();
+                            let killed=
+                                child.kill_child();
+                            if killed.is_err() {
+                                let kcode=
+                                    killed.take_err();
+                            } else {
+                                let n=killed.take();
+                            }
+                            let waited2=child.wait(500);
+                            if waited2.is_ok() {
+                                let final_code=
+                                    waited2.take();
+                            } else {
+                                let code2=
+                                    waited2.take_err();
+                            }
+                        } else {
+                            let final_code=waited.take();
+                        }
+                        print("nx-term: child terminated (was running)");
+                        set_exit_code(0);
+                    }
+                    child.close();
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: MIT
+// Python socket module (0.67 tier 2) subset: TCP/UDP client and
+// server, timeouts, DNS, select/poll. Errors are Result err =
+// errno (positive), matching OSError.errno; a recv/send timeout
+// is err 11 (EAGAIN, Python TimeoutError). The destructor closes
+// the fd exactly once. recv_line/recv_exactly use an internal
+// buffer; plain recv() drains that buffer first, so mixing the
+// two is safe (unlike Python makefile + recv).
+import "seam.nx";
+import "os.nx";
+
+function socket_AF_INET():long long {return 2;}
+function socket_AF_INET6():long long {return 10;}
+function socket_AF_UNSPEC():long long {return 0;}
+function socket_SOCK_STREAM():long long {return 1;}
+function socket_SOCK_DGRAM():long long {return 2;}
+function socket_SHUT_RD():long long {return 0;}
+function socket_SHUT_WR():long long {return 1;}
+function socket_SHUT_RDWR():long long {return 2;}
+function socket_SOL_SOCKET():long long {return 1;}
+function socket_SO_REUSEADDR():long long {return 2;}
+function socket_IPPROTO_TCP():long long {return 6;}
+function socket_TCP_NODELAY():long long {return 1;}
+
+class PySockAddr {
+    public let host:String;
+    public let port:long long;
+    public constructor(host:String,port:long long) {
+        self.host=move host;
+        self.port=port;
+    }
+    public const function clone():PySockAddr {
+        return PySockAddr(self.host.clone(),self.port);
+    }
+}
+class PyDatagram {
+    public let data:String;
+    public let host:String;
+    public let port:long long;
+    public constructor(data:String,host:String,port:long long) {
+        self.data=move data;
+        self.host=move host;
+        self.port=port;
+    }
+}
+class PyAddrInfo {
+    public let family:long long;
+    public let host:String;
+    public let port:long long;
+    public constructor(family:long long,host:String,port:long long) {
+        self.family=family;
+        self.host=move host;
+        self.port=port;
+    }
+}
+function pyi2_parse_addr(text:String):PySockAddr {
+    let tab=text.find_byte(9);
+    if tab<0 {return PySockAddr(move text,0);}
+    let host=text.substring(0,tab);
+    let port_text=text.substring(tab+1,text.length());
+    let port=pyi2_parse_uint(port_text.to_string());
+    return PySockAddr(move host,port);
+}
+
+class PySocket {
+    private let fd:int;
+    private let family_value:long long;
+    private let type_value:long long;
+    private let timeout_ms:long long;
+    private let closed:bool;
+    private let owned:bool;
+    private let buffer:String;
+    // Internal: use socket_socket() / accept() / create_connection.
+    public constructor(fd:int,family:long long,type:long long) {
+        self.fd=fd;
+        self.family_value=family;
+        self.type_value=type;
+        self.timeout_ms=-1;
+        self.closed=false;
+        self.owned=true;
+        self.buffer=String();
+    }
+    public const function fileno():long long {return (long long)self.fd;}
+    public const function family():long long {return self.family_value;}
+    public const function type():long long {return self.type_value;}
+    public const function is_closed():bool {return self.closed;}
+    public const function gettimeout_ms():long long {return self.timeout_ms;}
+    public function disown():void {self.owned=false;}
+    public function close():void {
+        if !self.closed {
+            self.closed=true;
+            if self.owned {
+                unsafe {nx2_sock_close(self.fd);}
+            }
+        }
+    }
+    // Transfer fd ownership out (TLS wrap); this socket no longer
+    // closes it.
+    public function detach_fd():int {
+        self.closed=true;
+        return self.fd;
+    }
+    destructor() {self.close();}
+    public function settimeout_ms(ms:long long):Result<long long,int> {
+        if self.closed {return Result<long long,int>.err(9);}
+        let r:int=0;
+        unsafe {r=nx2_sock_set_timeout(self.fd,ms);}
+        if r<0 {return Result<long long,int>.err(-r);}
+        self.timeout_ms=ms;
+        return Result<long long,int>.ok(0);
+    }
+    public function settimeout(seconds:double):Result<long long,int> {
+        if seconds<0.0 {return self.settimeout_ms(-1);}
+        return self.settimeout_ms((long long)(seconds*1000.0));
+    }
+    public function setblocking(blocking:bool):Result<long long,int> {
+        if blocking {return self.settimeout_ms(-1);}
+        return self.settimeout_ms(0);
+    }
+    public function setsockopt(level:long long,opt:long long,value:long long):Result<long long,int> {
+        // Documented subset; anything else is err 22, never faked.
+        let r:int=0;
+        if level==socket_SOL_SOCKET() && opt==socket_SO_REUSEADDR() {
+            unsafe {r=nx2_sock_set_reuseaddr(self.fd,(int)value);}
+        }else {
+            if level==socket_IPPROTO_TCP() && opt==socket_TCP_NODELAY() {
+                unsafe {r=nx2_sock_set_nodelay(self.fd,(int)value);}
+            }else {return Result<long long,int>.err(22);}
+        }
+        if r<0 {return Result<long long,int>.err(-r);}
+        return Result<long long,int>.ok(0);
+    }
+    public function bind(host:string,port:long long):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_sock_bind(self.fd,host,(int)port);}
+        if r<0 {return Result<long long,int>.err(-r);}
+        return Result<long long,int>.ok(0);
+    }
+    public function listen(backlog:long long):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_sock_listen(self.fd,(int)backlog);}
+        if r<0 {return Result<long long,int>.err(-r);}
+        return Result<long long,int>.ok(0);
+    }
+    public function accept():Result<PySocket,int> {
+        let peer:int=0;
+        unsafe {peer=nx2_sock_accept(self.fd);}
+        if peer<0 {return Result<PySocket,int>.err(-peer);}
+        let sock=PySocket(peer,self.family_value,self.type_value);
+        if self.timeout_ms>=0 {
+            let _ignored=sock.settimeout_ms(self.timeout_ms);
+        }
+        return Result<PySocket,int>.ok(move sock);
+    }
+    public function connect(host:string,port:long long):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_sock_connect(self.fd,host,(int)port,self.timeout_ms);}
+        if r<0 {return Result<long long,int>.err(-r);}
+        return Result<long long,int>.ok(0);
+    }
+    public function connect_ex(host:string,port:long long):long long {
+        let r=self.connect(host,port);
+        if r.is_err() {return (long long)r.unwrap_err();}
+        return 0;
+    }
+    public function close_graceful():void {
+        // Shutdown write side and drain briefly so a final
+        // response is not clobbered by RST from unread input.
+        if self.closed {return;}
+        let _shut=self.shutdown(socket_SHUT_WR());
+        let _timeout_set=self.settimeout_ms(200);
+        let rounds:long long=0;
+        while rounds<16 {
+            let chunk_r=self.recv(4096);
+            if chunk_r.is_err() {break;}
+            let chunk=chunk_r.take();
+            if chunk.length()==0 {break;}
+            rounds=rounds+1;
+        }
+        self.close();
+    }
+    public function shutdown(how:long long):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_sock_shutdown(self.fd,(int)how);}
+        if r<0 {return Result<long long,int>.err(-r);}
+        return Result<long long,int>.ok(0);
+    }
+    public function send(data:String):Result<long long,int> {
+        if self.closed {return Result<long long,int>.err(9);}
+        pyi2_stage(move data);
+        let n:int=0;
+        unsafe {n=nx2_sock_send_staged(self.fd);}
+        if n<0 {return Result<long long,int>.err(-n);}
+        return Result<long long,int>.ok((long long)n);
+    }
+    public function sendall(data:String):Result<long long,int> {
+        let total=data.length();
+        let sent:long long=0;
+        while sent<total {
+            let chunk=data.substring(sent,total);
+            let r=self.send(move chunk);
+            if r.is_err() {return move r;}
+            let n=r.unwrap();
+            if n==0 {return Result<long long,int>.err(32);}
+            sent=sent+n;
+        }
+        return Result<long long,int>.ok(total);
+    }
+    public function send_text(text:string):Result<long long,int> {
+        return self.sendall(String.from(text));
+    }
+    // Raw recv bypassing the line buffer (buffer drained first).
+    public function recv(max:long long):Result<String,int> {
+        if max<=0 {return Result<String,int>.err(22);}
+        if self.buffer.length()>0 {
+            let take=max;
+            if take>self.buffer.length() {take=self.buffer.length();}
+            let out=self.buffer.substring(0,take);
+            let rest=self.buffer.substring(take,self.buffer.length());
+            self.buffer.clear();
+            self.buffer.append_owned(move rest);
+            return Result<String,int>.ok(move out);
+        }
+        return self.recv_raw(max);
+    }
+    private function recv_raw(max:long long):Result<String,int> {
+        if self.closed {return Result<String,int>.err(9);}
+        let n:int=0;
+        unsafe {n=nx2_sock_recv(self.fd,(int)max);}
+        if n<0 {return Result<String,int>.err(-n);}
+        return Result<String,int>.ok(pyi2_out_string());
+    }
+    private function fill_buffer():Result<long long,int> {
+        let chunk=self.recv_raw(65536);
+        if chunk.is_err() {
+            return Result<long long,int>.err(chunk.unwrap_err());
+        }
+        let data=chunk.take();
+        let n=data.length();
+        self.buffer.append_owned(move data);
+        return Result<long long,int>.ok(n);
+    }
+    // One line including the trailing \n; empty String at EOF.
+    // err 27 (EFBIG) when the line exceeds limit without a newline.
+    public function recv_line(limit:long long):Result<String,int> {
+        while true {
+            let at=self.buffer.find_byte(10);
+            if at>=0 {
+                let out=self.buffer.substring(0,at+1);
+                let rest=self.buffer.substring(at+1,self.buffer.length());
+                self.buffer.clear();
+                self.buffer.append_owned(move rest);
+                return Result<String,int>.ok(move out);
+            }
+            if self.buffer.length()>limit {
+                return Result<String,int>.err(27);
+            }
+            let filled=self.fill_buffer();
+            if filled.is_err() {
+                return Result<String,int>.err(filled.unwrap_err());
+            }
+            if filled.unwrap()==0 {
+                let out=self.buffer.clone();
+                self.buffer.clear();
+                return Result<String,int>.ok(move out);
+            }
+        }
+        return Result<String,int>.err(5);
+    }
+    // Exactly n bytes; err 104 (ECONNRESET) on early EOF.
+    public function recv_exactly(n:long long):Result<String,int> {
+        while self.buffer.length()<n {
+            let filled=self.fill_buffer();
+            if filled.is_err() {
+                return Result<String,int>.err(filled.unwrap_err());
+            }
+            if filled.unwrap()==0 {
+                return Result<String,int>.err(104);
+            }
+        }
+        let out=self.buffer.substring(0,n);
+        let rest=self.buffer.substring(n,self.buffer.length());
+        self.buffer.clear();
+        self.buffer.append_owned(move rest);
+        return Result<String,int>.ok(move out);
+    }
+    public function sendto(data:String,host:string,port:long long):Result<long long,int> {
+        pyi2_stage(move data);
+        let n:int=0;
+        unsafe {n=nx2_sock_sendto_staged(self.fd,host,(int)port);}
+        if n<0 {return Result<long long,int>.err(-n);}
+        return Result<long long,int>.ok((long long)n);
+    }
+    public function recvfrom(max:long long):Result<PyDatagram,int> {
+        let n:int=0;
+        unsafe {n=nx2_sock_recvfrom(self.fd,(int)max);}
+        if n<0 {return Result<PyDatagram,int>.err(-n);}
+        let data=pyi2_out_string();
+        let peer_len:int=0;
+        unsafe {peer_len=nx2_sock_last_peer();}
+        let addr=pyi2_parse_addr(pyi2_out_string());
+        return Result<PyDatagram,int>.ok(
+            PyDatagram(move data,addr.host.clone(),addr.port));
+    }
+    public const function getsockname():Result<PySockAddr,int> {
+        let n:int=0;
+        unsafe {n=nx2_sock_sockname(self.fd);}
+        if n<0 {return Result<PySockAddr,int>.err(-n);}
+        return Result<PySockAddr,int>.ok(pyi2_parse_addr(pyi2_out_string()));
+    }
+    public const function getpeername():Result<PySockAddr,int> {
+        let n:int=0;
+        unsafe {n=nx2_sock_peername(self.fd);}
+        if n<0 {return Result<PySockAddr,int>.err(-n);}
+        return Result<PySockAddr,int>.ok(pyi2_parse_addr(pyi2_out_string()));
+    }
+}
+function socket_socket(family:long long,type:long long):Result<PySocket,int> {
+    let fd:int=0;
+    unsafe {fd=nx2_sock_create((int)family,(int)type);}
+    if fd<0 {return Result<PySocket,int>.err(-fd);}
+    return Result<PySocket,int>.ok(PySocket(fd,family,type));
+}
+function socket_create_connection(host:string,port:long long,timeout_ms:long long):Result<PySocket,int> {
+    let created=socket_socket(socket_AF_INET(),socket_SOCK_STREAM());
+    if created.is_err() {return move created;}
+    let sock=created.take();
+    if timeout_ms>=0 {
+        let set=sock.settimeout_ms(timeout_ms);
+        if set.is_err() {
+            return Result<PySocket,int>.err(set.unwrap_err());
+        }
+    }
+    let connected=sock.connect(host,port);
+    if connected.is_err() {
+        return Result<PySocket,int>.err(connected.unwrap_err());
+    }
+    return Result<PySocket,int>.ok(move sock);
+}
+function socket_getaddrinfo(host:string,port:long long,socktype:long long):Result<Vector<PyAddrInfo>,int> {
+    let n:int=0;
+    unsafe {n=nx2_dns_resolve(host,(int)port,(int)socktype);}
+    if n<0 {return Result<Vector<PyAddrInfo>,int>.err(-n);}
+    let text=pyi2_out_string();
+    let lines=pyi2_lines(text.to_string());
+    let out=Vector<PyAddrInfo>();
+    for i in range(0,lines.length()) {
+        let parts=pyi2_split(lines.at(i),9);
+        if parts.length()==3 {
+            out.push(PyAddrInfo(pyi2_parse_uint(parts.at(0)),
+                String.from(parts.at(1)),pyi2_parse_uint(parts.at(2))));
+        }
+    }
+    return Result<Vector<PyAddrInfo>,int>.ok(move out);
+}
+function socket_gethostbyname(host:string):Result<String,int> {
+    let infos=socket_getaddrinfo(host,0,socket_SOCK_STREAM());
+    if infos.is_err() {return Result<String,int>.err(infos.unwrap_err());}
+    let list=infos.take();
+    // Prefer the first IPv4 result, like Python gethostbyname.
+    let fallback=String();
+    while list.length()>0 {
+        let info=list.remove(0);
+        if info.family==socket_AF_INET() {
+            return Result<String,int>.ok(info.host.clone());
+        }
+        if fallback.length()==0 {fallback.append_owned(info.host.clone());}
+    }
+    if fallback.length()>0 {return Result<String,int>.ok(move fallback);}
+    return Result<String,int>.err(2);
+}
+function socket_gethostname():String {
+    let n:int=0;
+    unsafe {n=nx_nx_hostname();}
+    if n<0 {return String();}
+    return pyi_host_text(n);
+}
+// select.poll subset: register fds, poll for readability/writability.
+class PyPollEvent {
+    public let fd:long long;
+    public let events:long long;
+    public constructor(fd:long long,events:long long) {
+        self.fd=fd;
+        self.events=events;
+    }
+}
+class PyPoll {
+    private let fds:Vector<long long>;
+    private let masks:Vector<long long>;
+    public constructor() {
+        self.fds=Vector<long long>();
+        self.masks=Vector<long long>();
+    }
+    public function register(fd:long long,events:long long):void {
+        self.fds.push(fd);
+        self.masks.push(events);
+    }
+    public function poll(timeout_ms:long long):Result<Vector<PyPollEvent>,int> {
+        unsafe {nx2_poll_clear();}
+        for i in range(0,self.fds.length()) {
+            unsafe {nx2_poll_add((int)self.fds.at(i),(int)self.masks.at(i));}
+        }
+        let ready:int=0;
+        unsafe {ready=nx2_poll_run(timeout_ms);}
+        if ready<0 {return Result<Vector<PyPollEvent>,int>.err(-ready);}
+        let text=pyi2_out_string();
+        let lines=pyi2_lines(text.to_string());
+        let out=Vector<PyPollEvent>();
+        for i in range(0,lines.length()) {
+            let parts=pyi2_split(lines.at(i),9);
+            if parts.length()==2 {
+                out.push(PyPollEvent(pyi2_parse_uint(parts.at(0)),
+                    pyi2_parse_uint(parts.at(1))));
+            }
+        }
+        return Result<Vector<PyPollEvent>,int>.ok(move out);
+    }
+}
+// Readable-fd select subset (select.select with empty write/except).
+function socket_select_readable(fds:Vector<long long>,timeout_ms:long long):Result<Vector<long long>,int> {
+    let poller=PyPoll();
+    for i in range(0,fds.length()) {poller.register(fds.at(i),1);}
+    let events=poller.poll(timeout_ms);
+    if events.is_err() {
+        return Result<Vector<long long>,int>.err(events.unwrap_err());
+    }
+    let list=events.take();
+    let out=Vector<long long>();
+    while list.length()>0 {
+        let event=list.remove(0);
+        out.push(event.fd);
+    }
+    return Result<Vector<long long>,int>.ok(move out);
+}
+
+// Borrowed view of a live fd: same operations, destructor
+// does not close. The owner must outlive the view.
+function socket_borrowed(fd:long long):PySocket {
+    let view=PySocket((int)fd,socket_AF_INET(),socket_SOCK_STREAM());
+    view.disown();
+    return move view;
+}

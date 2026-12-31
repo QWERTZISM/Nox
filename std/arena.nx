@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MIT
+import "string.nx";
+
+// TempArena is an explicitly scoped, recyclable text arena: the
+// safe replacement for building throwaway legacy `string` values
+// in a loop. Legacy strings live in a monotonic program arena
+// (bootstrap/runtime.nx @text.copy) that is only released at
+// exit, because a legacy string is an untracked raw view that
+// may be stored anywhere -- no checkpoint/rewind of that arena
+// can ever be proven safe. TempArena instead owns one reusable
+// String buffer and hands out BorrowedView ranges into it:
+//
+// - checkpoint() records the current length on a stack and
+//   returns an ArenaMark; appends after it are temporary.
+// - rewind(mark) truncates back to the mark (capacity is kept
+//   and reused, so RSS plateaus instead of growing per
+//   iteration) and bumps the arena epoch. Marks must rewind in
+//   LIFO order; rewinding a stale, out-of-order or forged mark
+//   traps. reset() drops all marks and truncates to empty.
+// - Views carry the epoch they were created in. Every view
+//   access re-checks epoch and bounds against the live arena,
+//   so a view taken before a rewind traps instead of reading
+//   recycled bytes, and no view can dangle: it holds no
+//   pointer, only offsets validated by the owner at access.
+// - materialize(view) is the explicit owned String copy and
+//   view_to_string(view) the explicit legacy arena copy; both
+//   survive rewind. Anything not materialized is gone at
+//   rewind by design.
+//
+// This does not recycle the legacy arena itself: to_string(),
+// concat/substr/text_part results and HashMap<string,...> keys
+// are still retained until exit. Use TempArena (or owned
+// String with clear/truncate) for churn, and convert to legacy
+// string once at a boundary.
+// A mark is a plain capability value (position + stack depth).
+// Reusing a mark after its rewind is a contract violation: it
+// traps while the checkpoint stack is shallower, and can never
+// be memory-unsafe because rewind only truncates the owned
+// buffer and bumps the view epoch.
+struct ArenaMark {
+    position:long long;
+    depth:long long;
+}
+
+class TempArena {
+    private let buf:String;
+    private let generation:long long;
+    private let marks:Vector<long long>;
+
+    public constructor() {
+        self.buf=String();
+        self.generation=0;
+        self.marks=Vector<long long>();
+    }
+
+    public static function with_capacity(capacity:long long)
+            :TempArena {
+        let arena=TempArena();
+        arena.reserve(capacity);
+        return move arena;
+    }
+
+    public const function length():long long {
+        return self.buf.length();
+    }
+    public const function capacity():long long {
+        return self.buf.capacity();
+    }
+    public const function is_empty():bool {
+        return self.buf.is_empty();
+    }
+    public function reserve(total:long long):void {
+        self.buf.reserve(total);
+    }
+
+    // Open a temporary scope. The returned mark must be rewound
+    // exactly once, after every mark taken after it.
+    public function checkpoint():ArenaMark {
+        self.marks.push(self.buf.length());
+        return ArenaMark(self.buf.length(),
+            self.marks.length());
+    }
+
+    // Close the innermost scope: truncate to the mark, keep the
+    // capacity for reuse, and invalidate every outstanding view
+    // (epoch bump), including views into bytes before the mark.
+    // That conservatism is what makes recycling provably safe
+    // without tracking individual views.
+    public function rewind(mark:ArenaMark):void {
+        if mark.depth!=self.marks.length() ||
+            self.marks.is_empty() ||
+            self.marks.at(self.marks.length()-1)!=mark.position {
+            panic("arena rewind of stale or out-of-order mark");
+        }
+        self.marks.pop();
+        self.buf.truncate(mark.position);
+        self.generation=self.generation+1;
+    }
+
+    // Drop all scopes and content; capacity is kept for reuse.
+    public function reset():void {
+        self.marks.clear();
+        self.buf.clear();
+        self.generation=self.generation+1;
+    }
+
+    public function append(text:string):void {
+        self.buf.append(text);
+    }
+    public function append_byte(b:unsigned char):void {
+        self.buf.append_byte(b);
+    }
+    // Consumes other, like String.append_owned.
+    public function append_owned(other:String):void {
+        self.buf.append_owned(move other);
+    }
+    public function append_i64(value:long long):void {
+        self.buf.append_i64(value);
+    }
+    public function append_repeat(text:string,
+            count:long long):void {
+        self.buf.append_repeat(text,count);
+    }
+
+    private const function check_view(view:BorrowedView):void {
+        if view.generation!=self.generation {
+            panic("arena view used after rewind");
+        }
+        if view.lo<0 || view.hi<view.lo ||
+            view.hi>self.buf.length() {
+            panic("borrowed view out of range");
+        }
+    }
+
+    public const function view(lo:long long,hi:long long)
+            :BorrowedView {
+        let out=BorrowedView(lo,hi,self.generation);
+        self.check_view(out);
+        return out;
+    }
+    public const function view_all():BorrowedView {
+        return BorrowedView(0,self.buf.length(),
+            self.generation);
+    }
+    // Everything appended since mark, as one view. The mark's
+    // scope must still be open (not yet rewound).
+    public const function view_since(mark:ArenaMark)
+            :BorrowedView {
+        if mark.depth>self.marks.length() {
+            panic("arena view used after rewind");
+        }
+        return self.view(mark.position,self.buf.length());
+    }
+    public const function view_length(view:BorrowedView)
+            :long long {
+        self.check_view(view);
+        return view.hi-view.lo;
+    }
+    public const function view_byte_at(view:BorrowedView,
+            i:long long):unsigned char {
+        self.check_view(view);
+        return self.buf.view_byte_at(
+            BorrowedView(view.lo,view.hi,0),i);
+    }
+    public const function view_slice(view:BorrowedView,
+            lo:long long,hi:long long):BorrowedView {
+        self.check_view(view);
+        if lo<0 || hi<lo || hi>view.hi-view.lo {
+            panic("borrowed view slice out of range");
+        }
+        return BorrowedView(view.lo+lo,view.lo+hi,
+            self.generation);
+    }
+    public const function view_equals_text(view:BorrowedView,
+            text:string):bool {
+        self.check_view(view);
+        return self.buf.view_equals_text(
+            BorrowedView(view.lo,view.hi,0),text);
+    }
+    public const function view_hash(view:BorrowedView)
+            :long long {
+        self.check_view(view);
+        return self.buf.view_hash(
+            BorrowedView(view.lo,view.hi,0));
+    }
+    public const function view_find_byte(view:BorrowedView,
+            needle:unsigned char):long long {
+        self.check_view(view);
+        return self.buf.view_find_byte(
+            BorrowedView(view.lo,view.hi,0),needle);
+    }
+    // Explicit owned copy; survives rewind/reset.
+    public const function materialize(view:BorrowedView)
+            :String {
+        self.check_view(view);
+        return self.buf.substring(view.lo,view.hi);
+    }
+    // Explicit legacy C-string copy; arena-retained like
+    // String.to_string(), traps on embedded NUL. Convert once
+    // at a boundary, not per iteration.
+    public const function view_to_string(view:BorrowedView)
+            :string {
+        self.check_view(view);
+        return self.buf.view_to_string(
+            BorrowedView(view.lo,view.hi,0));
+    }
+
+    destructor() {}
+}

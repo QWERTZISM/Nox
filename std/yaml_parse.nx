@@ -1,0 +1,639 @@
+// SPDX-License-Identifier: MIT
+// YAML block parser layer (split from std/yaml.nx
+// for the 1,200-line file cap; import
+// "std/yaml.nx" for the full surface): document
+// streams, block mappings/sequences and inline
+// nodes, over YliScalar (std/yaml_scalar.nx) and
+// its YliState (std/yaml_core.nx). YliParser is
+// internal; YamlCodec in std/yaml.nx delegates
+// load/load_all/load_owned/load_all_owned to it.
+import "yaml_core.nx";
+import "yaml_scalar.nx";
+class YliParser {
+    public let scalar:YliScalar;
+    public constructor() { self.scalar=YliScalar(); }
+    public function load(text:string):Result<PyJsonValue,int> {
+        return self.load_owned(String.from(text));
+    }
+    public function load_all(text:string)
+            :Result<PyJsonValue,int> {
+        return self.load_all_owned(String.from(text));
+    }
+    public function load_owned(text:String)
+            :Result<PyJsonValue,int> {
+        self.scalar.state.setup(move text);
+        return self.parse_stream(true);
+    }
+    public function load_all_owned(text:String)
+            :Result<PyJsonValue,int> {
+        self.scalar.state.setup(move text);
+        return self.parse_stream(false);
+    }
+    public function parse_stream(single:bool)
+            :Result<PyJsonValue,int> {
+        let bad=self.scalar.state.check_printable();
+        if bad!=0 {return self.scalar.state.errv(bad);}
+        let docs=json_array();
+        let single_doc=Option<PyJsonValue>();
+        single_doc.replace(json_null());
+        let doc_count:long long=0;
+        while true {
+            let next=self.scalar.state.significant(self.scalar.state.pos);
+            if next<0 {break;}
+            self.scalar.state.pos=next;
+            let content=self.scalar.state.line_content(next);
+            let ind=self.scalar.state.line_indent(next);
+            // Directives.
+            if ind==0 && content.length()>0
+                    && content.byte_at(0)==37 {
+                let directive=content.to_string();
+                self.scalar.state.pos=next+1;
+                if yl_starts(content.clone(),"%TAG") {
+                    let code=self.scalar.state.fail(5,next+1,1,
+                        "%TAG directives are rejected");
+                    return self.scalar.state.errv(code);
+                }
+                if yl_starts(content.clone(),"%YAML") {
+                    let rest=yl_trim(content.substring(
+                        5,content.length()));
+                    let version=rest.to_string();
+                    if version!="1.2" && version!="1.1" {
+                        let code=self.scalar.state.fail(5,next+1,1,
+                            "unsupported YAML version");
+                        return self.scalar.state.errv(code);
+                    }
+                }else {
+                    let code=self.scalar.state.fail(5,next+1,1,
+                        "unknown directive is rejected");
+                    return self.scalar.state.errv(code);
+                }
+                let after=self.scalar.state.significant(self.scalar.state.pos);
+                if after<0 {
+                    let code=self.scalar.state.fail(1,next+1,1,
+                        "directive without a document");
+                    return self.scalar.state.errv(code);
+                }
+                let after_content=self.scalar.state.line_content(after);
+                if self.scalar.state.doc_marker(after_content.clone())!=1 {
+                    let code=self.scalar.state.fail(1,after+1,1,
+                        "directive must be followed by ---");
+                    return self.scalar.state.errv(code);
+                }
+                continue;
+            }
+            let marker=self.scalar.state.doc_marker(content.clone());
+            if marker==2 {
+                let code=self.scalar.state.fail(1,next+1,1,
+                    "document end marker without a document");
+                return self.scalar.state.errv(code);
+            }
+            // New document: anchors never cross documents.
+            self.scalar.state.anchor_names.clear();
+            self.scalar.state.anchor_values.clear();
+            self.scalar.state.expanded=0;
+            let doc=Option<PyJsonValue>();
+            doc.replace(json_null());
+            if marker==1 {
+                let rest=yl_trim(content.substring(
+                    3,content.length()));
+                if rest.length()==0 {
+                    self.scalar.state.pos=next+1;
+                    let after=self.scalar.state.significant(self.scalar.state.pos);
+                    if after>=0 {
+                        let after_content=
+                            self.scalar.state.line_content(after);
+                        if self.scalar.state.doc_marker(
+                                after_content.clone())==0 {
+                            let parsed=self.parse_block(0,0);
+                            if parsed.is_err() {
+                                return move parsed;
+                            }
+                            doc.replace(parsed.take());
+                        }
+                    }
+                }else {
+                    if yl_starts(rest.clone(),"- ")
+                            || rest.equals_text("-") {
+                        let code=self.scalar.state.fail(1,next+1,5,
+                            "block sequence cannot start on the --- line");
+                        return self.scalar.state.errv(code);
+                    }
+                    self.scalar.state.set_line(next,rest.clone());
+                    self.scalar.state.pos=next;
+                    let parsed=self.parse_block(0,0);
+                    if parsed.is_err() {return move parsed;}
+                    doc.replace(parsed.take());
+                }
+            }else {
+                let parsed=self.parse_block(0,0);
+                if parsed.is_err() {return move parsed;}
+                doc.replace(parsed.take());
+            }
+            doc_count=doc_count+1;
+            if single {
+                single_doc.replace(doc.take());
+            }else {
+                docs.append(doc.take());
+            }
+            // Optional ... end marker, then the next
+            // document or end of stream. Anything else is
+            // leftover structure the block parser could
+            // not consume: a syntax error at that line.
+            let after=self.scalar.state.significant(self.scalar.state.pos);
+            if after>=0 {
+                let after_content=self.scalar.state.line_content(after);
+                let after_marker=self.scalar.state.doc_marker(
+                    after_content.clone());
+                if after_marker==2 {
+                    self.scalar.state.pos=after+1;
+                }else {
+                    if after_marker==0
+                            && !(self.scalar.state.line_indent(after)==0
+                                && after_content.length()>0
+                                && after_content.byte_at(0)
+                                    ==37) {
+                        let code=self.scalar.state.fail(1,after+1,
+                            self.scalar.state.line_indent(after)+1,
+                            "expected a document boundary");
+                        return self.scalar.state.errv(code);
+                    }
+                }
+            }
+        }
+        if single {
+            if doc_count==0 {
+                return Result<PyJsonValue,int>.ok(
+                    json_null());
+            }
+            if doc_count>1 {
+                let code=self.scalar.state.fail(8,1,1,
+                    "expected a single document, found multiple (use load_all)");
+                return self.scalar.state.errv(code);
+            }
+            return Result<PyJsonValue,int>.ok(
+                single_doc.take());
+        }
+        return Result<PyJsonValue,int>.ok(move docs);
+    }
+    // Parse a block node whose lines are indented at
+    // least min_ind; parent_ind is the enclosing node
+    // indentation (continuation/block-scalar reference).
+    public function parse_block(min_ind:long long,
+            parent_ind:long long):Result<PyJsonValue,int> {
+        let next=self.scalar.state.significant(self.scalar.state.pos);
+        if next<0 {
+            return Result<PyJsonValue,int>.ok(json_null());
+        }
+        self.scalar.state.pos=next;
+        let ind=self.scalar.state.line_indent(next);
+        if ind<0 {
+            let code=self.scalar.state.fail(6,next+1,1,
+                "tab character in indentation");
+            return self.scalar.state.errv(code);
+        }
+        if ind<min_ind {
+            return Result<PyJsonValue,int>.ok(json_null());
+        }
+        let content=self.scalar.state.line_content(next);
+        if self.scalar.state.doc_marker(content.clone())!=0 {
+            return Result<PyJsonValue,int>.ok(json_null());
+        }
+        // Anchor/tag header line: the node is the block
+        // that follows (same or deeper indentation), or
+        // the rest of this line after the prefixes.
+        if content.length()>0
+                && (content.byte_at(0)==38
+                    || content.byte_at(0)==33) {
+            if yl_prefix_only(content.clone()) {
+                self.scalar.state.pos=next+1;
+                let following=self.scalar.state.significant(self.scalar.state.pos);
+                let value=Option<PyJsonValue>();
+                value.replace(json_null());
+                if following>=0 {
+                    let f_content=self.scalar.state.line_content(following);
+                    if self.scalar.state.doc_marker(f_content.clone())==0
+                            && self.scalar.state.line_indent(following)
+                                >=min_ind {
+                        let parsed=self.parse_block(min_ind,
+                                                    parent_ind);
+                        if parsed.is_err() {
+                            return move parsed;
+                        }
+                        value.replace(parsed.take());
+                    }
+                }
+                return self.scalar.state.apply_prefixes(content.clone(),
+                    value.take(),"",next+1,ind+1);
+            }
+            // Prefixes plus a mapping/sequence on one
+            // line: strip prefixes into a rewritten line.
+            let split=self.scalar.state.split_prefixes(content.clone());
+            if split>=0 {
+                let header=content.substring(0,split);
+                let rest=yl_trim(content.substring(
+                    split,content.length()));
+                let rest_colon=yl_find_key_colon(
+                    rest.clone());
+                if rest_colon>=0
+                        || yl_starts(rest.clone(),"- ") {
+                    let padded=String();
+                    padded.append_repeat(" ",ind);
+                    padded.append_owned(rest.clone());
+                    self.scalar.state.set_line(next,move padded);
+                    self.scalar.state.pos=next;
+                    let parsed=self.parse_block(min_ind,
+                                                parent_ind);
+                    if parsed.is_err() {return move parsed;}
+                    return self.scalar.state.apply_prefixes(
+                        move header,parsed.take(),"",
+                        next+1,ind+1);
+                }
+            }
+        }
+        if content.equals_text("-")
+                || yl_starts(content.clone(),"- ") {
+            return self.parse_sequence(ind);
+        }
+        if content.equals_text("?")
+                || yl_starts(content.clone(),"? ")
+                || yl_find_key_colon(content.clone())>=0 {
+            return self.parse_mapping(ind);
+        }
+        self.scalar.state.pos=next+1;
+        return self.parse_inline_node(content.clone(),
+                                      next+1,ind+1,
+                                      parent_ind);
+    }
+    public function parse_mapping(ind:long long)
+            :Result<PyJsonValue,int> {
+        self.scalar.state.depth=self.scalar.state.depth+1;
+        if self.scalar.state.depth>128 {
+            let code=self.scalar.state.fail(9,self.scalar.state.pos+1,ind+1,
+                "nesting deeper than 128");
+            return self.scalar.state.errv(code);
+        }
+        let obj=Option<PyJsonValue>();
+        obj.replace(json_object());
+        let explicit=Vector<string>();
+        while true {
+            let next=self.scalar.state.significant(self.scalar.state.pos);
+            if next<0 {break;}
+            let line_ind=self.scalar.state.line_indent(next);
+            if line_ind<0 {
+                let code=self.scalar.state.fail(6,next+1,1,
+                    "tab character in indentation");
+                return self.scalar.state.errv(code);
+            }
+            if line_ind!=ind {break;}
+            let content=self.scalar.state.line_content(next);
+            if self.scalar.state.doc_marker(content.clone())!=0 {break;}
+            let key_text=String();
+            let rest=String();
+            let rest_col=ind+1;
+            let explicit_key=false;
+            let value_line=next;
+            if content.equals_text("?")
+                    || yl_starts(content.clone(),"? ") {
+                explicit_key=true;
+                key_text.append_owned(yl_trim(
+                    content.substring(1,content.length())));
+                if key_text.length()==0 {
+                    let code=self.scalar.state.fail(1,next+1,ind+1,
+                        "complex explicit keys are not supported");
+                    return self.scalar.state.errv(code);
+                }
+                self.scalar.state.pos=next+1;
+                let after=self.scalar.state.significant(self.scalar.state.pos);
+                if after>=0
+                        && self.scalar.state.line_indent(after)==ind {
+                    let after_content=
+                        self.scalar.state.line_content(after);
+                    if after_content.equals_text(":")
+                            || yl_starts(
+                                after_content.clone(),": ") {
+                        rest.append_owned(yl_trim(
+                            after_content.substring(
+                                1,after_content.length())));
+                        rest_col=ind+3;
+                        value_line=after;
+                        self.scalar.state.pos=after+1;
+                    }
+                }
+            }else {
+                let colon=yl_find_key_colon(content.clone());
+                if colon<0 {break;}
+                key_text.append_owned(yl_trim(
+                    content.substring(0,colon)));
+                rest.append_owned(yl_trim(content.substring(
+                    colon+1,content.length())));
+                rest_col=ind+colon+3;
+                self.scalar.state.pos=next+1;
+            }
+            if key_text.equals_text("<<") {
+                let source=self.parse_mapping_value(
+                    rest.clone(),ind,next+1,rest_col,
+                    explicit_key,value_line);
+                if source.is_err() {return move source;}
+                let merged=self.scalar.state.merge_insert(obj.take(),
+                    source.take(),next+1,ind+1);
+                if merged.is_err() {return move merged;}
+                obj.replace(merged.take());
+                continue;
+            }
+            let key=self.parse_key(key_text.clone(),next+1,
+                                   ind+1);
+            if key.is_err() {return move key;}
+            let key_value=key.take();
+            let key_string=yl_key_text(move key_value);
+            let duplicate=false;
+            for i in range(0,explicit.length()) {
+                if explicit.at(i)==key_string.to_string() {
+                    duplicate=true;
+                }
+            }
+            if duplicate && !self.scalar.state.dup_last_wins {
+                let msg=String.from("duplicate key '");
+                msg.append_owned(key_string.clone());
+                msg.append("'");
+                let code=self.scalar.state.fail(2,next+1,ind+1,
+                                   msg.to_string());
+                return self.scalar.state.errv(code);
+            }
+            if !duplicate {
+                explicit.push(key_string.to_string());
+            }
+            let value=self.parse_mapping_value(
+                rest.clone(),ind,next+1,rest_col,
+                explicit_key,value_line);
+            if value.is_err() {return move value;}
+            let current=obj.take();
+            current.put(key_string.clone(),value.take());
+            obj.replace(move current);
+        }
+        self.scalar.state.depth=self.scalar.state.depth-1;
+        return Result<PyJsonValue,int>.ok(obj.take());
+    }
+    public function parse_sequence(ind:long long)
+            :Result<PyJsonValue,int> {
+        self.scalar.state.depth=self.scalar.state.depth+1;
+        if self.scalar.state.depth>128 {
+            let code=self.scalar.state.fail(9,self.scalar.state.pos+1,ind+1,
+                "nesting deeper than 128");
+            return self.scalar.state.errv(code);
+        }
+        let arr=json_array();
+        while true {
+            let next=self.scalar.state.significant(self.scalar.state.pos);
+            if next<0 {break;}
+            let line_ind=self.scalar.state.line_indent(next);
+            if line_ind<0 {
+                let code=self.scalar.state.fail(6,next+1,1,
+                    "tab character in indentation");
+                return self.scalar.state.errv(code);
+            }
+            if line_ind!=ind {break;}
+            let content=self.scalar.state.line_content(next);
+            if self.scalar.state.doc_marker(content.clone())!=0 {break;}
+            if !content.equals_text("-")
+                    && !yl_starts(content.clone(),"- ") {
+                break;
+            }
+            let spaces:long long=0;
+            while 1+spaces<content.length()
+                    && content.byte_at(1+spaces)==32 {
+                spaces=spaces+1;
+            }
+            let rest=String();
+            if content.length()>1+spaces {
+                rest.append_owned(content.substring(
+                    1+spaces,content.length()));
+            }
+            if rest.length()==0 {
+                self.scalar.state.pos=next+1;
+                let after=self.scalar.state.significant(self.scalar.state.pos);
+                let value=Option<PyJsonValue>();
+                value.replace(json_null());
+                if after>=0 {
+                    let after_content=
+                        self.scalar.state.line_content(after);
+                    if self.scalar.state.doc_marker(
+                            after_content.clone())==0
+                            && self.scalar.state.line_indent(after)>ind {
+                        let parsed=self.parse_block(ind+1,
+                                                    ind);
+                        if parsed.is_err() {
+                            return move parsed;
+                        }
+                        value.replace(parsed.take());
+                    }
+                }
+                arr.append(value.take());
+                continue;
+            }
+            // Rewrite "- rest" as a block at the content
+            // column, so "- key: value" mappings and
+            // "- - item" sequences recurse naturally.
+            let content_col=ind+1+spaces;
+            let padded=String();
+            padded.append_repeat(" ",content_col);
+            padded.append_owned(rest.clone());
+            self.scalar.state.set_line(next,move padded);
+            self.scalar.state.pos=next;
+            let parsed=self.parse_block(content_col,ind);
+            if parsed.is_err() {return move parsed;}
+            arr.append(parsed.take());
+        }
+        self.scalar.state.depth=self.scalar.state.depth-1;
+        return Result<PyJsonValue,int>.ok(move arr);
+    }
+    // Mapping value; an explicit-key value may start a
+    // block sequence/mapping on the colon line
+    // (": - item" / ": key: value", following lines
+    // aligned at ind+2), which a plain "key: - item"
+    // may not.
+    public function parse_mapping_value(rest:String,
+            parent_ind:long long,line:long long,
+            col:long long,explicit_key:bool,
+            value_line:long long):Result<PyJsonValue,int> {
+        if explicit_key && rest.length()>0
+                && (rest.equals_text("-")
+                    || yl_starts(rest.clone(),"- ")
+                    || yl_find_key_colon(rest.clone())>=0) {
+            let padded=String();
+            padded.append_repeat(" ",parent_ind+2);
+            padded.append_owned(rest.clone());
+            self.scalar.state.set_line(value_line,move padded);
+            self.scalar.state.pos=value_line;
+            return self.parse_block(parent_ind+2,
+                                    parent_ind);
+        }
+        return self.parse_value_rest(rest.clone(),
+                                     parent_ind,line,col);
+    }
+    public function parse_value_rest(rest:String,
+            parent_ind:long long,line:long long,
+            col:long long):Result<PyJsonValue,int> {
+        if rest.length()>0 {
+            return self.parse_inline_node(rest.clone(),line,
+                                          col,parent_ind);
+        }
+        let after=self.scalar.state.significant(self.scalar.state.pos);
+        if after<0 {
+            return Result<PyJsonValue,int>.ok(json_null());
+        }
+        let after_ind=self.scalar.state.line_indent(after);
+        if after_ind<0 {
+            let code=self.scalar.state.fail(6,after+1,1,
+                "tab character in indentation");
+            return self.scalar.state.errv(code);
+        }
+        let after_content=self.scalar.state.line_content(after);
+        if self.scalar.state.doc_marker(after_content.clone())!=0 {
+            return Result<PyJsonValue,int>.ok(json_null());
+        }
+        if after_ind>parent_ind {
+            return self.parse_block(parent_ind+1,parent_ind);
+        }
+        if after_ind==parent_ind
+                && (after_content.equals_text("-")
+                    || yl_starts(after_content.clone(),
+                                 "- ")) {
+            // Indentless sequence as a mapping value.
+            return self.parse_sequence(parent_ind);
+        }
+        return Result<PyJsonValue,int>.ok(json_null());
+    }
+    public function parse_key(text:String,line:long long,
+            col:long long):Result<PyJsonValue,int> {
+        let parsed=self.parse_inline_node(text.clone(),line,
+                                          col,1000000);
+        if parsed.is_err() {return move parsed;}
+        let value=parsed.take();
+        if value.kind==5 || value.kind==6 {
+            let code=self.scalar.state.fail(1,line,col,
+                "complex (collection) keys are not supported");
+            return self.scalar.state.errv(code);
+        }
+        return Result<PyJsonValue,int>.ok(move value);
+    }
+    // Inline node: prefixes, block scalar, flow, quoted,
+    // alias or plain scalar (with multiline folding).
+    // May consume following lines (flow/quoted/plain
+    // continuations, nested block after a bare prefix).
+    public function parse_inline_node(text:String,
+            line:long long,col:long long,
+            parent_ind:long long):Result<PyJsonValue,int> {
+        let body=yl_trim(text.clone());
+        let header=String();
+        let split=self.scalar.state.split_prefixes(body.clone());
+        if split>0 {
+            header.append_owned(yl_trim(
+                body.substring(0,split)));
+            let old_body=body.take();
+            body.append_owned(yl_trim(old_body.substring(
+                split,old_body.length())));
+            if body.length()==0 {
+                let nested=self.parse_value_rest(String(),
+                    parent_ind,line,col);
+                if nested.is_err() {return move nested;}
+                return self.scalar.state.apply_prefixes(move header,
+                    nested.take(),"",line,col);
+            }
+        }
+        let value=Option<PyJsonValue>();
+        value.replace(json_null());
+        let raw=String();
+        let first=body.byte_at(0);
+        if first==124 || first==62 {
+            let parsed=self.scalar.parse_block_scalar(body.clone(),
+                parent_ind,line,col);
+            if parsed.is_err() {return move parsed;}
+            value.replace(parsed.take());
+        }else {
+            if first==91 || first==123 {
+                let joined=body.clone();
+                while self.scalar.flow_incomplete(joined.clone())
+                        && self.scalar.state.pos<self.scalar.state.starts.length() {
+                    let raw_line=self.scalar.state.line_raw(self.scalar.state.pos);
+                    joined.append("\n");
+                    joined.append_owned(move raw_line);
+                    self.scalar.state.pos=self.scalar.state.pos+1;
+                }
+                let parsed=self.scalar.parse_flow_text(
+                    move joined,line,col);
+                if parsed.is_err() {return move parsed;}
+                value.replace(parsed.take());
+            }else {
+                if first==34 || first==39 {
+                    let joined=body.clone();
+                    while !self.scalar.quote_closed(joined.clone())
+                            && self.scalar.state.pos
+                                <self.scalar.state.starts.length() {
+                        let raw_line=self.scalar.state.line_raw(self.scalar.state.pos);
+                        joined.append("\n");
+                        joined.append_owned(move raw_line);
+                        self.scalar.state.pos=self.scalar.state.pos+1;
+                    }
+                    let parsed=self.scalar.parse_quoted(
+                        joined.clone(),0,line,col);
+                    if parsed.is_err() {return move parsed;}
+                    let rest=yl_trim(joined.substring(
+                        self.scalar.state.q_end,joined.length()));
+                    if rest.length()>0 {
+                        let code=self.scalar.state.fail(1,line,
+                            col+self.scalar.state.q_end,
+                            "trailing characters after quoted scalar");
+                        return self.scalar.state.errv(code);
+                    }
+                    let quoted_value=parsed.take();
+                    let decoded=quoted_value.as_string();
+                    let decoded_text=decoded.take();
+                    if decoded_text.find_byte(0)<0 {
+                        raw.append_owned(decoded_text.clone());
+                    }
+                    value.replace(move quoted_value);
+                }else {
+                    if first==42 {
+                        let name=yl_trim(body.substring(
+                            1,body.length()));
+                        if name.find_byte(32)>=0
+                                || name.find_byte(9)>=0 {
+                            let code=self.scalar.state.fail(1,line,col,
+                                "bad alias");
+                            return self.scalar.state.errv(code);
+                        }
+                        let expanded=self.scalar.state.expand_alias(
+                            move name,line,col);
+                        if expanded.is_err() {
+                            return move expanded;
+                        }
+                        value.replace(expanded.take());
+                    }else {
+                        let parsed=self.scalar.parse_plain_block(
+                            body.clone(),line,col,
+                            parent_ind);
+                        if parsed.is_err() {
+                            return move parsed;
+                        }
+                        let plain_value=parsed.take();
+                        if plain_value.kind==4 {
+                            let text_opt=
+                                plain_value.as_string();
+                            let scalar_text=text_opt.take();
+                            raw.append_owned(
+                                scalar_text.clone());
+                        }else {
+                            raw.append_owned(body.clone());
+                        }
+                        value.replace(move plain_value);
+                    }
+                }
+            }
+        }
+        if header.length()>0 {
+            return self.scalar.state.apply_prefixes(move header,
+                value.take(),raw.to_string(),line,col);
+        }
+        return Result<PyJsonValue,int>.ok(value.take());
+    }
+}

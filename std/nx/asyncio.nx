@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: MIT
+// Python asyncio module (0.69 tier 3) subset on the epoll
+// reactor seam (nx2_reactor_*, same as std/web). Nox has no
+// closures or coroutines: callbacks are plain functions taking
+// one long long index (into caller statics), futures are ids
+// owned by the loop, and a Task runs its target on a thread
+// (run_in_executor shape) completing its future when the thread
+// finishes. This is an event loop with timers, fd readers and
+// futures — not async/await. Labelled remainder: coroutines,
+// async generators, transports/protocols, subprocess, signals,
+// loop policies, debug mode. Non-Linux: reactor returns ENOSYS
+// and run_once reports err 38 (timers still fire via poll path
+// when no readers are registered).
+import "socket.nx";
+import "threading.nx";
+import "time.nx";
+
+extern function nx2_reactor_create():int;
+extern function nx2_reactor_add(ep:int,fd:int,events:int):int;
+extern function nx2_reactor_del(ep:int,fd:int):int;
+extern function nx2_reactor_wait(ep:int,timeout_ms:long long):int;
+extern function nx2_reactor_close(ep:int):int;
+
+// Future states.
+function asyncio_PENDING():long long {return 0;}
+function asyncio_DONE():long long {return 1;}
+function asyncio_CANCELLED():long long {return 2;}
+function asyncio_FAILED():long long {return 3;}
+
+class PyEventLoop {
+    private let ep:int;
+    private let stopped:bool;
+    private let closed:bool;
+    // Futures (parallel vectors; id = index).
+    private let fut_state:Vector<long long>;
+    private let fut_result:Vector<long long>;
+    private let fut_text:Vector<string>;
+    private let fut_error:Vector<long long>;
+    // Timers.
+    private let timer_at:Vector<long long>;
+    private let timer_cb:Vector<PyThreadTarget>;
+    private let timer_index:Vector<long long>;
+    private let timer_future:Vector<long long>;
+    // Fd readers.
+    private let reader_fd:Vector<long long>;
+    private let reader_cb:Vector<PyThreadTarget>;
+    private let reader_index:Vector<long long>;
+    // Thread tasks: future id + thread.
+    private let task_future:Vector<long long>;
+    private let task_thread:Vector<long long>;
+
+    // Internal: use asyncio_new_event_loop().
+    public constructor(ep:int) {
+        self.ep=ep;
+        self.stopped=false;
+        self.closed=false;
+        self.fut_state=Vector<long long>();
+        self.fut_result=Vector<long long>();
+        self.fut_text=Vector<string>();
+        self.fut_error=Vector<long long>();
+        self.timer_at=Vector<long long>();
+        self.timer_cb=Vector<PyThreadTarget>();
+        self.timer_index=Vector<long long>();
+        self.timer_future=Vector<long long>();
+        self.reader_fd=Vector<long long>();
+        self.reader_cb=Vector<PyThreadTarget>();
+        self.reader_index=Vector<long long>();
+        self.task_future=Vector<long long>();
+        self.task_thread=Vector<long long>();
+    }
+    public function close():void {
+        if self.closed {return;}
+        self.closed=true;
+        if self.ep>=0 {
+            unsafe {nx2_reactor_close(self.ep);}
+            self.ep=-1;
+        }
+    }
+    destructor() {self.close();}
+    public const function is_closed():bool {return self.closed;}
+    public function stop():void {self.stopped=true;}
+    public const function time_ms():long long {
+        return time_monotonic_ns()/1000000;
+    }
+
+    // ---- futures ----
+    public function create_future():long long {
+        self.fut_state.push(0);
+        self.fut_result.push(0);
+        self.fut_text.push("");
+        self.fut_error.push(0);
+        return self.fut_state.length()-1;
+    }
+    public const function future_done(id:long long):bool {
+        if id<0 || id>=self.fut_state.length() {return false;}
+        return self.fut_state.at(id)!=0;
+    }
+    public const function future_state(id:long long):long long {
+        if id<0 || id>=self.fut_state.length() {return -1;}
+        return self.fut_state.at(id);
+    }
+    public const function future_cancelled(id:long long):bool {
+        return self.future_state(id)==2;
+    }
+    public function future_set_result(id:long long,value:long long):bool {
+        if self.future_done(id) {return false;}
+        if id<0 || id>=self.fut_state.length() {return false;}
+        self.fut_state.set(id,1);
+        self.fut_result.set(id,value);
+        return true;
+    }
+    public function future_set_text(id:long long,text:String):bool {
+        if self.future_done(id) {return false;}
+        if id<0 || id>=self.fut_state.length() {return false;}
+        self.fut_state.set(id,1);
+        self.fut_text.set(id,text.to_string());
+        return true;
+    }
+    public function future_set_exception(id:long long,error:long long):bool {
+        if self.future_done(id) {return false;}
+        if id<0 || id>=self.fut_state.length() {return false;}
+        self.fut_state.set(id,3);
+        self.fut_error.set(id,error);
+        return true;
+    }
+    public function future_cancel(id:long long):bool {
+        if self.future_done(id) {return false;}
+        if id<0 || id>=self.fut_state.length() {return false;}
+        self.fut_state.set(id,2);
+        return true;
+    }
+    // Result err: 1 pending (InvalidState), 2 cancelled, else the
+    // stored exception code.
+    public const function future_result(id:long long):Result<long long,int> {
+        let state=self.future_state(id);
+        if state==1 {return Result<long long,int>.ok(self.fut_result.at(id));}
+        if state==2 {return Result<long long,int>.err(2);}
+        if state==3 {
+            return Result<long long,int>.err((int)self.fut_error.at(id));
+        }
+        return Result<long long,int>.err(1);
+    }
+    public const function future_text(id:long long):Result<String,int> {
+        let state=self.future_state(id);
+        if state==1 {
+            return Result<String,int>.ok(String.from(self.fut_text.at(id)));
+        }
+        if state==2 {return Result<String,int>.err(2);}
+        if state==3 {
+            return Result<String,int>.err((int)self.fut_error.at(id));
+        }
+        return Result<String,int>.err(1);
+    }
+
+    // ---- scheduling ----
+    public function call_soon(cb:PyThreadTarget,index:long long):void {
+        self.call_later_ms(0,cb,index);
+    }
+    public function call_later_ms(delay_ms:long long,cb:PyThreadTarget,
+                                  index:long long):void {
+        self.timer_at.push(self.time_ms()+delay_ms);
+        self.timer_cb.push(cb);
+        self.timer_index.push(index);
+        self.timer_future.push(-1);
+    }
+    // asyncio.sleep: future completing after delay (result=delay).
+    public function sleep_ms(delay_ms:long long):long long {
+        let id=self.create_future();
+        self.timer_at.push(self.time_ms()+delay_ms);
+        self.timer_cb.push(PyThreadTarget(asyncio_noop));
+        self.timer_index.push(delay_ms);
+        self.timer_future.push(id);
+        return id;
+    }
+    public function add_reader(fd:long long,cb:PyThreadTarget,
+                               index:long long):Result<long long,int> {
+        if self.ep<0 {return Result<long long,int>.err(38);}
+        let r:int=0;
+        unsafe {r=nx2_reactor_add(self.ep,(int)fd,1);}
+        if r<0 {return Result<long long,int>.err(-r);}
+        self.reader_fd.push(fd);
+        self.reader_cb.push(cb);
+        self.reader_index.push(index);
+        return Result<long long,int>.ok(0);
+    }
+    public function remove_reader(fd:long long):bool {
+        let found=false;
+        let i:long long=0;
+        while i<self.reader_fd.length() {
+            if self.reader_fd.at(i)==fd {
+                self.reader_fd.remove(i);
+                self.reader_cb.remove(i);
+                self.reader_index.remove(i);
+                found=true;
+            }else {i=i+1;}
+        }
+        if found && self.ep>=0 {
+            unsafe {nx2_reactor_del(self.ep,(int)fd);}
+        }
+        return found;
+    }
+    // Task: run target(index) on a thread; future completes with
+    // result=index when the thread exits (caller reads statics).
+    public function create_task(target:PyThreadTarget,
+                                index:long long):Result<long long,int> {
+        let id=self.create_future();
+        let thread_id:int=0;
+        unsafe {thread_id=nx2_thread_start(target,index);}
+        if thread_id<0 {
+            let failed=self.future_set_exception(id,(long long)(-thread_id));
+            return Result<long long,int>.err(-thread_id);
+        }
+        self.task_future.push(id);
+        self.task_thread.push((long long)thread_id);
+        return Result<long long,int>.ok(id);
+    }
+
+    // One loop iteration: fire due timers, reap tasks, wait for
+    // fd readiness up to timeout_ms. Returns callbacks fired.
+    public function run_once(timeout_ms:long long):Result<long long,int> {
+        let fired:long long=0;
+        // Reap finished tasks.
+        let t:long long=0;
+        while t<self.task_future.length() {
+            let alive:int=0;
+            unsafe {alive=nx2_thread_alive((int)self.task_thread.at(t));}
+            if alive!=1 {
+                let id=self.task_future.at(t);
+                let done=self.future_set_result(id,id);
+                let joined:int=0;
+                unsafe {joined=nx2_thread_join((int)self.task_thread.at(t),-1);}
+                self.task_future.remove(t);
+                self.task_thread.remove(t);
+                fired=fired+1;
+            }else {t=t+1;}
+        }
+        // Wait: nearest timer bounds the wait.
+        let wait=timeout_ms;
+        let now=self.time_ms();
+        for i in range(0,self.timer_at.length()) {
+            let until=self.timer_at.at(i)-now;
+            if until<0 {until=0;}
+            if wait<0 || until<wait {wait=until;}
+        }
+        if self.reader_fd.length()>0 && self.ep>=0 {
+            let ready:int=0;
+            unsafe {ready=nx2_reactor_wait(self.ep,wait);}
+            if ready<0 {return Result<long long,int>.err(-ready);}
+            if ready>0 {
+                let text=pyi2_out_string();
+                let lines=pyi2_lines(text.to_string());
+                for li in range(0,lines.length()) {
+                    let parts=pyi2_split(lines.at(li),9);
+                    if parts.length()<1 {continue;}
+                    let fd=pyi2_parse_uint(parts.at(0));
+                    for ri in range(0,self.reader_fd.length()) {
+                        if self.reader_fd.at(ri)==fd {
+                            let cb=self.reader_cb.at(ri);
+                            invoke(cb,self.reader_index.at(ri));
+                            fired=fired+1;
+                        }
+                    }
+                }
+            }
+        }else {
+            if wait>0 {
+                let _slept=time_sleep((double)wait/1000.0);
+            }
+        }
+        // Fire due timers (snapshot count; callbacks may add more).
+        now=self.time_ms();
+        let i:long long=0;
+        while i<self.timer_at.length() {
+            if self.timer_at.at(i)<=now {
+                let cb=self.timer_cb.at(i);
+                let index=self.timer_index.at(i);
+                let future=self.timer_future.at(i);
+                self.timer_at.remove(i);
+                self.timer_cb.remove(i);
+                self.timer_index.remove(i);
+                self.timer_future.remove(i);
+                if future>=0 {
+                    let done=self.future_set_result(future,index);
+                }
+                invoke(cb,index);
+                fired=fired+1;
+            }else {i=i+1;}
+        }
+        return Result<long long,int>.ok(fired);
+    }
+    public function run_forever():Result<long long,int> {
+        self.stopped=false;
+        while !self.stopped {
+            let step=self.run_once(1000);
+            if step.is_err() {return move step;}
+        }
+        return Result<long long,int>.ok(0);
+    }
+    // Run until future completes; err 2 cancelled, stored code on
+    // failure, 110 on timeout_ms exceeded (timeout_ms<0 = forever).
+    public function run_until_complete(id:long long,
+                                       timeout_ms:long long):Result<long long,int> {
+        let deadline=self.time_ms()+timeout_ms;
+        while !self.future_done(id) {
+            let wait:long long=100;
+            if timeout_ms>=0 {
+                let remaining=deadline-self.time_ms();
+                if remaining<=0 {return Result<long long,int>.err(110);}
+                if remaining<wait {wait=remaining;}
+            }
+            let step=self.run_once(wait);
+            if step.is_err() {return move step;}
+        }
+        return self.future_result(id);
+    }
+    // gather: future completing (result=count) when all ids done;
+    // fails with the first failure/cancel code. Poll-driven: call
+    // gather_check from run loop or use run_until_complete on the
+    // returned id after registering via gather_watch.
+    public function gather(ids:Vector<long long>):long long {
+        let out=self.create_future();
+        let all_done=true;
+        for i in range(0,ids.length()) {
+            let state=self.future_state(ids.at(i));
+            if state==0 {all_done=false;}
+            if state==2 {
+                let cancelled=self.future_cancel(out);
+                return out;
+            }
+            if state==3 {
+                let failed=self.future_set_exception(out,
+                    self.fut_error.at(ids.at(i)));
+                return out;
+            }
+        }
+        if all_done {
+            let done=self.future_set_result(out,ids.length());
+        }
+        return out;
+    }
+}
+
+function asyncio_noop(index:long long):void {}
+function asyncio_new_event_loop():PyEventLoop {
+    let ep:int=-1;
+    unsafe {ep=nx2_reactor_create();}
+    return PyEventLoop(ep);
+}

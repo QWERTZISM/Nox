@@ -1,0 +1,781 @@
+// SPDX-License-Identifier: MIT
+// Go crypto/tls parity surface (0.95): TlsConfig (version /
+// cipher / ciphersuite / group / ALPN policy, mTLS client
+// auth, session tickets + cache, SNI strictness),
+// TlsCertificate + TlsCertStore (load / inspect / rotate /
+// reload-if-changed, SNI multi-cert incl. one-label
+// wildcards), tls_dial / TlsListener loopback-proven helpers,
+// TlsSessionCache (Go ClientSessionCache shape), X.509
+// inspection. TLS record/crypto is OpenSSL via the labelled
+// seam (std/nx/ssl.nx); policy and protocol logic here is
+// pure Nox. ACME is std/tls_acme.nx. See TLS.md.
+//
+// Errors: 3601 invalid config/policy, 3602 certificate load
+// or inspection failure, 3603 handshake failure, errno for
+// socket failures, 1001/1002 from the ssl layer where noted.
+// Verification is ON by default; insecure_skip_verify is an
+// explicit, labelled opt-out (Go InsecureSkipVerify).
+import "nx/ssl.nx";
+import "nx/os.nx";
+import "nx/time.nx";
+
+function tls_VERSION_TLS12():long long {return 12;}
+function tls_VERSION_TLS13():long long {return 13;}
+// Go ClientAuthType values.
+function tls_NO_CLIENT_CERT():long long {return 0;}
+function tls_REQUEST_CLIENT_CERT():long long {return 1;}
+function tls_REQUIRE_CLIENT_CERT():long long {return 2;}
+
+// Go cipher-suite name -> OpenSSL name (TLS <= 1.2 suites Go
+// still enables plus the three TLS 1.3 suites). Unknown names
+// return err 3601, never a silent substitution.
+function tls_cipher_openssl_name(go_name:string):Result<String,int> {
+    if go_name=="TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" {
+        return Result<String,int>.ok(String.from("ECDHE-ECDSA-AES128-GCM-SHA256"));
+    }
+    if go_name=="TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" {
+        return Result<String,int>.ok(String.from("ECDHE-RSA-AES128-GCM-SHA256"));
+    }
+    if go_name=="TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" {
+        return Result<String,int>.ok(String.from("ECDHE-ECDSA-AES256-GCM-SHA384"));
+    }
+    if go_name=="TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" {
+        return Result<String,int>.ok(String.from("ECDHE-RSA-AES256-GCM-SHA384"));
+    }
+    if go_name=="TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" {
+        return Result<String,int>.ok(String.from("ECDHE-ECDSA-CHACHA20-POLY1305"));
+    }
+    if go_name=="TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" {
+        return Result<String,int>.ok(String.from("ECDHE-RSA-CHACHA20-POLY1305"));
+    }
+    if go_name=="TLS_AES_128_GCM_SHA256" {
+        return Result<String,int>.ok(String.from("TLS_AES_128_GCM_SHA256"));
+    }
+    if go_name=="TLS_AES_256_GCM_SHA384" {
+        return Result<String,int>.ok(String.from("TLS_AES_256_GCM_SHA384"));
+    }
+    if go_name=="TLS_CHACHA20_POLY1305_SHA256" {
+        return Result<String,int>.ok(String.from("TLS_CHACHA20_POLY1305_SHA256"));
+    }
+    // Already-OpenSSL names pass through only if they look like
+    // one (contain '-' or start TLS_); the seam still rejects
+    // unselectable lists with err 1002.
+    let text=String.from(go_name);
+    if text.contains("-") {
+        return Result<String,int>.ok(move text);
+    }
+    return Result<String,int>.err(3601);
+}
+function tls_is_tls13_suite(name:string):bool {
+    return name=="TLS_AES_128_GCM_SHA256"
+        || name=="TLS_AES_256_GCM_SHA384"
+        || name=="TLS_CHACHA20_POLY1305_SHA256";
+}
+
+// Parse "key=value\n" seam text into a value lookup.
+function tls_info_value(info:String,key:string):String {
+    let lines=info.split_byte(10);
+    while lines.length()>0 {
+        let line=lines.remove(0);
+        let eq=line.find_byte(61);
+        if eq>0 {
+            let name=line.substring(0,eq);
+            if name.equals_text(key) {
+                return line.substring(eq+1,line.length());
+            }
+        }
+    }
+    return String();
+}
+
+class TlsCertInfo {
+    public let subject:String;
+    public let issuer:String;
+    public let serial:String;
+    public let sans:String;
+    public let not_before:long long;
+    public let not_after:long long;
+    public let fingerprint_sha256:String;
+    public let is_ca:bool;
+    public let sig_alg:String;
+    public let key_alg:String;
+    public constructor() {
+        self.subject=String();
+        self.issuer=String();
+        self.serial=String();
+        self.sans=String();
+        self.not_before=0;
+        self.not_after=0;
+        self.fingerprint_sha256=String();
+        self.is_ca=false;
+        self.sig_alg=String();
+        self.key_alg=String();
+    }
+    public function clone():TlsCertInfo {
+        let out=TlsCertInfo();
+        out.subject.clear();
+        out.subject.append_owned(self.subject.clone());
+        out.issuer.clear();
+        out.issuer.append_owned(self.issuer.clone());
+        out.serial.clear();
+        out.serial.append_owned(self.serial.clone());
+        out.sans.clear();
+        out.sans.append_owned(self.sans.clone());
+        out.not_before=self.not_before;
+        out.not_after=self.not_after;
+        out.fingerprint_sha256.clear();
+        out.fingerprint_sha256.append_owned(
+            self.fingerprint_sha256.clone());
+        out.is_ca=self.is_ca;
+        out.sig_alg.clear();
+        out.sig_alg.append_owned(self.sig_alg.clone());
+        out.key_alg.clear();
+        out.key_alg.append_owned(self.key_alg.clone());
+        return move out;
+    }
+    // Expired (or not yet valid) at a Unix epoch second.
+    public const function valid_at(epoch:long long):bool {
+        return epoch>=self.not_before && epoch<=self.not_after;
+    }
+}
+function tls_parse_cert_info(text:String):TlsCertInfo {
+    let info=TlsCertInfo();
+    info.subject.clear();
+    info.subject.append_owned(tls_info_value(text.clone(),"subject"));
+    info.issuer.clear();
+    info.issuer.append_owned(tls_info_value(text.clone(),"issuer"));
+    info.serial.clear();
+    info.serial.append_owned(tls_info_value(text.clone(),"serial"));
+    info.sans.clear();
+    info.sans.append_owned(tls_info_value(text.clone(),"sans"));
+    let nb=tls_info_value(text.clone(),"not_before");
+    let nb_parsed=pyi_parse_i64(nb.to_string());
+    if nb_parsed.is_ok() {info.not_before=nb_parsed.unwrap();}
+    let na=tls_info_value(text.clone(),"not_after");
+    let na_parsed=pyi_parse_i64(na.to_string());
+    if na_parsed.is_ok() {info.not_after=na_parsed.unwrap();}
+    info.fingerprint_sha256.clear();
+    info.fingerprint_sha256.append_owned(
+        tls_info_value(text.clone(),"fingerprint_sha256"));
+    let ca=tls_info_value(text.clone(),"is_ca");
+    info.is_ca=ca.equals_text("1");
+    info.sig_alg.clear();
+    info.sig_alg.append_owned(tls_info_value(text.clone(),"sig_alg"));
+    info.key_alg.clear();
+    info.key_alg.append_owned(tls_info_value(text.clone(),"key_alg"));
+    return move info;
+}
+function tls_inspect_cert_file(path:string):Result<TlsCertInfo,int> {
+    let raw=ssl_x509_inspect_file(path);
+    if raw.is_err() {return Result<TlsCertInfo,int>.err(3602);}
+    return Result<TlsCertInfo,int>.ok(
+        tls_parse_cert_info(raw.take()));
+}
+function tls_inspect_cert_pem(pem:String):Result<TlsCertInfo,int> {
+    let raw=ssl_x509_inspect_pem(move pem);
+    if raw.is_err() {return Result<TlsCertInfo,int>.err(3602);}
+    return Result<TlsCertInfo,int>.ok(
+        tls_parse_cert_info(raw.take()));
+}
+
+// One certificate/key pair with inspected metadata. Load
+// validates the pair matches (Go tls.LoadX509KeyPair).
+class TlsCertificate {
+    public let cert_file:String;
+    public let key_file:String;
+    public let info:TlsCertInfo;
+    public constructor(cert_file:String,key_file:String,
+                       info:TlsCertInfo) {
+        self.cert_file=move cert_file;
+        self.key_file=move key_file;
+        self.info=move info;
+    }
+    public function clone():TlsCertificate {
+        return TlsCertificate(self.cert_file.clone(),
+                              self.key_file.clone(),
+                              self.info.clone());
+    }
+    // Re-inspect after rotation on disk; err 3602 keeps the
+    // old metadata (callers keep serving the old cert).
+    public function reload():Result<long long,int> {
+        let pair=ssl_x509_verify_pair(self.cert_file.to_string(),
+                                      self.key_file.to_string());
+        if pair.is_err() {return Result<long long,int>.err(3602);}
+        let fresh=tls_inspect_cert_file(self.cert_file.to_string());
+        if fresh.is_err() {return Result<long long,int>.err(3602);}
+        let fresh_info=fresh.take();
+        self.info.subject.clear();
+        self.info.subject.append_owned(fresh_info.subject.clone());
+        self.info.issuer.clear();
+        self.info.issuer.append_owned(fresh_info.issuer.clone());
+        self.info.serial.clear();
+        self.info.serial.append_owned(fresh_info.serial.clone());
+        self.info.sans.clear();
+        self.info.sans.append_owned(fresh_info.sans.clone());
+        self.info.not_before=fresh_info.not_before;
+        self.info.not_after=fresh_info.not_after;
+        self.info.fingerprint_sha256.clear();
+        self.info.fingerprint_sha256.append_owned(
+            fresh_info.fingerprint_sha256.clone());
+        self.info.is_ca=fresh_info.is_ca;
+        self.info.sig_alg.clear();
+        self.info.sig_alg.append_owned(fresh_info.sig_alg.clone());
+        self.info.key_alg.clear();
+        self.info.key_alg.append_owned(fresh_info.key_alg.clone());
+        return Result<long long,int>.ok(0);
+    }
+}
+function tls_load_key_pair(cert_file:string,key_file:string)
+        :Result<TlsCertificate,int> {
+    let pair=ssl_x509_verify_pair(cert_file,key_file);
+    if pair.is_err() {return Result<TlsCertificate,int>.err(3602);}
+    let info=tls_inspect_cert_file(cert_file);
+    if info.is_err() {return Result<TlsCertificate,int>.err(3602);}
+    return Result<TlsCertificate,int>.ok(TlsCertificate(
+        String.from(cert_file),String.from(key_file),info.take()));
+}
+// EC P-256 self-signed pair (local/dev + tls-alpn-01 shape).
+function tls_selfsigned(cert_out:string,key_out:string,cn:string,
+                        sans:string,days:long long)
+        :Result<TlsCertificate,int> {
+    let made=ssl_x509_selfsigned(cert_out,key_out,cn,sans,days,"");
+    if made.is_err() {return Result<TlsCertificate,int>.err(3602);}
+    return tls_load_key_pair(cert_out,key_out);
+}
+
+class TlsConfig {
+    public let min_version:long long;
+    public let max_version:long long;
+    // Comma-separated Go cipher-suite names (either TLS
+    // version; split into cipher list / ciphersuites on build).
+    public let cipher_suites:String;
+    // Colon-separated groups, e.g. "X25519:P-256".
+    public let curve_preferences:String;
+    public let alpn:String;
+    public let server_name:String;
+    public let insecure_skip_verify:bool;
+    public let client_auth:long long;
+    public let client_ca_file:String;
+    public let root_ca_file:String;
+    public let cert_file:String;
+    public let key_file:String;
+    public let session_tickets_disabled:bool;
+    public let session_cache_timeout_s:long long;
+    public let sni_strict:bool;
+    public let handshake_timeout_ms:long long;
+    public constructor() {
+        self.min_version=12;
+        self.max_version=0;
+        self.cipher_suites=String();
+        self.curve_preferences=String();
+        self.alpn=String();
+        self.server_name=String();
+        self.insecure_skip_verify=false;
+        self.client_auth=0;
+        self.client_ca_file=String();
+        self.root_ca_file=String();
+        self.cert_file=String();
+        self.key_file=String();
+        self.session_tickets_disabled=false;
+        self.session_cache_timeout_s=0;
+        self.sni_strict=false;
+        self.handshake_timeout_ms=10000;
+    }
+    public function clone():TlsConfig {
+        let out=TlsConfig();
+        out.min_version=self.min_version;
+        out.max_version=self.max_version;
+        out.cipher_suites.clear();
+        out.cipher_suites.append_owned(self.cipher_suites.clone());
+        out.curve_preferences.clear();
+        out.curve_preferences.append_owned(self.curve_preferences.clone());
+        out.alpn.clear();
+        out.alpn.append_owned(self.alpn.clone());
+        out.server_name.clear();
+        out.server_name.append_owned(self.server_name.clone());
+        out.insecure_skip_verify=self.insecure_skip_verify;
+        out.client_auth=self.client_auth;
+        out.client_ca_file.clear();
+        out.client_ca_file.append_owned(self.client_ca_file.clone());
+        out.root_ca_file.clear();
+        out.root_ca_file.append_owned(self.root_ca_file.clone());
+        out.cert_file.clear();
+        out.cert_file.append_owned(self.cert_file.clone());
+        out.key_file.clear();
+        out.key_file.append_owned(self.key_file.clone());
+        out.session_tickets_disabled=self.session_tickets_disabled;
+        out.session_cache_timeout_s=self.session_cache_timeout_s;
+        out.sni_strict=self.sni_strict;
+        out.handshake_timeout_ms=self.handshake_timeout_ms;
+        return move out;
+    }
+    public function validate():Result<long long,int> {
+        if self.min_version!=12 && self.min_version!=13 {
+            return Result<long long,int>.err(3601);
+        }
+        if self.max_version!=0 && self.max_version!=12
+                && self.max_version!=13 {
+            return Result<long long,int>.err(3601);
+        }
+        if self.max_version!=0
+                && self.max_version<self.min_version {
+            return Result<long long,int>.err(3601);
+        }
+        if self.client_auth<0 || self.client_auth>2 {
+            return Result<long long,int>.err(3601);
+        }
+        if self.client_auth==2
+                && self.client_ca_file.length()==0 {
+            return Result<long long,int>.err(3601);
+        }
+        if (self.cert_file.length()==0)
+                != (self.key_file.length()==0) {
+            return Result<long long,int>.err(3601);
+        }
+        if self.handshake_timeout_ms<0 {
+            return Result<long long,int>.err(3601);
+        }
+        let split=self.split_suites();
+        if split.is_err() {return Result<long long,int>.err(3601);}
+        return Result<long long,int>.ok(0);
+    }
+    // Returns "tls12list|tls13list" OpenSSL names.
+    public function split_suites():Result<String,int> {
+        let tls12=String();
+        let tls13=String();
+        if self.cipher_suites.length()>0 {
+            let names=self.cipher_suites.split_byte(44);
+            while names.length()>0 {
+                let raw_name=names.remove(0);
+                let name=raw_name.strip();
+                if name.length()==0 {
+                    return Result<String,int>.err(3601);
+                }
+                let mapped=tls_cipher_openssl_name(name.to_string());
+                if mapped.is_err() {
+                    return Result<String,int>.err(3601);
+                }
+                let openssl_name=mapped.take();
+                if tls_is_tls13_suite(name.to_string()) {
+                    if tls13.length()>0 {tls13.append(":");}
+                    tls13.append_owned(move openssl_name);
+                }else {
+                    if tls12.length()>0 {tls12.append(":");}
+                    tls12.append_owned(move openssl_name);
+                }
+            }
+        }
+        tls12.append("|");
+        tls12.append_owned(move tls13);
+        return Result<String,int>.ok(move tls12);
+    }
+    private function apply_policy(ctx:PySslContext)
+            :Result<PySslContext,int> {
+        let s_min=ctx.set_min_version(self.min_version);
+        if s_min.is_err() {return Result<PySslContext,int>.err(3601);}
+        let s_max=ctx.set_max_version(self.max_version);
+        if s_max.is_err() {return Result<PySslContext,int>.err(3601);}
+        let split_r=self.split_suites();
+        if split_r.is_err() {
+            return Result<PySslContext,int>.err(3601);
+        }
+        let split=split_r.take();
+        let bar=split.find_byte(124);
+        let tls12=split.substring(0,bar);
+        let tls13=split.substring(bar+1,split.length());
+        if tls12.length()>0 {
+            let s_ciphers=ctx.set_ciphers(tls12.to_string());
+            if s_ciphers.is_err() {
+                return Result<PySslContext,int>.err(3601);
+            }
+        }
+        if tls13.length()>0 {
+            let s_suites=ctx.set_ciphersuites(tls13.to_string());
+            if s_suites.is_err() {
+                return Result<PySslContext,int>.err(3601);
+            }
+        }
+        if self.curve_preferences.length()>0 {
+            let s_groups=ctx.set_groups(
+                self.curve_preferences.to_string());
+            if s_groups.is_err() {
+                return Result<PySslContext,int>.err(3601);
+            }
+        }
+        if self.alpn.length()>0 {
+            let s_alpn=ctx.set_alpn_protocols(self.alpn.to_string());
+            if s_alpn.is_err() {
+                return Result<PySslContext,int>.err(3601);
+            }
+        }
+        let s_tickets=ctx.set_session_tickets(
+            !self.session_tickets_disabled);
+        if s_tickets.is_err() {
+            return Result<PySslContext,int>.err(3601);
+        }
+        let s_cache=ctx.set_session_cache(
+            3,self.session_cache_timeout_s);
+        if s_cache.is_err() {
+            return Result<PySslContext,int>.err(3601);
+        }
+        let s_strict=ctx.set_sni_strict(self.sni_strict);
+        if s_strict.is_err() {
+            return Result<PySslContext,int>.err(3601);
+        }
+        return Result<PySslContext,int>.ok(move ctx);
+    }
+    public function build_client_context()
+            :Result<PySslContext,int> {
+        let valid=self.validate();
+        if valid.is_err() {return Result<PySslContext,int>.err(3601);}
+        let verify=ssl_CERT_REQUIRED();
+        if self.insecure_skip_verify {verify=ssl_CERT_NONE();}
+        let created=ssl_client_context(verify);
+        if created.is_err() {
+            return Result<PySslContext,int>.err(3601);
+        }
+        let ctx=created.take();
+        if self.root_ca_file.length()>0
+                && !self.insecure_skip_verify {
+            let loaded=ctx.load_verify_locations(
+                self.root_ca_file.to_string());
+            if loaded.is_err() {
+                return Result<PySslContext,int>.err(3602);
+            }
+        }
+        if self.cert_file.length()>0 {
+            let loaded=ctx.load_cert_chain(
+                self.cert_file.to_string(),
+                self.key_file.to_string());
+            if loaded.is_err() {
+                return Result<PySslContext,int>.err(3602);
+            }
+        }
+        return self.apply_policy(move ctx);
+    }
+    public function build_server_context()
+            :Result<PySslContext,int> {
+        let valid=self.validate();
+        if valid.is_err() {return Result<PySslContext,int>.err(3601);}
+        if self.cert_file.length()==0 {
+            return Result<PySslContext,int>.err(3601);
+        }
+        let verify=ssl_CERT_NONE();
+        if self.client_auth==1 {verify=ssl_CERT_OPTIONAL();}
+        if self.client_auth==2 {verify=ssl_CERT_REQUIRED();}
+        let created=ssl_server_context_mtls(
+            self.cert_file.to_string(),self.key_file.to_string(),
+            verify,self.client_ca_file.to_string());
+        if created.is_err() {
+            return Result<PySslContext,int>.err(3602);
+        }
+        return self.apply_policy(created.take());
+    }
+}
+
+// SNI certificate store: default pair plus per-hostname pairs.
+// reload() re-reads every pair from disk into a live context
+// (rotation: new handshakes get new certs, established
+// connections are untouched). reload_if_changed() keys on
+// file size+mtime so a listener can poll cheaply per accept.
+class TlsCertStore {
+    public let default_cert:String;
+    public let default_key:String;
+    private let names:Vector<String>;
+    private let certs:Vector<String>;
+    private let keys:Vector<String>;
+    private let signature:String;
+    public constructor(default_cert:string,default_key:string) {
+        self.default_cert=String.from(default_cert);
+        self.default_key=String.from(default_key);
+        self.names=Vector<String>();
+        self.certs=Vector<String>();
+        self.keys=Vector<String>();
+        self.signature=String();
+    }
+    public const function sni_count():long long {
+        return self.names.length();
+    }
+    public function add_sni(hostname:string,cert_file:string,
+                            key_file:string)
+            :Result<long long,int> {
+        let pair=tls_load_key_pair(cert_file,key_file);
+        if pair.is_err() {return Result<long long,int>.err(3602);}
+        let count=self.names.length();
+        let found:long long=-1;
+        for i in range(0,count) {
+            let existing=self.names.remove(0);
+            if existing.equals_text(hostname) {found=i;}
+            self.names.push(move existing);
+        }
+        if found>=0 {
+            self.certs.set(found,String.from(cert_file));
+            self.keys.set(found,String.from(key_file));
+            return Result<long long,int>.ok(0);
+        }
+        self.names.push(String.from(hostname));
+        self.certs.push(String.from(cert_file));
+        self.keys.push(String.from(key_file));
+        return Result<long long,int>.ok(0);
+    }
+    private function file_signature():String {
+        let out=String();
+        let paths=Vector<String>();
+        paths.push(self.default_cert.clone());
+        paths.push(self.default_key.clone());
+        let pairs=self.certs.length();
+        for i in range(0,pairs) {
+            let cert_path=self.certs.remove(0);
+            let key_path=self.keys.remove(0);
+            paths.push(cert_path.clone());
+            paths.push(key_path.clone());
+            self.certs.push(move cert_path);
+            self.keys.push(move key_path);
+        }
+        while paths.length()>0 {
+            let path=paths.remove(0);
+            let size=os_path_getsize(path.to_string());
+            let mtime=os_path_getmtime(path.to_string());
+            if size.is_ok() {
+                out.append_owned(pyi_i64_text(size.unwrap()));
+            }else {out.append("-1");}
+            out.append(":");
+            if mtime.is_ok() {
+                out.append_owned(
+                    pyi_i64_text((long long)(mtime.unwrap()*1000.0)));
+            }else {out.append("-1");}
+            out.append(";");
+        }
+        return move out;
+    }
+    public function apply(ctx_handle:int)
+            :Result<long long,int> {
+        let ctx=ssl_context_borrowed(ctx_handle,true,0);
+        let loaded=ctx.load_cert_chain(
+            self.default_cert.to_string(),
+            self.default_key.to_string());
+        if loaded.is_err() {
+            return Result<long long,int>.err(3602);
+        }
+        let cleared=ctx.clear_sni_certs();
+        if cleared.is_err() {
+            return Result<long long,int>.err(3602);
+        }
+        let pairs=self.names.length();
+        let failed=false;
+        for i in range(0,pairs) {
+            let name=self.names.remove(0);
+            let cert_path=self.certs.remove(0);
+            let key_path=self.keys.remove(0);
+            if !failed {
+                let added=ctx.add_sni_cert(
+                    name.to_string(),cert_path.to_string(),
+                    key_path.to_string());
+                if added.is_err() {failed=true;}
+            }
+            self.names.push(move name);
+            self.certs.push(move cert_path);
+            self.keys.push(move key_path);
+        }
+        if failed {
+            return Result<long long,int>.err(3602);
+        }
+        self.signature.clear();
+        self.signature.append_owned(self.file_signature());
+        return Result<long long,int>.ok(0);
+    }
+    // Reload into a live context: new handshakes use the
+    // re-read pairs, established connections are untouched.
+    public function reload(ctx_handle:int)
+            :Result<long long,int> {
+        return self.apply(ctx_handle);
+    }
+    // ok(1) reloaded, ok(0) unchanged.
+    public function reload_if_changed(ctx_handle:int)
+            :Result<long long,int> {
+        let now=self.file_signature();
+        if now.equals_owned(self.signature.clone())
+                && self.signature.length()>0 {
+            return Result<long long,int>.ok(0);
+        }
+        let applied=self.apply(ctx_handle);
+        if applied.is_err() {return move applied;}
+        return Result<long long,int>.ok(1);
+    }
+    public function changed():bool {
+        let now=self.file_signature();
+        return !now.equals_owned(self.signature.clone());
+    }
+}
+
+// Go ClientSessionCache shape: bounded FIFO map from
+// host:port to serialized session. get returns empty String
+// on miss; put with empty session evicts.
+class TlsSessionCache {
+    private let keys:Vector<String>;
+    private let sessions:Vector<String>;
+    public let capacity:long long;
+    public constructor(capacity:long long) {
+        self.keys=Vector<String>();
+        self.sessions=Vector<String>();
+        self.capacity=capacity;
+    }
+    public const function length():long long {
+        return self.keys.length();
+    }
+    public function fetch(key:string):String {
+        let found=String();
+        let count=self.keys.length();
+        for i in range(0,count) {
+            let existing=self.keys.remove(0);
+            let session=self.sessions.remove(0);
+            if existing.equals_text(key) {
+                found.clear();
+                found.append_owned(session.clone());
+            }
+            self.keys.push(move existing);
+            self.sessions.push(move session);
+        }
+        return move found;
+    }
+    public function put(key:string,session:String):void {
+        let count=self.keys.length();
+        let found:long long=-1;
+        for i in range(0,count) {
+            let existing=self.keys.remove(0);
+            if existing.equals_text(key) {found=i;}
+            self.keys.push(move existing);
+        }
+        if found>=0 {
+            if session.length()==0 {
+                let dropped_key=self.keys.remove(found);
+                let dropped=self.sessions.remove(found);
+            }else {
+                self.sessions.set(found,session.clone());
+            }
+            return;
+        }
+        if session.length()==0 {return;}
+        let cap=self.capacity;
+        if cap<1 {cap=1;}
+        while self.keys.length()>=cap {
+            let dropped_key=self.keys.remove(0);
+            let dropped=self.sessions.remove(0);
+        }
+        self.keys.push(String.from(key));
+        self.sessions.push(move session);
+    }
+}
+
+function tls_dial(host:string,port:long long,config:TlsConfig)
+        :Result<PyTlsSocket,int> {
+    return tls_dial_session(host,port,move config,String());
+}
+function tls_dial_session(host:string,port:long long,
+                          config:TlsConfig,session:String)
+        :Result<PyTlsSocket,int> {
+    let ctx_r=config.build_client_context();
+    if ctx_r.is_err() {
+        return Result<PyTlsSocket,int>.err(ctx_r.unwrap_err());
+    }
+    let ctx=ctx_r.take();
+    let timeout=config.handshake_timeout_ms;
+    let sock_r=socket_create_connection(host,port,timeout);
+    if sock_r.is_err() {
+        return Result<PyTlsSocket,int>.err(sock_r.unwrap_err());
+    }
+    let sock=sock_r.take();
+    let name=config.server_name.clone();
+    if name.length()==0 {name.append(host);}
+    let wrapped=ctx.wrap_socket_session(
+        move sock,name.to_string(),move session);
+    if wrapped.is_err() {
+        return Result<PyTlsSocket,int>.err(3603);
+    }
+    return move wrapped;
+}
+
+class TlsListener {
+    private let listener:PySocket;
+    private let ctx:PySslContext;
+    public let store:TlsCertStore;
+    public let has_store:bool;
+    public constructor(listener:PySocket,ctx:PySslContext,
+                       store:TlsCertStore,has_store:bool) {
+        self.listener=move listener;
+        self.ctx=move ctx;
+        self.store=move store;
+        self.has_store=has_store;
+    }
+    public function set_accept_timeout_ms(ms:long long)
+            :Result<long long,int> {
+        return self.listener.settimeout_ms(ms);
+    }
+    // Accept one TLS connection. With a cert store, rotated
+    // files are reloaded before the handshake. Handshake
+    // failure is err 3603 (listener stays usable).
+    public function accept():Result<PyTlsSocket,int> {
+        if self.has_store {
+            let reloaded=self.store.reload_if_changed(
+                self.ctx.handle());
+            if reloaded.is_err() {
+                return Result<PyTlsSocket,int>.err(3602);
+            }
+        }
+        let accepted=self.listener.accept();
+        if accepted.is_err() {
+            return Result<PyTlsSocket,int>.err(
+                accepted.unwrap_err());
+        }
+        let wrapped=self.ctx.wrap_socket(accepted.take(),"");
+        if wrapped.is_err() {
+            return Result<PyTlsSocket,int>.err(3603);
+        }
+        return move wrapped;
+    }
+    public function rotate_ticket_keys():Result<long long,int> {
+        return self.ctx.rotate_ticket_keys();
+    }
+    public function close():void {self.listener.close();}
+}
+function tls_listen(host:string,port:long long,config:TlsConfig)
+        :Result<TlsListener,int> {
+    let store=TlsCertStore(config.cert_file.to_string(),
+                           config.key_file.to_string());
+    return tls_listen_store(host,port,move config,move store,false);
+}
+function tls_listen_store(host:string,port:long long,
+                          config:TlsConfig,store:TlsCertStore,
+                          use_store:bool)
+        :Result<TlsListener,int> {
+    let ctx_r=config.build_server_context();
+    if ctx_r.is_err() {
+        return Result<TlsListener,int>.err(ctx_r.unwrap_err());
+    }
+    let ctx=ctx_r.take();
+    if use_store {
+        let applied=store.apply(ctx.handle());
+        if applied.is_err() {
+            return Result<TlsListener,int>.err(
+                applied.unwrap_err());
+        }
+    }
+    let sock_r=socket_socket(socket_AF_INET(),
+                             socket_SOCK_STREAM());
+    if sock_r.is_err() {
+        return Result<TlsListener,int>.err(sock_r.unwrap_err());
+    }
+    let sock=sock_r.take();
+    let _opt=sock.setsockopt(socket_SOL_SOCKET(),
+                            socket_SO_REUSEADDR(),1);
+    let bound=sock.bind(host,port);
+    if bound.is_err() {
+        return Result<TlsListener,int>.err(bound.unwrap_err());
+    }
+    let listened=sock.listen(64);
+    if listened.is_err() {
+        return Result<TlsListener,int>.err(listened.unwrap_err());
+    }
+    return Result<TlsListener,int>.ok(TlsListener(
+        move sock,move ctx,move store,use_store));
+}

@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MIT
+// Python subprocess module (0.67 tier 2) subset: run / Popen /
+// call / check_output over an argv array — never a shell
+// (shell=True is deliberately absent; getoutput is remainder for
+// the same reason). Stdin bytes, captured stdout/stderr drained
+// concurrently (no pipe deadlock), cwd, environment overrides,
+// timeout kills the whole process group. Errors: Result err =
+// errno on spawn failure (2 = FileNotFoundError), 110 on timeout
+// (Python TimeoutExpired; captured output is discarded,
+// documented), check_output failure err = 10000 + returncode.
+import "seam.nx";
+
+class PyCompletedProcess {
+    public let args:Vector<String>;
+    public let returncode:long long;
+    public let stdout:String;
+    public let stderr:String;
+    public constructor(args:Vector<String>,returncode:long long,
+                       stdout:String,stderr:String) {
+        self.args=move args;
+        self.returncode=returncode;
+        self.stdout=move stdout;
+        self.stderr=move stderr;
+    }
+    public const function check_returncode():Result<long long,int> {
+        if self.returncode!=0 {
+            return Result<long long,int>.err(
+                (int)(10000+self.returncode));
+        }
+        return Result<long long,int>.ok(0);
+    }
+}
+function pyi2_proc_setup(argv:Vector<String>,input:String,cwd:string,
+                         env:Vector<Vector<String>>):Result<long long,int> {
+    if argv.length()==0 {return Result<long long,int>.err(22);}
+    unsafe {nx2_proc_clear();}
+    for i in range(0,argv.length()) {
+        let item=argv.remove(0);
+        let r:int=0;
+        unsafe {r=nx2_proc_arg(item.to_string());}
+        if r<0 {return Result<long long,int>.err(-r);}
+    }
+    while env.length()>0 {
+        let pair=env.remove(0);
+        if pair.length()>=2 {
+            let name=pair.remove(0);
+            let value=pair.remove(0);
+            let r:int=0;
+            unsafe {r=nx2_proc_env(name.to_string(),value.to_string());}
+            if r<0 {return Result<long long,int>.err(-r);}
+        }
+    }
+    if len(cwd)>0 {
+        let r:int=0;
+        unsafe {r=nx2_proc_cwd(cwd);}
+        if r<0 {return Result<long long,int>.err(-r);}
+    }
+    pyi2_stage(move input);
+    return Result<long long,int>.ok(0);
+}
+class PyPopen {
+    private let proc_id:int;
+    private let args:Vector<String>;
+    private let finished:bool;
+    private let returncode_value:long long;
+    public constructor(proc_id:int,args:Vector<String>) {
+        self.proc_id=proc_id;
+        self.args=move args;
+        self.finished=false;
+        self.returncode_value=-1000;
+    }
+    public const function pid():long long {
+        let value:long long=0;
+        unsafe {value=nx2_proc_pid(self.proc_id);}
+        return value;
+    }
+    public function poll():Option<long long> {
+        if self.finished {return some<long long>(self.returncode_value);}
+        let r:int=0;
+        unsafe {r=nx2_proc_poll(self.proc_id);}
+        if r==1 {
+            let status:int=0;
+            unsafe {status=nx2_proc_status(self.proc_id);}
+            self.returncode_value=(long long)status;
+            self.finished=true;
+            return some<long long>(self.returncode_value);
+        }
+        return none<long long>();
+    }
+    public function wait(timeout_ms:long long):Result<long long,int> {
+        if self.finished {
+            return Result<long long,int>.ok(self.returncode_value);
+        }
+        let r:int=0;
+        unsafe {r=nx2_proc_wait(self.proc_id,timeout_ms);}
+        if r<0 {return Result<long long,int>.err(-r);}
+        let status:int=0;
+        unsafe {status=nx2_proc_status(self.proc_id);}
+        self.returncode_value=(long long)status;
+        self.finished=true;
+        return Result<long long,int>.ok(self.returncode_value);
+    }
+    public function kill():Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_proc_kill(self.proc_id,9);}
+        if r<0 {return Result<long long,int>.err(-r);}
+        return Result<long long,int>.ok(0);
+    }
+    public function terminate():Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_proc_kill(self.proc_id,15);}
+        if r<0 {return Result<long long,int>.err(-r);}
+        return Result<long long,int>.ok(0);
+    }
+    public function send_signal(sig:long long):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_proc_kill(self.proc_id,(int)sig);}
+        if r<0 {return Result<long long,int>.err(-r);}
+        return Result<long long,int>.ok(0);
+    }
+    // Wait and collect captured output. On timeout the process
+    // group is killed and err 110 returned.
+    public function communicate(timeout_ms:long long):Result<PyCompletedProcess,int> {
+        let waited=self.wait(timeout_ms);
+        if waited.is_err() {
+            let code=waited.unwrap_err();
+            if code==110 {
+                let _killed=self.kill();
+                let _reaped=self.wait(5000);
+            }
+            return Result<PyCompletedProcess,int>.err(code);
+        }
+        let out_len:int=0;
+        unsafe {out_len=nx2_proc_stdout(self.proc_id);}
+        let stdout=pyi2_out_string();
+        let err_len:int=0;
+        unsafe {err_len=nx2_proc_stderr(self.proc_id);}
+        let stderr=pyi2_err_string();
+        let args_copy=Vector<String>();
+        for i in range(0,self.args.length()) {
+            // args elements are move-only; rebuild from clones via
+            // remove/append rotation.
+            let item=self.args.remove(0);
+            args_copy.push(item.clone());
+            self.args.push(move item);
+        }
+        return Result<PyCompletedProcess,int>.ok(PyCompletedProcess(
+            move args_copy,self.returncode_value,move stdout,
+            move stderr));
+    }
+    public function close():void {
+        if self.proc_id>=0 {
+            let id=self.proc_id;
+            self.proc_id=-1;
+            unsafe {nx2_proc_free(id);}
+        }
+    }
+    destructor() {self.close();}
+}
+function subprocess_popen(argv:Vector<String>,input:String,cwd:string,
+                          env:Vector<Vector<String>>):Result<PyPopen,int> {
+    let args_copy=Vector<String>();
+    for i in range(0,argv.length()) {
+        let item=argv.remove(0);
+        args_copy.push(item.clone());
+        argv.push(move item);
+    }
+    let setup=pyi2_proc_setup(move argv,move input,cwd,move env);
+    if setup.is_err() {
+        return Result<PyPopen,int>.err(setup.unwrap_err());
+    }
+    let id:int=0;
+    unsafe {id=nx2_proc_start(1,1);}
+    if id<0 {return Result<PyPopen,int>.err(-id);}
+    return Result<PyPopen,int>.ok(PyPopen(id,move args_copy));
+}
+function subprocess_run(argv:Vector<String>,input:String,
+                        timeout_ms:long long,cwd:string,
+                        env:Vector<Vector<String>>):Result<PyCompletedProcess,int> {
+    let popen_r=subprocess_popen(move argv,move input,cwd,move env);
+    if popen_r.is_err() {
+        return Result<PyCompletedProcess,int>.err(popen_r.unwrap_err());
+    }
+    let proc=popen_r.take();
+    let result=proc.communicate(timeout_ms);
+    proc.close();
+    return move result;
+}
+function subprocess_run_simple(argv:Vector<String>):Result<PyCompletedProcess,int> {
+    return subprocess_run(move argv,String(),-1,"",
+                          Vector<Vector<String>>());
+}
+function subprocess_call(argv:Vector<String>,timeout_ms:long long):Result<long long,int> {
+    let result=subprocess_run(move argv,String(),timeout_ms,"",
+                              Vector<Vector<String>>());
+    if result.is_err() {
+        return Result<long long,int>.err(result.unwrap_err());
+    }
+    let completed=result.take();
+    return Result<long long,int>.ok(completed.returncode);
+}
+function subprocess_check_output(argv:Vector<String>,input:String,
+                                 timeout_ms:long long):Result<String,int> {
+    let result=subprocess_run(move argv,move input,timeout_ms,"",
+                              Vector<Vector<String>>());
+    if result.is_err() {return Result<String,int>.err(result.unwrap_err());}
+    let completed=result.take();
+    if completed.returncode!=0 {
+        return Result<String,int>.err(
+            (int)(10000+completed.returncode));
+    }
+    return Result<String,int>.ok(completed.stdout.clone());
+}
+function subprocess_DEVNULL():long long {return -3;}
+function subprocess_PIPE():long long {return -1;}
+function subprocess_STDOUT():long long {return -2;}

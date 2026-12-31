@@ -1,0 +1,991 @@
+// SPDX-License-Identifier: MIT
+import "regex_unicode_vm.nx";
+
+// Unicode regex parser + compiler (UreCompiler):
+// pattern codepoints to AST to Pike VM program,
+// delegating character-class storage and \p{...}
+// resolution to UreClassBuilder in
+// std/regex_unicode_core.nx. Split from
+// std/regex_unicode.nx for the 1,200-line file cap;
+// import "std/regex_unicode.nx" for the full surface
+// (the design contract is documented there). This
+// file is not a standalone entry point, though
+// importing it directly also works.
+
+// Parser + compiler over pattern codepoints. AST node
+// kinds match regex_linear: 0 empty 1 char 2 any 3 class
+// 4 concat 5 alt 6 group 7 repeat 8 bol 9 eol 10 bola
+// 11 eola 12 wordb. node_flags carries the flags in
+// scope at the atom (inline flag groups).
+class UreCompiler {
+    private let pat:Vector<long long>;
+    private let pos:long long;
+    private let cur_flags:long long;
+    private let error:long long;
+    private let group_count:long long;
+    private let group_names:String;
+    private let atom_no_repeat:bool;
+    private let depth:long long;
+    private let item_cp:long long;
+    private let tables:UreTables;
+    private let node_kind:Vector<long long>;
+    private let node_arg:Vector<long long>;
+    private let node_left:Vector<long long>;
+    private let node_right:Vector<long long>;
+    private let node_min:Vector<long long>;
+    private let node_max:Vector<long long>;
+    private let node_greedy:Vector<long long>;
+    private let node_flags:Vector<long long>;
+    private let prog_kind:Vector<long long>;
+    private let prog_arg:Vector<long long>;
+    private let prog_nxt:Vector<long long>;
+    private let prog_alt:Vector<long long>;
+    private let prog_flags:Vector<long long>;
+    private let classes:UreClassBuilder;
+    public constructor() {
+        self.pat=Vector<long long>();
+        self.pos=0;
+        self.cur_flags=0;
+        self.error=0;
+        self.group_count=0;
+        self.group_names=String.from("|");
+        self.atom_no_repeat=false;
+        self.depth=0;
+        self.item_cp=-1;
+        self.tables=UreTables.create();
+        self.node_kind=Vector<long long>();
+        self.node_arg=Vector<long long>();
+        self.node_left=Vector<long long>();
+        self.node_right=Vector<long long>();
+        self.node_min=Vector<long long>();
+        self.node_max=Vector<long long>();
+        self.node_greedy=Vector<long long>();
+        self.node_flags=Vector<long long>();
+        self.prog_kind=Vector<long long>();
+        self.prog_arg=Vector<long long>();
+        self.prog_nxt=Vector<long long>();
+        self.prog_alt=Vector<long long>();
+        self.prog_flags=Vector<long long>();
+        self.classes=UreClassBuilder();
+    }
+    private const function peek():long long {
+        if self.pos>=self.pat.length() {return -1;}
+        return self.pat.at(self.pos);
+    }
+    private const function peek_at(offset:long long)
+            :long long {
+        if self.pos+offset>=self.pat.length() {return -1;}
+        return self.pat.at(self.pos+offset);
+    }
+    private function new_node(kind:long long,argument:long long,
+            left:long long,right:long long):long long {
+        self.node_kind.push(kind);
+        self.node_arg.push(argument);
+        self.node_left.push(left);
+        self.node_right.push(right);
+        self.node_min.push(0);
+        self.node_max.push(0);
+        self.node_greedy.push(1);
+        self.node_flags.push(self.cur_flags);
+        return self.node_kind.length()-1;
+    }
+    public function compile(pattern:String,flags:long long)
+            :Result<UnicodeRegex,int> {
+        if pattern.length()>100000 {
+            return Result<UnicodeRegex,int>.err(3);
+        }
+        if (flags&~282)!=0 {
+            return Result<UnicodeRegex,int>.err(1);
+        }
+        let decoded=ure_decode(pattern.clone());
+        if !decoded.ok {
+            return Result<UnicodeRegex,int>.err(4);
+        }
+        self.pat.clear();
+        for i in range(0,decoded.cps.length()) {
+            self.pat.push(decoded.cps.at(i));
+        }
+        self.pos=0;
+        self.cur_flags=flags;
+        self.error=0;
+        self.classes.error=0;
+        self.group_count=0;
+        let root=self.parse_alt();
+        if self.error==0 && self.pos<self.pat.length() {
+            self.error=1;
+        }
+        if self.error!=0 {
+            return Result<UnicodeRegex,int>.err(
+                (int)self.error);
+        }
+        let match_pc=self.emit(10,0,-1,-1,flags);
+        let start=self.compile_node(root,match_pc);
+        if self.error!=0 {
+            return Result<UnicodeRegex,int>.err(
+                (int)self.error);
+        }
+        return Result<UnicodeRegex,int>.ok(UnicodeRegex(
+            self.prog_kind.clone(),self.prog_arg.clone(),
+            self.prog_nxt.clone(),self.prog_alt.clone(),
+            self.prog_flags.clone(),
+            self.classes.class_off.clone(),
+            self.classes.class_len.clone(),
+            self.classes.class_neg.clone(),
+            self.classes.range_lo.clone(),
+            self.classes.range_hi.clone(),flags,
+            self.group_count,
+            self.group_names.clone(),start,move pattern));
+    }
+    // Concat/alt trees are built balanced (pairwise), so
+    // compile recursion depth is logarithmic in pattern
+    // length instead of linear: a 50,000-literal pattern
+    // compiles without deep recursion. Priority order is
+    // preserved exactly by the pairwise grouping.
+    private function build_balanced(kind:long long,
+            parts:Vector<long long>):long long {
+        if parts.length()==0 {
+            return self.new_node(0,0,-1,-1);
+        }
+        let level=parts.clone();
+        while level.length()>1 {
+            let next=Vector<long long>();
+            let i:long long=0;
+            while i<level.length() {
+                if i+1<level.length() {
+                    next.push(self.new_node(kind,0,
+                        level.at(i),level.at(i+1)));
+                }else {
+                    next.push(level.at(i));
+                }
+                i=i+2;
+            }
+            level.clear();
+            for j in range(0,next.length()) {
+                level.push(next.at(j));
+            }
+        }
+        return level.at(0);
+    }
+    private function parse_alt():long long {
+        let parts=Vector<long long>();
+        parts.push(self.parse_concat());
+        while self.error==0 && self.peek()==124 {
+            self.pos=self.pos+1;
+            parts.push(self.parse_concat());
+        }
+        return self.build_balanced(5,move parts);
+    }
+    private function parse_concat():long long {
+        let parts=Vector<long long>();
+        while self.error==0 {
+            let c=self.peek();
+            if c<0 || c==124 || c==41 {break;}
+            parts.push(self.parse_repeatable());
+        }
+        return self.build_balanced(4,move parts);
+    }
+    private const function counted_length():long long {
+        let i=self.pos+1;
+        // {,n} is {0,n} (Python); {,} stays literal.
+        if i<self.pat.length() && self.pat.at(i)==44 {
+            i=i+1;
+            let upper:long long=0;
+            while i<self.pat.length() {
+                let b=self.pat.at(i);
+                if b<48 || b>57 {break;}
+                i=i+1;upper=upper+1;
+            }
+            if upper>0 && i<self.pat.length()
+                    && self.pat.at(i)==125 {
+                return i-self.pos+1;
+            }
+            return -1;
+        }
+        let digits:long long=0;
+        while i<self.pat.length() {
+            let b=self.pat.at(i);
+            if b<48 || b>57 {break;}
+            i=i+1;digits=digits+1;
+        }
+        if digits==0 {return -1;}
+        if i<self.pat.length() && self.pat.at(i)==44 {
+            i=i+1;
+            while i<self.pat.length() {
+                let b=self.pat.at(i);
+                if b<48 || b>57 {break;}
+                i=i+1;
+            }
+        }
+        if i<self.pat.length() && self.pat.at(i)==125 {
+            return i-self.pos+1;
+        }
+        return -1;
+    }
+    private function parse_repeatable():long long {
+        let atom=self.parse_atom();
+        if self.error!=0 {return atom;}
+        let c=self.peek();
+        let min:long long=-1;
+        let max:long long=-1;
+        if c==42 {min=0;max=-1;self.pos=self.pos+1;}
+        if c==43 {min=1;max=-1;self.pos=self.pos+1;}
+        if c==63 {min=0;max=1;self.pos=self.pos+1;}
+        if c==123 && self.counted_length()>0 {
+            self.pos=self.pos+1;
+            if self.peek()==44 {
+                min=0;
+                max=-1;
+            }else {
+                min=self.parse_count();
+                max=min;
+            }
+            if self.peek()==44 {
+                self.pos=self.pos+1;
+                if self.peek()==125 {max=-1;}
+                else {max=self.parse_count();}
+            }
+            self.pos=self.pos+1;
+            if max>=0 && max<min {self.error=1;return atom;}
+            if min>10000 || max>10000 {
+                self.error=3;return atom;
+            }
+        }
+        if min<0 {return atom;}
+        if self.atom_no_repeat {
+            self.error=1;
+            return atom;
+        }
+        let greedy:long long=1;
+        if self.peek()==63 {
+            greedy=0;
+            self.pos=self.pos+1;
+        }else {
+            if self.peek()==43 {
+                self.error=2;
+                return atom;
+            }
+        }
+        let next=self.peek();
+        if next==42 || next==43 || next==63 {
+            self.error=1;
+            return atom;
+        }
+        if next==123 && self.counted_length()>0 {
+            self.error=1;
+            return atom;
+        }
+        let node=self.new_node(7,0,atom,-1);
+        self.node_min.set(node,min);
+        self.node_max.set(node,max);
+        self.node_greedy.set(node,greedy);
+        return node;
+    }
+    private function parse_count():long long {
+        let value:long long=0;
+        while self.peek()>=48 && self.peek()<=57 {
+            if value<100000 {
+                value=value*10+(self.peek()-48);
+            }
+            self.pos=self.pos+1;
+        }
+        return value;
+    }
+    // Register a capture group; name is empty for unnamed.
+    // Returns the slot, or -1 with error set.
+    private function register_group(name:String):long long {
+        self.group_count=self.group_count+1;
+        if self.group_count>1000 {
+            self.error=3;
+            return -1;
+        }
+        if name.length()>0 {
+            let existing=ure_blob_name_index(
+                self.group_names.clone(),name.to_string());
+            if existing>=0 {
+                self.error=1;
+                return -1;
+            }
+        }
+        self.group_names.append_owned(move name);
+        self.group_names.append_byte(124);
+        return self.group_count;
+    }
+    // Group name up to `close` (62 '>' or 39 quote),
+    // consumed. Empty String with error set when invalid:
+    // first codepoint word-but-not-digit, rest word
+    // codepoints (Python identifier-ish, labelled).
+    private function parse_group_name(close:long long):String {
+        let name=String();
+        let first=true;
+        while true {
+            let c=self.peek();
+            if c<0 {self.error=1;return move name;}
+            if c==close {
+                self.pos=self.pos+1;
+                break;
+            }
+            let word=self.tables.in_prop(1,c);
+            let digit=self.tables.in_prop(0,c);
+            if !word || (first && digit) {
+                self.error=1;
+                return move name;
+            }
+            name.append_owned(ure_append_cp(String(),c));
+            first=false;
+            self.pos=self.pos+1;
+        }
+        if name.length()==0 {self.error=1;}
+        return move name;
+    }
+    // Inline flag letters after "(?": returns the new flag
+    // set, or -1 with error set. Consumes up to but not
+    // including the ':' or ')' terminator, which the
+    // caller checks. Verbose x is err 2.
+    private function parse_flag_letters(base:long long)
+            :long long {
+        let flags=base;
+        let negate=false;
+        let seen:long long=0;
+        while true {
+            let c=self.peek();
+            if c==58 || c==41 {break;}
+            if c==45 {
+                if negate || seen==0 {
+                    self.error=1;
+                    return -1;
+                }
+                negate=true;
+                seen=0;
+                self.pos=self.pos+1;
+                continue;
+            }
+            let bit:long long=0;
+            if c==105 {bit=2;}
+            if c==109 {bit=8;}
+            if c==115 {bit=16;}
+            if c==97 {bit=256;}
+            if c==120 {
+                self.error=2;
+                return -1;
+            }
+            if bit==0 {
+                self.error=1;
+                return -1;
+            }
+            if negate {flags=flags&~bit;}
+            else {flags=flags|bit;}
+            seen=seen+1;
+            self.pos=self.pos+1;
+        }
+        if seen==0 {self.error=1;return -1;}
+        return flags;
+    }
+    private function parse_atom():long long {
+        self.atom_no_repeat=false;
+        let c=self.peek();
+        if c<0 {self.error=1;return self.new_node(0,0,-1,-1);}
+        if c==40 {return self.parse_group();}
+        if c==91 {return self.parse_class();}
+        if c==46 {
+            self.pos=self.pos+1;
+            return self.new_node(2,0,-1,-1);
+        }
+        if c==94 {
+            self.pos=self.pos+1;
+            return self.new_node(8,0,-1,-1);
+        }
+        if c==36 {
+            self.pos=self.pos+1;
+            return self.new_node(9,0,-1,-1);
+        }
+        if c==42 || c==43 || c==63 {
+            self.error=1;
+            return self.new_node(0,0,-1,-1);
+        }
+        if c==92 {return self.parse_escape();}
+        self.pos=self.pos+1;
+        return self.new_node(1,c,-1,-1);
+    }
+    private function parse_group():long long {
+        self.depth=self.depth+1;
+        if self.depth>1000 {
+            self.error=3;
+            return self.new_node(0,0,-1,-1);
+        }
+        let node=self.parse_group_inner();
+        self.depth=self.depth-1;
+        return node;
+    }
+    private function parse_group_inner():long long {
+        self.pos=self.pos+1;
+        let slot:long long=-1;
+        let saved_flags=self.cur_flags;
+        if self.peek()==63 {
+            let marker=self.peek_at(1);
+            let handled=false;
+            if marker==58 {
+                handled=true;
+                self.pos=self.pos+2;
+            }
+            if !handled && marker==80
+                    && self.peek_at(2)==60 {
+                handled=true;
+                self.pos=self.pos+3;
+                let name=self.parse_group_name(62);
+                if self.error!=0 {
+                    return self.new_node(0,0,-1,-1);
+                }
+                slot=self.register_group(move name);
+                if self.error!=0 {
+                    return self.new_node(0,0,-1,-1);
+                }
+            }
+            if !handled && marker==80
+                    && self.peek_at(2)==61 {
+                handled=true;
+                self.error=2;
+                return self.new_node(0,0,-1,-1);
+            }
+            if !handled && marker==60
+                    && (self.peek_at(2)==61
+                        || self.peek_at(2)==33) {
+                handled=true;
+                self.error=2;
+                return self.new_node(0,0,-1,-1);
+            }
+            if !handled && marker==60 {
+                handled=true;
+                self.pos=self.pos+2;
+                let name=self.parse_group_name(62);
+                if self.error!=0 {
+                    return self.new_node(0,0,-1,-1);
+                }
+                slot=self.register_group(move name);
+                if self.error!=0 {
+                    return self.new_node(0,0,-1,-1);
+                }
+            }
+            if !handled && marker==39 {
+                handled=true;
+                self.pos=self.pos+2;
+                let name=self.parse_group_name(39);
+                if self.error!=0 {
+                    return self.new_node(0,0,-1,-1);
+                }
+                slot=self.register_group(move name);
+                if self.error!=0 {
+                    return self.new_node(0,0,-1,-1);
+                }
+            }
+            if !handled && marker==35 {
+                handled=true;
+                // (?#comment): skip to the closing paren.
+                self.pos=self.pos+2;
+                while self.peek()>=0 && self.peek()!=41 {
+                    self.pos=self.pos+1;
+                }
+                if self.peek()!=41 {
+                    self.error=1;
+                    return self.new_node(0,0,-1,-1);
+                }
+                self.pos=self.pos+1;
+                self.atom_no_repeat=true;
+                return self.new_node(0,0,-1,-1);
+            }
+            if !handled && (marker==61 || marker==33
+                    || marker==62 || marker==40
+                    || marker==82 || marker==38
+                    || marker==126) {
+                handled=true;
+                // Lookaround, atomic, conditional,
+                // recursion, subroutine, branch-reset.
+                self.error=2;
+                return self.new_node(0,0,-1,-1);
+            }
+            if !handled {
+                // Inline flags: (?flags) applies to the
+                // rest of the enclosing group;
+                // (?flags:...) scopes to this group.
+                self.pos=self.pos+1;
+                let new_flags=self.parse_flag_letters(
+                    self.cur_flags);
+                if self.error!=0 {
+                    return self.new_node(0,0,-1,-1);
+                }
+                if self.peek()==41 {
+                    self.pos=self.pos+1;
+                    self.cur_flags=new_flags;
+                    self.atom_no_repeat=true;
+                    return self.new_node(0,0,-1,-1);
+                }
+                if self.peek()!=58 {
+                    self.error=1;
+                    return self.new_node(0,0,-1,-1);
+                }
+                self.pos=self.pos+1;
+                self.cur_flags=new_flags;
+            }
+        }else {
+            slot=self.register_group(String());
+            if self.error!=0 {
+                return self.new_node(0,0,-1,-1);
+            }
+        }
+        let inner=self.parse_alt();
+        self.cur_flags=saved_flags;
+        if self.error!=0 {return inner;}
+        if self.peek()!=41 {
+            self.error=1;
+            return inner;
+        }
+        self.pos=self.pos+1;
+        return self.new_node(6,slot,inner,-1);
+    }
+    // Escape outside a class; the backslash is at pos.
+    private function parse_escape():long long {
+        self.pos=self.pos+1;
+        let c=self.peek();
+        if c<0 {
+            self.error=1;
+            return self.new_node(0,0,-1,-1);
+        }
+        if c>=49 && c<=57 {
+            self.error=2;
+            return self.new_node(0,0,-1,-1);
+        }
+        if c==100 || c==68 || c==119 || c==87
+                || c==115 || c==83 {
+            self.pos=self.pos+1;
+            let id=self.classes.new_class(false);
+            self.add_perl_class(id,c);
+            return self.new_node(3,id,-1,-1);
+        }
+        if c==112 || c==80 {
+            let id=self.classes.new_class(false);
+            self.parse_property(id,c==80);
+            if self.error!=0 {
+                return self.new_node(0,0,-1,-1);
+            }
+            return self.new_node(3,id,-1,-1);
+        }
+        if c==65 {
+            self.pos=self.pos+1;
+            return self.new_node(10,0,-1,-1);
+        }
+        if c==122 || c==90 {
+            self.pos=self.pos+1;
+            return self.new_node(11,0,-1,-1);
+        }
+        if c==98 {
+            self.pos=self.pos+1;
+            return self.new_node(12,0,-1,-1);
+        }
+        if c==66 {
+            self.pos=self.pos+1;
+            return self.new_node(12,1,-1,-1);
+        }
+        if c==71 || c==75 || c==78 {
+            // \G \K \N{name}: unsupported, labelled.
+            self.error=2;
+            return self.new_node(0,0,-1,-1);
+        }
+        self.pos=self.pos+1;
+        let cp=self.escape_cp(c);
+        if self.error!=0 {return self.new_node(0,0,-1,-1);}
+        return self.new_node(1,cp,-1,-1);
+    }
+    private function add_perl_class(id:long long,
+            letter:long long):void {
+        let base:long long=0;
+        let negate=false;
+        if letter==100 {base=0;}
+        if letter==68 {base=0;negate=true;}
+        if letter==119 {base=1;}
+        if letter==87 {base=1;negate=true;}
+        if letter==115 {base=2;}
+        if letter==83 {base=2;negate=true;}
+        if (self.cur_flags&256)!=0 {base=base+3;}
+        self.classes.add_property(id,4,base,negate);
+    }
+    // Codepoint value of an escape letter already
+    // consumed, or -1 with error set. Handles \xHH,
+    // \x{...}, \uHHHH, \u{...}, \UHHHHHHHH, octal after
+    // \0, and ASCII punctuation as a literal.
+    private function escape_cp(c:long long):long long {
+        if c==110 {return 10;}
+        if c==114 {return 13;}
+        if c==116 {return 9;}
+        if c==102 {return 12;}
+        if c==118 {return 11;}
+        if c==97 {return 7;}
+        if c==101 {return 27;}
+        if c==120 || c==117 {
+            if self.peek()==123 {
+                self.pos=self.pos+1;
+                let value=self.parse_hex_braced();
+                if self.error!=0 {return -1;}
+                return value;
+            }
+            let digits:long long=2;
+            if c==117 {digits=4;}
+            return self.parse_hex_fixed(digits);
+        }
+        if c==85 {
+            return self.parse_hex_fixed(8);
+        }
+        if c==48 {
+            let value:long long=0;
+            let taken:long long=0;
+            while taken<2 && self.peek()>=48
+                    && self.peek()<=55 {
+                value=value*8+(self.peek()-48);
+                self.pos=self.pos+1;
+                taken=taken+1;
+            }
+            return value;
+        }
+        if c>=33 && c<=126 {
+            let alnum=(c>=65 && c<=90) || (c>=97 && c<=122)
+                || (c>=48 && c<=57);
+            if !alnum {return c;}
+        }
+        self.error=1;
+        return -1;
+    }
+    private function hex_digit():long long {
+        let c=self.peek();
+        if c<0 {return -1;}
+        if c>=48 && c<=57 {self.pos=self.pos+1;return c-48;}
+        if c>=97 && c<=102 {self.pos=self.pos+1;return c-87;}
+        if c>=65 && c<=70 {self.pos=self.pos+1;return c-55;}
+        return -1;
+    }
+    private function parse_hex_fixed(digits:long long)
+            :long long {
+        let value:long long=0;
+        for i in range(0,digits) {
+            let d=self.hex_digit();
+            if d<0 {self.error=1;return -1;}
+            value=value*16+d;
+        }
+        if !ure_is_scalar(value) {
+            self.error=1;
+            return -1;
+        }
+        return value;
+    }
+    private function parse_hex_braced():long long {
+        let value:long long=0;
+        let digits:long long=0;
+        while true {
+            let d=self.hex_digit();
+            if d<0 {break;}
+            value=value*16+d;
+            digits=digits+1;
+            if digits>6 {self.error=1;return -1;}
+        }
+        if digits==0 || self.peek()!=125 {
+            self.error=1;
+            return -1;
+        }
+        self.pos=self.pos+1;
+        if !ure_is_scalar(value) {
+            self.error=1;
+            return -1;
+        }
+        return value;
+    }
+    // \p... or \P... with the 'p'/'P' at pos; adds the
+    // resolved item(s) to class id.
+    private function parse_property(id:long long,
+            negate_outer:bool):void {
+        self.pos=self.pos+1;
+        if self.peek()!=123 {
+            // Single-letter form: \pL \pN ... major
+            // category only.
+            let c=self.peek();
+            let major:long long=-1;
+            if c==76 {major=0;}
+            if c==77 {major=1;}
+            if c==78 {major=2;}
+            if c==80 {major=3;}
+            if c==83 {major=4;}
+            if c==90 {major=5;}
+            if c==67 {major=6;}
+            if major<0 {self.error=1;return;}
+            self.pos=self.pos+1;
+            self.classes.add_property(id,1,30+major,negate_outer);
+            return;
+        }
+        self.pos=self.pos+1;
+        let spec=String();
+        while true {
+            let c=self.peek();
+            if c<0 {self.error=1;return;}
+            if c==125 {
+                self.pos=self.pos+1;
+                break;
+            }
+            spec.append_owned(ure_append_cp(String(),c));
+            self.pos=self.pos+1;
+        }
+        self.classes.resolve_property(id,move spec,
+            negate_outer);
+        if self.classes.error!=0 {
+            self.error=self.classes.error;
+        }
+    }
+    private function parse_class():long long {
+        self.pos=self.pos+1;
+        let negate=false;
+        if self.peek()==94 {
+            negate=true;
+            self.pos=self.pos+1;
+        }
+        let id=self.classes.new_class(negate);
+        let first=true;
+        while self.error==0 {
+            let c=self.peek();
+            if c<0 {self.error=1;break;}
+            if c==93 && !first {
+                self.pos=self.pos+1;
+                return self.new_node(3,id,-1,-1);
+            }
+            first=false;
+            if c==91 && self.peek_at(1)==58 {
+                if self.parse_posix_class(id) {continue;}
+                if self.error!=0 {break;}
+            }
+            if !self.parse_class_item(id) {
+                if self.error!=0 {break;}
+                if self.peek()==45 && self.peek_at(1)!=93
+                        && self.peek_at(1)>=0 {
+                    // [\d-a]: bad character range.
+                    self.error=1;
+                    break;
+                }
+                continue;
+            }
+            let lo=self.item_cp;
+            if self.peek()==45 && self.peek_at(1)!=93
+                    && self.peek_at(1)>=0 {
+                self.pos=self.pos+1;
+                if !self.parse_class_item(id) {
+                    if self.error==0 {self.error=1;}
+                    break;
+                }
+                let hi=self.item_cp;
+                if hi<lo {self.error=1;break;}
+                self.classes.add_range(id,lo,hi);
+            }else {
+                self.classes.add_range(id,lo,lo);
+            }
+        }
+        return self.new_node(3,id,-1,-1);
+    }
+    // One class item. Returns true when a single
+    // codepoint was read into item_cp (a possible range
+    // endpoint); false when a property/POSIX item was
+    // added directly or an error was set.
+    private function parse_class_item(id:long long):bool {
+        let c=self.peek();
+        if c<0 {self.error=1;return false;}
+        if c!=92 {
+            self.pos=self.pos+1;
+            self.item_cp=c;
+            return true;
+        }
+        let e=self.peek_at(1);
+        if e<0 {self.error=1;return false;}
+        if e==100 || e==68 || e==119 || e==87
+                || e==115 || e==83 {
+            self.pos=self.pos+2;
+            self.add_perl_class(id,e);
+            return false;
+        }
+        if e==112 || e==80 {
+            self.pos=self.pos+1;
+            self.parse_property(id,e==80);
+            return false;
+        }
+        self.pos=self.pos+2;
+        if e==98 {
+            self.item_cp=8;
+            return true;
+        }
+        if e>=49 && e<=55 {
+            // Octal escape inside a class (Python).
+            let value=e-48;
+            let taken:long long=0;
+            while taken<2 && self.peek()>=48
+                    && self.peek()<=55 {
+                value=value*8+(self.peek()-48);
+                self.pos=self.pos+1;
+                taken=taken+1;
+            }
+            self.item_cp=value;
+            return true;
+        }
+        let cp=self.escape_cp(e);
+        if self.error!=0 {return false;}
+        self.item_cp=cp;
+        return true;
+    }
+    // [:alpha:] inside brackets. True when consumed.
+    private function parse_posix_class(id:long long):bool {
+        let start=self.pos;
+        let i=start+2;
+        let negated=false;
+        if i<self.pat.length() && self.pat.at(i)==94 {
+            negated=true;
+            i=i+1;
+        }
+        let name=String();
+        while i<self.pat.length() {
+            let b=self.pat.at(i);
+            if b==58 {break;}
+            if b>127 {return false;}
+            name.append_byte((unsigned char)b);
+            i=i+1;
+        }
+        if i+1>=self.pat.length() || self.pat.at(i)!=58
+                || self.pat.at(i+1)!=93 {
+            return false;
+        }
+        let ranges=ure_posix_ranges(name.to_string());
+        if ranges.length()==0 {
+            self.error=1;
+            return true;
+        }
+        if negated {
+            self.error=2;
+            return true;
+        }
+        self.classes.add_ranges(id,move ranges,false);
+        self.pos=i+2;
+        return true;
+    }
+    private function emit(kind:long long,argument:long long,
+            nxt:long long,alt:long long,flags:long long)
+            :long long {
+        if self.prog_kind.length()>=200000 {
+            self.error=3;
+            return 0;
+        }
+        self.prog_kind.push(kind);
+        self.prog_arg.push(argument);
+        self.prog_nxt.push(nxt);
+        self.prog_alt.push(alt);
+        self.prog_flags.push(flags);
+        return self.prog_kind.length()-1;
+    }
+    private function compile_node(node:long long,next:long long)
+            :long long {
+        if self.error!=0 {return next;}
+        let kind=self.node_kind.at(node);
+        let flags=self.node_flags.at(node);
+        if kind==0 {return next;}
+        if kind==1 {
+            return self.emit(0,self.node_arg.at(node),next,
+                -1,flags);
+        }
+        if kind==2 {return self.emit(1,0,next,-1,flags);}
+        if kind==3 {
+            return self.emit(2,self.node_arg.at(node),next,
+                -1,flags);
+        }
+        if kind==4 {
+            let right=self.compile_node(
+                self.node_right.at(node),next);
+            return self.compile_node(
+                self.node_left.at(node),right);
+        }
+        if kind==5 {
+            let split=self.emit(3,0,-1,-1,flags);
+            let left=self.compile_node(
+                self.node_left.at(node),next);
+            let right=self.compile_node(
+                self.node_right.at(node),next);
+            self.prog_nxt.set(split,left);
+            self.prog_alt.set(split,right);
+            return split;
+        }
+        if kind==6 {
+            let slot=self.node_arg.at(node);
+            if slot<0 {
+                return self.compile_node(
+                    self.node_left.at(node),next);
+            }
+            let open=self.emit(4,slot*2,-1,-1,flags);
+            let close=self.emit(4,slot*2+1,next,-1,flags);
+            let body=self.compile_node(
+                self.node_left.at(node),close);
+            self.prog_nxt.set(open,body);
+            return open;
+        }
+        if kind==7 {return self.compile_repeat(node,next);}
+        if kind>=8 && kind<=12 {
+            return self.emit(kind-3,self.node_arg.at(node),
+                next,-1,flags);
+        }
+        self.error=1;
+        return next;
+    }
+    private function compile_star(child:long long,
+            next:long long,greedy:long long,
+            flags:long long):long long {
+        let split=self.emit(3,0,-1,-1,flags);
+        let body=self.compile_node(child,split);
+        if greedy!=0 {
+            self.prog_nxt.set(split,body);
+            self.prog_alt.set(split,next);
+        }else {
+            self.prog_nxt.set(split,next);
+            self.prog_alt.set(split,body);
+        }
+        return split;
+    }
+    private function compile_quest(child:long long,
+            next:long long,greedy:long long,
+            flags:long long):long long {
+        let split=self.emit(3,0,-1,-1,flags);
+        let body=self.compile_node(child,next);
+        if greedy!=0 {
+            self.prog_nxt.set(split,body);
+            self.prog_alt.set(split,next);
+        }else {
+            self.prog_nxt.set(split,next);
+            self.prog_alt.set(split,body);
+        }
+        return split;
+    }
+    private function compile_repeat(node:long long,
+            next:long long):long long {
+        let child=self.node_left.at(node);
+        let min=self.node_min.at(node);
+        let max=self.node_max.at(node);
+        let greedy=self.node_greedy.at(node);
+        let flags=self.node_flags.at(node);
+        let cur=next;
+        if max<0 {
+            cur=self.compile_star(child,next,greedy,flags);
+            let i:long long=0;
+            while i<min && self.error==0 {
+                cur=self.compile_node(child,cur);
+                i=i+1;
+            }
+            return cur;
+        }
+        let i=max-1;
+        while i>=0 && self.error==0 {
+            if i<min {
+                cur=self.compile_node(child,cur);
+            }else {
+                cur=self.compile_quest(child,cur,greedy,
+                    flags);
+            }
+            i=i-1;
+        }
+        return cur;
+    }
+}

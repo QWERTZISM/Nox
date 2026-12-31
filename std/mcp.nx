@@ -1,0 +1,943 @@
+// SPDX-License-Identifier: MIT
+// Model Context Protocol server core (item 13 tranche C;
+// clean-room Nox design from the MCP specification,
+// Blood not executed or copied). Transport is stdio
+// newline-delimited JSON: the application reads one line
+// per message, calls handle_message(), executes any
+// pending tool calls the outcome carries, fills their
+// response slots, and writes outcome text plus "\n"
+// when non-empty. Nothing here writes to stdout itself,
+// so protocol bytes are never polluted by logging.
+//
+// Why pending calls instead of registered callbacks:
+// Nox has no heterogeneous closure storage (a closure
+// type must be declared and named; see std/iter.nx), so
+// a registry cannot hold one handler per tool. The core
+// therefore owns everything protocol-shaped --
+// initialize negotiation, capability advertisement,
+// tools/list, inputSchema validation of tools/call
+// arguments, resources, prompts, error codes -- and
+// hands validated tool calls back to the application,
+// which dispatches on the tool name and fills the slot
+// with mcp_tool_text_result(). Resources and prompts
+// are data-registered (static text / {arg} template)
+// and answered by the core directly.
+//
+// Supported subset, labelled:
+// - Protocol versions 2025-06-18 (latest), 2025-03-26,
+//   2024-11-05. An unsupported requested version gets
+//   the latest supported version in the result, per
+//   spec; the client decides whether to disconnect.
+// - initialize (required before other requests except
+//   ping; a second initialize is -32600),
+//   notifications/initialized (recorded, not required
+//   before serving -- lenient), notifications/cancelled
+//   (counted), ping, tools/list, tools/call,
+//   resources/list, resources/templates/list (always
+//   empty: no templates), resources/read (static text
+//   resources only), prompts/list, prompts/get.
+// - JSON-RPC batch arrays are processed entry by entry
+//   (removed from MCP in 2025-06-18, present in earlier
+//   revisions); notifications inside a batch produce no
+//   response entry. Pagination cursors are never issued;
+//   a supplied cursor is -32602.
+// - inputSchema validation subset: required fields,
+//   declared property types (string/integer/number/
+//   boolean/object/array/null), enum membership, and
+//   additionalProperties:false. Nested schemas, $ref,
+//   format, pattern, minimum/maximum and friends are
+//   NOT validated; the schema is still advertised
+//   verbatim in tools/list.
+// - No sampling, roots, elicitation, logging, progress,
+//   subscriptions, listChanged notifications, or
+//   server-initiated requests. Capabilities advertise
+//   exactly the registered kinds with listChanged and
+//   subscribe false.
+// Error mapping: unknown method -32601; unknown tool,
+// unknown prompt, bad/missing params and schema
+// violations -32602; unknown resource -32002 (MCP
+// resource-not-found) with data {"uri": ...}; parse and
+// invalid-request errors from std/jsonrpc.nx (-32700 /
+// -32600). Tool execution failures are the application's
+// isError results, not protocol errors.
+// No unsafe/FFI in this module.
+import "jsonrpc.nx";
+
+function mcp_latest_protocol_version():string {
+    return "2025-06-18";
+}
+function mcp_resource_not_found_code():long long {
+    return -32002;
+}
+
+class McpPendingCall {
+    // Index into McpOutcome.responses to fill.
+    public let slot:long long;
+    public let id:PyJsonValue;
+    public let name:String;
+    public let arguments:PyJsonValue;
+    public constructor(slot:long long,id:PyJsonValue,
+            name:String,arguments:PyJsonValue) {
+        self.slot=slot;
+        self.id=move id;
+        self.name=move name;
+        self.arguments=move arguments;
+    }
+}
+
+class McpOutcome {
+    public let is_batch:bool;
+    // One slot per request entry; "" placeholders are
+    // pending tool calls (fill before reading text) and
+    // notifications (never filled, filtered out).
+    public let responses:Vector<String>;
+    public let pending:Vector<McpPendingCall>;
+    public constructor(is_batch:bool,
+            responses:Vector<String>,
+            pending:Vector<McpPendingCall>) {
+        self.is_batch=is_batch;
+        self.responses=move responses;
+        self.pending=move pending;
+    }
+    public function fill(slot:long long,text:String)
+            :void {
+        self.responses.set(slot,move text);
+    }
+    // Final transport text, or "" when nothing is sent.
+    // Consumes the outcome's response vector.
+    public function text():String {
+        let ready=Vector<String>();
+        while self.responses.length()>0 {
+            let item=self.responses.remove(0);
+            if item.length()>0 {ready.push(move item);}else {let dropped=move item;}
+        }
+        if ready.length()==0 {return String();}
+        if self.is_batch {
+            return jsonrpc_join_batch(move ready);
+        }
+        return ready.remove(0);
+    }
+}
+
+// Build a tools/call result response carrying one text
+// content block. is_error=true is a tool execution
+// error (the model sees it), not a protocol error.
+function mcp_tool_text_result(id:PyJsonValue,
+        text:string,is_error:bool):String {
+    let block=json_object();
+    block.put(String.from("type"),
+        json_string(String.from("text")));
+    block.put(String.from("text"),
+        json_string(String.from(text)));
+    let content=json_array();
+    content.append(move block);
+    let result=json_object();
+    result.put(String.from("content"),move content);
+    result.put(String.from("isError"),
+        json_bool(is_error));
+    return jsonrpc_result_text(move id,move result);
+}
+
+function mcpi_get_string(value:PyJsonValue,key:string)
+        :Option<String> {
+    let opt=value.get(key);
+    if opt.is_none() {return none<String>();}
+    let field=opt.take();
+    let text=field.as_string();
+    if text.is_err() {
+        let _code=text.unwrap_err();
+        return none<String>();
+    }
+    return some<String>(text.take());
+}
+
+function mcpi_kind_name(kind:long long):string {
+    if kind==0 {return "null";}
+    if kind==1 {return "boolean";}
+    if kind==2 {return "integer";}
+    if kind==3 {return "number";}
+    if kind==4 {return "string";}
+    if kind==5 {return "array";}
+    return "object";
+}
+
+function mcpi_type_ok(want:string,kind:long long)
+        :bool {
+    if want=="string" {return kind==4;}
+    if want=="integer" {return kind==2;}
+    if want=="number" {return kind==2 || kind==3;}
+    if want=="boolean" {return kind==1;}
+    if want=="object" {return kind==6;}
+    if want=="array" {return kind==5;}
+    if want=="null" {return kind==0;}
+    return true;  // unknown type names: not validated
+}
+
+// Validate arguments against the schema subset in the
+// header. Returns "" when valid, else a message.
+function mcpi_validate_arguments(schema:PyJsonValue,
+        arguments:PyJsonValue):String {
+    let required_opt=schema.get("required");
+    if required_opt.is_some() {
+        let required=required_opt.take();
+        if required.kind==5 {
+            for i in range(0,required.length()) {
+                let item_opt=required.at(i);
+                let item=item_opt.take();
+                let name_r=item.as_string();
+                if name_r.is_ok() {
+                    let name=name_r.take();
+                    let present=arguments.get(
+                        name.to_string());
+                    if present.is_none() {
+                        let msg=String.from(
+                            "missing required argument: ");
+                        msg.append(name.to_string());
+                        return move msg;
+                    }
+                    let _value=present.take();
+                }else {
+                    let _code=name_r.unwrap_err();
+                }
+            }
+        }
+    }
+    let properties_opt=schema.get("properties");
+    let properties_box=some<PyJsonValue>(json_object());
+    if properties_opt.is_some() {
+        properties_box.replace(properties_opt.take());
+    }
+    let properties=properties_box.take();
+    let additional_opt=schema.get("additionalProperties");
+    let forbid_additional=false;
+    if additional_opt.is_some() {
+        let additional=additional_opt.take();
+        if additional.kind==1 && !additional.bool_value {
+            forbid_additional=true;
+        }
+    }
+    let keys=arguments.keys_clone();
+    while keys.length()>0 {
+        let key=keys.remove(0);
+        let value_opt=arguments.get(key.to_string());
+        let value=value_opt.take();
+        let prop_opt=properties.get(key.to_string());
+        if prop_opt.is_none() {
+            if forbid_additional {
+                let msg=String.from(
+                    "unexpected argument: ");
+                msg.append(key.to_string());
+                return move msg;
+            }
+            continue;
+        }
+        let prop=prop_opt.take();
+        let type_opt=mcpi_get_string(prop.clone(),"type");
+        if type_opt.is_some() {
+            let want=type_opt.take();
+            if !mcpi_type_ok(want.to_string(),
+                    value.kind) {
+                let msg=String.from("argument ");
+                msg.append(key.to_string());
+                msg.append(" must be ");
+                msg.append(want.to_string());
+                msg.append(", got ");
+                msg.append(mcpi_kind_name(value.kind));
+                return move msg;
+            }
+        }
+        let enum_opt=prop.get("enum");
+        if enum_opt.is_some() {
+            let choices=enum_opt.take();
+            if choices.kind==5 {
+                let mine=json_dumps_utf8(value.clone());
+                let found=false;
+                for i in range(0,choices.length()) {
+                    let item_opt=choices.at(i);
+                    let item=item_opt.take();
+                    let theirs=json_dumps_utf8(
+                        move item);
+                    if mine.equals_owned(move theirs) {
+                        found=true;
+                        break;
+                    }
+                }
+                if !found {
+                    let msg=String.from("argument ");
+                    msg.append(key.to_string());
+                    msg.append(
+                        " is not one of the enum values");
+                    return move msg;
+                }
+            }
+        }
+    }
+    return String();
+}
+
+class McpServer {
+    private let server_name:String;
+    private let server_version:String;
+    private let instructions:String;
+    private let initialized:bool;
+    private let ready:bool;
+    private let cancelled:long long;
+    private let negotiated:String;
+    private let client_name:String;
+    private let client_version:String;
+    // Registries as parallel copyable vectors (no peek
+    // into a Vector of move-only records).
+    private let tool_names:Vector<string>;
+    private let tool_descs:Vector<string>;
+    private let tool_schemas:Vector<string>;
+    private let resource_uris:Vector<string>;
+    private let resource_names:Vector<string>;
+    private let resource_descs:Vector<string>;
+    private let resource_mimes:Vector<string>;
+    private let resource_texts:Vector<string>;
+    private let prompt_names:Vector<string>;
+    private let prompt_descs:Vector<string>;
+    private let prompt_args:Vector<string>;
+    private let prompt_templates:Vector<string>;
+    // Hand-off slot for one validated tools/call (see
+    // do_tools_call); consumed by handle_message.
+    private let call_pending:bool;
+    private let call_id:Option<PyJsonValue>;
+    private let call_name:String;
+    private let call_args:Option<PyJsonValue>;
+    public constructor(name:string,version:string) {
+        self.server_name=String.from(name);
+        self.server_version=String.from(version);
+        self.instructions=String();
+        self.initialized=false;
+        self.ready=false;
+        self.cancelled=0;
+        self.negotiated=String();
+        self.client_name=String();
+        self.client_version=String();
+        self.tool_names=Vector<string>();
+        self.tool_descs=Vector<string>();
+        self.tool_schemas=Vector<string>();
+        self.resource_uris=Vector<string>();
+        self.resource_names=Vector<string>();
+        self.resource_descs=Vector<string>();
+        self.resource_mimes=Vector<string>();
+        self.resource_texts=Vector<string>();
+        self.prompt_names=Vector<string>();
+        self.prompt_descs=Vector<string>();
+        self.prompt_args=Vector<string>();
+        self.prompt_templates=Vector<string>();
+        self.call_pending=false;
+        self.call_id=none<PyJsonValue>();
+        self.call_name=String();
+        self.call_args=none<PyJsonValue>();
+    }
+    public function set_instructions(text:string):void {
+        self.instructions.clear();
+        self.instructions.append(text);
+    }
+    public const function is_initialized():bool {
+        return self.initialized;
+    }
+    public const function is_ready():bool {
+        return self.ready;
+    }
+    public const function cancelled_count():long long {
+        return self.cancelled;
+    }
+    public const function tool_count():long long {
+        return self.tool_names.length();
+    }
+    public const function resource_count():long long {
+        return self.resource_uris.length();
+    }
+    public const function prompt_count():long long {
+        return self.prompt_names.length();
+    }
+    public const function negotiated_version():String {
+        return self.negotiated.clone();
+    }
+    public const function client_name_text():String {
+        return self.client_name.clone();
+    }
+
+    // Register a tool. input_schema_json must parse to a
+    // JSON object (advertised verbatim). False on a
+    // duplicate name or an unparseable/non-object schema.
+    public function add_tool(name:string,
+            description:string,
+            input_schema_json:string):bool {
+        if len(name)==0 {return false;}
+        for i in range(0,self.tool_names.length()) {
+            if self.tool_names.at(i)==name {
+                return false;
+            }
+        }
+        let parsed=json_loads(input_schema_json);
+        if parsed.is_err() {
+            let _pos=parsed.unwrap_err();
+            return false;
+        }
+        let schema=parsed.take();
+        if schema.kind!=6 {return false;}
+        self.tool_names.push(name);
+        self.tool_descs.push(description);
+        self.tool_schemas.push(input_schema_json);
+        return true;
+    }
+    public function add_resource(uri:string,name:string,
+            description:string,mime_type:string,
+            text:string):bool {
+        if len(uri)==0 {return false;}
+        for i in range(0,self.resource_uris.length()) {
+            if self.resource_uris.at(i)==uri {
+                return false;
+            }
+        }
+        self.resource_uris.push(uri);
+        self.resource_names.push(name);
+        self.resource_descs.push(description);
+        self.resource_mimes.push(mime_type);
+        self.resource_texts.push(text);
+        return true;
+    }
+    // arguments_json: JSON array of
+    // {"name":..., "description":..., "required":bool}.
+    // Template placeholders are {name}.
+    public function add_prompt(name:string,
+            description:string,arguments_json:string,
+            template:string):bool {
+        if len(name)==0 {return false;}
+        for i in range(0,self.prompt_names.length()) {
+            if self.prompt_names.at(i)==name {
+                return false;
+            }
+        }
+        let parsed=json_loads(arguments_json);
+        if parsed.is_err() {
+            let _pos=parsed.unwrap_err();
+            return false;
+        }
+        let args=parsed.take();
+        if args.kind!=5 {return false;}
+        self.prompt_names.push(name);
+        self.prompt_descs.push(description);
+        self.prompt_args.push(arguments_json);
+        self.prompt_templates.push(template);
+        return true;
+    }
+
+    private function find_tool(name:string):long long {
+        for i in range(0,self.tool_names.length()) {
+            if self.tool_names.at(i)==name {return i;}
+        }
+        return -1;
+    }
+    private function find_resource(uri:string)
+            :long long {
+        for i in range(0,self.resource_uris.length()) {
+            if self.resource_uris.at(i)==uri {return i;}
+        }
+        return -1;
+    }
+    private function find_prompt(name:string):long long {
+        for i in range(0,self.prompt_names.length()) {
+            if self.prompt_names.at(i)==name {return i;}
+        }
+        return -1;
+    }
+
+    private function do_initialize(entry:JsonRpcEntry)
+            :String {
+        if self.initialized {
+            return jsonrpc_error_text(entry.id.clone(),
+                -32600,"already initialized");
+        }
+        if !entry.has_params || entry.params.kind!=6 {
+            return jsonrpc_error_text(entry.id.clone(),
+                -32602,
+                "Invalid params: initialize needs an object");
+        }
+        let version_opt=mcpi_get_string(
+            entry.params.clone(),"protocolVersion");
+        if version_opt.is_none() {
+            return jsonrpc_error_text(entry.id.clone(),
+                -32602,
+                "Invalid params: protocolVersion required");
+        }
+        let requested=version_opt.take();
+        let negotiated="2025-06-18";
+        if requested.equals_text("2025-06-18")
+            || requested.equals_text("2025-03-26")
+            || requested.equals_text("2024-11-05") {
+            negotiated=requested.to_string();
+        }
+        let caps_opt=entry.params.get("capabilities");
+        if caps_opt.is_some() {
+            let caps=caps_opt.take();
+            if caps.kind!=6 {
+                return jsonrpc_error_text(
+                    entry.id.clone(),-32602,
+                    "Invalid params: capabilities must be an object");
+            }
+        }
+        let info_opt=entry.params.get("clientInfo");
+        if info_opt.is_some() {
+            let info=info_opt.take();
+            if info.kind!=6 {
+                return jsonrpc_error_text(
+                    entry.id.clone(),-32602,
+                    "Invalid params: clientInfo must be an object");
+            }
+            let name_opt=mcpi_get_string(info.clone(),
+                "name");
+            if name_opt.is_some() {
+                let text=name_opt.take();
+                self.client_name.clear();
+                self.client_name.append(text.to_string());
+            }
+            let ver_opt=mcpi_get_string(move info,
+                "version");
+            if ver_opt.is_some() {
+                let text=ver_opt.take();
+                self.client_version.clear();
+                self.client_version.append(
+                    text.to_string());
+            }
+        }
+        self.initialized=true;
+        self.negotiated.clear();
+        self.negotiated.append(negotiated);
+        let capabilities=json_object();
+        if self.tool_names.length()>0 {
+            let tools=json_object();
+            tools.put(String.from("listChanged"),
+                json_bool(false));
+            capabilities.put(String.from("tools"),
+                move tools);
+        }
+        if self.resource_uris.length()>0 {
+            let resources=json_object();
+            resources.put(String.from("subscribe"),
+                json_bool(false));
+            resources.put(String.from("listChanged"),
+                json_bool(false));
+            capabilities.put(String.from("resources"),
+                move resources);
+        }
+        if self.prompt_names.length()>0 {
+            let prompts=json_object();
+            prompts.put(String.from("listChanged"),
+                json_bool(false));
+            capabilities.put(String.from("prompts"),
+                move prompts);
+        }
+        let server_info=json_object();
+        server_info.put(String.from("name"),
+            json_string(self.server_name.clone()));
+        server_info.put(String.from("version"),
+            json_string(self.server_version.clone()));
+        let result=json_object();
+        result.put(String.from("protocolVersion"),
+            json_string(String.from(negotiated)));
+        result.put(String.from("capabilities"),
+            move capabilities);
+        result.put(String.from("serverInfo"),
+            move server_info);
+        if self.instructions.length()>0 {
+            result.put(String.from("instructions"),
+                json_string(self.instructions.clone()));
+        }
+        return jsonrpc_result_text(entry.id.clone(),
+            move result);
+    }
+
+    private function check_cursor(id:PyJsonValue,
+            params:PyJsonValue,has_params:bool):String {
+        // "" when acceptable, else an error response.
+        if has_params && params.kind==6 {
+            let cursor_opt=params.get("cursor");
+            if cursor_opt.is_some() {
+                let _cursor=cursor_opt.take();
+                return jsonrpc_error_text(
+                    move id,-32602,
+                    "Invalid params: pagination not supported");
+            }
+        }
+        return String();
+    }
+
+    private function do_tools_list(entry:JsonRpcEntry)
+            :String {
+        let bad=self.check_cursor(entry.id.clone(),entry.params.clone(),entry.has_params);
+        if bad.length()>0 {return move bad;}
+        let tools=json_array();
+        for i in range(0,self.tool_names.length()) {
+            let tool=json_object();
+            tool.put(String.from("name"),
+                json_string(String.from(
+                    self.tool_names.at(i))));
+            tool.put(String.from("description"),
+                json_string(String.from(
+                    self.tool_descs.at(i))));
+            let parsed=json_loads(
+                self.tool_schemas.at(i));
+            let schema=parsed.take();
+            tool.put(String.from("inputSchema"),
+                move schema);
+            tools.append(move tool);
+        }
+        let result=json_object();
+        result.put(String.from("tools"),move tools);
+        return jsonrpc_result_text(entry.id.clone(),
+            move result);
+    }
+
+    private function do_resources_list(
+            entry:JsonRpcEntry):String {
+        let bad=self.check_cursor(entry.id.clone(),entry.params.clone(),entry.has_params);
+        if bad.length()>0 {return move bad;}
+        let resources=json_array();
+        for i in range(0,self.resource_uris.length()) {
+            let resource=json_object();
+            resource.put(String.from("uri"),
+                json_string(String.from(
+                    self.resource_uris.at(i))));
+            resource.put(String.from("name"),
+                json_string(String.from(
+                    self.resource_names.at(i))));
+            resource.put(String.from("description"),
+                json_string(String.from(
+                    self.resource_descs.at(i))));
+            resource.put(String.from("mimeType"),
+                json_string(String.from(
+                    self.resource_mimes.at(i))));
+            resources.append(move resource);
+        }
+        let result=json_object();
+        result.put(String.from("resources"),
+            move resources);
+        return jsonrpc_result_text(entry.id.clone(),
+            move result);
+    }
+
+    private function do_resources_read(
+            entry:JsonRpcEntry):String {
+        if !entry.has_params || entry.params.kind!=6 {
+            return jsonrpc_error_text(entry.id.clone(),
+                -32602,
+                "Invalid params: resources/read needs an object");
+        }
+        let uri_opt=mcpi_get_string(entry.params.clone(),
+            "uri");
+        if uri_opt.is_none() {
+            return jsonrpc_error_text(entry.id.clone(),
+                -32602,"Invalid params: uri required");
+        }
+        let uri=uri_opt.take();
+        let index=self.find_resource(uri.to_string());
+        if index<0 {
+            let data=json_object();
+            data.put(String.from("uri"),
+                json_string(move uri));
+            return jsonrpc_error_data_text(
+                entry.id.clone(),-32002,
+                "Resource not found",move data);
+        }
+        let content=json_object();
+        content.put(String.from("uri"),
+            json_string(String.from(
+                self.resource_uris.at(index))));
+        content.put(String.from("mimeType"),
+            json_string(String.from(
+                self.resource_mimes.at(index))));
+        content.put(String.from("text"),
+            json_string(String.from(
+                self.resource_texts.at(index))));
+        let contents=json_array();
+        contents.append(move content);
+        let result=json_object();
+        result.put(String.from("contents"),
+            move contents);
+        return jsonrpc_result_text(entry.id.clone(),
+            move result);
+    }
+
+    private function do_prompts_list(entry:JsonRpcEntry)
+            :String {
+        let bad=self.check_cursor(entry.id.clone(),entry.params.clone(),entry.has_params);
+        if bad.length()>0 {return move bad;}
+        let prompts=json_array();
+        for i in range(0,self.prompt_names.length()) {
+            let prompt=json_object();
+            prompt.put(String.from("name"),
+                json_string(String.from(
+                    self.prompt_names.at(i))));
+            prompt.put(String.from("description"),
+                json_string(String.from(
+                    self.prompt_descs.at(i))));
+            let parsed=json_loads(self.prompt_args.at(i));
+            let args=parsed.take();
+            prompt.put(String.from("arguments"),
+                move args);
+            prompts.append(move prompt);
+        }
+        let result=json_object();
+        result.put(String.from("prompts"),move prompts);
+        return jsonrpc_result_text(entry.id.clone(),
+            move result);
+    }
+
+    private function do_prompts_get(entry:JsonRpcEntry)
+            :String {
+        if !entry.has_params || entry.params.kind!=6 {
+            return jsonrpc_error_text(entry.id.clone(),
+                -32602,
+                "Invalid params: prompts/get needs an object");
+        }
+        let name_opt=mcpi_get_string(entry.params.clone(),
+            "name");
+        if name_opt.is_none() {
+            return jsonrpc_error_text(entry.id.clone(),
+                -32602,"Invalid params: name required");
+        }
+        let name=name_opt.take();
+        let index=self.find_prompt(name.to_string());
+        if index<0 {
+            let msg=String.from(
+                "Invalid params: unknown prompt: ");
+            msg.append(name.to_string());
+            return jsonrpc_error_text(entry.id.clone(),
+                -32602,msg.to_string());
+        }
+        let args_box=some<PyJsonValue>(json_object());
+        let args_opt=entry.params.get("arguments");
+        if args_opt.is_some() {
+            let args=args_opt.take();
+            if args.kind!=6 {
+                return jsonrpc_error_text(
+                    entry.id.clone(),-32602,
+                    "Invalid params: arguments must be an object");
+            }
+            args_box.replace(move args);
+        }
+        let arguments=args_box.take();
+        // Required-argument check from the declared list.
+        let parsed=json_loads(self.prompt_args.at(index));
+        let declared=parsed.take();
+        if declared.kind==5 {
+            for i in range(0,declared.length()) {
+                let item_opt=declared.at(i);
+                let item=item_opt.take();
+                let req_opt=item.get("required");
+                let required=false;
+                if req_opt.is_some() {
+                    let req=req_opt.take();
+                    if req.kind==1 && req.bool_value {
+                        required=true;
+                    }
+                }
+                if required {
+                    let arg_name_opt=mcpi_get_string(
+                        item.clone(),"name");
+                    if arg_name_opt.is_some() {
+                        let arg_name=arg_name_opt.take();
+                        let present=arguments.get(
+                            arg_name.to_string());
+                        if present.is_none() {
+                            let msg=String.from(
+                                "Invalid params: missing prompt argument: ");
+                            msg.append(
+                                arg_name.to_string());
+                            return jsonrpc_error_text(
+                                entry.id.clone(),-32602,
+                                msg.to_string());
+                        }
+                        let _value=present.take();
+                    }
+                }
+            }
+        }
+        // Substitute {name} placeholders with string
+        // argument values; unknown placeholders stay.
+        let text=String.from(self.prompt_templates.at(index));
+        let keys=arguments.keys_clone();
+        while keys.length()>0 {
+            let key=keys.remove(0);
+            let value_opt=mcpi_get_string(
+                arguments.clone(),key.to_string());
+            if value_opt.is_some() {
+                let value=value_opt.take();
+                let placeholder=String.from("{");
+                placeholder.append(key.to_string());
+                placeholder.append("}");
+                let replaced=text.replace(
+                    placeholder.to_string(),
+                    value.to_string());
+                text.clear();
+                text.append(replaced.to_string());
+            }
+        }
+        let block=json_object();
+        block.put(String.from("type"),
+            json_string(String.from("text")));
+        block.put(String.from("text"),json_string(move text));
+        let message=json_object();
+        message.put(String.from("role"),
+            json_string(String.from("user")));
+        message.put(String.from("content"),move block);
+        let messages=json_array();
+        messages.append(move message);
+        let result=json_object();
+        result.put(String.from("description"),
+            json_string(String.from(
+                self.prompt_descs.at(index))));
+        result.put(String.from("messages"),
+            move messages);
+        return jsonrpc_result_text(entry.id.clone(),
+            move result);
+    }
+
+    // Process one transport message (single or batch).
+    // The caller executes outcome.pending calls and
+    // fills their slots, then writes outcome.text().
+    public function handle_message(text:string)
+            :McpOutcome {
+        let message=jsonrpc_parse_message(text);
+        let responses=Vector<String>();
+        let pending=Vector<McpPendingCall>();
+        while message.entries.length()>0 {
+            let entry=message.entries.remove(0);
+            let slot=responses.length();
+            if entry.is_error {
+                responses.push(entry.error_text());
+                continue;
+            }
+            let method=entry.method.to_string();
+            if entry.is_notification() {
+                if method=="notifications/initialized" {
+                    self.ready=true;
+                }
+                if method=="notifications/cancelled" {
+                    self.cancelled=self.cancelled+1;
+                }
+                responses.push(String());
+                continue;
+            }
+            if method=="ping" {
+                responses.push(jsonrpc_result_text(
+                    entry.id.clone(),json_object()));
+                continue;
+            }
+            if method=="initialize" {
+                responses.push(
+                    self.do_initialize(move entry));
+                continue;
+            }
+            if !self.initialized {
+                responses.push(jsonrpc_error_text(
+                    entry.id.clone(),-32600,
+                    "Invalid Request: server not initialized"));
+                continue;
+            }
+            let slot2=slot;
+            let response=self.dispatch(move entry);
+            if self.call_pending {
+                self.call_pending=false;
+                pending.push(McpPendingCall(slot2,
+                    self.call_id.take(),
+                    self.call_name.clone(),
+                    self.call_args.take()));
+            }
+            responses.push(move response);
+        }
+        return McpOutcome(message.is_batch,
+            move responses,move pending);
+    }
+
+    private function dispatch(entry:JsonRpcEntry)
+            :String {
+        let method=entry.method.to_string();
+        if method=="tools/list" {
+            return self.do_tools_list(move entry);
+        }
+        if method=="tools/call" {
+            return self.do_tools_call(move entry);
+        }
+        if method=="resources/list" {
+            return self.do_resources_list(move entry);
+        }
+        if method=="resources/templates/list" {
+            let result=json_object();
+            result.put(String.from("resourceTemplates"),
+                json_array());
+            return jsonrpc_result_text(entry.id.clone(),
+                move result);
+        }
+        if method=="resources/read" {
+            return self.do_resources_read(move entry);
+        }
+        if method=="prompts/list" {
+            return self.do_prompts_list(move entry);
+        }
+        if method=="prompts/get" {
+            return self.do_prompts_get(move entry);
+        }
+        let msg=String.from("Method not found: ");
+        msg.append(method);
+        return jsonrpc_error_text(entry.id.clone(),
+            -32601,msg.to_string());
+    }
+
+    private function do_tools_call(entry:JsonRpcEntry)
+            :String {
+        if !entry.has_params || entry.params.kind!=6 {
+            return jsonrpc_error_text(entry.id.clone(),
+                -32602,
+                "Invalid params: tools/call needs an object");
+        }
+        let name_opt=mcpi_get_string(entry.params.clone(),
+            "name");
+        if name_opt.is_none() {
+            return jsonrpc_error_text(entry.id.clone(),
+                -32602,"Invalid params: name required");
+        }
+        let name=name_opt.take();
+        let index=self.find_tool(name.to_string());
+        if index<0 {
+            let msg=String.from(
+                "Invalid params: unknown tool: ");
+            msg.append(name.to_string());
+            return jsonrpc_error_text(entry.id.clone(),
+                -32602,msg.to_string());
+        }
+        let args_box=some<PyJsonValue>(json_object());
+        let args_opt=entry.params.get("arguments");
+        if args_opt.is_some() {
+            let args=args_opt.take();
+            if args.kind!=6 {
+                return jsonrpc_error_text(
+                    entry.id.clone(),-32602,
+                    "Invalid params: arguments must be an object");
+            }
+            args_box.replace(move args);
+        }
+        let arguments=args_box.take();
+        let parsed=json_loads(self.tool_schemas.at(index));
+        let schema=parsed.take();
+        let problem=mcpi_validate_arguments(
+            move schema,arguments.clone());
+        if problem.length()>0 {
+            let msg=String.from("Invalid params: ");
+            msg.append(problem.to_string());
+            return jsonrpc_error_text(entry.id.clone(),
+                -32602,msg.to_string());
+        }
+        self.call_pending=true;
+        self.call_id.replace(entry.id.clone());
+        self.call_name.clear();
+        self.call_name.append(name.to_string());
+        self.call_args.replace(move arguments);
+        return String();
+    }
+}

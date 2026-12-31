@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: MIT
+// Python ftplib module (0.67 tier 2) subset: FTP client with
+// passive-mode data connections (PASV), login, cwd/pwd, nlst,
+// retrbinary/storbinary, delete/mkd/rmd/rename/size, quit.
+// Protocol logic pure Nox over the socket seam. Errors: Result
+// err = FTP reply code for 4xx/5xx, 1009 protocol error, errno
+// transport. Remainder: active mode, FTP_TLS, MLSD parsing
+// (raw lines via sendcmd), restart offsets.
+import "socket.nx";
+
+class PyFtpReply {
+    public let code:long long;
+    public let message:String;
+    public constructor(code:long long,message:String) {
+        self.code=code;
+        self.message=move message;
+    }
+}
+class PyFtp {
+    private let control:Option<PySocket>;
+    private let timeout_ms:long long;
+    private let welcome:String;
+    public constructor(timeout_ms:long long) {
+        self.control=none<PySocket>();
+        self.timeout_ms=timeout_ms;
+        self.welcome=String();
+    }
+    public const function getwelcome():String {
+        return self.welcome.clone();
+    }
+    public function close():void {
+        if self.control.is_some() {
+            let sock=self.control.take();
+            sock.close();
+        }
+    }
+    destructor() {self.close();}
+    private function read_reply():Result<PyFtpReply,int> {
+        if self.control.is_none() {
+            return Result<PyFtpReply,int>.err(1009);
+        }
+        let sock=self.control.take();
+        let message=String();
+        let code:long long=-1;
+        while true {
+            let line_r=sock.recv_line(8192);
+            if line_r.is_err() {
+                let error_code=line_r.unwrap_err();
+                self.control.replace(move sock);
+                return Result<PyFtpReply,int>.err(error_code);
+            }
+            let line=line_r.take();
+            if line.length()<3 {
+                self.control.replace(move sock);
+                return Result<PyFtpReply,int>.err(1009);
+            }
+            let code_part=line.substring(0,3);
+            let line_code=pyi2_parse_uint(code_part.to_string());
+            if line_code<0 {
+                self.control.replace(move sock);
+                return Result<PyFtpReply,int>.err(1009);
+            }
+            code=line_code;
+            if line.length()>4 {
+                if message.length()>0 {message.append("\n");}
+                let reply_text=line.substring(4,line.length());
+                message.append(pyi_trim(reply_text.to_string()));
+            }
+            if line.length()<4 || line.byte_at(3)==32 {break;}
+            if line.byte_at(3)!=45 {break;}
+        }
+        self.control.replace(move sock);
+        return Result<PyFtpReply,int>.ok(
+            PyFtpReply(code,move message));
+    }
+    public function sendcmd(command:string):Result<PyFtpReply,int> {
+        if self.control.is_none() {
+            return Result<PyFtpReply,int>.err(1009);
+        }
+        let sock=self.control.take();
+        let line=String.from(command);
+        line.append("\r\n");
+        let sent=sock.sendall(move line);
+        self.control.replace(move sock);
+        if sent.is_err() {
+            return Result<PyFtpReply,int>.err(sent.unwrap_err());
+        }
+        return self.read_reply();
+    }
+    private function expect_ok(reply:PyFtpReply):Result<PyFtpReply,int> {
+        if reply.code>=400 {
+            return Result<PyFtpReply,int>.err((int)reply.code);
+        }
+        return Result<PyFtpReply,int>.ok(move reply);
+    }
+    public function connect(host:string,
+                            port:long long):Result<PyFtpReply,int> {
+        let sock_r=socket_create_connection(host,port,self.timeout_ms);
+        if sock_r.is_err() {
+            return Result<PyFtpReply,int>.err(sock_r.unwrap_err());
+        }
+        self.control.replace(sock_r.take());
+        let greeting=self.read_reply();
+        if greeting.is_err() {return move greeting;}
+        let reply=greeting.take();
+        self.welcome.clear();
+        self.welcome.append_owned(reply.message.clone());
+        return self.expect_ok(move reply);
+    }
+    public function login(user:string,
+                          password:string):Result<PyFtpReply,int> {
+        let user_line=String.from("USER ");
+        user_line.append(user);
+        let reply_r=self.sendcmd(user_line.to_string());
+        if reply_r.is_err() {return move reply_r;}
+        let reply=reply_r.take();
+        if reply.code==230 {
+            return Result<PyFtpReply,int>.ok(move reply);
+        }
+        if reply.code!=331 {
+            return Result<PyFtpReply,int>.err((int)reply.code);
+        }
+        let pass_line=String.from("PASS ");
+        pass_line.append(password);
+        let pass_r=self.sendcmd(pass_line.to_string());
+        if pass_r.is_err() {return move pass_r;}
+        return self.expect_ok(pass_r.take());
+    }
+    public function pwd():Result<String,int> {
+        let reply_r=self.sendcmd("PWD");
+        if reply_r.is_err() {
+            return Result<String,int>.err(reply_r.unwrap_err());
+        }
+        let reply=reply_r.take();
+        if reply.code!=257 {
+            return Result<String,int>.err((int)reply.code);
+        }
+        let first=reply.message.find_byte(34);
+        if first<0 {return Result<String,int>.err(1009);}
+        let rest=reply.message.substring(first+1,
+            reply.message.length());
+        let second=rest.find_byte(34);
+        if second<0 {return Result<String,int>.err(1009);}
+        return Result<String,int>.ok(rest.substring(0,second));
+    }
+    public function cwd(path:string):Result<PyFtpReply,int> {
+        let line=String.from("CWD ");
+        line.append(path);
+        let reply_r=self.sendcmd(line.to_string());
+        if reply_r.is_err() {return move reply_r;}
+        return self.expect_ok(reply_r.take());
+    }
+    private function open_data():Result<PySocket,int> {
+        let reply_r=self.sendcmd("PASV");
+        if reply_r.is_err() {
+            return Result<PySocket,int>.err(reply_r.unwrap_err());
+        }
+        let reply=reply_r.take();
+        if reply.code!=227 {
+            return Result<PySocket,int>.err((int)reply.code);
+        }
+        let open=reply.message.find_byte(40);
+        let close=reply.message.find_byte(41);
+        if open<0 || close<=open {
+            return Result<PySocket,int>.err(1009);
+        }
+        let inside=reply.message.substring(open+1,close);
+        let parts=pyi2_split(inside.to_string(),44);
+        if parts.length()!=6 {
+            return Result<PySocket,int>.err(1009);
+        }
+        let host=String();
+        for i in range(0,4) {
+            if i>0 {host.append(".");}
+            host.append(pyi_trim(parts.at(i)));
+        }
+        let port=pyi2_parse_uint(pyi_trim(parts.at(4)))*256
+            +pyi2_parse_uint(pyi_trim(parts.at(5)));
+        return socket_create_connection(host.to_string(),port,
+            self.timeout_ms);
+    }
+    private function transfer(command:string,
+                              upload:Option<String>):Result<String,int> {
+        let data_r=self.open_data();
+        if data_r.is_err() {
+            return Result<String,int>.err(data_r.unwrap_err());
+        }
+        let data_sock=data_r.take();
+        let reply_r=self.sendcmd(command);
+        if reply_r.is_err() {
+            return Result<String,int>.err(reply_r.unwrap_err());
+        }
+        let reply=reply_r.take();
+        if reply.code>=400 {
+            return Result<String,int>.err((int)reply.code);
+        }
+        let downloaded=String();
+        if upload.is_some() {
+            let payload=upload.take();
+            let sent=data_sock.sendall(move payload);
+            if sent.is_err() {
+                return Result<String,int>.err(sent.unwrap_err());
+            }
+            let _shut=data_sock.shutdown(socket_SHUT_WR());
+        }else {
+            while true {
+                let chunk_r=data_sock.recv(65536);
+                if chunk_r.is_err() {
+                    return Result<String,int>.err(
+                        chunk_r.unwrap_err());
+                }
+                let chunk=chunk_r.take();
+                if chunk.length()==0 {break;}
+                downloaded.append_owned(move chunk);
+            }
+        }
+        data_sock.close();
+        let final_r=self.read_reply();
+        if final_r.is_err() {
+            return Result<String,int>.err(final_r.unwrap_err());
+        }
+        let final_reply=final_r.take();
+        if final_reply.code>=400 {
+            return Result<String,int>.err((int)final_reply.code);
+        }
+        return Result<String,int>.ok(move downloaded);
+    }
+    public function nlst(path:string):Result<Vector<String>,int> {
+        let command=String.from("NLST");
+        if len(path)>0 {
+            command.append(" ");
+            command.append(path);
+        }
+        let data=self.transfer(command.to_string(),
+            none<String>());
+        if data.is_err() {
+            return Result<Vector<String>,int>.err(data.unwrap_err());
+        }
+        let text=data.take();
+        let lines=pyi2_lines(text.to_string());
+        let out=Vector<String>();
+        for i in range(0,lines.length()) {
+            if len(lines.at(i))>0 {
+                out.push(String.from(lines.at(i)));
+            }
+        }
+        return Result<Vector<String>,int>.ok(move out);
+    }
+    public function retrbinary(name:string):Result<String,int> {
+        let command=String.from("RETR ");
+        command.append(name);
+        let _type_r=self.sendcmd("TYPE I");
+        return self.transfer(command.to_string(),none<String>());
+    }
+    public function storbinary(name:string,
+                               data:String):Result<PyFtpReply,int> {
+        let _type_r=self.sendcmd("TYPE I");
+        let command=String.from("STOR ");
+        command.append(name);
+        let result=self.transfer(command.to_string(),
+            some<String>(move data));
+        if result.is_err() {
+            return Result<PyFtpReply,int>.err(result.unwrap_err());
+        }
+        return Result<PyFtpReply,int>.ok(
+            PyFtpReply(226,String.from("Transfer complete")));
+    }
+    public function delete(name:string):Result<PyFtpReply,int> {
+        let line=String.from("DELE ");
+        line.append(name);
+        let reply_r=self.sendcmd(line.to_string());
+        if reply_r.is_err() {return move reply_r;}
+        return self.expect_ok(reply_r.take());
+    }
+    public function mkd(path:string):Result<PyFtpReply,int> {
+        let line=String.from("MKD ");
+        line.append(path);
+        let reply_r=self.sendcmd(line.to_string());
+        if reply_r.is_err() {return move reply_r;}
+        return self.expect_ok(reply_r.take());
+    }
+    public function rmd(path:string):Result<PyFtpReply,int> {
+        let line=String.from("RMD ");
+        line.append(path);
+        let reply_r=self.sendcmd(line.to_string());
+        if reply_r.is_err() {return move reply_r;}
+        return self.expect_ok(reply_r.take());
+    }
+    public function rename(from_name:string,
+                           to_name:string):Result<PyFtpReply,int> {
+        let line=String.from("RNFR ");
+        line.append(from_name);
+        let reply_r=self.sendcmd(line.to_string());
+        if reply_r.is_err() {return move reply_r;}
+        let reply=reply_r.take();
+        if reply.code!=350 {
+            return Result<PyFtpReply,int>.err((int)reply.code);
+        }
+        let to_line=String.from("RNTO ");
+        to_line.append(to_name);
+        let to_r=self.sendcmd(to_line.to_string());
+        if to_r.is_err() {return move to_r;}
+        return self.expect_ok(to_r.take());
+    }
+    public function size(name:string):Result<long long,int> {
+        let _type_r=self.sendcmd("TYPE I");
+        let line=String.from("SIZE ");
+        line.append(name);
+        let reply_r=self.sendcmd(line.to_string());
+        if reply_r.is_err() {
+            return Result<long long,int>.err(reply_r.unwrap_err());
+        }
+        let reply=reply_r.take();
+        if reply.code!=213 {
+            return Result<long long,int>.err((int)reply.code);
+        }
+        return Result<long long,int>.ok(
+            pyi2_parse_uint(reply.message.to_string()));
+    }
+    public function quit():Result<PyFtpReply,int> {
+        let reply=self.sendcmd("QUIT");
+        self.close();
+        return move reply;
+    }
+}
+function ftplib_ftp(timeout_ms:long long):PyFtp {
+    return PyFtp(timeout_ms);
+}

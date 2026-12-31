@@ -1,0 +1,490 @@
+// SPDX-License-Identifier: MIT
+// YAML 1.2 core-subset parser and emitter (item 13
+// tranche B; clean-room Nox design, Blood not executed
+// or copied). Values are PyJsonValue trees from
+// std/nx/json.nx (kind 0 null, 1 bool, 2 int, 3 float,
+// 4 string, 5 array, 6 object), so YAML and JSON values
+// compose directly. Errors are must-use Result err
+// codes with "line:col: message" in last_error():
+// 1 syntax, 2 duplicate key, 3 undefined alias,
+// 4 alias expansion cap, 5 rejected tag/directive,
+// 6 tab indentation, 7 bad scalar/escape, 8 multiple
+// documents in load(), 9 nesting too deep,
+// 10 merge source is not a mapping, 11 unemittable
+// value. Bad input never panics.
+//
+// Supported: block mappings/sequences (including
+// indentless sequences as mapping values and mapping or
+// sequence starts on a "- " line), flow mappings and
+// sequences (nested, spanning lines, trailing commas,
+// single-pair mapping entries in flow sequences),
+// plain/single-quoted/double-quoted scalars (multiline
+// folding, the full double-quoted escape set including
+// \x/\u/\U with surrogate-pair combining), literal and
+// folded block scalars with chomping (+/-/clip) and
+// indentation indicators, anchors and aliases, merge
+// keys (<< with a mapping or a sequence of mappings;
+// explicit keys win, earlier merge sources win),
+// explicit keys (? key), multi-document streams
+// (---/... and %YAML directives), and comments.
+// Core-schema scalar resolution: null/~/empty,
+// true/false (case variants), decimal/0o/0x integers,
+// decimal floats with .inf/.nan. Core tags !!str
+// !!int !!float !!bool !!null !!map !!seq are applied
+// explicitly; every other tag (!custom, !!set, !!omap,
+// !!binary, !!timestamp, %TAG directives, ...) is
+// rejected with err 5, never silently dropped.
+//
+// Policies (labelled divergences from PyYAML, which is
+// YAML 1.1 based): duplicate explicit keys are an
+// error by default (set_duplicate_last_wins(true) for
+// PyYAML behaviour); yes/no/on/off are strings, not
+// booleans; 0123 is decimal 123, not octal; 0o17 is
+// octal 15 (PyYAML: string); 1_000 and timestamps
+// stay strings; 1e+16 and -2.5e3 are floats (PyYAML:
+// strings; the emitter writes 1.0e+16 so PyYAML reads
+// it back as a float too); a \uD83D\uDE00 surrogate
+// pair in a double-quoted scalar combines to its
+// scalar (PyYAML keeps two lone surrogates); merged
+// key order is merge-source order (PyYAML orders
+// merge-sequence keys differently; values agree);
+// integers outside i64 become doubles. Duplicate
+// anchors are an error, matching PyYAML.
+// Non-string keys are stringified canonically (1 ->
+// "1", true -> "true", null -> "null", 1.5 -> "1.5")
+// because PyJsonValue object keys are strings; two
+// keys that stringify alike are duplicates. Anchors do
+// not cross document boundaries.
+//
+// Security: alias expansion is capped (default
+// 100000 expanded nodes per document, counted before
+// each clone, set_alias_cap() to change), so
+// billion-laughs style anchor bombs fail with err 4
+// instead of materialising. Nesting is capped at 128.
+//
+// .inf/.nan note: PyJsonValue stores non-finite
+// doubles inside containers as bare Infinity/NaN
+// canonical text, which its own get/at cannot
+// re-parse (inherited limitation). yaml dump handles
+// them (sentinel transform, below) and json_dumps
+// shows them, but PyJsonValue get/at on such a child
+// panics in the underlying type; merge sources
+// containing .inf/.nan are rejected with err 7
+// instead of panicking. Top-level .inf/.nan scalars
+// are ordinary doubles.
+//
+// Remainder: complex (mapping/sequence) keys, sets/
+// omap/pairs and other non-core tags, %TAG handle
+// expansion, sexagesimal and YAML 1.1 scalar forms,
+// anchor/alias preservation and comment/style
+// preservation on emit (the emitter writes plain block
+// style, double-quoting strings that would not read
+// back as the same string), and streaming/incremental
+// parsing. Emit->parse is value-preserving for every
+// PyJsonValue whose floats are finite or .inf/.nan.
+// Split for the 1,200-line file cap (facade pattern
+// of std/http_depth2.nx): this file keeps YamlCodec
+// (load delegations plus the emitter) and the
+// yaml_* entry points, re-exporting (by transitive
+// import) std/yaml_core.nx (helpers, YliState),
+// std/yaml_scalar.nx (YliScalar: plain/block/quoted
+// scalars and flow) and std/yaml_parse.nx
+// (YliParser: streams and block structure). Import
+// "std/yaml.nx".
+import "yaml_core.nx";
+import "yaml_scalar.nx";
+import "yaml_parse.nx";
+class YamlCodec {
+    private let parser:YliParser;
+    public constructor() { self.parser=YliParser(); }
+    public const function last_error():String {
+        return self.parser.scalar.state.error_text.clone();
+    }
+    public function set_alias_cap(cap:long long):void {
+        self.parser.scalar.state.alias_cap=cap;
+    }
+    public function set_duplicate_last_wins(allow:bool):void {
+        self.parser.scalar.state.dup_last_wins=allow;
+    }
+    public function clone():YamlCodec {
+        let out=YamlCodec();
+        out.parser.scalar.state.alias_cap=
+            self.parser.scalar.state.alias_cap;
+        out.parser.scalar.state.dup_last_wins=
+            self.parser.scalar.state.dup_last_wins;
+        return move out;
+    }
+    public function load(text:string)
+            :Result<PyJsonValue,int> {
+        return self.parser.load(text);
+    }
+    public function load_all(text:string)
+            :Result<PyJsonValue,int> {
+        return self.parser.load_all(text);
+    }
+    public function load_owned(text:String)
+            :Result<PyJsonValue,int> {
+        return self.parser.load_owned(move text);
+    }
+    public function load_all_owned(text:String)
+            :Result<PyJsonValue,int> {
+        return self.parser.load_all_owned(move text);
+    }
+    // ---- emitter ----
+    public function dump(value:PyJsonValue)
+            :Result<String,int> {
+        self.parser.scalar.state.error_text.clear();
+        let canonical=json_dumps(value.clone());
+        if yl_has_nonfinite(canonical.clone()) {
+            // Sentinel transform (see header): swap bare
+            // Infinity/NaN for sentinel strings, emit,
+            // then swap the sentinels for .inf/.nan.
+            let sentinel=String.from("__yaml_nonfinite_");
+            while canonical.contains(sentinel.to_string()) {
+                sentinel.append("x");
+            }
+            let inf_s=sentinel.clone();
+            inf_s.append("inf__");
+            let neg_s=sentinel.clone();
+            neg_s.append("neg__");
+            let nan_s=sentinel.clone();
+            nan_s.append("nan__");
+            let replaced=yl_replace_nonfinite(
+                canonical.clone(),inf_s.to_string(),
+                neg_s.to_string(),nan_s.to_string());
+            let parsed=json_loads(replaced.to_string());
+            if parsed.is_err() {
+                let code=self.parser.scalar.state.fail(11,1,1,
+                    "value cannot be emitted");
+                return Result<String,int>.err((int)code);
+            }
+            let emitted=self.emit_block(parsed.take(),0,0);
+            if emitted.is_err() {return move emitted;}
+            let text=emitted.take();
+            let step1=text.replace(inf_s.to_string(),
+                                   ".inf");
+            let step2=step1.replace(neg_s.to_string(),
+                                    "-.inf");
+            let step3=step2.replace(nan_s.to_string(),
+                                    ".nan");
+            step3.append("\n");
+            return Result<String,int>.ok(move step3);
+        }
+        let emitted=self.emit_block(move value,0,0);
+        if emitted.is_err() {return move emitted;}
+        let text=emitted.take();
+        text.append("\n");
+        return Result<String,int>.ok(move text);
+    }
+    // Value must be an array of documents.
+    public function dump_all(value:PyJsonValue)
+            :Result<String,int> {
+        self.parser.scalar.state.error_text.clear();
+        if value.kind!=5 {
+            let code=self.parser.scalar.state.fail(11,1,1,
+                "dump_all expects an array of documents");
+            return Result<String,int>.err((int)code);
+        }
+        // Non-finite docs: sentinel-transform the whole
+        // array first so at() cannot panic (see dump()).
+        let canonical=json_dumps(value.clone());
+        let inf_s=String();
+        let neg_s=String();
+        let nan_s=String();
+        let docs=Option<PyJsonValue>();
+        if yl_has_nonfinite(canonical.clone()) {
+            let sentinel=String.from("__yaml_nonfinite_");
+            while canonical.contains(sentinel.to_string()) {
+                sentinel.append("x");
+            }
+            inf_s.append_owned(sentinel.clone());
+            inf_s.append("inf__");
+            neg_s.append_owned(sentinel.clone());
+            neg_s.append("neg__");
+            nan_s.append_owned(sentinel.clone());
+            nan_s.append("nan__");
+            let replaced=yl_replace_nonfinite(
+                canonical.clone(),inf_s.to_string(),
+                neg_s.to_string(),nan_s.to_string());
+            let parsed=json_loads(replaced.to_string());
+            if parsed.is_err() {
+                let code=self.parser.scalar.state.fail(11,1,1,
+                    "value cannot be emitted");
+                return Result<String,int>.err((int)code);
+            }
+            docs.replace(parsed.take());
+        }else {
+            docs.replace(value.clone());
+        }
+        let docs_value=docs.take();
+        let out=String();
+        for i in range(0,docs_value.length()) {
+            let doc_opt=docs_value.at(i);
+            let doc=doc_opt.take();
+            let emitted=self.dump(move doc);
+            if emitted.is_err() {return move emitted;}
+            let text=emitted.take();
+            out.append("---\n");
+            if inf_s.length()>0 {
+                let step1=text.replace(inf_s.to_string(),
+                                       ".inf");
+                let step2=step1.replace(neg_s.to_string(),
+                                        "-.inf");
+                let step3=step2.replace(nan_s.to_string(),
+                                        ".nan");
+                out.append_owned(move step3);
+            }else {
+                out.append_owned(text.clone());
+            }
+        }
+        return Result<String,int>.ok(move out);
+    }
+    private function emit_block(value:PyJsonValue,
+            indent:long long,level:long long)
+            :Result<String,int> {
+        if level>128 {
+            let code=self.parser.scalar.state.fail(11,1,1,
+                "value nested deeper than 128");
+            return Result<String,int>.err((int)code);
+        }
+        let pad=String();
+        pad.append_repeat(" ",indent);
+        if value.kind!=5 && value.kind!=6
+                || value.length()==0 {
+            let scalar=yl_scalar_text(value.clone());
+            if scalar.length()==0 && value.kind==4 {
+                let code=self.parser.scalar.state.fail(11,1,1,
+                    "string is not valid UTF-8");
+                return Result<String,int>.err((int)code);
+            }
+            let out=move pad;
+            out.append_owned(move scalar);
+            return Result<String,int>.ok(move out);
+        }
+        let out=String();
+        if value.kind==5 {
+            for i in range(0,value.length()) {
+                if i>0 {out.append("\n");}
+                let child_opt=value.at(i);
+                let child=child_opt.take();
+                if child.kind!=5 && child.kind!=6
+                        || child.length()==0 {
+                    let scalar=yl_scalar_text(child.clone());
+                    if scalar.length()==0
+                            && child.kind==4 {
+                        let code=self.parser.scalar.state.fail(11,1,1,
+                            "string is not valid UTF-8");
+                        return Result<String,int>.err(
+                            (int)code);
+                    }
+                    out.append_owned(pad.clone());
+                    out.append("- ");
+                    out.append_owned(move scalar);
+                }else {
+                    let emitted=self.emit_block(child.clone(),
+                        indent+2,level+1);
+                    if emitted.is_err() {
+                        return move emitted;
+                    }
+                    let block=emitted.take();
+                    out.append_owned(pad.clone());
+                    out.append("- ");
+                    let rest=block.substring(indent+2,
+                                             block.length());
+                    out.append_owned(move rest);
+                }
+            }
+            return Result<String,int>.ok(move out);
+        }
+        for i in range(0,value.length()) {
+            if i>0 {out.append("\n");}
+            let key_opt=value.key_at(i);
+            let key=key_opt.take();
+            if pyi_utf8_first_invalid(key.clone())>=0 {
+                let code=self.parser.scalar.state.fail(11,1,1,
+                    "key is not valid UTF-8");
+                return Result<String,int>.err((int)code);
+            }
+            let child_opt=value.value_at(i);
+            let child=child_opt.take();
+            out.append_owned(pad.clone());
+            let key_text=yl_string_text(move key);
+            out.append_owned(move key_text);
+            if child.kind!=5 && child.kind!=6
+                    || child.length()==0 {
+                let scalar=yl_scalar_text(child.clone());
+                if scalar.length()==0 && child.kind==4 {
+                    let code=self.parser.scalar.state.fail(11,1,1,
+                        "string is not valid UTF-8");
+                    return Result<String,int>.err((int)code);
+                }
+                out.append(": ");
+                out.append_owned(move scalar);
+            }else {
+                out.append(":\n");
+                let emitted=self.emit_block(child.clone(),
+                    indent+2,level+1);
+                if emitted.is_err() {return move emitted;}
+                out.append_owned(emitted.take());
+            }
+        }
+        return Result<String,int>.ok(move out);
+    }
+}
+function yaml_codec():YamlCodec {return YamlCodec();}
+function yaml_load(text:string):Result<PyJsonValue,int> {
+    let codec=yaml_codec();
+    return codec.load(text);
+}
+function yaml_load_all(text:string):Result<PyJsonValue,int> {
+    let codec=yaml_codec();
+    return codec.load_all(text);
+}
+function yaml_dump(value:PyJsonValue):Result<String,int> {
+    let codec=yaml_codec();
+    return codec.dump(move value);
+}
+function yaml_dump_all(value:PyJsonValue)
+        :Result<String,int> {
+    let codec=yaml_codec();
+    return codec.dump_all(move value);
+}
+// Float text that reads back as a float in both YAML
+// 1.2 core and PyYAML (which requires a dot).
+function yl_float_text(v:double):String {
+    if v!=v {return String.from(".nan");}
+    if v>1.7976931348623157e308 {
+        return String.from(".inf");
+    }
+    if v<-1.7976931348623157e308 {
+        return String.from("-.inf");
+    }
+    let text=pyi_double_text(v);
+    let epos=text.find_byte(101);
+    if epos>=0 {
+        let dot=text.find_byte(46);
+        if dot<0 || dot>epos {
+            let out=text.substring(0,epos);
+            out.append(".0");
+            let rest=text.substring(epos,text.length());
+            out.append_owned(move rest);
+            return move out;
+        }
+        return move text;
+    }
+    if text.find_byte(46)<0 {text.append(".0");}
+    return move text;
+}
+function yl_plain_safe(text:String):bool {
+    let n=text.length();
+    if n==0 {return false;}
+    if text.byte_at(0)==32 || text.byte_at(n-1)==32 {
+        return false;
+    }
+    let first=text.byte_at(0);
+    if first==45 || first==63 || first==58 || first==44
+            || first==91 || first==93 || first==123
+            || first==125 || first==35 || first==38
+            || first==42 || first==33 || first==124
+            || first==62 || first==39 || first==34
+            || first==37 || first==64 || first==96 {
+        return false;
+    }
+    if text.equals_text("<<") || text.equals_text("=")
+            || text.equals_text("---")
+            || text.equals_text("...") {
+        return false;
+    }
+    // Would resolve as a non-string under core schema.
+    let resolved=yl_resolve_plain(text.clone());
+    if resolved.kind!=4 {return false;}
+    // YAML 1.1 booleans and timestamps: quote so PyYAML
+    // readers also see a string.
+    let lower=text.lower();
+    let lowered=lower.to_string();
+    if lowered=="yes" || lowered=="no" || lowered=="on"
+            || lowered=="off" || lowered=="y"
+            || lowered=="n" {
+        return false;
+    }
+    if n>=10 && yl_is_digit(text.byte_at(0))
+            && yl_is_digit(text.byte_at(1))
+            && yl_is_digit(text.byte_at(2))
+            && yl_is_digit(text.byte_at(3))
+            && text.byte_at(4)==45 {
+        return false;
+    }
+    for i in range(0,n) {
+        let b=text.byte_at(i);
+        if b<32 || b==127 {return false;}
+        if b==91 || b==93 || b==123 || b==125 || b==44 {
+            return false;
+        }
+        if b==58 && i+1<n && text.byte_at(i+1)==32 {
+            return false;
+        }
+        if b==35 && i>0 && text.byte_at(i-1)==32 {
+            return false;
+        }
+    }
+    if text.byte_at(n-1)==58 {return false;}
+    return true;
+}
+function yl_double_quoted(text:String):String {
+    let out=String.from("\"");
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if b==34 {out.append("\\\"");continue;}
+        if b==92 {out.append("\\\\");continue;}
+        if b==10 {out.append("\\n");continue;}
+        if b==13 {out.append("\\r");continue;}
+        if b==9 {out.append("\\t");continue;}
+        if b<32 || b==127 {
+            out.append("\\x");
+            let hi=(long long)b/16;
+            let lo=(long long)b%16;
+            if hi<10 {
+                out.append_byte((unsigned char)(48+hi));
+            }else {
+                out.append_byte((unsigned char)(87+hi));
+            }
+            if lo<10 {
+                out.append_byte((unsigned char)(48+lo));
+            }else {
+                out.append_byte((unsigned char)(87+lo));
+            }
+            continue;
+        }
+        out.append_byte(b);
+    }
+    out.append("\"");
+    return move out;
+}
+function yl_string_text(text:String):String {
+    if yl_plain_safe(text.clone()) {return move text;}
+    return yl_double_quoted(move text);
+}
+// Scalar or empty-container text; empty String signals
+// invalid UTF-8 in a string value (err 11 upstream),
+// which no valid scalar text can be.
+function yl_scalar_text(value:PyJsonValue):String {
+    if value.kind==0 {return String.from("null");}
+    if value.kind==1 {
+        if value.bool_value {return String.from("true");}
+        return String.from("false");
+    }
+    if value.kind==2 {return pyi_i64_text(value.int_value);}
+    if value.kind==3 {
+        return yl_float_text(value.double_value);
+    }
+    if value.kind==4 {
+        let text_opt=value.as_string();
+        let text=text_opt.take();
+        if pyi_utf8_first_invalid(text.clone())>=0 {
+            return String();
+        }
+        return yl_string_text(move text);
+    }
+    if value.kind==5 {return String.from("[]");}
+    return String.from("{}");
+}

@@ -1,0 +1,1095 @@
+// SPDX-License-Identifier: MIT
+// Metrics (0.96): Prometheus exposition in Nox shape, the
+// client_golang contract without reflection. A MetricsRegistry
+// holds counter/gauge/histogram families with fixed label
+// names; series are created on first use with a full label
+// set. render() emits the Prometheus text exposition format
+// (version 0.0.4): HELP/TYPE lines, escaped label values,
+// cumulative histogram buckets with le labels, _sum/_count.
+// A process default registry backs the /metrics endpoint and
+// the metrics_default_* functions; an opt-in process collector
+// adds process_*/nix_build_info series refreshed at render.
+//
+// Divergences, labelled: no summary type (histograms are the
+// Prometheus-recommended replacement), no exemplars or
+// OpenMetrics negotiation, no const labels beyond the label
+// set, duplicate registration is an error Result instead of a
+// panic. A user-held registry is not internally synchronised
+// (the default registry is lock-guarded; web workers are
+// separate processes, each with its own registry, so scrape
+// one worker or aggregate externally). Error codes: 3901
+// invalid metric/label name, 3902 duplicate family, 3903
+// label set mismatch, 3904 invalid value (negative counter
+// delta, NaN observation, bad buckets), 3905 unknown family
+// or wrong type. See OBSERVABILITY.md.
+import "nx/time.nx";
+import "nx/io.nx";
+import "nx/os.nx";
+import "nx/seam.nx";
+import "slog_attr.nx";
+
+function metrics_CONTENT_TYPE():string {
+    return "text/plain; version=0.0.4; charset=utf-8";
+}
+function metrics_TYPE_COUNTER():long long {return 0;}
+function metrics_TYPE_GAUGE():long long {return 1;}
+function metrics_TYPE_HISTOGRAM():long long {return 2;}
+
+function metricsi_sep():string {return slogi_sep(31);}
+function metrics_valid_metric_name(name:string):bool {
+    if len(name)==0 {return false;}
+    for i in range(0,(long long)len(name)) {
+        let b=name[i];
+        let ok=pyi_is_alpha(b) || b==95 || b==58
+            || (i>0 && pyi_is_digit(b));
+        if !ok {return false;}
+    }
+    return true;
+}
+function metrics_valid_label_name(name:string):bool {
+    if len(name)==0 {return false;}
+    if len(name)>=2 && name[0]==95 && name[1]==95 {
+        return false;
+    }
+    for i in range(0,(long long)len(name)) {
+        let b=name[i];
+        let ok=pyi_is_alpha(b) || b==95
+            || (i>0 && pyi_is_digit(b));
+        if !ok {return false;}
+    }
+    return true;
+}
+// Prometheus float rendering: Go strconv 'g' shape with
+// +Inf/-Inf/NaN spellings.
+function metrics_float_text(value:double):String {
+    if value!=value {return String.from("NaN");}
+    if value>1.7976931348623157e308 {
+        return String.from("+Inf");
+    }
+    if value<-1.7976931348623157e308 {
+        return String.from("-Inf");
+    }
+    return slog_float_json(value);
+}
+function metricsi_escape_help(text:string):String {
+    let out=String();
+    for i in range(0,(long long)len(text)) {
+        let b=text[i];
+        if b==92 {out.append("\\\\");}
+        else {
+            if b==10 {out.append("\\n");}
+            else {out.append_byte(b);}
+        }
+    }
+    return move out;
+}
+function metricsi_escape_label(text:string):String {
+    let out=String();
+    for i in range(0,(long long)len(text)) {
+        let b=text[i];
+        if b==92 {out.append("\\\\");}
+        else {
+            if b==34 {out.append("\\\"");}
+            else {
+                if b==10 {out.append("\\n");}
+                else {out.append_byte(b);}
+            }
+        }
+    }
+    return move out;
+}
+function metricsi_split(encoded:string):Vector<string> {
+    let out=Vector<string>();
+    if len(encoded)==0 {return move out;}
+    let start:long long=0;
+    let n=(long long)len(encoded);
+    for i in range(0,n+1) {
+        if i==n || encoded[i]==31 {
+            out.push(substr(encoded,start,i));
+            start=i+1;
+        }
+    }
+    return move out;
+}
+function metricsi_join(parts:Vector<string>):string {
+    let out=String();
+    for i in range(0,parts.length()) {
+        if i>0 {out.append_byte(31);}
+        out.append(parts.at(i));
+    }
+    return out.to_string();
+}
+
+// A full label set for one series. Value semantics: add()
+// returns a new set, the original is unchanged.
+class MetricsLabelSet {
+    public let names_encoded:string;
+    public let values_encoded:string;
+    public constructor() {
+        self.names_encoded="";
+        self.values_encoded="";
+    }
+    public const function clone():MetricsLabelSet {
+        let copy=MetricsLabelSet();
+        copy.names_encoded=self.names_encoded;
+        copy.values_encoded=self.values_encoded;
+        return move copy;
+    }
+    public const function length():long long {
+        let names=metricsi_split(self.names_encoded);
+        return names.length();
+    }
+    public const function get(name:string):Option<String> {
+        let names=metricsi_split(self.names_encoded);
+        let values=metricsi_split(self.values_encoded);
+        for i in range(0,names.length()) {
+            if names.at(i)==name {
+                return some<String>(
+                    String.from(values.at(i)));
+            }
+        }
+        return none<String>();
+    }
+    public const function add(name:string,
+            value:string):MetricsLabelSet {
+        let names=metricsi_split(self.names_encoded);
+        let values=metricsi_split(self.values_encoded);
+        let replaced=false;
+        for i in range(0,names.length()) {
+            if names.at(i)==name {
+                values.set(i,value);
+                replaced=true;
+            }
+        }
+        if !replaced {
+            names.push(name);
+            values.push(value);
+        }
+        let copy=MetricsLabelSet();
+        copy.names_encoded=metricsi_join(move names);
+        copy.values_encoded=metricsi_join(move values);
+        return move copy;
+    }
+}
+function metrics_no_labels():MetricsLabelSet {
+    return MetricsLabelSet();
+}
+function metrics_labels1(k1:string,v1:string):MetricsLabelSet {
+    let set=MetricsLabelSet();
+    return set.add(k1,v1);
+}
+function metrics_labels2(k1:string,v1:string,
+        k2:string,v2:string):MetricsLabelSet {
+    let base=MetricsLabelSet();
+    let set=base.add(k1,v1);
+    return set.add(k2,v2);
+}
+function metrics_labels3(k1:string,v1:string,
+        k2:string,v2:string,
+        k3:string,v3:string):MetricsLabelSet {
+    let base=MetricsLabelSet();
+    let first=base.add(k1,v1);
+    let set=first.add(k2,v2);
+    return set.add(k3,v3);
+}
+function metrics_default_buckets():Vector<double> {
+    let buckets=Vector<double>();
+    buckets.push(0.005);buckets.push(0.01);
+    buckets.push(0.025);buckets.push(0.05);
+    buckets.push(0.1);buckets.push(0.25);
+    buckets.push(0.5);buckets.push(1.0);
+    buckets.push(2.5);buckets.push(5.0);
+    buckets.push(10.0);
+    return move buckets;
+}
+
+class MetricsRegistry {
+    public let family_names:Vector<string>;
+    public let family_helps:Vector<string>;
+    public let family_types:Vector<long long>;
+    public let family_labels:Vector<string>;
+    public let family_buckets:Vector<string>;
+    public let series_family:Vector<long long>;
+    public let series_labels:Vector<string>;
+    public let series_value:Vector<double>;
+    public let series_count:Vector<long long>;
+    public let series_hist_offset:Vector<long long>;
+    public let hist_counts:Vector<long long>;
+    public let process_collector:bool;
+    public let created_ns:long long;
+    public constructor() {
+        self.family_names=Vector<string>();
+        self.family_helps=Vector<string>();
+        self.family_types=Vector<long long>();
+        self.family_labels=Vector<string>();
+        self.family_buckets=Vector<string>();
+        self.series_family=Vector<long long>();
+        self.series_labels=Vector<string>();
+        self.series_value=Vector<double>();
+        self.series_count=Vector<long long>();
+        self.series_hist_offset=Vector<long long>();
+        self.hist_counts=Vector<long long>();
+        self.process_collector=false;
+        self.created_ns=time_time_ns();
+    }
+    public const function family_count():long long {
+        return self.family_names.length();
+    }
+    public const function find_family(name:string):long long {
+        for i in range(0,self.family_names.length()) {
+            if self.family_names.at(i)==name {return i;}
+        }
+        return -1;
+    }
+    public function register_family(name:string,help:string,
+            kind:long long,label_names:Vector<string>,
+            buckets:Vector<double>):Result<long long,int> {
+        if !metrics_valid_metric_name(name) {
+            return Result<long long,int>.err(3901);
+        }
+        if self.find_family(name)>=0 {
+            return Result<long long,int>.err(3902);
+        }
+        for i in range(0,label_names.length()) {
+            let label=label_names.at(i);
+            if !metrics_valid_label_name(label) {
+                return Result<long long,int>.err(3901);
+            }
+            if kind==2 && label=="le" {
+                return Result<long long,int>.err(3901);
+            }
+            for j in range(0,i) {
+                if label_names.at(j)==label {
+                    return Result<long long,int>.err(3901);
+                }
+            }
+        }
+        let buckets_encoded=String();
+        if kind==2 {
+            if buckets.length()==0 {
+                return Result<long long,int>.err(3904);
+            }
+            let previous=0.0/0.0;
+            for i in range(0,buckets.length()) {
+                let bucket=buckets.at(i);
+                if bucket!=bucket
+                        || bucket>1.7976931348623157e308 {
+                    return Result<long long,int>.err(3904);
+                }
+                if i>0 && bucket<=previous {
+                    return Result<long long,int>.err(3904);
+                }
+                previous=bucket;
+                if i>0 {buckets_encoded.append(",");}
+                let text=metrics_float_text(bucket);
+                buckets_encoded.append_owned(move text);
+            }
+        }
+        self.family_names.push(name);
+        self.family_helps.push(help);
+        self.family_types.push(kind);
+        self.family_labels.push(
+            metricsi_join(label_names.clone()));
+        self.family_buckets.push(buckets_encoded.to_string());
+        return Result<long long,int>.ok(
+            self.family_names.length()-1);
+    }
+    public function register_counter(name:string,help:string,
+            label_names:Vector<string>):Result<long long,int> {
+        return self.register_family(name,help,0,
+            move label_names,Vector<double>());
+    }
+    public function register_gauge(name:string,help:string,
+            label_names:Vector<string>):Result<long long,int> {
+        return self.register_family(name,help,1,
+            move label_names,Vector<double>());
+    }
+    public function register_histogram(name:string,help:string,
+            label_names:Vector<string>,
+            buckets:Vector<double>):Result<long long,int> {
+        return self.register_family(name,help,2,
+            move label_names,move buckets);
+    }
+    // Register or return the existing family id when the shape
+    // matches (auto-instrumentation path). A shape clash is
+    // still err 3902.
+    public function register_or_get(name:string,help:string,
+            kind:long long,label_names:Vector<string>,
+            buckets:Vector<double>):Result<long long,int> {
+        let existing=self.find_family(name);
+        if existing<0 {
+            return self.register_family(name,help,kind,
+                move label_names,move buckets);
+        }
+        if self.family_types.at(existing)!=kind {
+            return Result<long long,int>.err(3902);
+        }
+        let labels_encoded=metricsi_join(label_names.clone());
+        if self.family_labels.at(existing)!=labels_encoded {
+            return Result<long long,int>.err(3902);
+        }
+        return Result<long long,int>.ok(existing);
+    }
+    public function unregister(name:string):bool {
+        let family=self.find_family(name);
+        if family<0 {return false;}
+        // Rebuild without the family and its series. Histogram
+        // counts are rebuilt by copying surviving slices.
+        let names=Vector<string>();
+        let helps=Vector<string>();
+        let types=Vector<long long>();
+        let labels=Vector<string>();
+        let buckets=Vector<string>();
+        let remap=Vector<long long>();
+        for i in range(0,self.family_names.length()) {
+            if i==family {
+                remap.push(-1);
+                continue;
+            }
+            remap.push(names.length());
+            names.push(self.family_names.at(i));
+            helps.push(self.family_helps.at(i));
+            types.push(self.family_types.at(i));
+            labels.push(self.family_labels.at(i));
+            buckets.push(self.family_buckets.at(i));
+        }
+        let s_family=Vector<long long>();
+        let s_labels=Vector<string>();
+        let s_value=Vector<double>();
+        let s_count=Vector<long long>();
+        let s_offset=Vector<long long>();
+        let counts=Vector<long long>();
+        for i in range(0,self.series_family.length()) {
+            let old_family=self.series_family.at(i);
+            if old_family==family {continue;}
+            s_family.push(remap.at(old_family));
+            s_labels.push(self.series_labels.at(i));
+            s_value.push(self.series_value.at(i));
+            s_count.push(self.series_count.at(i));
+            let offset=self.series_hist_offset.at(i);
+            if offset<0 {
+                s_offset.push(-1);
+            }else {
+                s_offset.push(counts.length());
+                let stride=self.bucket_count(old_family)+1;
+                for j in range(0,stride) {
+                    counts.push(
+                        self.hist_counts.at(offset+j));
+                }
+            }
+        }
+        self.family_names.clear();
+        self.family_names.extend(move names);
+        self.family_helps.clear();
+        self.family_helps.extend(move helps);
+        self.family_types.clear();
+        self.family_types.extend(move types);
+        self.family_labels.clear();
+        self.family_labels.extend(move labels);
+        self.family_buckets.clear();
+        self.family_buckets.extend(move buckets);
+        self.series_family.clear();
+        self.series_family.extend(move s_family);
+        self.series_labels.clear();
+        self.series_labels.extend(move s_labels);
+        self.series_value.clear();
+        self.series_value.extend(move s_value);
+        self.series_count.clear();
+        self.series_count.extend(move s_count);
+        self.series_hist_offset.clear();
+        self.series_hist_offset.extend(move s_offset);
+        self.hist_counts.clear();
+        self.hist_counts.extend(move counts);
+        return true;
+    }
+    public const function buckets_of(
+            family:long long):Vector<double> {
+        let out=Vector<double>();
+        let encoded=self.family_buckets.at(family);
+        if len(encoded)==0 {return move out;}
+        let start:long long=0;
+        let n=(long long)len(encoded);
+        for i in range(0,n+1) {
+            if i==n || encoded[i]==44 {
+                let piece=substr(encoded,start,i);
+                let parsed=pyi_parse_double(piece);
+                if parsed.is_ok() {
+                    out.push(parsed.unwrap());
+                }
+                start=i+1;
+            }
+        }
+        return move out;
+    }
+    public const function bucket_count(family:long long):long long {
+        let buckets=self.buckets_of(family);
+        return buckets.length();
+    }
+    // Normalise a label set to family order; err 3903 on a
+    // missing or extra label. Returns series index or error.
+    public function series_index(family:long long,
+            labels:MetricsLabelSet):Result<long long,int> {
+        let wanted=metricsi_split(
+            self.family_labels.at(family));
+        if labels.length()!=wanted.length() {
+            return Result<long long,int>.err(3903);
+        }
+        let values=Vector<string>();
+        for i in range(0,wanted.length()) {
+            let value=labels.get(wanted.at(i));
+            if value.is_none() {
+                return Result<long long,int>.err(3903);
+            }
+            let text=value.take();
+            values.push(text.to_string());
+        }
+        let encoded=metricsi_join(values.clone());
+        for i in range(0,self.series_family.length()) {
+            if self.series_family.at(i)==family
+                    && self.series_labels.at(i)==encoded {
+                return Result<long long,int>.ok(i);
+            }
+        }
+        self.series_family.push(family);
+        self.series_labels.push(encoded);
+        self.series_value.push(0.0);
+        self.series_count.push(0);
+        if self.family_types.at(family)==2 {
+            self.series_hist_offset.push(
+                self.hist_counts.length());
+            let stride=self.bucket_count(family)+1;
+            for j in range(0,stride) {
+                self.hist_counts.push(0);
+            }
+        }else {
+            self.series_hist_offset.push(-1);
+        }
+        return Result<long long,int>.ok(
+            self.series_family.length()-1);
+    }
+    public function family_series(name:string,kind:long long,
+            labels:MetricsLabelSet):Result<long long,int> {
+        let family=self.find_family(name);
+        if family<0 {
+            return Result<long long,int>.err(3905);
+        }
+        if self.family_types.at(family)!=kind {
+            return Result<long long,int>.err(3905);
+        }
+        return self.series_index(family,move labels);
+    }
+    public function counter_add(name:string,
+            labels:MetricsLabelSet,
+            delta:double):Result<long long,int> {
+        if delta<0.0 || delta!=delta {
+            return Result<long long,int>.err(3904);
+        }
+        let series_r=self.family_series(name,0,move labels);
+        if series_r.is_err() {return move series_r;}
+        let series=series_r.unwrap();
+        self.series_value.set(series,
+            self.series_value.at(series)+delta);
+        return Result<long long,int>.ok(0);
+    }
+    public function counter_inc(name:string,
+            labels:MetricsLabelSet):Result<long long,int> {
+        return self.counter_add(name,move labels,1.0);
+    }
+    public function gauge_set(name:string,
+            labels:MetricsLabelSet,
+            value:double):Result<long long,int> {
+        let series_r=self.family_series(name,1,move labels);
+        if series_r.is_err() {return move series_r;}
+        self.series_value.set(series_r.unwrap(),value);
+        return Result<long long,int>.ok(0);
+    }
+    public function gauge_add(name:string,
+            labels:MetricsLabelSet,
+            delta:double):Result<long long,int> {
+        let series_r=self.family_series(name,1,move labels);
+        if series_r.is_err() {return move series_r;}
+        let series=series_r.unwrap();
+        self.series_value.set(series,
+            self.series_value.at(series)+delta);
+        return Result<long long,int>.ok(0);
+    }
+    public function gauge_inc(name:string,
+            labels:MetricsLabelSet):Result<long long,int> {
+        return self.gauge_add(name,move labels,1.0);
+    }
+    public function gauge_dec(name:string,
+            labels:MetricsLabelSet):Result<long long,int> {
+        return self.gauge_add(name,move labels,-1.0);
+    }
+    public function gauge_set_to_current_time(name:string,
+            labels:MetricsLabelSet):Result<long long,int> {
+        return self.gauge_set(name,move labels,
+            (double)time_time_ns()/1000000000.0);
+    }
+    public function histogram_observe(name:string,
+            labels:MetricsLabelSet,
+            value:double):Result<long long,int> {
+        if value!=value {
+            return Result<long long,int>.err(3904);
+        }
+        let family=self.find_family(name);
+        if family<0 || self.family_types.at(family)!=2 {
+            return Result<long long,int>.err(3905);
+        }
+        let series_r=self.series_index(family,move labels);
+        if series_r.is_err() {return move series_r;}
+        let series=series_r.unwrap();
+        let buckets=self.buckets_of(family);
+        let offset=self.series_hist_offset.at(series);
+        let placed=false;
+        for i in range(0,buckets.length()) {
+            if value<=buckets.at(i) {
+                self.hist_counts.set(offset+i,
+                    self.hist_counts.at(offset+i)+1);
+                placed=true;
+                break;
+            }
+        }
+        if !placed {
+            let last=offset+buckets.length();
+            self.hist_counts.set(last,
+                self.hist_counts.at(last)+1);
+        }
+        self.series_value.set(series,
+            self.series_value.at(series)+value);
+        self.series_count.set(series,
+            self.series_count.at(series)+1);
+        return Result<long long,int>.ok(0);
+    }
+    // Observe elapsed seconds since a monotonic start (timer
+    // shape without a timer object holding the registry).
+    public function histogram_observe_elapsed(name:string,
+            labels:MetricsLabelSet,
+            start_monotonic_ns:long long):Result<long long,int> {
+        let elapsed=(double)(time_monotonic_ns()
+            -start_monotonic_ns)/1000000000.0;
+        return self.histogram_observe(name,move labels,elapsed);
+    }
+    public function value_of(name:string,
+            labels:MetricsLabelSet):Option<double> {
+        let family=self.find_family(name);
+        if family<0 {return none<double>();}
+        let series_r=self.series_index(family,move labels);
+        if series_r.is_err() {return none<double>();}
+        return some<double>(
+            self.series_value.at(series_r.unwrap()));
+    }
+    public function histogram_count_of(name:string,
+            labels:MetricsLabelSet):long long {
+        let family=self.find_family(name);
+        if family<0 {return -1;}
+        let series_r=self.series_index(family,move labels);
+        if series_r.is_err() {return -1;}
+        return self.series_count.at(series_r.unwrap());
+    }
+    public function register_process_collector(
+            ):Result<long long,int> {
+        let empty=Vector<string>();
+        let r1=self.register_or_get(
+            "process_resident_memory_bytes",
+            "Resident memory size in bytes.",1,
+            empty.clone(),Vector<double>());
+        if r1.is_err() {return move r1;}
+        let r2=self.register_or_get(
+            "process_cpu_seconds_total",
+            "Total user and system CPU time spent in seconds.",
+            0,empty.clone(),Vector<double>());
+        if r2.is_err() {return move r2;}
+        let r3=self.register_or_get(
+            "process_start_time_seconds",
+            "Start time of the process since unix epoch in seconds.",
+            1,empty.clone(),Vector<double>());
+        if r3.is_err() {return move r3;}
+        let version_labels=Vector<string>();
+        version_labels.push("version");
+        let r4=self.register_or_get("nix_build_info",
+            "Nox build information.",1,
+            move version_labels,Vector<double>());
+        if r4.is_err() {return move r4;}
+        self.process_collector=true;
+        return Result<long long,int>.ok(0);
+    }
+    public function refresh_process_collector():void {
+        if !self.process_collector {return;}
+        let status_r=io_open_read_bytes("/proc/self/status",65536);
+        if status_r.is_ok() {
+            let status=status_r.take();
+            let rss_kb=metricsi_proc_field(
+                status.to_string(),"VmRSS:");
+            if rss_kb>=0 {
+                let _r=self.gauge_set(
+                    "process_resident_memory_bytes",
+                    metrics_no_labels(),(double)rss_kb*1024.0);
+            }
+        }
+        let stat_r=io_open_read_bytes("/proc/self/stat",65536);
+        if stat_r.is_ok() {
+            let stat=stat_r.take();
+            let ticks=metricsi_proc_cpu_ticks(
+                stat.to_string());
+            if ticks>=0 {
+                // USER_HZ is 100 on Linux x86_64/aarch64;
+                // labelled assumption, no sysconf seam.
+                let family=self.find_family(
+                    "process_cpu_seconds_total");
+                if family>=0 {
+                    let series_r=self.series_index(family,
+                        metrics_no_labels());
+                    if series_r.is_ok() {
+                        self.series_value.set(
+                            series_r.unwrap(),
+                            (double)ticks/100.0);
+                    }
+                }
+            }
+        }
+        let _r=self.gauge_set("process_start_time_seconds",
+            metrics_no_labels(),
+            (double)self.created_ns/1000000000.0);
+        let _r2=self.gauge_set("nix_build_info",
+            metrics_labels1("version","0.96.0"),1.0);
+    }
+    public function render():String {
+        self.refresh_process_collector();
+        let order=Vector<long long>();
+        for i in range(0,self.family_names.length()) {
+            order.push(i);
+        }
+        // Insertion sort by family name (families are few).
+        for i in range(1,order.length()) {
+            let j=i;
+            while j>0 && pyi_str_cmp(
+                    self.family_names.at(order.at(j-1)),
+                    self.family_names.at(order.at(j)))>0 {
+                let tmp=order.at(j-1);
+                order.set(j-1,order.at(j));
+                order.set(j,tmp);
+                j=j-1;
+            }
+        }
+        let out=String();
+        for oi in range(0,order.length()) {
+            let family=order.at(oi);
+            let name=self.family_names.at(family);
+            let kind=self.family_types.at(family);
+            out.append("# HELP ");
+            out.append(name);
+            out.append(" ");
+            out.append_owned(metricsi_escape_help(
+                self.family_helps.at(family)));
+            out.append("\n# TYPE ");
+            out.append(name);
+            if kind==0 {out.append(" counter\n");}
+            if kind==1 {out.append(" gauge\n");}
+            if kind==2 {out.append(" histogram\n");}
+            let series_list=Vector<long long>();
+            for i in range(0,self.series_family.length()) {
+                if self.series_family.at(i)==family {
+                    series_list.push(i);
+                }
+            }
+            for i in range(1,series_list.length()) {
+                let j=i;
+                while j>0 && pyi_str_cmp(
+                        self.series_labels.at(
+                            series_list.at(j-1)),
+                        self.series_labels.at(
+                            series_list.at(j)))>0 {
+                    let tmp=series_list.at(j-1);
+                    series_list.set(j-1,series_list.at(j));
+                    series_list.set(j,tmp);
+                    j=j-1;
+                }
+            }
+            for si in range(0,series_list.length()) {
+                let series=series_list.at(si);
+                if kind==2 {
+                    out.append_owned(self.render_histogram(
+                        family,series));
+                }else {
+                    out.append_owned(self.render_sample(
+                        family,series,"",""));
+                }
+            }
+        }
+        return move out;
+    }
+    public const function label_text(family:long long,
+            series:long long,extra_name:string,
+            extra_value:string):String {
+        let names=metricsi_split(
+            self.family_labels.at(family));
+        let values=metricsi_split(
+            self.series_labels.at(series));
+        let out=String();
+        let first=true;
+        for i in range(0,names.length()) {
+            if first {out.append("{");first=false;}
+            else {out.append(",");}
+            out.append(names.at(i));
+            out.append("=\"");
+            out.append_owned(metricsi_escape_label(
+                values.at(i)));
+            out.append("\"");
+        }
+        if len(extra_name)>0 {
+            if first {out.append("{");first=false;}
+            else {out.append(",");}
+            out.append(extra_name);
+            out.append("=\"");
+            out.append_owned(metricsi_escape_label(
+                extra_value));
+            out.append("\"");
+        }
+        if !first {out.append("}");}
+        return move out;
+    }
+    public const function render_sample(family:long long,
+            series:long long,suffix:string,
+            extra_le:string):String {
+        let out=String.from(self.family_names.at(family));
+        out.append(suffix);
+        if len(extra_le)>0 {
+            out.append_owned(self.label_text(
+                family,series,"le",extra_le));
+        }else {
+            out.append_owned(self.label_text(
+                family,series,"",""));
+        }
+        out.append(" ");
+        out.append_owned(metrics_float_text(
+            self.series_value.at(series)));
+        out.append("\n");
+        return move out;
+    }
+    public const function render_histogram(family:long long,
+            series:long long):String {
+        let out=String();
+        let buckets=self.buckets_of(family);
+        let offset=self.series_hist_offset.at(series);
+        let cumulative:long long=0;
+        for i in range(0,buckets.length()) {
+            cumulative=cumulative
+                +self.hist_counts.at(offset+i);
+            let le=metrics_float_text(buckets.at(i));
+            out.append_owned(self.render_bucket(
+                family,series,le.to_string(),cumulative));
+        }
+        cumulative=cumulative
+            +self.hist_counts.at(offset+buckets.length());
+        out.append_owned(self.render_bucket(
+            family,series,"+Inf",cumulative));
+        out.append_owned(self.render_sample(
+            family,series,"_sum",""));
+        let count_line=String.from(
+            self.family_names.at(family));
+        count_line.append("_count");
+        count_line.append_owned(self.label_text(
+            family,series,"",""));
+        count_line.append(" ");
+        count_line.append_owned(pyi_i64_text(
+            self.series_count.at(series)));
+        count_line.append("\n");
+        out.append_owned(move count_line);
+        return move out;
+    }
+    public const function render_bucket(family:long long,
+            series:long long,le:string,
+            cumulative:long long):String {
+        let out=String.from(self.family_names.at(family));
+        out.append("_bucket");
+        out.append_owned(self.label_text(
+            family,series,"le",le));
+        out.append(" ");
+        out.append_owned(pyi_i64_text(cumulative));
+        out.append("\n");
+        return move out;
+    }
+}
+function metricsi_proc_field(text:string,
+                             field:string):long long {
+    let at=pyi_find(text,field,0);
+    if at<0 {return -1;}
+    let i=at+(long long)len(field);
+    while i<(long long)len(text)
+            && (text[i]==32 || text[i]==9) {i=i+1;}
+    let start=i;
+    while i<(long long)len(text) && pyi_is_digit(text[i]) {
+        i=i+1;
+    }
+    if i==start {return -1;}
+    let parsed=pyi_parse_i64(substr(text,start,i));
+    if parsed.is_ok() {return parsed.unwrap();}
+    return -1;
+}
+// utime+stime (fields 14+15) from /proc/self/stat; comm may
+// contain spaces/parens, so fields count from the last ')'.
+function metricsi_proc_cpu_ticks(text:string):long long {
+    let close:long long=-1;
+    for i in range(0,(long long)len(text)) {
+        if text[i]==41 {close=i;}
+    }
+    if close<0 {return -1;}
+    let rest=substr(text,close+2,(long long)len(text));
+    let fields=Vector<string>();
+    let start:long long=0;
+    let n=(long long)len(rest);
+    for i in range(0,n+1) {
+        if i==n || rest[i]==32 {
+            if i>start {
+                fields.push(substr(rest,start,i));
+            }
+            start=i+1;
+        }
+    }
+    // rest[0] is field 3 (state); utime is field 14 -> index 11.
+    if fields.length()<13 {return -1;}
+    let utime=pyi_parse_i64(fields.at(11));
+    let stime=pyi_parse_i64(fields.at(12));
+    if utime.is_ok() && stime.is_ok() {
+        return utime.unwrap()+stime.unwrap();
+    }
+    return -1;
+}
+function metrics_timer_start():long long {
+    return time_monotonic_ns();
+}
+
+// ---- process default registry (lock-guarded seam box) ----
+class MetricsGlobal {
+    public let registry:MetricsRegistry;
+    public constructor() {
+        self.registry=MetricsRegistry();
+    }
+}
+static let metrics_global_slot:long long=0;
+static let metrics_global_lock:long long=0;
+// Process-global slot/lock are touched only through seq_cst
+// atomic fetch-add on their addresses, so --strict-threads
+// builds accept them; the lock state word is 0 uninitialised,
+// 1 initialising (one winner creates the recursive seam lock),
+// >=2 holding lock id + 2.
+function metricsi_atomic_add(addr:long long,
+                           delta:long long):long long {
+    // Item 28-G: safe-callable; only this module's own
+    // slot/lock globals may be atomically modified.
+    if addr!=metricsi_slot_addr()
+            && addr!=metricsi_lock_addr() {
+        panic("global substrate address corrupted");
+    }
+    unsafe {return nx2_atomic_add_addr(addr,delta);}
+}
+function metricsi_atomic_store(addr:long long,value:long long):void {
+    let old=metricsi_atomic_add(addr,0);
+    let _done=metricsi_atomic_add(addr,value-old);
+}
+function metricsi_slot_addr():long long {
+    let addr:long long=0;
+    unsafe {addr=(long long)addr_of(metrics_global_slot);}
+    return addr;
+}
+function metricsi_lock_addr():long long {
+    let addr:long long=0;
+    unsafe {addr=(long long)addr_of(metrics_global_lock);}
+    return addr;
+}
+function metricsi_slot_load():long long {
+    return metricsi_atomic_add(metricsi_slot_addr(),0);
+}
+function metricsi_slot_store(value:long long):void {
+    metricsi_atomic_store(metricsi_slot_addr(),value);
+}
+function metricsi_lock_id():long long {
+    let addr=metricsi_lock_addr();
+    while true {
+        let state=metricsi_atomic_add(addr,0);
+        if state>=2 {return state-2;}
+        if state==0 {
+            let old=metricsi_atomic_add(addr,1);
+            if old==0 {
+                let id:int=0;
+                unsafe {id=nx2_lock_new(1);}
+                metricsi_atomic_store(addr,(long long)id+2);
+                return (long long)id;
+            }
+        }
+    }
+    return -1;
+}
+function metricsi_lock_reset():void {
+    let addr=metricsi_lock_addr();
+    let state=metricsi_atomic_add(addr,0);
+    if state>=2 {
+        unsafe {let _r=nx2_lock_free((int)(state-2));}
+    }
+    metricsi_atomic_store(addr,0);
+}
+function metricsi_lock():void {
+    unsafe {
+        let _r=nx2_lock_acquire((int)metricsi_lock_id(),-1);
+    }
+}
+function metricsi_unlock():void {
+    unsafe {
+        let _r=nx2_lock_release((int)metricsi_lock_id());
+    }
+}
+function metricsi_box_new(value:MetricsGlobal):long long {
+    let box=Option<MetricsGlobal>();
+    box.replace(move value);
+    let slot:long long=0;
+    unsafe {
+        let addr=(long long)addr_of(box);
+        slot=nx2_word_read(addr,0);
+        let _a=nx2_word_write(addr,0,0);
+        let _b=nx2_word_write(addr,8,0);
+        let _c=nx2_word_write(addr,16,0);
+    }
+    return slot;
+}
+function metricsi_global_take():MetricsGlobal {
+    if metricsi_slot_load()==0 {
+        metricsi_slot_store(metricsi_box_new(MetricsGlobal()));
+    }
+    let box=Option<MetricsGlobal>();
+    unsafe {
+        let addr=(long long)addr_of(box);
+        let _a=nx2_word_write(addr,0,metricsi_slot_load());
+        let _b=nx2_word_write(addr,8,1);
+        let _c=nx2_word_write(addr,16,1);
+    }
+    metricsi_slot_store(0);
+    return box.take();
+}
+function metricsi_global_put(value:MetricsGlobal):void {
+    metricsi_slot_store(metricsi_box_new(move value));
+}
+function metrics_shutdown_global():void {
+    if metricsi_slot_load()==0 {return;}
+    metricsi_lock();
+    let global=metricsi_global_take();
+    drop(global);
+    metricsi_unlock();
+    metricsi_lock_reset();
+}
+function metrics_default_render():String {
+    metricsi_lock();
+    let global=metricsi_global_take();
+    let rendered=global.registry.render();
+    metricsi_global_put(move global);
+    metricsi_unlock();
+    return move rendered;
+}
+function metrics_default_register_counter(name:string,
+        help:string,
+        label_names:Vector<string>):Result<long long,int> {
+    metricsi_lock();
+    let global=metricsi_global_take();
+    let result=global.registry.register_counter(
+        name,help,move label_names);
+    metricsi_global_put(move global);
+    metricsi_unlock();
+    return move result;
+}
+function metrics_default_register_gauge(name:string,
+        help:string,
+        label_names:Vector<string>):Result<long long,int> {
+    metricsi_lock();
+    let global=metricsi_global_take();
+    let result=global.registry.register_gauge(
+        name,help,move label_names);
+    metricsi_global_put(move global);
+    metricsi_unlock();
+    return move result;
+}
+function metrics_default_register_histogram(name:string,
+        help:string,label_names:Vector<string>,
+        buckets:Vector<double>):Result<long long,int> {
+    metricsi_lock();
+    let global=metricsi_global_take();
+    let result=global.registry.register_histogram(
+        name,help,move label_names,move buckets);
+    metricsi_global_put(move global);
+    metricsi_unlock();
+    return move result;
+}
+function metrics_default_counter_add(name:string,
+        labels:MetricsLabelSet,
+        delta:double):Result<long long,int> {
+    metricsi_lock();
+    let global=metricsi_global_take();
+    let result=global.registry.counter_add(
+        name,move labels,delta);
+    metricsi_global_put(move global);
+    metricsi_unlock();
+    return move result;
+}
+function metrics_default_counter_inc(name:string,
+        labels:MetricsLabelSet):Result<long long,int> {
+    return metrics_default_counter_add(name,move labels,1.0);
+}
+function metrics_default_gauge_set(name:string,
+        labels:MetricsLabelSet,
+        value:double):Result<long long,int> {
+    metricsi_lock();
+    let global=metricsi_global_take();
+    let result=global.registry.gauge_set(
+        name,move labels,value);
+    metricsi_global_put(move global);
+    metricsi_unlock();
+    return move result;
+}
+function metrics_default_histogram_observe(name:string,
+        labels:MetricsLabelSet,
+        value:double):Result<long long,int> {
+    metricsi_lock();
+    let global=metricsi_global_take();
+    let result=global.registry.histogram_observe(
+        name,move labels,value);
+    metricsi_global_put(move global);
+    metricsi_unlock();
+    return move result;
+}
+function metrics_default_register_process_collector(
+        ):Result<long long,int> {
+    metricsi_lock();
+    let global=metricsi_global_take();
+    let result=global.registry.register_process_collector();
+    metricsi_global_put(move global);
+    metricsi_unlock();
+    return move result;
+}
+// HTTP auto-instrumentation into the default registry
+// (promhttp shape, bounded cardinality: method + status code
+// only, never the raw path).
+function metrics_record_http(method:string,status:long long,
+                             duration_seconds:double):void {
+    metricsi_lock();
+    let global=metricsi_global_take();
+    let labels=Vector<string>();
+    labels.push("method");
+    labels.push("status");
+    let _r1=global.registry.register_or_get(
+        "http_requests_total",
+        "Total HTTP requests by method and status.",0,
+        labels.clone(),Vector<double>());
+    let _r2=global.registry.register_or_get(
+        "http_request_duration_seconds",
+        "HTTP request duration in seconds.",2,
+        labels.clone(),metrics_default_buckets());
+    let status_text=pyi_i64_text(status);
+    let set=metrics_labels2("method",method,
+                            "status",status_text.to_string());
+    let _r3=global.registry.counter_inc(
+        "http_requests_total",set.clone());
+    let _r4=global.registry.histogram_observe(
+        "http_request_duration_seconds",move set,
+        duration_seconds);
+    metricsi_global_put(move global);
+    metricsi_unlock();
+}

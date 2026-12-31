@@ -1,0 +1,1140 @@
+// SPDX-License-Identifier: MIT
+// Python html module + html.parser subset (stdlib tier 3):
+// html_escape/html_unescape and a PyHtmlParser tokenizer that
+// records events (no closures in Nox, so instead of subclassing
+// HTMLParser with handle_* methods, feed() text and then read
+// the event list back).
+//
+// Event kinds: 0 start tag, 1 end tag, 2 start-end tag
+// (<br/>), 3 data, 4 comment, 5 declaration (DOCTYPE), 6
+// processing instruction. Tag and attribute names are
+// lowercased, attribute values and data are entity-unescaped
+// (convert_charrefs=True behavior), boolean attributes have
+// has_value=false (Python None), duplicate attributes are kept
+// in order. script/style content is raw data (event tag is
+// "script"/"style", not unescaped) up to the matching end tag.
+// Bogus markup follows HTMLParser: <![CDATA[...]]> and other
+// marked sections are dropped (unknown_decl), other <!...>
+// that is not a comment/DOCTYPE become comment events,
+// "</>" is dropped, a "<" that cannot start a tag is data.
+// feed() is incremental: an incomplete construct at the end of
+// a chunk is held until more input or close(); close() flushes
+// a trailing incomplete tag as data.
+//
+// Remainder: the full HTML5 named-entity table (a common set
+// of ~140 names is included; unknown names stay literal, as in
+// Python), foreign-content CDATA, HTML5 tree construction
+// (this is a tokenizer, like HTMLParser: no implied end tags,
+// no foster parenting), getpos()/line tracking.
+import "common.nx";
+
+// Python html.escape(s, quote=True): & < > always, " and '
+// only when quote is true (&#x27; for the apostrophe).
+function html_escape(text:string,quote:bool):String {
+    // Large inputs take the owned run-copy path below (one
+    // bulk copy in, memmove runs out); small inputs keep the
+    // direct text_byte loop with no intermediate String.
+    let n=(long long)len(text);
+    if n>64 {
+        return html_escape_owned(String.from(text),quote);
+    }
+    let out=String.with_capacity(n);
+    for i in range(0,n) {
+        let b=text_byte(text,i,n);
+        if b==38 {out.append("&amp;");}
+        else {
+            if b==60 {out.append("&lt;");}
+            else {
+                if b==62 {out.append("&gt;");}
+                else {
+                    if quote && b==34 {out.append("&quot;");}
+                    else {
+                        if quote && b==39 {out.append("&#x27;");}
+                        else {out.append_byte(b);}
+                    }
+                }
+            }
+        }
+    }
+    return move out;
+}
+// Single-pass table + run copy (tranche B): a 256-entry
+// kind table classifies bytes, clean runs are copied with
+// one append_from memmove each, and only special bytes go
+// through append_raw with a known length (0.122: append()
+// paid a strlen per special). The old per-byte branch
+// chain plus append_byte per clean byte measured 193.8 ms
+// vs C 85.6 / Rust 68.1 on html_escape. Output capacity
+// reserves 2n for large inputs (0.122): the old n+n/2
+// still realloc-copied on the bench input, whose escape
+// density expands 2 MiB to 1.74x. A sample-estimated
+// reserve was tried first and measured slower than the
+// fixed 2n, so the fixed form stays; the cost is up to
+// 2x transient capacity on clean large text, freed with
+// the result. Small inputs keep n+n/2.
+// kind: 1=&amp; 2=&lt; 3=&gt; 4=&quot; 5=&#x27; 6=&#x60;
+function pyi_html_escape_run(text:String,quote:bool,
+        backtick:bool):String {
+    let n=text.length();
+    let kind:unsigned char[]=alloc(256);
+    kind[38]=1;kind[60]=2;kind[62]=3;
+    if quote {kind[34]=4;kind[39]=5;}
+    if backtick {kind[96]=6;}
+    let cap=n+n/2;
+    if n>8192 {cap=n+n;}
+    if cap>2147483647 {cap=2147483647;}
+    let out=String.with_capacity(cap);
+    let i:long long=0;
+    while i<n {
+        let start=i;
+        while i<n && kind[(long long)text.byte_at(i)]==0 {
+            i=i+1;
+        }
+        if i>start {out.append_from(text,start,i);}
+        if i<n {
+            let k=kind[(long long)text.byte_at(i)];
+            if k==1 {out.append_raw("&amp;",5);}
+            else { if k==2 {out.append_raw("&lt;",4);}
+            else { if k==3 {out.append_raw("&gt;",4);}
+            else { if k==4 {out.append_raw("&quot;",6);}
+            else { if k==5 {out.append_raw("&#x27;",6);}
+            else {out.append_raw("&#x60;",6);} } } } }
+            i=i+1;
+        }
+    }
+    return move out;
+}
+function html_escape_owned(text:String,quote:bool):String {
+    return pyi_html_escape_run(move text,quote,false);
+}
+
+// Named entities: common HTML4 + symbols/Greek subset. Returns
+// the codepoint or -1. Legacy names (usable without ";", the
+// HTML5 no-semicolon set restricted to this table) are marked
+// by pyi_html_entity_legacy.
+function pyi_html_entity(name:string):long long {
+    if name=="amp" || name=="AMP" {return 38;}
+    if name=="lt" || name=="LT" {return 60;}
+    if name=="gt" || name=="GT" {return 62;}
+    if name=="quot" || name=="QUOT" {return 34;}
+    if name=="apos" {return 39;}
+    if name=="nbsp" {return 160;}
+    if name=="iexcl" {return 161;}
+    if name=="cent" {return 162;}
+    if name=="pound" {return 163;}
+    if name=="curren" {return 164;}
+    if name=="yen" {return 165;}
+    if name=="brvbar" {return 166;}
+    if name=="sect" {return 167;}
+    if name=="uml" {return 168;}
+    if name=="copy" || name=="COPY" {return 169;}
+    if name=="ordf" {return 170;}
+    if name=="laquo" {return 171;}
+    if name=="not" {return 172;}
+    if name=="shy" {return 173;}
+    if name=="reg" || name=="REG" {return 174;}
+    if name=="macr" {return 175;}
+    if name=="deg" {return 176;}
+    if name=="plusmn" {return 177;}
+    if name=="sup2" {return 178;}
+    if name=="sup3" {return 179;}
+    if name=="acute" {return 180;}
+    if name=="micro" {return 181;}
+    if name=="para" {return 182;}
+    if name=="middot" {return 183;}
+    if name=="cedil" {return 184;}
+    if name=="sup1" {return 185;}
+    if name=="ordm" {return 186;}
+    if name=="raquo" {return 187;}
+    if name=="frac14" {return 188;}
+    if name=="frac12" {return 189;}
+    if name=="frac34" {return 190;}
+    if name=="iquest" {return 191;}
+    if name=="Agrave" {return 192;}
+    if name=="Aacute" {return 193;}
+    if name=="Acirc" {return 194;}
+    if name=="Atilde" {return 195;}
+    if name=="Auml" {return 196;}
+    if name=="Aring" {return 197;}
+    if name=="AElig" {return 198;}
+    if name=="Ccedil" {return 199;}
+    if name=="Egrave" {return 200;}
+    if name=="Eacute" {return 201;}
+    if name=="Ecirc" {return 202;}
+    if name=="Euml" {return 203;}
+    if name=="Igrave" {return 204;}
+    if name=="Iacute" {return 205;}
+    if name=="Icirc" {return 206;}
+    if name=="Iuml" {return 207;}
+    if name=="ETH" {return 208;}
+    if name=="Ntilde" {return 209;}
+    if name=="Ograve" {return 210;}
+    if name=="Oacute" {return 211;}
+    if name=="Ocirc" {return 212;}
+    if name=="Otilde" {return 213;}
+    if name=="Ouml" {return 214;}
+    if name=="times" {return 215;}
+    if name=="Oslash" {return 216;}
+    if name=="Ugrave" {return 217;}
+    if name=="Uacute" {return 218;}
+    if name=="Ucirc" {return 219;}
+    if name=="Uuml" {return 220;}
+    if name=="Yacute" {return 221;}
+    if name=="THORN" {return 222;}
+    if name=="szlig" {return 223;}
+    if name=="agrave" {return 224;}
+    if name=="aacute" {return 225;}
+    if name=="acirc" {return 226;}
+    if name=="atilde" {return 227;}
+    if name=="auml" {return 228;}
+    if name=="aring" {return 229;}
+    if name=="aelig" {return 230;}
+    if name=="ccedil" {return 231;}
+    if name=="egrave" {return 232;}
+    if name=="eacute" {return 233;}
+    if name=="ecirc" {return 234;}
+    if name=="euml" {return 235;}
+    if name=="igrave" {return 236;}
+    if name=="iacute" {return 237;}
+    if name=="icirc" {return 238;}
+    if name=="iuml" {return 239;}
+    if name=="eth" {return 240;}
+    if name=="ntilde" {return 241;}
+    if name=="ograve" {return 242;}
+    if name=="oacute" {return 243;}
+    if name=="ocirc" {return 244;}
+    if name=="otilde" {return 245;}
+    if name=="ouml" {return 246;}
+    if name=="divide" {return 247;}
+    if name=="oslash" {return 248;}
+    if name=="ugrave" {return 249;}
+    if name=="uacute" {return 250;}
+    if name=="ucirc" {return 251;}
+    if name=="uuml" {return 252;}
+    if name=="yacute" {return 253;}
+    if name=="thorn" {return 254;}
+    if name=="yuml" {return 255;}
+    if name=="OElig" {return 338;}
+    if name=="oelig" {return 339;}
+    if name=="Scaron" {return 352;}
+    if name=="scaron" {return 353;}
+    if name=="Yuml" {return 376;}
+    if name=="fnof" {return 402;}
+    if name=="circ" {return 710;}
+    if name=="tilde" {return 732;}
+    if name=="Alpha" {return 913;}
+    if name=="Beta" {return 914;}
+    if name=="Gamma" {return 915;}
+    if name=="Delta" {return 916;}
+    if name=="Epsilon" {return 917;}
+    if name=="Theta" {return 920;}
+    if name=="Lambda" {return 923;}
+    if name=="Pi" {return 928;}
+    if name=="Sigma" {return 931;}
+    if name=="Phi" {return 934;}
+    if name=="Omega" {return 937;}
+    if name=="alpha" {return 945;}
+    if name=="beta" {return 946;}
+    if name=="gamma" {return 947;}
+    if name=="delta" {return 948;}
+    if name=="epsilon" {return 949;}
+    if name=="theta" {return 952;}
+    if name=="lambda" {return 955;}
+    if name=="mu" {return 956;}
+    if name=="pi" {return 960;}
+    if name=="sigma" {return 963;}
+    if name=="tau" {return 964;}
+    if name=="phi" {return 966;}
+    if name=="omega" {return 969;}
+    if name=="bull" {return 8226;}
+    if name=="hellip" {return 8230;}
+    if name=="prime" {return 8242;}
+    if name=="Prime" {return 8243;}
+    if name=="oline" {return 8254;}
+    if name=="frasl" {return 8260;}
+    if name=="weierp" {return 8472;}
+    if name=="image" {return 8465;}
+    if name=="real" {return 8476;}
+    if name=="trade" {return 8482;}
+    if name=="alefsym" {return 8501;}
+    if name=="larr" {return 8592;}
+    if name=="uarr" {return 8593;}
+    if name=="rarr" {return 8594;}
+    if name=="darr" {return 8595;}
+    if name=="harr" {return 8596;}
+    if name=="crarr" {return 8629;}
+    if name=="forall" {return 8704;}
+    if name=="exist" {return 8707;}
+    if name=="empty" {return 8709;}
+    if name=="nabla" {return 8711;}
+    if name=="isin" {return 8712;}
+    if name=="notin" {return 8713;}
+    if name=="ni" {return 8715;}
+    if name=="prod" {return 8719;}
+    if name=="sum" {return 8721;}
+    if name=="minus" {return 8722;}
+    if name=="lowast" {return 8727;}
+    if name=="radic" {return 8730;}
+    if name=="prop" {return 8733;}
+    if name=="infin" {return 8734;}
+    if name=="ang" {return 8736;}
+    if name=="and" {return 8743;}
+    if name=="or" {return 8744;}
+    if name=="cap" {return 8745;}
+    if name=="cup" {return 8746;}
+    if name=="int" {return 8747;}
+    if name=="there4" {return 8756;}
+    if name=="sim" {return 8764;}
+    if name=="cong" {return 8773;}
+    if name=="asymp" {return 8776;}
+    if name=="ne" {return 8800;}
+    if name=="equiv" {return 8801;}
+    if name=="le" {return 8804;}
+    if name=="ge" {return 8805;}
+    if name=="sub" {return 8834;}
+    if name=="sup" {return 8835;}
+    if name=="nsub" {return 8836;}
+    if name=="sube" {return 8838;}
+    if name=="supe" {return 8839;}
+    if name=="oplus" {return 8853;}
+    if name=="otimes" {return 8855;}
+    if name=="perp" {return 8869;}
+    if name=="sdot" {return 8901;}
+    if name=="lceil" {return 8968;}
+    if name=="rceil" {return 8969;}
+    if name=="lfloor" {return 8970;}
+    if name=="rfloor" {return 8971;}
+    if name=="lang" {return 9001;}
+    if name=="rang" {return 9002;}
+    if name=="loz" {return 9674;}
+    if name=="spades" {return 9824;}
+    if name=="clubs" {return 9827;}
+    if name=="hearts" {return 9829;}
+    if name=="diams" {return 9830;}
+    if name=="ensp" {return 8194;}
+    if name=="emsp" {return 8195;}
+    if name=="thinsp" {return 8201;}
+    if name=="zwnj" {return 8204;}
+    if name=="zwj" {return 8205;}
+    if name=="lrm" {return 8206;}
+    if name=="rlm" {return 8207;}
+    if name=="ndash" {return 8211;}
+    if name=="mdash" {return 8212;}
+    if name=="lsquo" {return 8216;}
+    if name=="rsquo" {return 8217;}
+    if name=="sbquo" {return 8218;}
+    if name=="ldquo" {return 8220;}
+    if name=="rdquo" {return 8221;}
+    if name=="bdquo" {return 8222;}
+    if name=="dagger" {return 8224;}
+    if name=="Dagger" {return 8225;}
+    if name=="permil" {return 8240;}
+    if name=="lsaquo" {return 8249;}
+    if name=="rsaquo" {return 8250;}
+    if name=="euro" {return 8364;}
+    return -1;
+}
+function pyi_html_entity_legacy(name:string):bool {
+    // HTML5 names that also match without a semicolon, within
+    // the table above (Python: &notit; -> ¬ + "it;").
+    if name=="amp" || name=="AMP" || name=="lt" || name=="LT"
+        || name=="gt" || name=="GT" || name=="quot"
+        || name=="QUOT" || name=="copy" || name=="COPY"
+        || name=="reg" || name=="REG" || name=="nbsp"
+        || name=="not" || name=="deg" || name=="plusmn"
+        || name=="times" || name=="divide" || name=="frac12"
+        || name=="frac14" || name=="frac34" || name=="sup1"
+        || name=="sup2" || name=="sup3" || name=="micro"
+        || name=="para" || name=="middot" || name=="sect"
+        || name=="laquo" || name=="raquo" || name=="iexcl"
+        || name=="iquest" || name=="cent" || name=="pound"
+        || name=="yen" || name=="curren" || name=="brvbar"
+        || name=="uml" || name=="ordf" || name=="ordm"
+        || name=="shy" || name=="macr" || name=="acute"
+        || name=="cedil" {return true;}
+    let cp=pyi_html_entity(name);
+    // The Latin-1 letter names are legacy in HTML5 too.
+    return cp>=192 && cp<=255;
+}
+// Windows-1252 remapping Python applies to &#128;..&#159;.
+function pyi_html_c1(value:long long):long long {
+    if value==128 {return 8364;}
+    if value==130 {return 8218;}
+    if value==131 {return 402;}
+    if value==132 {return 8222;}
+    if value==133 {return 8230;}
+    if value==134 {return 8224;}
+    if value==135 {return 8225;}
+    if value==136 {return 710;}
+    if value==137 {return 8240;}
+    if value==138 {return 352;}
+    if value==139 {return 8249;}
+    if value==140 {return 338;}
+    if value==142 {return 381;}
+    if value==145 {return 8216;}
+    if value==146 {return 8217;}
+    if value==147 {return 8220;}
+    if value==148 {return 8221;}
+    if value==149 {return 8226;}
+    if value==150 {return 8211;}
+    if value==151 {return 8212;}
+    if value==152 {return 732;}
+    if value==153 {return 8482;}
+    if value==154 {return 353;}
+    if value==155 {return 8250;}
+    if value==156 {return 339;}
+    if value==158 {return 382;}
+    if value==159 {return 376;}
+    return value;
+}
+// Python html.unescape: never fails. Unknown or malformed
+// references stay literal; numeric references to 0, surrogates
+// or beyond U+10FFFF become U+FFFD.
+function html_unescape(text:string):String {
+    let out=PyBuilder();
+    let n=(long long)len(text);
+    let i:long long=0;
+    while i<n {
+        let b=text[i];
+        if b!=38 {out.append_byte(b);i=i+1;continue;}
+        if i+1<n && text[i+1]==35 {
+            // Numeric reference, ";" optional.
+            let j=i+2;
+            let hex=false;
+            if j<n && (text[j]==120 || text[j]==88) {
+                hex=true;
+                j=j+1;
+            }
+            let begin=j;
+            let value:long long=0;
+            let overflow=false;
+            while j<n {
+                let d:long long=-1;
+                if hex {d=pyi_hex_value(text[j]);}
+                else {
+                    if pyi_is_digit(text[j]) {
+                        d=(long long)text[j]-48;
+                    }
+                }
+                if d<0 {break;}
+                if value>1114111 {overflow=true;}
+                else {
+                    if hex {value=value*16+d;}
+                    else {value=value*10+d;}
+                }
+                j=j+1;
+            }
+            if j==begin {
+                out.append_byte(38);
+                i=i+1;
+                continue;
+            }
+            if j<n && text[j]==59 {j=j+1;}
+            if overflow || value>1114111 || value==0
+                || (value>=55296 && value<=57343) {
+                value=65533;
+            }else {
+                if value>=128 && value<=159 {
+                    value=pyi_html_c1(value);
+                }
+            }
+            out.append_utf8(value);
+            i=j;
+            continue;
+        }
+        // Named reference: longest table name, with ";" for the
+        // full table or without for legacy names.
+        let j=i+1;
+        while j<n && pyi_is_alnum(text[j]) && j-i<=12 {j=j+1;}
+        let matched:long long=0;
+        let cp:long long=-1;
+        let length=j-(i+1);
+        while length>0 && matched==0 {
+            let name=substr(text,i+1,i+1+length);
+            let value=pyi_html_entity(name);
+            if value>=0 {
+                if i+1+length<n && text[i+1+length]==59 {
+                    cp=value;
+                    matched=length+1;
+                }else {
+                    if pyi_html_entity_legacy(name) {
+                        cp=value;
+                        matched=length;
+                    }
+                }
+            }
+            length=length-1;
+        }
+        if matched==0 {
+            out.append_byte(38);
+            i=i+1;
+            continue;
+        }
+        out.append_utf8(cp);
+        i=i+1+matched;
+    }
+    return out.finish();
+}
+
+function html_event_start():long long {return 0;}
+function html_event_end():long long {return 1;}
+function html_event_startend():long long {return 2;}
+function html_event_data():long long {return 3;}
+function html_event_comment():long long {return 4;}
+function html_event_decl():long long {return 5;}
+function html_event_pi():long long {return 6;}
+
+function html_is_void_element(tag:string):bool {
+    let lower=pyi_ascii_lower(tag);
+    if lower=="area" || lower=="base" || lower=="br"
+        || lower=="col" || lower=="embed" || lower=="hr"
+        || lower=="img" || lower=="input" || lower=="link"
+        || lower=="meta" || lower=="param" || lower=="source"
+        || lower=="track" || lower=="wbr" {return true;}
+    return false;
+}
+
+class PyHtmlParser {
+    private let kinds:Vector<long long>;
+    private let tags:Vector<string>;
+    private let datas:Vector<string>;
+    private let attr_owners:Vector<long long>;
+    private let attr_names:Vector<string>;
+    private let attr_values:Vector<string>;
+    private let attr_has:Vector<long long>;
+    private let buf:String;
+    private let raw_tag:string;
+    private let closed:bool;
+    public constructor() {
+        self.kinds=Vector<long long>();
+        self.tags=Vector<string>();
+        self.datas=Vector<string>();
+        self.attr_owners=Vector<long long>();
+        self.attr_names=Vector<string>();
+        self.attr_values=Vector<string>();
+        self.attr_has=Vector<long long>();
+        self.buf=String();
+        self.raw_tag="";
+        self.closed=false;
+    }
+    public function reset():void {
+        self.kinds.clear();
+        self.tags.clear();
+        self.datas.clear();
+        self.attr_owners.clear();
+        self.attr_names.clear();
+        self.attr_values.clear();
+        self.attr_has.clear();
+        self.buf.clear();
+        self.raw_tag="";
+        self.closed=false;
+    }
+    public const function event_count():long long {
+        return self.kinds.length();
+    }
+    public const function event_kind_at(i:long long):long long {
+        if i<0 || i>=self.kinds.length() {return -1;}
+        return self.kinds.at(i);
+    }
+    public const function event_tag_at(i:long long):String {
+        if i<0 || i>=self.tags.length() {return String.from("");}
+        return String.from(self.tags.at(i));
+    }
+    public const function event_data_at(i:long long):String {
+        if i<0 || i>=self.datas.length() {return String.from("");}
+        return String.from(self.datas.at(i));
+    }
+    public const function event_attr_count(event:long long):long long {
+        let count:long long=0;
+        for k in range(0,self.attr_owners.length()) {
+            if self.attr_owners.at(k)==event {count=count+1;}
+        }
+        return count;
+    }
+    public const function event_attr_name_at(event:long long,
+                                            i:long long):String {
+        let seen:long long=0;
+        for k in range(0,self.attr_owners.length()) {
+            if self.attr_owners.at(k)==event {
+                if seen==i {
+                    return String.from(self.attr_names.at(k));
+                }
+                seen=seen+1;
+            }
+        }
+        return String.from("");
+    }
+    public const function event_attr_value_at(event:long long,
+                                             i:long long):String {
+        let seen:long long=0;
+        for k in range(0,self.attr_owners.length()) {
+            if self.attr_owners.at(k)==event {
+                if seen==i {
+                    return String.from(self.attr_values.at(k));
+                }
+                seen=seen+1;
+            }
+        }
+        return String.from("");
+    }
+    public const function event_attr_has_value_at(event:long long,
+                                                 i:long long):bool {
+        let seen:long long=0;
+        for k in range(0,self.attr_owners.length()) {
+            if self.attr_owners.at(k)==event {
+                if seen==i {return self.attr_has.at(k)!=0;}
+                seen=seen+1;
+            }
+        }
+        return false;
+    }
+    private function add_event(kind:long long,tag:string,
+                               data:string):long long {
+        let at=self.kinds.length();
+        self.kinds.push(kind);
+        self.tags.push(tag);
+        self.datas.push(data);
+        return at;
+    }
+    private function add_data(raw:string,unescape:bool):void {
+        if len(raw)==0 {return;}
+        if unescape {
+            let text=html_unescape(raw);
+            self.add_event(3,"",text.to_string());
+        }else {
+            self.add_event(3,self.raw_tag,raw);
+        }
+    }
+    public function feed(text:string):void {
+        // NUL cannot live in a legacy string buffer; Python
+        // keeps it as data, we substitute U+FFFD (documented).
+        self.buf.append(text);
+        self.parse_available(false);
+    }
+    public function feed_owned(text:String):void {
+        for i in range(0,text.length()) {
+            let b=text.byte_at(i);
+            if b==0 {
+                // U+FFFD in UTF-8.
+                self.buf.append_byte(239);
+                self.buf.append_byte(191);
+                self.buf.append_byte(189);
+            }else {self.buf.append_byte(b);}
+        }
+        self.parse_available(false);
+    }
+    public function close():void {
+        if self.closed {return;}
+        self.closed=true;
+        self.parse_available(true);
+    }
+    // Find "</raw_tag" case-insensitively from `from`, or -1.
+    private const function find_raw_end(text:string,
+                                        from:long long):long long {
+        let n=(long long)len(text);
+        let raw=self.raw_tag;
+        let m=(long long)len(raw);
+        let i=from;
+        while i+2+m<=n {
+            if text[i]==60 && text[i+1]==47 {
+                let ok=true;
+                for k in range(0,m) {
+                    if pyi_lower_byte(text[i+2+k])
+                        !=raw[k] {ok=false;}
+                }
+                if ok {
+                    // Next byte must end the name.
+                    if i+2+m>=n {return i;}
+                    let after=text[i+2+m];
+                    if after==62 || after==47 || pyi_is_space(after) {
+                        return i;
+                    }
+                }
+            }
+            i=i+1;
+        }
+        return -1;
+    }
+    private function parse_available(final:bool):void {
+        let text=self.buf.to_string();
+        let n=(long long)len(text);
+        let pos:long long=0;
+        while pos<n {
+            if len(self.raw_tag)>0 {
+                let at=self.find_raw_end(text,pos);
+                if at<0 {
+                    if final {
+                        self.add_data(substr(text,pos,n),false);
+                        pos=n;
+                        self.raw_tag="";
+                    }else {
+                        // Hold a tail that could be a split
+                        // end tag; emit the rest.
+                        let hold=(long long)len(self.raw_tag)+2;
+                        if n-pos>hold {
+                            self.add_data(
+                                substr(text,pos,n-hold),false);
+                            pos=n-hold;
+                        }
+                    }
+                    break;
+                }
+                if at>pos {
+                    self.add_data(substr(text,pos,at),false);
+                    pos=at;
+                }
+                self.raw_tag="";
+                continue;
+            }
+            if text[pos]!=60 {
+                // Data up to the next '<' (or a held partial
+                // entity at the end of a non-final chunk).
+                let next=pyi_find(text,"<",pos);
+                let end=n;
+                if next>=0 {end=next;}
+                if next<0 && !final {
+                    let amp:long long=-1;
+                    for i in range(pos,n) {
+                        if text[i]==38 {amp=i;}
+                    }
+                    if amp>=0 && n-amp<=12
+                        && pyi_find(text,";",amp)<0 {
+                        end=amp;
+                    }
+                }
+                if end==pos {break;}
+                self.add_data(substr(text,pos,end),true);
+                pos=end;
+                continue;
+            }
+            // text[pos] == '<': classify the construct. Each
+            // branch either advances pos or breaks to wait for
+            // more input (non-final incomplete construct).
+            let consumed=self.parse_markup(text,pos,final);
+            if consumed<=pos {break;}
+            pos=consumed;
+        }
+        self.buf.clear();
+        if pos<n {self.buf.append(substr(text,pos,n));}
+    }
+    // Parse one markup construct at pos ('<'). Returns the new
+    // position, or pos itself when more input is needed.
+    private function parse_markup(text:string,pos:long long,
+                                  final:bool):long long {
+        let n=(long long)len(text);
+        if pos+1>=n {
+            if !final {return pos;}
+            self.add_data("<",true);
+            return pos+1;
+        }
+        let next=text[pos+1];
+        if next==33 {
+            return self.parse_bang(text,pos,final);
+        }
+        if next==63 {
+            // Processing instruction: data up to '>'.
+            let close=pyi_find(text,">",pos+2);
+            if close<0 {
+                if !final {return pos;}
+                self.add_event(6,"",substr(text,pos+2,n));
+                return n;
+            }
+            self.add_event(6,"",substr(text,pos+2,close));
+            return close+1;
+        }
+        if next==47 {
+            return self.parse_end_tag(text,pos,final);
+        }
+        if pyi_is_alpha(next) {
+            return self.parse_start_tag(text,pos,final);
+        }
+        // A lone '<' is data, up to the next '<'.
+        let following=pyi_find(text,"<",pos+1);
+        let end=n;
+        if following>=0 {end=following;}
+        self.add_data(substr(text,pos,end),true);
+        return end;
+    }
+    private function parse_bang(text:string,pos:long long,
+                                final:bool):long long {
+        let n=(long long)len(text);
+        // Comment?
+        if pos+3<n && text[pos+2]==45 && text[pos+3]==45 {
+            let close=pyi_find(text,"-->",pos+4);
+            if close<0 {
+                if !final {return pos;}
+                self.add_event(4,"",substr(text,pos+4,n));
+                return n;
+            }
+            self.add_event(4,"",substr(text,pos+4,close));
+            return close+3;
+        }
+        if pos+3>=n && !final {return pos;}
+        if pos+2<n && text[pos+2]==91 {
+            // Marked section (<![CDATA[...]]> etc.): Python
+            // routes it to unknown_decl, dropped by default.
+            let marked=pyi_find(text,"]]>",pos+3);
+            if marked<0 {
+                if !final {return pos;}
+                return n;
+            }
+            return marked+3;
+        }
+        let close=pyi_find(text,">",pos+2);
+        if close<0 {
+            if !final {return pos;}
+            close=n;
+        }
+        let inner=substr(text,pos+2,close);
+        let lower=pyi_ascii_lower(pyi_trim(inner));
+        if pyi_starts_with(lower,"doctype") {
+            self.add_event(5,"",pyi_trim(inner));
+        }else {
+            // Bogus comment.
+            self.add_event(4,"",inner);
+        }
+        if close>=n {return n;}
+        return close+1;
+    }
+    private function parse_end_tag(text:string,pos:long long,
+                                   final:bool):long long {
+        let n=(long long)len(text);
+        if pos+2>=n {
+            if !final {return pos;}
+            self.add_data(substr(text,pos,n),true);
+            return n;
+        }
+        if text[pos+2]==62 {return pos+3;}
+        if !pyi_is_alpha(text[pos+2]) {
+            // Bogus comment.
+            let close=pyi_find(text,">",pos+2);
+            if close<0 {
+                if !final {return pos;}
+                self.add_event(4,"",substr(text,pos+2,n));
+                return n;
+            }
+            self.add_event(4,"",substr(text,pos+2,close));
+            return close+1;
+        }
+        let i=pos+2;
+        while i<n && !pyi_is_space(text[i]) && text[i]!=62
+            && text[i]!=47 {i=i+1;}
+        let tag=pyi_ascii_lower(substr(text,pos+2,i));
+        let close=pyi_find(text,">",i);
+        if close<0 {
+            if !final {return pos;}
+            self.add_data(substr(text,pos,n),true);
+            return n;
+        }
+        self.add_event(1,tag,"");
+        return close+1;
+    }
+    private function parse_start_tag(text:string,pos:long long,
+                                     final:bool):long long {
+        let n=(long long)len(text);
+        let i=pos+1;
+        while i<n && !pyi_is_space(text[i]) && text[i]!=62
+            && text[i]!=47 {i=i+1;}
+        let tag=pyi_ascii_lower(substr(text,pos+1,i));
+        // First find the closing '>' outside quotes so an
+        // incomplete tag can be held whole.
+        let j=i;
+        let quote:long long=0;
+        while j<n {
+            let b=text[j];
+            if quote!=0 {
+                if (long long)b==quote {quote=0;}
+            }else {
+                if b==34 || b==39 {quote=(long long)b;}
+                if b==62 {break;}
+            }
+            j=j+1;
+        }
+        if j>=n {
+            if !final {return pos;}
+            self.add_data(substr(text,pos,n),true);
+            return n;
+        }
+        let self_closing=false;
+        let attr_end=j;
+        if j>i && text[j-1]==47 {
+            self_closing=true;
+            attr_end=j-1;
+        }
+        let kind:long long=0;
+        if self_closing {kind=2;}
+        let event=self.add_event(kind,tag,"");
+        // Attributes between i and attr_end.
+        let k=i;
+        while k<attr_end {
+            while k<attr_end && (pyi_is_space(text[k])
+                                 || text[k]==47) {k=k+1;}
+            if k>=attr_end {break;}
+            let name_begin=k;
+            while k<attr_end && !pyi_is_space(text[k])
+                && text[k]!=61 && text[k]!=47 {k=k+1;}
+            let name=pyi_ascii_lower(
+                substr(text,name_begin,k));
+            while k<attr_end && pyi_is_space(text[k]) {k=k+1;}
+            let value="";
+            let has:long long=0;
+            if k<attr_end && text[k]==61 {
+                k=k+1;
+                while k<attr_end && pyi_is_space(text[k]) {
+                    k=k+1;
+                }
+                has=1;
+                if k<attr_end && (text[k]==34 || text[k]==39) {
+                    let q=text[k];
+                    k=k+1;
+                    let value_begin=k;
+                    while k<attr_end && text[k]!=q {k=k+1;}
+                    value=substr(text,value_begin,k);
+                    if k<attr_end {k=k+1;}
+                }else {
+                    let value_begin=k;
+                    while k<attr_end && !pyi_is_space(text[k]) {
+                        k=k+1;
+                    }
+                    value=substr(text,value_begin,k);
+                }
+            }
+            if len(name)>0 {
+                let decoded=html_unescape(value);
+                self.attr_owners.push(event);
+                self.attr_names.push(name);
+                self.attr_values.push(decoded.to_string());
+                self.attr_has.push(has);
+            }
+        }
+        if !self_closing && (tag=="script" || tag=="style") {
+            self.raw_tag=tag;
+        }
+        return j+1;
+    }
+}
+function html_parse(text:string):PyHtmlParser {
+    let parser=PyHtmlParser();
+    parser.feed(text);
+    parser.close();
+    return move parser;
+}
+// Text content with tags removed. script/style bodies are
+// excluded (a deliberate, documented choice: they are code,
+// not document text); comments/declarations are dropped and
+// entities decoded. No whitespace is added or collapsed.
+function html_strip_tags(text:string):String {
+    let parser=html_parse(text);
+    let out=String();
+    for i in range(0,parser.event_count()) {
+        if parser.event_kind_at(i)==3 {
+            let tag=parser.event_tag_at(i);
+            if tag.length()==0 {
+                let data=parser.event_data_at(i);
+                out.append_owned(move data);
+            }
+        }
+    }
+    return move out;
+}
+
+// ---- safe-string / context escaping (Xu-queue B) ----
+// html_escape above covers text and quoted-attribute contexts
+// (Python html.escape). The gaps were: a type that prevents
+// double-escaping, unquoted-attribute encoding, and the
+// JavaScript/CSS/shell contexts templates also embed into.
+// Each escaper is labelled with the one context it is safe
+// for; none of them is safe for a different context.
+
+// Escape for a double-quoted attribute value: the html_escape
+// set plus backtick (legacy IE treated it as a quote).
+function html_escape_attr_owned(text:String):String {
+    return pyi_html_escape_run(move text,true,true);
+}
+// Escape for an UNQUOTED attribute value: whitespace, quotes,
+// backtick, =, <, >, &, and control bytes become numeric
+// character references, so the value cannot terminate the
+// attribute or inject a new one. Prefer quoted attributes;
+// this exists for templates that cannot quote.
+function html_escape_attr_unquoted(text:String):String {
+    let out=String.with_capacity(text.length());
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        let needs=b<=32 || b==34 || b==39 || b==96 || b==61
+            || b==60 || b==62 || b==38 || b==127;
+        if needs {
+            out.append("&#");
+            out.append_i64((long long)b);
+            out.append(";");
+        }else {
+            out.append_byte(b);
+        }
+    }
+    return move out;
+}
+// Escape for embedding inside a JavaScript string literal in
+// an HTML <script> block. <, >, & become \uXXXX so the
+// sequence </script> can never appear; quotes, backslash,
+// and control bytes are escaped; U+2028/U+2029 (UTF-8
+// E2 80 A8/A9) become \u2028/\u2029. The result still needs
+// surrounding quotes in the template.
+function js_escape_string(text:String):String {
+    let out=String.with_capacity(text.length());
+    let i:long long=0;
+    while i<text.length() {
+        let b=text.byte_at(i);
+        if b==226 && i+2<text.length()
+                && text.byte_at(i+1)==128
+                && (text.byte_at(i+2)==168
+                    || text.byte_at(i+2)==169) {
+            if text.byte_at(i+2)==168 {out.append("\\u2028");}
+            else {out.append("\\u2029");}
+            i=i+3;
+            continue;
+        }
+        if b==92 {out.append("\\\\");}
+        else {
+            if b==34 {out.append("\\\"");}
+            else {
+                if b==39 {out.append("\\'");}
+                else {
+                    if b==96 {out.append("\\`");}
+                    else {
+                        if b==60 {out.append("\\u003C");}
+                        else {
+                            if b==62 {out.append("\\u003E");}
+                            else {
+                                if b==38 {out.append("\\u0026");}
+                                else {
+                                    if b==10 {out.append("\\n");}
+                                    else {
+                                        if b==13 {
+                                            out.append("\\r");
+                                        }else {
+                                            if b==9 {
+                                                out.append("\\t");
+                                            }else {
+                                                if b<32 || b==127 {
+                                                    out.append("\\u00");
+                                                    out.append_owned(
+                                                        pyi_hex2(b));
+                                                }else {
+                                                    out.append_byte(b);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i=i+1;
+    }
+    return move out;
+}
+function pyi_hex2(b:unsigned char):String {
+    let digits=String.from("0123456789abcdef");
+    let out=String();
+    out.append_byte(digits.byte_at((long long)b/16));
+    out.append_byte(digits.byte_at((long long)b%16));
+    return move out;
+}
+// Escape a CSS identifier (CSSOM "serialize an identifier"):
+// NUL becomes U+FFFD, control bytes and a leading digit (or
+// digit after a leading -) become hex escapes, other
+// punctuation is backslash-escaped, non-ASCII passes through.
+function css_escape_ident(text:String):String {
+    let out=String.with_capacity(text.length());
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if b==0 {
+            out.append_byte(239);out.append_byte(191);out.append_byte(189);
+            continue;
+        }
+        let digit=b>=48 && b<=57;
+        let alpha=(b>=65 && b<=90) || (b>=97 && b<=122)
+            || b==95 || b>=128;
+        let leading_digit=digit && (i==0
+            || (i==1 && text.byte_at(0)==45));
+        if b<32 || b==127 || leading_digit {
+            out.append_byte(92);
+            let hex=pyi_hex2(b);
+            if hex.byte_at(0)!=48 {
+                out.append_byte(hex.byte_at(0));
+            }
+            out.append_byte(hex.byte_at(1));
+            out.append_byte(32);
+            continue;
+        }
+        if alpha || digit || b==45 {
+            if b==45 && text.length()==1 {
+                out.append("\\-");
+            }else {
+                out.append_byte(b);
+            }
+            continue;
+        }
+        out.append_byte(92);
+        out.append_byte(b);
+    }
+    return move out;
+}
+// POSIX shell single-quoting: the result is one shell word.
+// Embedded single quotes use the '\'' idiom.
+function shell_quote(text:String):String {
+    let out=String.with_capacity(text.length()+2);
+    out.append_byte(39);
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if b==39 {out.append("'\\''");}
+        else {out.append_byte(b);}
+    }
+    out.append_byte(39);
+    return move out;
+}
+// SafeHtml: markup that is already escaped/trusted. Plain
+// text enters only through escape_text/escape_attr (which
+// escape it) or from_trusted (the caller asserts the markup
+// is safe; the name is the audit point). Appending plain
+// text escapes it; appending SafeHtml does not re-escape,
+// so double-escaping is a type error rather than a bug hunt.
+class SafeHtml {
+    private let markup:String;
+    public constructor(markup:String) {self.markup=move markup;}
+    public static function empty():SafeHtml {
+        return SafeHtml(String());
+    }
+    public static function escape_text(text:String):SafeHtml {
+        return SafeHtml(html_escape_owned(move text,false));
+    }
+    public static function escape_attr(text:String):SafeHtml {
+        return SafeHtml(html_escape_attr_owned(move text));
+    }
+    public static function from_trusted(markup:String):SafeHtml {
+        return SafeHtml(move markup);
+    }
+    public const function clone():SafeHtml {
+        return SafeHtml(self.markup.clone());
+    }
+    public const function as_string():String {
+        return self.markup.clone();
+    }
+    public const function length():long long {
+        return self.markup.length();
+    }
+    public const function is_empty():bool {
+        return self.markup.is_empty();
+    }
+    public function append_text(text:String):void {
+        self.markup.append_owned(html_escape_owned(move text,false));
+    }
+    public function append_attr_text(text:String):void {
+        self.markup.append_owned(html_escape_attr_owned(move text));
+    }
+    public function append_safe(other:SafeHtml):void {
+        self.markup.append_owned(other.markup.clone());
+    }
+}

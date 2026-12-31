@@ -1,0 +1,1172 @@
+// SPDX-License-Identifier: MIT
+// Data clients (0.68): PostgreSQL wire protocol and Redis RESP2,
+// pure Nox over the socket/ssl seam. PG: trust/cleartext/MD5/
+// SCRAM-SHA-256 auth, simple + extended (parameterized) query,
+// text-format rows, TLS via SSLRequest, pool, migrations.
+// Redis: command/pipeline + typed helpers, AUTH/SELECT, TLS.
+// Remainder in WEB.md (binary format, COPY, cluster, RESP3).
+import "../nx/socket.nx";
+import "../nx/ssl.nx";
+import "../nx/hashlib.nx";
+import "../nx/base64.nx";
+import "../nx/secrets.nx";
+import "../context.nx";
+
+class DbConn {
+    public let plain:Option<PySocket>;
+    public let tls:Option<PyTlsSocket>;
+    public constructor() {
+        self.plain=none<PySocket>();
+        self.tls=none<PyTlsSocket>();
+    }
+    public static function from_socket(sock:PySocket):DbConn {
+        let conn=DbConn();
+        conn.plain.replace(move sock);
+        return move conn;
+    }
+    public static function from_tls(sock:PyTlsSocket):DbConn {
+        let conn=DbConn();
+        conn.tls.replace(move sock);
+        return move conn;
+    }
+    public function take_plain():Option<PySocket> {
+        if self.plain.is_some() {
+            return some<PySocket>(self.plain.take());
+        }
+        return none<PySocket>();
+    }
+    public function sendall(data:String):Result<long long,int> {
+        if self.tls.is_some() {
+            let sock=self.tls.take();
+            let r=sock.sendall(move data);
+            self.tls.replace(move sock);
+            return move r;
+        }
+        if self.plain.is_some() {
+            let sock=self.plain.take();
+            let r=sock.sendall(move data);
+            self.plain.replace(move sock);
+            return move r;
+        }
+        return Result<long long,int>.err(9);
+    }
+    public function recv_exactly(n:long long):Result<String,int> {
+        if self.tls.is_some() {
+            let sock=self.tls.take();
+            let r=sock.recv_exactly(n);
+            self.tls.replace(move sock);
+            return move r;
+        }
+        if self.plain.is_some() {
+            let sock=self.plain.take();
+            let r=sock.recv_exactly(n);
+            self.plain.replace(move sock);
+            return move r;
+        }
+        return Result<String,int>.err(9);
+    }
+    public function recv_line(limit:long long):Result<String,int> {
+        if self.tls.is_some() {
+            let sock=self.tls.take();
+            let r=sock.recv_line(limit);
+            self.tls.replace(move sock);
+            return move r;
+        }
+        if self.plain.is_some() {
+            let sock=self.plain.take();
+            let r=sock.recv_line(limit);
+            self.plain.replace(move sock);
+            return move r;
+        }
+        return Result<String,int>.err(9);
+    }
+    public function close():void {
+        if self.plain.is_some() {
+            let sock=self.plain.take();
+            sock.close();
+        }
+        if self.tls.is_some() {
+            let sock=self.tls.take();
+            sock.close();
+        }
+    }
+    public function set_timeout_ms(ms:long long)
+            :Result<long long,int> {
+        if self.tls.is_some() {
+            let sock=self.tls.take();
+            let r=sock.settimeout_ms(ms);
+            self.tls.replace(move sock);
+            return move r;
+        }
+        if self.plain.is_some() {
+            let sock=self.plain.take();
+            let r=sock.settimeout_ms(ms);
+            self.plain.replace(move sock);
+            return move r;
+        }
+        return Result<long long,int>.err(9);
+    }
+    destructor() {self.close();}
+}
+function db_connect(host:string,port:long long,
+                    timeout_ms:long long):Result<DbConn,int> {
+    let sock=socket_create_connection(host,port,timeout_ms);
+    if sock.is_err() {
+        return Result<DbConn,int>.err(sock.unwrap_err());
+    }
+    return Result<DbConn,int>.ok(
+        DbConn.from_socket(sock.take()));
+}
+function db_u32(data:String,at:long long):long long {
+    return (long long)data.byte_at(at)*16777216
+        +(long long)data.byte_at(at+1)*65536
+        +(long long)data.byte_at(at+2)*256
+        +(long long)data.byte_at(at+3);
+}
+function db_u32_bytes(value:long long):String {
+    let out=String();
+    out.append_byte((unsigned char)(value/16777216%256));
+    out.append_byte((unsigned char)(value/65536%256));
+    out.append_byte((unsigned char)(value/256%256));
+    out.append_byte((unsigned char)(value%256));
+    return move out;
+}
+function db_u16_bytes(value:long long):String {
+    let out=String();
+    out.append_byte((unsigned char)(value/256%256));
+    out.append_byte((unsigned char)(value%256));
+    return move out;
+}
+function db_cstring(data:String,at:long long):String {
+    let end=at;
+    while end<data.length() && data.byte_at(end)!=0 {
+        end=end+1;
+    }
+    return data.substring(at,end);
+}
+
+// ---- Redis ----
+class RedisValue {
+    public let kind:long long;
+    public let text:String;
+    public let integer:long long;
+    public let items:Vector<string>;
+    public constructor(kind:long long,text:String,
+                       integer:long long) {
+        self.kind=kind;
+        self.text=move text;
+        self.integer=integer;
+        self.items=Vector<string>();
+    }
+}
+function redis_encode(args:Vector<string>):String {
+    let out=String.from("*");
+    out.append_owned(pyi_i64_text(args.length()));
+    out.append("\r\n");
+    for i in range(0,args.length()) {
+        let value=args.at(i);
+        out.append("$");
+        out.append_owned(pyi_i64_text((long long)len(value)));
+        out.append("\r\n");
+        out.append(value);
+        out.append("\r\n");
+    }
+    return move out;
+}
+class RedisClient {
+    public let conn:DbConn;
+    public constructor(conn:DbConn) {self.conn=move conn;}
+    public function command(args:Vector<string>):Result<RedisValue,int> {
+        let sent=self.conn.sendall(redis_encode(move args));
+        if sent.is_err() {
+            return Result<RedisValue,int>.err(sent.unwrap_err());
+        }
+        return self.read_value();
+    }
+    // Context form (0.92): pre-cancelled fails without
+    // touching the wire; the socket timeout is the context
+    // remaining time, so a deadline bounds the round trip.
+    // Err 1004 cancelled / 1005 deadline. On a ctx error the
+    // connection may hold a late reply: discard the client.
+    public function command_ctx(ctx:Context,
+            args:Vector<string>):Result<RedisValue,int> {
+        if ctx.is_done() {
+            return Result<RedisValue,int>.err(
+                context_client_err(ctx.clone()));
+        }
+        let remaining=ctx.remaining_ms();
+        if remaining>=0 {
+            let _set=self.conn.set_timeout_ms(remaining);
+        }
+        let result=self.command(move args);
+        if result.is_err() && ctx.is_done() {
+            return Result<RedisValue,int>.err(
+                context_client_err(ctx.clone()));
+        }
+        return move result;
+    }
+    public function pipeline(
+            commands:Vector<string>):Result<Vector<string>,int> {
+        let wire=String();
+        for i in range(0,commands.length()) {
+            wire.append(commands.at(i));
+        }
+        let sent=self.conn.sendall(move wire);
+        if sent.is_err() {
+            return Result<Vector<string>,int>.err(
+                sent.unwrap_err());
+        }
+        let replies=Vector<string>();
+        for i in range(0,commands.length()) {
+            let value=self.read_value();
+            if value.is_err() {
+                return Result<Vector<string>,int>.err(
+                    value.unwrap_err());
+            }
+            let item=value.take();
+            replies.push(item.text.to_string());
+        }
+        return Result<Vector<string>,int>.ok(move replies);
+    }
+    public function read_value():Result<RedisValue,int> {
+        let line_r=self.conn.recv_line(1048576);
+        if line_r.is_err() {
+            return Result<RedisValue,int>.err(line_r.unwrap_err());
+        }
+        let line=line_r.take();
+        if line.length()<3 {
+            return Result<RedisValue,int>.err(1003);
+        }
+        let kind=line.byte_at(0);
+        let rest=line.substring(1,line.length()-2);
+        if kind==43 {
+            return Result<RedisValue,int>.ok(
+                RedisValue(1,move rest,0));
+        }
+        if kind==45 {
+            return Result<RedisValue,int>.ok(
+                RedisValue(2,move rest,0));
+        }
+        if kind==58 {
+            let parsed=pyi_parse_i64(rest.to_string());
+            if parsed.is_err() {
+                return Result<RedisValue,int>.err(1003);
+            }
+            return Result<RedisValue,int>.ok(
+                RedisValue(3,String(),parsed.unwrap()));
+        }
+        if kind==36 {
+            let parsed=pyi_parse_i64(rest.to_string());
+            if parsed.is_err() {
+                return Result<RedisValue,int>.err(1003);
+            }
+            let length=parsed.unwrap();
+            if length<0 {
+                return Result<RedisValue,int>.ok(
+                    RedisValue(0,String(),0));
+            }
+            if length>67108864 {
+                return Result<RedisValue,int>.err(27);
+            }
+            let data_r=self.conn.recv_exactly(length+2);
+            if data_r.is_err() {
+                return Result<RedisValue,int>.err(
+                    data_r.unwrap_err());
+            }
+            let data=data_r.take();
+            return Result<RedisValue,int>.ok(RedisValue(
+                4,data.substring(0,length),0));
+        }
+        if kind==42 {
+            let parsed=pyi_parse_i64(rest.to_string());
+            if parsed.is_err() {
+                return Result<RedisValue,int>.err(1003);
+            }
+            let count=parsed.unwrap();
+            let value=RedisValue(5,String(),count);
+            if count<0 {value.kind=0;return Result<RedisValue,int>.ok(move value);}
+            for i in range(0,count) {
+                let item=self.read_value();
+                if item.is_err() {
+                    return Result<RedisValue,int>.err(
+                        item.unwrap_err());
+                }
+                let entry=item.take();
+                if entry.kind==3 {
+                    let number=pyi_i64_text(entry.integer);
+                    value.items.push(number.to_string());
+                }else {
+                    value.items.push(entry.text.to_string());
+                }
+            }
+            return Result<RedisValue,int>.ok(move value);
+        }
+        return Result<RedisValue,int>.err(1003);
+    }
+    public function ping():Result<RedisValue,int> {
+        let args=Vector<string>();
+        args.push("PING");
+        return self.command(move args);
+    }
+    public function auth(password:string):Result<RedisValue,int> {
+        let args=Vector<string>();
+        args.push("AUTH");
+        args.push(password);
+        return self.command(move args);
+    }
+    public function select_db(db:long long):Result<RedisValue,int> {
+        let args=Vector<string>();
+        args.push("SELECT");
+        let text=pyi_i64_text(db);
+        args.push(text.to_string());
+        return self.command(move args);
+    }
+    public function set(key:string,value:string):Result<RedisValue,int> {
+        let args=Vector<string>();
+        args.push("SET");
+        args.push(key);
+        args.push(value);
+        return self.command(move args);
+    }
+    public function set_ex(key:string,value:string,
+                           seconds:long long):Result<RedisValue,int> {
+        let args=Vector<string>();
+        args.push("SET");
+        args.push(key);
+        args.push(value);
+        args.push("EX");
+        let text=pyi_i64_text(seconds);
+        args.push(text.to_string());
+        return self.command(move args);
+    }
+    public function get(key:string):Result<RedisValue,int> {
+        let args=Vector<string>();
+        args.push("GET");
+        args.push(key);
+        return self.command(move args);
+    }
+    public function del(key:string):Result<RedisValue,int> {
+        let args=Vector<string>();
+        args.push("DEL");
+        args.push(key);
+        return self.command(move args);
+    }
+    public function incr(key:string):Result<RedisValue,int> {
+        let args=Vector<string>();
+        args.push("INCR");
+        args.push(key);
+        return self.command(move args);
+    }
+    public function expire(key:string,
+                           seconds:long long):Result<RedisValue,int> {
+        let args=Vector<string>();
+        args.push("EXPIRE");
+        args.push(key);
+        let text=pyi_i64_text(seconds);
+        args.push(text.to_string());
+        return self.command(move args);
+    }
+    public function hset(key:string,field:string,
+                         value:string):Result<RedisValue,int> {
+        let args=Vector<string>();
+        args.push("HSET");
+        args.push(key);
+        args.push(field);
+        args.push(value);
+        return self.command(move args);
+    }
+    public function hget(key:string,
+                         field:string):Result<RedisValue,int> {
+        let args=Vector<string>();
+        args.push("HGET");
+        args.push(key);
+        args.push(field);
+        return self.command(move args);
+    }
+    public function close():void {self.conn.close();}
+}
+function redis_connect(host:string,port:long long,
+                       timeout_ms:long long):Result<RedisClient,int> {
+    let conn=db_connect(host,port,timeout_ms);
+    if conn.is_err() {
+        return Result<RedisClient,int>.err(conn.unwrap_err());
+    }
+    return Result<RedisClient,int>.ok(RedisClient(conn.take()));
+}
+function redis_connect_tls(host:string,port:long long,
+                           timeout_ms:long long):Result<RedisClient,int> {
+    let conn=db_connect(host,port,timeout_ms);
+    if conn.is_err() {
+        return Result<RedisClient,int>.err(conn.unwrap_err());
+    }
+    let plain=conn.take();
+    let sock=plain.take_plain();
+    if sock.is_none() {return Result<RedisClient,int>.err(5);}
+    let context=ssl_create_default_context();
+    if context.is_err() {
+        return Result<RedisClient,int>.err(context.unwrap_err());
+    }
+    let ctx=context.take();
+    let wrapped=ctx.wrap_socket(sock.take(),host);
+    if wrapped.is_err() {
+        return Result<RedisClient,int>.err(wrapped.unwrap_err());
+    }
+    return Result<RedisClient,int>.ok(
+        RedisClient(DbConn.from_tls(wrapped.take())));
+}
+
+// ---- PostgreSQL ----
+class PgRows {
+    public let columns:Vector<string>;
+    public let col_types:Vector<long long>;
+    public let cells:Vector<string>;
+    public let nulls:Vector<long long>;
+    public let affected:long long;
+    public let error:String;
+    public constructor() {
+        self.columns=Vector<string>();
+        self.col_types=Vector<long long>();
+        self.cells=Vector<string>();
+        self.nulls=Vector<long long>();
+        self.affected=0;
+        self.error=String();
+    }
+    public const function row_count():long long {
+        if self.columns.length()==0 {return 0;}
+        return self.cells.length()/self.columns.length();
+    }
+    public const function cell(row:long long,
+                               col:long long):Option<String> {
+        let at=row*self.columns.length()+col;
+        if at<0 || at>=self.cells.length() {
+            return none<String>();
+        }
+        if self.nulls.at(at)==1 {return none<String>();}
+        return some<String>(String.from(self.cells.at(at)));
+    }
+}
+class PgClient {
+    public let conn:DbConn;
+    public let txn_status:long long;
+    public let last_error:String;
+    public constructor(conn:DbConn) {
+        self.conn=move conn;
+        self.txn_status=73;
+        self.last_error=String();
+    }
+    public function send_message(kind:unsigned char,
+                                 payload:String):Result<long long,int> {
+        let wire=String();
+        wire.append_byte(kind);
+        wire.append_owned(db_u32_bytes(payload.length()+4));
+        wire.append_owned(move payload);
+        return self.conn.sendall(move wire);
+    }
+    public function read_message():Result<String,int> {
+        let head_r=self.conn.recv_exactly(5);
+        if head_r.is_err() {
+            return Result<String,int>.err(head_r.unwrap_err());
+        }
+        let head=head_r.take();
+        let length=db_u32(head.clone(),1);
+        if length<4 || length>268435456 {
+            return Result<String,int>.err(1003);
+        }
+        let body_r=self.conn.recv_exactly(length-4);
+        if body_r.is_err() {
+            return Result<String,int>.err(body_r.unwrap_err());
+        }
+        let out=String();
+        out.append_byte(head.byte_at(0));
+        out.append_owned(body_r.take());
+        return Result<String,int>.ok(move out);
+    }
+    public function startup(user:string,database:string,
+                            password:string):Result<long long,int> {
+        let payload=String();
+        payload.append_owned(db_u32_bytes(196608));
+        payload.append("user");
+        payload.append_byte(0);
+        payload.append(user);
+        payload.append_byte(0);
+        payload.append("database");
+        payload.append_byte(0);
+        payload.append(database);
+        payload.append_byte(0);
+        payload.append("application_name");
+        payload.append_byte(0);
+        payload.append("nix-web");
+        payload.append_byte(0);
+        payload.append_byte(0);
+        let wire=String();
+        wire.append_owned(db_u32_bytes(payload.length()+4));
+        wire.append_owned(move payload);
+        let sent=self.conn.sendall(move wire);
+        if sent.is_err() {return move sent;}
+        while true {
+            let message_r=self.read_message();
+            if message_r.is_err() {
+                return Result<long long,int>.err(
+                    message_r.unwrap_err());
+            }
+            let message=message_r.take();
+            let kind=message.byte_at(0);
+            if kind==82 {
+                let auth=db_u32(message.clone(),1);
+                let handled=self.handle_auth(auth,message.clone(),
+                                             user,password);
+                if handled.is_err() {return move handled;}
+            }else {
+                if kind==90 {
+                    self.txn_status=(long long)message.byte_at(1);
+                    return Result<long long,int>.ok(0);
+                }
+                if kind==69 {
+                    self.last_error.clear();
+                    self.last_error.append_owned(
+                        pg_error_text(message.clone()));
+                    return Result<long long,int>.err(1004);
+                }
+            }
+        }
+        return Result<long long,int>.err(5);
+    }
+    public function handle_auth(auth:long long,message:String,
+                                user:string,
+                                password:string):Result<long long,int> {
+        if auth==0 {return Result<long long,int>.ok(0);}
+        if auth==3 {
+            let payload=String.from(password);
+            payload.append_byte(0);
+            return self.send_message(112,move payload);
+        }
+        if auth==5 {
+            let salt=message.substring(5,9);
+            let inner_source=String.from(password);
+            inner_source.append(user);
+            let inner=hashlib_md5_hex(move inner_source);
+            let outer_source=inner.clone();
+            outer_source.append_owned(move salt);
+            let outer=hashlib_md5_hex(move outer_source);
+            let payload=String.from("md5");
+            payload.append_owned(move outer);
+            payload.append_byte(0);
+            return self.send_message(112,move payload);
+        }
+        if auth==10 {
+            return self.scram(password);
+        }
+        return Result<long long,int>.err(1005);
+    }
+    public function scram(password:string):Result<long long,int> {
+        let nonce_r=secrets_token_hex(18);
+        if nonce_r.is_err() {
+            return Result<long long,int>.err(nonce_r.unwrap_err());
+        }
+        let nonce=nonce_r.take();
+        let client_first_bare=String.from("n=,r=");
+        client_first_bare.append_owned(nonce.clone());
+        let client_first=String.from("n,,");
+        client_first.append_owned(client_first_bare.clone());
+        let payload=String.from("SCRAM-SHA-256");
+        payload.append_byte(0);
+        payload.append_owned(db_u32_bytes(client_first.length()));
+        payload.append_owned(client_first.clone());
+        let sent=self.send_message(112,move payload);
+        if sent.is_err() {return move sent;}
+        let message_r=self.read_message();
+        if message_r.is_err() {
+            return Result<long long,int>.err(
+                message_r.unwrap_err());
+        }
+        let message=message_r.take();
+        if message.byte_at(0)!=82 || db_u32(message.clone(),1)!=11 {
+            if message.byte_at(0)==69 {
+                self.last_error.clear();
+                self.last_error.append_owned(
+                    pg_error_text(message.clone()));
+            }
+            return Result<long long,int>.err(1004);
+        }
+        let server_first=message.substring(5,message.length());
+        let server_nonce=pg_scram_field(server_first.clone(),"r=");
+        let salt_b64=pg_scram_field(server_first.clone(),"s=");
+        let iterations_text=pg_scram_field(server_first.clone(),
+                                           "i=");
+        let iterations_parsed=pyi_parse_i64(
+            iterations_text.to_string());
+        if iterations_parsed.is_err() {
+            return Result<long long,int>.err(1003);
+        }
+        let iterations=iterations_parsed.unwrap();
+        if iterations<1 || iterations>1000000 {
+            return Result<long long,int>.err(1003);
+        }
+        if !server_nonce.starts_with_text(nonce.to_string()) {
+            return Result<long long,int>.err(1003);
+        }
+        let salt_r=base64_b64decode(salt_b64.to_string());
+        if salt_r.is_err() {
+            return Result<long long,int>.err(1003);
+        }
+        let salted_r=hashlib_pbkdf2_hmac_sha256(
+            String.from(password),salt_r.take(),iterations,32);
+        if salted_r.is_err() {
+            return Result<long long,int>.err(salted_r.unwrap_err());
+        }
+        let salted=salted_r.take();
+        let client_final_bare=String.from("c=biws,r=");
+        client_final_bare.append_owned(server_nonce.clone());
+        let auth_message=client_first_bare.clone();
+        auth_message.append(",");
+        auth_message.append_owned(server_first.clone());
+        auth_message.append(",");
+        auth_message.append_owned(client_final_bare.clone());
+        let client_key=hashlib_hmac_sha256(salted.clone(),
+                                           String.from("Client Key"));
+        let stored_key=hashlib_sha256(client_key.clone());
+        let client_signature=hashlib_hmac_sha256(
+            stored_key.clone(),auth_message.clone());
+        let proof=pg_xor(client_key.clone(),
+                         client_signature.clone());
+        let client_final=client_final_bare.clone();
+        client_final.append(",p=");
+        client_final.append_owned(base64_b64encode(move proof));
+        let sent2=self.send_message(112,move client_final);
+        if sent2.is_err() {return move sent2;}
+        let final_r=self.read_message();
+        if final_r.is_err() {
+            return Result<long long,int>.err(final_r.unwrap_err());
+        }
+        let final_message=final_r.take();
+        if final_message.byte_at(0)==69 {
+            self.last_error.clear();
+            self.last_error.append_owned(
+                pg_error_text(final_message.clone()));
+            return Result<long long,int>.err(1004);
+        }
+        if final_message.byte_at(0)!=82
+            || db_u32(final_message.clone(),1)!=12 {
+            return Result<long long,int>.err(1003);
+        }
+        let server_final=final_message.substring(
+            5,final_message.length());
+        let verifier_b64=pg_scram_field(server_final.clone(),"v=");
+        let server_key=hashlib_hmac_sha256(salted.clone(),
+                                           String.from("Server Key"));
+        let expected=hashlib_hmac_sha256(server_key.clone(),
+                                         auth_message.clone());
+        let expected_b64=base64_b64encode(move expected);
+        if !secrets_compare_digest(expected_b64.clone(),
+                                   verifier_b64.clone()) {
+            return Result<long long,int>.err(1003);
+        }
+        return Result<long long,int>.ok(0);
+    }
+    public function query(sql:string):Result<PgRows,int> {
+        let payload=String.from(sql);
+        payload.append_byte(0);
+        let sent=self.send_message(81,move payload);
+        if sent.is_err() {
+            return Result<PgRows,int>.err(sent.unwrap_err());
+        }
+        return self.read_rows();
+    }
+    // Context form (0.92): same contract as Redis
+    // command_ctx. On a ctx error discard the client (a
+    // late result set may still arrive); the pool must not
+    // check it back in.
+    public function query_ctx(ctx:Context,sql:string
+            ):Result<PgRows,int> {
+        if ctx.is_done() {
+            return Result<PgRows,int>.err(
+                context_client_err(ctx.clone()));
+        }
+        let remaining=ctx.remaining_ms();
+        if remaining>=0 {
+            let _set=self.conn.set_timeout_ms(remaining);
+        }
+        let result=self.query(sql);
+        if result.is_err() && ctx.is_done() {
+            return Result<PgRows,int>.err(
+                context_client_err(ctx.clone()));
+        }
+        return move result;
+    }
+    public function execute_ctx(ctx:Context,sql:string
+            ):Result<long long,int> {
+        let rows=self.query_ctx(ctx.clone(),sql);
+        if rows.is_err() {
+            return Result<long long,int>.err(
+                rows.unwrap_err());
+        }
+        let result=rows.take();
+        return Result<long long,int>.ok(result.affected);
+    }
+    // Parameterized query: $1..$n placeholders, text params,
+    // nulls[i]=1 sends NULL. No string-built SQL in the API.
+    public function query_params(sql:string,params:Vector<string>,
+                                 nulls:Vector<long long>):Result<PgRows,int> {
+        let wire=String();
+        let parse=String();
+        parse.append_byte(0);
+        parse.append(sql);
+        parse.append_byte(0);
+        parse.append_owned(db_u16_bytes(0));
+        wire.append_byte(80);
+        wire.append_owned(db_u32_bytes(parse.length()+4));
+        wire.append_owned(move parse);
+        let bind=String();
+        bind.append_byte(0);
+        bind.append_byte(0);
+        bind.append_owned(db_u16_bytes(0));
+        bind.append_owned(db_u16_bytes(params.length()));
+        for i in range(0,params.length()) {
+            if i<nulls.length() && nulls.at(i)==1 {
+                bind.append_owned(db_u32_bytes(4294967295));
+            }else {
+                let value=params.at(i);
+                bind.append_owned(db_u32_bytes((long long)len(value)));
+                bind.append(value);
+            }
+        }
+        bind.append_owned(db_u16_bytes(0));
+        wire.append_byte(66);
+        wire.append_owned(db_u32_bytes(bind.length()+4));
+        wire.append_owned(move bind);
+        let describe=String();
+        describe.append_byte(80);
+        describe.append_byte(0);
+        wire.append_byte(68);
+        wire.append_owned(db_u32_bytes(describe.length()+4));
+        wire.append_owned(move describe);
+        let execute=String();
+        execute.append_byte(0);
+        execute.append_owned(db_u32_bytes(0));
+        wire.append_byte(69);
+        wire.append_owned(db_u32_bytes(execute.length()+4));
+        wire.append_owned(move execute);
+        wire.append_byte(83);
+        wire.append_owned(db_u32_bytes(4));
+        let sent=self.conn.sendall(move wire);
+        if sent.is_err() {
+            return Result<PgRows,int>.err(sent.unwrap_err());
+        }
+        return self.read_rows();
+    }
+    // Named prepared statement (0.93, for std/sql): Parse
+    // once under name, Bind/Describe/Execute per call,
+    // Close statement on demand. Params are text + nulls,
+    // same contract as query_params.
+    public function prepare_named(name:string,sql:string)
+            :Result<long long,int> {
+        let parse=String();
+        parse.append(name);
+        parse.append_byte(0);
+        parse.append(sql);
+        parse.append_byte(0);
+        parse.append_owned(db_u16_bytes(0));
+        let wire=String();
+        wire.append_byte(80);
+        wire.append_owned(db_u32_bytes(parse.length()+4));
+        wire.append_owned(move parse);
+        wire.append_byte(83);
+        wire.append_owned(db_u32_bytes(4));
+        let sent=self.conn.sendall(move wire);
+        if sent.is_err() {return move sent;}
+        let rows=self.read_rows();
+        if rows.is_err() {
+            return Result<long long,int>.err(
+                rows.unwrap_err());
+        }
+        return Result<long long,int>.ok(0);
+    }
+    public function query_named(name:string,
+            params:Vector<string>,
+            nulls:Vector<long long>):Result<PgRows,int> {
+        let wire=String();
+        let bind=String();
+        bind.append_byte(0);
+        bind.append(name);
+        bind.append_byte(0);
+        bind.append_owned(db_u16_bytes(0));
+        bind.append_owned(db_u16_bytes(params.length()));
+        for i in range(0,params.length()) {
+            if i<nulls.length() && nulls.at(i)==1 {
+                bind.append_owned(db_u32_bytes(4294967295));
+            }else {
+                let value=params.at(i);
+                bind.append_owned(
+                    db_u32_bytes((long long)len(value)));
+                bind.append(value);
+            }
+        }
+        bind.append_owned(db_u16_bytes(0));
+        wire.append_byte(66);
+        wire.append_owned(db_u32_bytes(bind.length()+4));
+        wire.append_owned(move bind);
+        let describe=String();
+        describe.append_byte(80);
+        describe.append_byte(0);
+        wire.append_byte(68);
+        wire.append_owned(db_u32_bytes(describe.length()+4));
+        wire.append_owned(move describe);
+        let execute=String();
+        execute.append_byte(0);
+        execute.append_owned(db_u32_bytes(0));
+        wire.append_byte(69);
+        wire.append_owned(db_u32_bytes(execute.length()+4));
+        wire.append_owned(move execute);
+        wire.append_byte(83);
+        wire.append_owned(db_u32_bytes(4));
+        let sent=self.conn.sendall(move wire);
+        if sent.is_err() {
+            return Result<PgRows,int>.err(sent.unwrap_err());
+        }
+        return self.read_rows();
+    }
+    public function close_named(name:string):void {
+        let payload=String();
+        payload.append_byte(83);
+        payload.append(name);
+        payload.append_byte(0);
+        let wire=String();
+        wire.append_byte(67);
+        wire.append_owned(db_u32_bytes(payload.length()+4));
+        wire.append_owned(move payload);
+        wire.append_byte(83);
+        wire.append_owned(db_u32_bytes(4));
+        let sent=self.conn.sendall(move wire);
+        if sent.is_ok() {
+            let _rows=self.read_rows();
+        }
+    }
+    public function read_rows():Result<PgRows,int> {
+        let rows=PgRows();
+        while true {
+            let message_r=self.read_message();
+            if message_r.is_err() {
+                return Result<PgRows,int>.err(
+                    message_r.unwrap_err());
+            }
+            let message=message_r.take();
+            let kind=message.byte_at(0);
+            if kind==84 {
+                let count=(long long)message.byte_at(1)*256
+                    +(long long)message.byte_at(2);
+                let at:long long=3;
+                for i in range(0,count) {
+                    let name=db_cstring(message.clone(),at);
+                    rows.columns.push(name.to_string());
+                    // RowDescription field: table OID u32,
+                    // attr u16, type OID u32, typlen i16,
+                    // typmod i32, format i16 (18 bytes).
+                    rows.col_types.push(db_u32(
+                        message.clone(),
+                        at+name.length()+1+6));
+                    at=at+name.length()+1+18;
+                }
+            }else {
+                if kind==68 {
+                    let count=(long long)message.byte_at(1)*256
+                        +(long long)message.byte_at(2);
+                    let at:long long=3;
+                    for i in range(0,count) {
+                        let length=db_u32(message.clone(),at);
+                        at=at+4;
+                        if length==4294967295 {
+                            rows.cells.push("");
+                            rows.nulls.push(1);
+                        }else {
+                            let cell=message.substring(
+                                at,at+length);
+                            rows.cells.push(cell.to_string());
+                            rows.nulls.push(0);
+                            at=at+length;
+                        }
+                    }
+                }else {
+                    if kind==67 {
+                        let tag=message.substring(
+                            1,message.length()-1);
+                        rows.affected=pg_affected(tag.clone());
+                    }else {
+                        if kind==69 {
+                            rows.error.clear();
+                            rows.error.append_owned(
+                                pg_error_text(message.clone()));
+                            self.last_error.clear();
+                            self.last_error.append_owned(
+                                rows.error.clone());
+                        }else {
+                            if kind==90 {
+                                self.txn_status=
+                                    (long long)message.byte_at(1);
+                                if rows.error.length()>0 {
+                                    return Result<PgRows,int>.err(
+                                        1004);
+                                }
+                                return Result<PgRows,int>.ok(
+                                    move rows);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Result<PgRows,int>.err(5);
+    }
+    public function execute(sql:string):Result<long long,int> {
+        let rows=self.query(sql);
+        if rows.is_err() {
+            return Result<long long,int>.err(rows.unwrap_err());
+        }
+        let result=rows.take();
+        return Result<long long,int>.ok(result.affected);
+    }
+    public function begin():Result<long long,int> {
+        return self.execute("BEGIN");
+    }
+    public function commit():Result<long long,int> {
+        return self.execute("COMMIT");
+    }
+    public function rollback():Result<long long,int> {
+        return self.execute("ROLLBACK");
+    }
+    public function close():void {
+        let _sent=self.send_message(88,String());
+        self.conn.close();
+    }
+}
+function pg_error_text(message:String):String {
+    let out=String();
+    let at:long long=1;
+    while at<message.length() && message.byte_at(at)!=0 {
+        let field=message.byte_at(at);
+        let value=db_cstring(message.clone(),at+1);
+        if field==67 || field==77 {
+            if out.length()>0 {out.append(": ");}
+            out.append_owned(value.clone());
+        }
+        at=at+1+value.length()+1;
+    }
+    if out.length()==0 {out.append("postgres error");}
+    return move out;
+}
+function pg_affected(tag:String):long long {
+    let last_space:long long=-1;
+    for i in range(0,tag.length()) {
+        if tag.byte_at(i)==32 {last_space=i;}
+    }
+    if last_space<0 {return 0;}
+    let tail=tag.substring(last_space+1,tag.length());
+    let parsed=pyi_parse_i64(tail.to_string());
+    if parsed.is_err() {return 0;}
+    return parsed.unwrap();
+}
+function pg_scram_field(text:String,key:string):String {
+    let at:long long=0;
+    while at<text.length() {
+        let end=at;
+        while end<text.length() && text.byte_at(end)!=44 {
+            end=end+1;
+        }
+        let part=text.substring(at,end);
+        if part.starts_with_text(key) {
+            return part.substring((long long)len(key),
+                                  part.length());
+        }
+        at=end+1;
+    }
+    return String();
+}
+function pg_xor(a:String,b:String):String {
+    let out=String();
+    for i in range(0,a.length()) {
+        out.append_byte((unsigned char)(
+            (long long)a.byte_at(i) ^ (long long)b.byte_at(i)));
+    }
+    return move out;
+}
+function pg_connect(host:string,port:long long,user:string,
+                    database:string,password:string,
+                    timeout_ms:long long):Result<PgClient,int> {
+    let conn=db_connect(host,port,timeout_ms);
+    if conn.is_err() {
+        return Result<PgClient,int>.err(conn.unwrap_err());
+    }
+    let client=PgClient(conn.take());
+    let started=client.startup(user,database,password);
+    if started.is_err() {
+        return Result<PgClient,int>.err(started.unwrap_err());
+    }
+    return Result<PgClient,int>.ok(move client);
+}
+function pg_connect_tls(host:string,port:long long,user:string,
+                        database:string,password:string,
+                        timeout_ms:long long):Result<PgClient,int> {
+    let conn=db_connect(host,port,timeout_ms);
+    if conn.is_err() {
+        return Result<PgClient,int>.err(conn.unwrap_err());
+    }
+    let plain=conn.take();
+    let request=String();
+    request.append_owned(db_u32_bytes(8));
+    request.append_owned(db_u32_bytes(80877103));
+    let sent=plain.sendall(move request);
+    if sent.is_err() {
+        return Result<PgClient,int>.err(sent.unwrap_err());
+    }
+    let answer=plain.recv_exactly(1);
+    if answer.is_err() {
+        return Result<PgClient,int>.err(answer.unwrap_err());
+    }
+    let byte=answer.take();
+    if byte.byte_at(0)!=83 {
+        return Result<PgClient,int>.err(1006);
+    }
+    let sock=plain.take_plain();
+    if sock.is_none() {return Result<PgClient,int>.err(5);}
+    let context=ssl_create_default_context();
+    if context.is_err() {
+        return Result<PgClient,int>.err(context.unwrap_err());
+    }
+    let ctx=context.take();
+    let wrapped=ctx.wrap_socket(sock.take(),host);
+    if wrapped.is_err() {
+        return Result<PgClient,int>.err(wrapped.unwrap_err());
+    }
+    let client=PgClient(DbConn.from_tls(wrapped.take()));
+    let started=client.startup(user,database,password);
+    if started.is_err() {
+        return Result<PgClient,int>.err(started.unwrap_err());
+    }
+    return Result<PgClient,int>.ok(move client);
+}
+// Connection pool: checkout/checkin by move; caller returns
+// the client or drops it (pool refills on next checkout).
+class PgPool {
+    public let idle:Vector<PgClient>;
+    public let host:String;
+    public let port:long long;
+    public let user:String;
+    public let database:String;
+    public let password:String;
+    public let max_size:long long;
+    public let created:long long;
+    public constructor(host:string,port:long long,user:string,
+                       database:string,password:string,
+                       max_size:long long) {
+        self.idle=Vector<PgClient>();
+        self.host=String.from(host);
+        self.port=port;
+        self.user=String.from(user);
+        self.database=String.from(database);
+        self.password=String.from(password);
+        self.max_size=max_size;
+        self.created=0;
+    }
+    public function checkout():Result<PgClient,int> {
+        if self.idle.length()>0 {
+            return Result<PgClient,int>.ok(self.idle.pop());
+        }
+        if self.created>=self.max_size {
+            return Result<PgClient,int>.err(11);
+        }
+        let client=pg_connect(self.host.to_string(),self.port,
+                              self.user.to_string(),
+                              self.database.to_string(),
+                              self.password.to_string(),10000);
+        if client.is_ok() {self.created=self.created+1;}
+        return move client;
+    }
+    // Context checkout (0.92): fails fast when done; a new
+    // connection's connect timeout is the remaining time.
+    public function checkout_ctx(ctx:Context
+            ):Result<PgClient,int> {
+        if ctx.is_done() {
+            return Result<PgClient,int>.err(
+                context_client_err(ctx.clone()));
+        }
+        if self.idle.length()>0 {
+            return Result<PgClient,int>.ok(self.idle.pop());
+        }
+        if self.created>=self.max_size {
+            return Result<PgClient,int>.err(11);
+        }
+        let timeout:long long=10000;
+        let remaining=ctx.remaining_ms();
+        if remaining>=0 && remaining<timeout {
+            timeout=remaining;
+        }
+        let client=pg_connect(self.host.to_string(),self.port,
+                              self.user.to_string(),
+                              self.database.to_string(),
+                              self.password.to_string(),timeout);
+        if client.is_ok() {self.created=self.created+1;}
+        if client.is_err() && ctx.is_done() {
+            return Result<PgClient,int>.err(
+                context_client_err(ctx.clone()));
+        }
+        return move client;
+    }
+    public function checkin(client:PgClient):void {
+        if self.idle.length()<self.max_size {
+            self.idle.push(move client);
+        }else {
+            client.close();
+            self.created=self.created-1;
+            pg_consume_client(move client);
+        }
+    }
+}
+function pg_consume_client(client:PgClient):void {
+}
+function pg_consume_rows(rows:PgRows):void {
+}
+// Migrations: versions+sql parallel vectors, applied in order
+// inside transactions, recorded in _nix_migrations.
+function pg_migrate(client:PgClient,versions:Vector<string>,
+                    statements:Vector<string>):Result<long long,int> {
+    let created=client.execute(
+        "CREATE TABLE IF NOT EXISTS _nix_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
+    if created.is_err() {return move created;}
+    let applied:long long=0;
+    for i in range(0,versions.length()) {
+        let params=Vector<string>();
+        params.push(versions.at(i));
+        let nulls=Vector<long long>();
+        nulls.push(0);
+        let found=client.query_params(
+            "SELECT version FROM _nix_migrations WHERE version=$1",
+            move params,move nulls);
+        if found.is_err() {
+            return Result<long long,int>.err(found.unwrap_err());
+        }
+        let rows=found.take();
+        if rows.row_count()>0 {continue;}
+        let begun=client.begin();
+        if begun.is_err() {return move begun;}
+        let ran=client.execute(statements.at(i));
+        if ran.is_err() {
+            let _rolled=client.rollback();
+            return move ran;
+        }
+        let insert_params=Vector<string>();
+        insert_params.push(versions.at(i));
+        let insert_nulls=Vector<long long>();
+        insert_nulls.push(0);
+        let inserted=client.query_params(
+            "INSERT INTO _nix_migrations(version) VALUES($1)",
+            move insert_params,move insert_nulls);
+        if inserted.is_err() {
+            let _rolled=client.rollback();
+            return Result<long long,int>.err(
+                inserted.unwrap_err());
+        }
+        let committed=client.commit();
+        if committed.is_err() {return move committed;}
+        applied=applied+1;
+    }
+    return Result<long long,int>.ok(applied);
+}

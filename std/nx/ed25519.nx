@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: MIT
+// Ed25519 signatures (RFC 8032), pure Nox (0.112 crypto
+// depth). Extended twisted-Edwards coordinates over
+// p = 2^255-19, fixed-length scalar multiplication with
+// mask selection. Verification is cofactorless
+// ([S]B = R + [H(R,A,M)]A) with S < L enforced and
+// small-order A/R rejected. This replaces the registry's
+// pure-Python Ed25519 for Nox programs; tools/ed25519.py
+// remains for the Python client.
+// Errors: err 1 invalid key/signature, err 5 RNG unavailable.
+import "../string.nx";
+import "../vector.nx";
+import "../outcome.nx";
+import "bignum.nx";
+import "crypto_hash.nx";
+import "crypto_rng.nx";
+import "ct.nx";
+import "der.nx";
+import "x25519.nx";
+
+function ed25519_order():Vector<long long> {
+    let r=bn_from_hex(
+        "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed");
+    if r.is_err() {return bn_zero();}
+    return r.take();
+}
+class EdPoint {
+    public let x:Vector<long long>;
+    public let y:Vector<long long>;
+    public let z:Vector<long long>;
+    public let t:Vector<long long>;
+    public constructor(x:Vector<long long>,
+            y:Vector<long long>,z:Vector<long long>,
+            t:Vector<long long>) {
+        self.x=move x;self.y=move y;self.z=move z;self.t=move t;
+    }
+}
+class EdContext {
+    public let mont:BnMont;
+    public let d_m:Vector<long long>;
+    public let d2_m:Vector<long long>;
+    public let bx_m:Vector<long long>;
+    public let by_m:Vector<long long>;
+    public constructor(mont:BnMont,d_m:Vector<long long>,
+            d2_m:Vector<long long>,bx_m:Vector<long long>,
+            by_m:Vector<long long>) {
+        self.mont=move mont;self.d_m=move d_m;
+        self.d2_m=move d2_m;self.bx_m=move bx_m;
+        self.by_m=move by_m;
+    }
+    public const function identity():EdPoint {
+        return EdPoint(bn_zero(),self.mont.one.clone(),
+            self.mont.one.clone(),bn_zero());
+    }
+    public const function base():EdPoint {
+        let t=self.mont.mul(self.bx_m.clone(),self.by_m.clone());
+        return EdPoint(self.bx_m.clone(),self.by_m.clone(),
+            self.mont.one.clone(),move t);
+    }
+    public const function add(pt:EdPoint,qt:EdPoint):EdPoint {
+        let a=self.mont.mul(
+            self.mont.sub(pt.y.clone(),pt.x.clone()),
+            self.mont.sub(qt.y.clone(),qt.x.clone()));
+        let b=self.mont.mul(
+            self.mont.add(pt.y.clone(),pt.x.clone()),
+            self.mont.add(qt.y.clone(),qt.x.clone()));
+        let c=self.mont.mul(self.d2_m.clone(),
+            self.mont.mul(pt.t.clone(),qt.t.clone()));
+        let dd=self.mont.mul(pt.z.clone(),qt.z.clone());
+        let d2=self.mont.add(dd.clone(),dd.clone());
+        let e=self.mont.sub(b.clone(),a.clone());
+        let f=self.mont.sub(d2.clone(),c.clone());
+        let g=self.mont.add(d2.clone(),c.clone());
+        let h=self.mont.add(b.clone(),a.clone());
+        return EdPoint(
+            self.mont.mul(e.clone(),f.clone()),
+            self.mont.mul(g.clone(),h.clone()),
+            self.mont.mul(f.clone(),g.clone()),
+            self.mont.mul(e.clone(),h.clone()));
+    }
+    public const function dbl(pt:EdPoint):EdPoint {
+        let a=self.mont.sqr(pt.x.clone());
+        let b=self.mont.sqr(pt.y.clone());
+        let zsq=self.mont.sqr(pt.z.clone());
+        let c=self.mont.add(zsq.clone(),zsq.clone());
+        let dd=self.mont.neg(a.clone());
+        let xy=self.mont.add(pt.x.clone(),pt.y.clone());
+        let e=self.mont.sub(
+            self.mont.sub(self.mont.sqr(move xy),a.clone()),
+            b.clone());
+        let g=self.mont.add(dd.clone(),b.clone());
+        let f=self.mont.sub(g.clone(),c.clone());
+        let h=self.mont.sub(dd.clone(),b.clone());
+        return EdPoint(
+            self.mont.mul(e.clone(),f.clone()),
+            self.mont.mul(g.clone(),h.clone()),
+            self.mont.mul(f.clone(),g.clone()),
+            self.mont.mul(e.clone(),h.clone()));
+    }
+    public const function select_pt(mask:long long,
+            a:EdPoint,b:EdPoint):EdPoint {
+        return EdPoint(
+            self.mont.select(mask,a.x.clone(),b.x.clone()),
+            self.mont.select(mask,a.y.clone(),b.y.clone()),
+            self.mont.select(mask,a.z.clone(),b.z.clone()),
+            self.mont.select(mask,a.t.clone(),b.t.clone()));
+    }
+    // Fixed 256-iteration scalar multiplication.
+    public const function scalar_mul(k:Vector<long long>,
+            pt:EdPoint):EdPoint {
+        let result=self.identity();
+        let i:long long=255;
+        while i>=0 {
+            let doubled=self.dbl(EdPoint(result.x.clone(),
+                result.y.clone(),result.z.clone(),
+                result.t.clone()));
+            let cand=self.add(EdPoint(doubled.x.clone(),
+                doubled.y.clone(),doubled.z.clone(),
+                doubled.t.clone()),
+                EdPoint(pt.x.clone(),pt.y.clone(),pt.z.clone(),
+                    pt.t.clone()));
+            let mask:long long=0;
+            if bn_test_bit(k.clone(),i) {mask=67108863;}
+            let next=self.select_pt(mask,
+                EdPoint(cand.x.clone(),cand.y.clone(),
+                    cand.z.clone(),cand.t.clone()),
+                EdPoint(doubled.x.clone(),doubled.y.clone(),
+                    doubled.z.clone(),doubled.t.clone()));
+            result.x.clear();result.x.extend(next.x.clone());
+            result.y.clear();result.y.extend(next.y.clone());
+            result.z.clear();result.z.extend(next.z.clone());
+            result.t.clear();result.t.extend(next.t.clone());
+            i=i-1;
+        }
+        return move result;
+    }
+    public const function encode(pt:EdPoint):String {
+        let zinv=self.mont.inv(pt.z.clone());
+        let x_m=self.mont.mul(pt.x.clone(),zinv.clone());
+        let y_m=self.mont.mul(pt.y.clone(),zinv.clone());
+        let x=self.mont.from_mont(move x_m);
+        let y=self.mont.from_mont(move y_m);
+        let out=xi_bn_to_le(y.clone(),32);
+        if bn_is_odd(x.clone()) {
+            out.set_byte(31,out.byte_at(31)|128);
+        }
+        return move out;
+    }
+    public const function is_identity(pt:EdPoint):bool {
+        // X == 0 and Y == Z (projective identity check).
+        let x_plain=self.mont.from_mont(pt.x.clone());
+        let diff=self.mont.sub(pt.y.clone(),pt.z.clone());
+        let diff_or:long long=0;
+        for j in range(0,self.mont.n) {
+            diff_or=diff_or|diff.at(j);
+        }
+        return bn_is_zero(x_plain.clone()) && diff_or==0;
+    }
+    public const function is_small_order(pt:EdPoint):bool {
+        let p2=self.dbl(EdPoint(pt.x.clone(),pt.y.clone(),
+            pt.z.clone(),pt.t.clone()));
+        let p4=self.dbl(move p2);
+        let p8=self.dbl(move p4);
+        return self.is_identity(move p8);
+    }
+}
+function ed25519_context():Result<EdContext,int> {
+    let mont_r=bn_mont_new(x25519_prime());
+    if mont_r.is_err() {return Result<EdContext,int>.err(1);}
+    let mont=mont_r.take();
+    let d_r=bn_from_hex(
+        "52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3");
+    let bx_r=bn_from_hex(
+        "216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51a");
+    let by_r=bn_from_hex(
+        "6666666666666666666666666666666666666666666666666666666666666658");
+    if d_r.is_err() || bx_r.is_err() || by_r.is_err() {
+        return Result<EdContext,int>.err(1);
+    }
+    let d_m=mont.to_mont(d_r.take());
+    let d2_m=mont.add(d_m.clone(),d_m.clone());
+    let bx_m=mont.to_mont(bx_r.take());
+    let by_m=mont.to_mont(by_r.take());
+    return Result<EdContext,int>.ok(EdContext(move mont,
+        move d_m,move d2_m,move bx_m,move by_m));
+}
+function edi_decode_point(ctx:EdContext,encoded:String)
+        :Result<EdPoint,int> {
+    if encoded.length()!=32 {
+        return Result<EdPoint,int>.err(1);
+    }
+    let sign=(encoded.byte_at(31)&128)!=0;
+    let y_bytes=encoded.clone();
+    y_bytes.set_byte(31,y_bytes.byte_at(31)&127);
+    let y=xi_le_to_bn(move y_bytes);
+    if bn_cmp(y.clone(),x25519_prime())>=0 {
+        return Result<EdPoint,int>.err(1);
+    }
+    let y_m=ctx.mont.to_mont(y.clone());
+    let y2=ctx.mont.sqr(y_m.clone());
+    // x^2 = (y^2-1)/(d y^2+1)
+    let num=ctx.mont.sub(y2.clone(),ctx.mont.one.clone());
+    let den=ctx.mont.add(
+        ctx.mont.mul(ctx.d_m.clone(),y2.clone()),
+        ctx.mont.one.clone());
+    let den_inv=ctx.mont.inv(den.clone());
+    let xx=ctx.mont.mul(num.clone(),den_inv.clone());
+    // x = xx^((p+3)/8); multiply by sqrt(-1) if needed.
+    let exp_r=bn_from_hex(
+        "0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe");
+    if exp_r.is_err() {return Result<EdPoint,int>.err(1);}
+    let x_m=ctx.mont.pow(xx.clone(),exp_r.take());
+    let x2=ctx.mont.sqr(x_m.clone());
+    let diff=ctx.mont.sub(x2.clone(),xx.clone());
+    let diff_or:long long=0;
+    for j in range(0,ctx.mont.n) {
+        diff_or=diff_or|diff.at(j);
+    }
+    let x_final=x_m.clone();
+    if diff_or!=0 {
+        let i_r=bn_from_hex(
+            "2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0");
+        if i_r.is_err() {return Result<EdPoint,int>.err(1);}
+        let i_m=ctx.mont.to_mont(i_r.take());
+        let x_alt=ctx.mont.mul(x_m.clone(),i_m.clone());
+        let x2_alt=ctx.mont.sqr(x_alt.clone());
+        let diff2=ctx.mont.sub(x2_alt.clone(),xx.clone());
+        let diff2_or:long long=0;
+        for j in range(0,ctx.mont.n) {
+            diff2_or=diff2_or|diff2.at(j);
+        }
+        if diff2_or!=0 {return Result<EdPoint,int>.err(1);}
+        x_final.clear();x_final.extend(move x_alt);
+    }
+    let x_plain=ctx.mont.from_mont(x_final.clone());
+    if bn_is_zero(x_plain.clone()) && sign {
+        return Result<EdPoint,int>.err(1);
+    }
+    if bn_is_odd(x_plain.clone())!=sign {
+        let neg=ctx.mont.neg(x_final.clone());
+        x_final.clear();x_final.extend(move neg);
+    }
+    let t=ctx.mont.mul(x_final.clone(),y_m.clone());
+    return Result<EdPoint,int>.ok(EdPoint(move x_final,
+        move y_m,ctx.mont.one.clone(),move t));
+}
+class EdKeyPair {
+    public let seed:String;
+    public let public_key:String;
+    public constructor(seed:String,public_key:String) {
+        self.seed=move seed;self.public_key=move public_key;
+    }
+    public function wipe():void {
+        for i in range(0,self.seed.length()) {
+            self.seed.set_byte(i,0);
+        }
+        self.seed.clear();
+    }
+}
+function edi_clamped_scalar(hash:String):Vector<long long> {
+    let a=hash.substring(0,32);
+    a.set_byte(0,a.byte_at(0)&248);
+    a.set_byte(31,(a.byte_at(31)&63)|64);
+    return xi_le_to_bn(move a);
+}
+function ed25519_public_from_seed(seed:String)
+        :Result<String,int> {
+    if seed.length()!=32 {return Result<String,int>.err(1);}
+    let ctx_r=ed25519_context();
+    if ctx_r.is_err() {return Result<String,int>.err(1);}
+    let ctx=ctx_r.take();
+    let hash=crypto_sha512(seed.clone());
+    let scalar=edi_clamped_scalar(move hash);
+    let pt=ctx.scalar_mul(move scalar,ctx.base());
+    return Result<String,int>.ok(ctx.encode(move pt));
+}
+function ed25519_generate_with_random(random:String)
+        :Result<EdKeyPair,int> {
+    if random.length()!=32 {
+        return Result<EdKeyPair,int>.err(1);
+    }
+    let pub_r=ed25519_public_from_seed(random.clone());
+    if pub_r.is_err() {return Result<EdKeyPair,int>.err(1);}
+    return Result<EdKeyPair,int>.ok(
+        EdKeyPair(move random,pub_r.take()));
+}
+function ed25519_generate():Result<EdKeyPair,int> {
+    let rb=crypto_random_bytes(32);
+    if rb.is_err() {return Result<EdKeyPair,int>.err(5);}
+    return ed25519_generate_with_random(rb.take());
+}
+function ed25519_sign(seed:String,message:String)
+        :Result<String,int> {
+    if seed.length()!=32 {return Result<String,int>.err(1);}
+    let ctx_r=ed25519_context();
+    if ctx_r.is_err() {return Result<String,int>.err(1);}
+    let ctx=ctx_r.take();
+    let hash=crypto_sha512(seed.clone());
+    let scalar=edi_clamped_scalar(hash.clone());
+    let pub_pt=ctx.scalar_mul(scalar.clone(),ctx.base());
+    let public_key=ctx.encode(move pub_pt);
+    let nonce_input=hash.substring(32,64);
+    nonce_input.append_owned(message.clone());
+    let r_hash=crypto_sha512(move nonce_input);
+    let r_full=xi_le_to_bn(move r_hash);
+    let r_r=bn_mod(r_full.clone(),ed25519_order());
+    if r_r.is_err() {return Result<String,int>.err(1);}
+    let r=r_r.take();
+    let r_pt=ctx.scalar_mul(r.clone(),ctx.base());
+    let r_enc=ctx.encode(move r_pt);
+    let k_input=r_enc.clone();
+    k_input.append_owned(public_key.clone());
+    k_input.append_owned(message.clone());
+    let k_hash=crypto_sha512(move k_input);
+    let k_full=xi_le_to_bn(move k_hash);
+    let k_r=bn_mod(k_full.clone(),ed25519_order());
+    if k_r.is_err() {return Result<String,int>.err(1);}
+    let k=k_r.take();
+    let s_full=bn_add(r.clone(),
+        bn_mul(k.clone(),scalar.clone()));
+    let s_r=bn_mod(move s_full,ed25519_order());
+    if s_r.is_err() {return Result<String,int>.err(1);}
+    let out=r_enc.clone();
+    out.append_owned(xi_bn_to_le(s_r.take(),32));
+    return Result<String,int>.ok(move out);
+}
+function ed25519_verify(public_key:String,message:String,
+        signature:String):Result<bool,int> {
+    if public_key.length()!=32 || signature.length()!=64 {
+        return Result<bool,int>.err(1);
+    }
+    let ctx_r=ed25519_context();
+    if ctx_r.is_err() {return Result<bool,int>.err(1);}
+    let ctx=ctx_r.take();
+    let s=xi_le_to_bn(signature.substring(32,64));
+    if bn_cmp(s.clone(),ed25519_order())>=0 {
+        return Result<bool,int>.ok(false);
+    }
+    let a_r=edi_decode_point(move ctx,public_key.clone());
+    if a_r.is_err() {return Result<bool,int>.err(1);}
+    let a_pt=a_r.take();
+    let ctx2_r=ed25519_context();
+    let ctx2=ctx2_r.take();
+    if ctx2.is_small_order(EdPoint(a_pt.x.clone(),
+            a_pt.y.clone(),a_pt.z.clone(),a_pt.t.clone())) {
+        return Result<bool,int>.ok(false);
+    }
+    let r_enc=signature.substring(0,32);
+    let r_r=edi_decode_point(move ctx2,r_enc.clone());
+    if r_r.is_err() {return Result<bool,int>.err(1);}
+    let r_pt=r_r.take();
+    let ctx3_r=ed25519_context();
+    let ctx3=ctx3_r.take();
+    if ctx3.is_small_order(EdPoint(r_pt.x.clone(),
+            r_pt.y.clone(),r_pt.z.clone(),r_pt.t.clone())) {
+        return Result<bool,int>.ok(false);
+    }
+    let k_input=r_enc.clone();
+    k_input.append_owned(public_key.clone());
+    k_input.append_owned(message.clone());
+    let k_hash=crypto_sha512(move k_input);
+    let k_full=xi_le_to_bn(move k_hash);
+    let k_r=bn_mod(k_full.clone(),ed25519_order());
+    if k_r.is_err() {return Result<bool,int>.err(1);}
+    let k=k_r.take();
+    let lhs=ctx3.scalar_mul(s.clone(),ctx3.base());
+    let ka=ctx3.scalar_mul(move k,move a_pt);
+    let rhs=ctx3.add(move r_pt,move ka);
+    let lhs_enc=ctx3.encode(move lhs);
+    let rhs_enc=ctx3.encode(move rhs);
+    return Result<bool,int>.ok(
+        ct_equal(move lhs_enc,move rhs_enc));
+}
+function ed25519_spki_der(public_key:String)
+        :Result<String,int> {
+    if public_key.length()!=32 {
+        return Result<String,int>.err(1);
+    }
+    let oid_r=der_oid("1.3.101.112");
+    if oid_r.is_err() {return Result<String,int>.err(1);}
+    let body=String();
+    body.append_owned(der_sequence(oid_r.take()));
+    body.append_owned(der_bit_string(move public_key));
+    return Result<String,int>.ok(der_sequence(move body));
+}
+function ed25519_pkcs8_der(seed:String):Result<String,int> {
+    if seed.length()!=32 {return Result<String,int>.err(1);}
+    let oid_r=der_oid("1.3.101.112");
+    if oid_r.is_err() {return Result<String,int>.err(1);}
+    let body=String();
+    body.append_owned(der_integer_long(0));
+    body.append_owned(der_sequence(oid_r.take()));
+    body.append_owned(der_octet_string(
+        der_octet_string(move seed)));
+    return Result<String,int>.ok(der_sequence(move body));
+}

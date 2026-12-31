@@ -1,0 +1,947 @@
+// SPDX-License-Identifier: MIT
+// Unified database/sql types (0.93): the Go database/sql
+// value/rows/result/config surface in Nox shape. Drivers
+// (PostgreSQL/MySQL/SQLite wire code) live behind
+// std/sql_conn.nx; the pool/Tx/Stmt surface is std/sql.nx;
+// migrations are std/sql_migrate.nx. Import "std:sql" for
+// the pool surface, "std:sql_migrate" for migrations.
+//
+// Go divergences, labelled: Go's driver.Value is any; Nox
+// has no any, so arguments and scanned cells are the typed
+// SqlValue union below (null/int/double/bool/text/blob).
+// Rows are materialized by the driver layer (the existing
+// wire clients read whole result sets); next()/scan_* give
+// the Go iteration shape over the materialized set, and
+// err() reports a stored driver error. Error codes are
+// ints (Result<T,int> house style): 2000 unknown driver,
+// 2001 NULL scanned into a non-null target, 2002 scan type
+// mismatch, 2003 closed DB/conn/stmt, 2004 pool wait
+// timeout, 2005 bad DSN/config, 2006 migration checksum or
+// ordering problem, 2007 no rows (Go sql.ErrNoRows), 2008
+// transaction already finished, 2009 statement closed,
+// 2010 argument count mismatch. Context errors keep the
+// 0.92 codes 1004 cancelled / 1005 deadline.
+import "option.nx";
+import "result.nx";
+import "string.nx";
+import "vector.nx";
+import "nx/common.nx";
+import "nx/time.nx";
+
+// ---- Go sql.Null* shapes ----
+class SqlNullInt {
+    public let valid:bool;
+    public let value:long long;
+    public constructor(valid:bool,value:long long) {
+        self.valid=valid;
+        self.value=value;
+    }
+}
+class SqlNullDouble {
+    public let valid:bool;
+    public let value:double;
+    public constructor(valid:bool,value:double) {
+        self.valid=valid;
+        self.value=value;
+    }
+}
+class SqlNullBool {
+    public let valid:bool;
+    public let value:bool;
+    public constructor(valid:bool,value:bool) {
+        self.valid=valid;
+        self.value=value;
+    }
+}
+class SqlNullText {
+    public let valid:bool;
+    public let value:String;
+    public constructor(valid:bool,value:String) {
+        self.valid=valid;
+        self.value=move value;
+    }
+    public function clone():SqlNullText {
+        return SqlNullText(self.valid,self.value.clone());
+    }
+}
+
+// ---- SqlValue: one typed argument / cell ----
+class SqlValue {
+    public let kind:long long;
+    public let int_value:long long;
+    public let double_value:double;
+    public let bool_value:bool;
+    public let text_value:String;
+    public constructor(kind:long long,int_value:long long,
+                       double_value:double,bool_value:bool,
+                       text_value:String) {
+        self.kind=kind;
+        self.int_value=int_value;
+        self.double_value=double_value;
+        self.bool_value=bool_value;
+        self.text_value=move text_value;
+    }
+    public function clone():SqlValue {
+        return SqlValue(self.kind,self.int_value,
+            self.double_value,self.bool_value,
+            self.text_value.clone());
+    }
+    public const function is_null():bool {return self.kind==0;}
+    public const function type_name():String {
+        if self.kind==0 {return String.from("null");}
+        if self.kind==1 {return String.from("int");}
+        if self.kind==2 {return String.from("double");}
+        if self.kind==3 {return String.from("bool");}
+        if self.kind==4 {return String.from("text");}
+        return String.from("blob");
+    }
+    // Typed scans. NULL into a non-null target is 2001;
+    // a value that cannot convert is 2002. Conversions
+    // follow Go's convertAssign where Nox types allow:
+    // int<->double, bool<->int(0/1), text parses to
+    // int/double/bool, anything renders to text, blob and
+    // text interchange as bytes.
+    public const function as_int():Result<long long,int> {
+        if self.kind==0 {
+            return Result<long long,int>.err(2001);
+        }
+        if self.kind==1 {
+            return Result<long long,int>.ok(self.int_value);
+        }
+        if self.kind==2 {
+            return Result<long long,int>.ok(
+                (long long)self.double_value);
+        }
+        if self.kind==3 {
+            if self.bool_value {
+                return Result<long long,int>.ok(1);
+            }
+            return Result<long long,int>.ok(0);
+        }
+        return pyi_parse_i64(self.text_value.to_string());
+    }
+    public const function as_double():Result<double,int> {
+        if self.kind==0 {
+            return Result<double,int>.err(2001);
+        }
+        if self.kind==2 {
+            return Result<double,int>.ok(self.double_value);
+        }
+        if self.kind==1 {
+            return Result<double,int>.ok(
+                (double)self.int_value);
+        }
+        if self.kind==3 {
+            if self.bool_value {
+                return Result<double,int>.ok(1.0);
+            }
+            return Result<double,int>.ok(0.0);
+        }
+        let parsed=pyi_parse_double(
+            self.text_value.to_string());
+        if parsed.is_err() {
+            return Result<double,int>.err(2002);
+        }
+        return move parsed;
+    }
+    public const function as_bool():Result<bool,int> {
+        if self.kind==0 {return Result<bool,int>.err(2001);}
+        if self.kind==3 {
+            return Result<bool,int>.ok(self.bool_value);
+        }
+        if self.kind==1 {
+            if self.int_value==0 {
+                return Result<bool,int>.ok(false);
+            }
+            if self.int_value==1 {
+                return Result<bool,int>.ok(true);
+            }
+            return Result<bool,int>.err(2002);
+        }
+        if self.kind==4 {
+            let text=self.text_value.lower();
+            if text.equals_text("true")
+                || text.equals_text("t")
+                || text.equals_text("1") {
+                return Result<bool,int>.ok(true);
+            }
+            if text.equals_text("false")
+                || text.equals_text("f")
+                || text.equals_text("0") {
+                return Result<bool,int>.ok(false);
+            }
+        }
+        return Result<bool,int>.err(2002);
+    }
+    public const function as_text():Result<String,int> {
+        if self.kind==0 {
+            return Result<String,int>.err(2001);
+        }
+        if self.kind==4 || self.kind==5 {
+            return Result<String,int>.ok(
+                self.text_value.clone());
+        }
+        if self.kind==1 {
+            return Result<String,int>.ok(
+                pyi_i64_text(self.int_value));
+        }
+        if self.kind==2 {
+            return Result<String,int>.ok(
+                pyi_double_text(self.double_value));
+        }
+        if self.bool_value {
+            return Result<String,int>.ok(
+                String.from("true"));
+        }
+        return Result<String,int>.ok(String.from("false"));
+    }
+    public const function as_blob():Result<String,int> {
+        return self.as_text();
+    }
+    // Nullable scans (Go sql.Null*): never 2001.
+    public const function as_null_int():SqlNullInt {
+        if self.kind==0 {return SqlNullInt(false,0);}
+        let value=self.as_int();
+        if value.is_err() {return SqlNullInt(false,0);}
+        return SqlNullInt(true,value.unwrap());
+    }
+    public const function as_null_double():SqlNullDouble {
+        if self.kind==0 {return SqlNullDouble(false,0.0);}
+        let value=self.as_double();
+        if value.is_err() {return SqlNullDouble(false,0.0);}
+        return SqlNullDouble(true,value.unwrap());
+    }
+    public const function as_null_bool():SqlNullBool {
+        if self.kind==0 {return SqlNullBool(false,false);}
+        let value=self.as_bool();
+        if value.is_err() {return SqlNullBool(false,false);}
+        return SqlNullBool(true,value.unwrap());
+    }
+    public const function as_null_text():SqlNullText {
+        if self.kind==0 {
+            return SqlNullText(false,String());
+        }
+        let value=self.as_text();
+        if value.is_err() {
+            return SqlNullText(false,String());
+        }
+        return SqlNullText(true,value.take());
+    }
+}
+function sql_null():SqlValue {
+    return SqlValue(0,0,0.0,false,String());
+}
+function sql_int(value:long long):SqlValue {
+    return SqlValue(1,value,0.0,false,String());
+}
+function sql_double(value:double):SqlValue {
+    return SqlValue(2,0,value,false,String());
+}
+function sql_bool(value:bool):SqlValue {
+    return SqlValue(3,0,0.0,value,String());
+}
+function sql_text(value:string):SqlValue {
+    return SqlValue(4,0,0.0,false,String.from(value));
+}
+function sql_blob(value:String):SqlValue {
+    return SqlValue(5,0,0.0,false,move value);
+}
+function sql_value_of_null_int(v:SqlNullInt):SqlValue {
+    if !v.valid {return sql_null();}
+    return sql_int(v.value);
+}
+function sql_value_of_null_double(v:SqlNullDouble)
+        :SqlValue {
+    if !v.valid {return sql_null();}
+    return sql_double(v.value);
+}
+function sql_value_of_null_bool(v:SqlNullBool):SqlValue {
+    if !v.valid {return sql_null();}
+    return sql_bool(v.value);
+}
+function sql_value_of_null_text(v:SqlNullText):SqlValue {
+    if !v.valid {return sql_null();}
+    return SqlValue(4,0,0.0,false,v.value.clone());
+}
+function sql_args():Vector<SqlValue> {
+    return Vector<SqlValue>();
+}
+
+// ---- SqlResult (Go sql.Result) ----
+class SqlResult {
+    public let rows_affected:long long;
+    public let last_insert_id:long long;
+    public constructor(rows_affected:long long,
+                       last_insert_id:long long) {
+        self.rows_affected=rows_affected;
+        self.last_insert_id=last_insert_id;
+    }
+}
+
+// ---- SqlRow (Go sql.Row): one row, same scans ----
+class SqlRow {
+    public let columns:Vector<string>;
+    public let column_types:Vector<string>;
+    public let kinds:Vector<long long>;
+    public let ints:Vector<long long>;
+    public let doubles:Vector<double>;
+    public let cell_data:String;
+    public let cell_offsets:Vector<long long>;
+    public let cell_lengths:Vector<long long>;
+    public constructor() {
+        self.columns=Vector<string>();
+        self.column_types=Vector<string>();
+        self.kinds=Vector<long long>();
+        self.ints=Vector<long long>();
+        self.doubles=Vector<double>();
+        self.cell_data=String();
+        self.cell_offsets=Vector<long long>();
+        self.cell_lengths=Vector<long long>();
+    }
+    public function append_value(value:SqlValue):void {
+        self.kinds.push(value.kind);
+        self.ints.push(value.int_value);
+        self.doubles.push(value.double_value);
+        self.cell_offsets.push(self.cell_data.length());
+        if value.kind==3 {
+            if value.bool_value {
+                self.cell_data.append("true");
+                self.cell_lengths.push(4);
+            }else {
+                self.cell_data.append("false");
+                self.cell_lengths.push(5);
+            }
+        }else {
+            if value.kind==4 || value.kind==5 {
+                self.cell_lengths.push(
+                    value.text_value.length());
+                self.cell_data.append_owned(
+                    value.text_value.clone());
+            }else {
+                self.cell_lengths.push(0);
+            }
+        }
+    }
+    public const function column_count():long long {
+        return self.columns.length();
+    }
+    public const function column_index(name:string):long long {
+        for i in range(0,self.columns.length()) {
+            if self.columns.at(i)==name {return i;}
+        }
+        return -1;
+    }
+    public const function value_at(col:long long):SqlValue {
+        if col<0 || col>=self.kinds.length() {
+            return sql_null();
+        }
+        let kind=self.kinds.at(col);
+        let start=self.cell_offsets.at(col);
+        let text=self.cell_data.substring(
+            start,start+self.cell_lengths.at(col));
+        let flag=false;
+        if kind==3 && text.equals_text("true") {flag=true;}
+        return SqlValue(kind,self.ints.at(col),
+            self.doubles.at(col),flag,move text);
+    }
+    public const function is_null(col:long long):bool {
+        if col<0 || col>=self.kinds.length() {return true;}
+        return self.kinds.at(col)==0;
+    }
+    public const function scan_int(col:long long)
+            :Result<long long,int> {
+        let value=self.value_at(col);
+        return value.as_int();
+    }
+    public const function scan_double(col:long long)
+            :Result<double,int> {
+        let value=self.value_at(col);
+        return value.as_double();
+    }
+    public const function scan_bool(col:long long)
+            :Result<bool,int> {
+        let value=self.value_at(col);
+        return value.as_bool();
+    }
+    public const function scan_text(col:long long)
+            :Result<String,int> {
+        let value=self.value_at(col);
+        return value.as_text();
+    }
+    public const function scan_blob(col:long long)
+            :Result<String,int> {
+        let value=self.value_at(col);
+        return value.as_blob();
+    }
+    public const function scan_null_int(col:long long)
+            :SqlNullInt {
+        let value=self.value_at(col);
+        return value.as_null_int();
+    }
+    public const function scan_null_double(col:long long)
+            :SqlNullDouble {
+        let value=self.value_at(col);
+        return value.as_null_double();
+    }
+    public const function scan_null_bool(col:long long)
+            :SqlNullBool {
+        let value=self.value_at(col);
+        return value.as_null_bool();
+    }
+    public const function scan_null_text(col:long long)
+            :SqlNullText {
+        let value=self.value_at(col);
+        return value.as_null_text();
+    }
+    public const function scan_int_name(name:string)
+            :Result<long long,int> {
+        let col=self.column_index(name);
+        if col<0 {return Result<long long,int>.err(2002);}
+        return self.scan_int(col);
+    }
+    public const function scan_text_name(name:string)
+            :Result<String,int> {
+        let col=self.column_index(name);
+        if col<0 {return Result<String,int>.err(2002);}
+        return self.scan_text(col);
+    }
+}
+
+// ---- Rows: materialized set + Go iteration shape ----
+// Cells are parallel primitive vectors plus one byte blob
+// (the MySqlRows layout): Vector<Class>.at cannot copy a
+// move-only element, and this layout avoids per-cell
+// allocation besides text/blob payloads.
+class SqlRows {
+    public let columns:Vector<string>;
+    public let column_types:Vector<string>;
+    public let kinds:Vector<long long>;
+    public let ints:Vector<long long>;
+    public let doubles:Vector<double>;
+    public let cell_data:String;
+    public let cell_offsets:Vector<long long>;
+    public let cell_lengths:Vector<long long>;
+    public let affected:long long;
+    public let insert_id:long long;
+    public let error_code:long long;
+    public let error_text:String;
+    public let cursor:long long;
+    public let closed:bool;
+    public constructor() {
+        self.columns=Vector<string>();
+        self.column_types=Vector<string>();
+        self.kinds=Vector<long long>();
+        self.ints=Vector<long long>();
+        self.doubles=Vector<double>();
+        self.cell_data=String();
+        self.cell_offsets=Vector<long long>();
+        self.cell_lengths=Vector<long long>();
+        self.affected=0;
+        self.insert_id=0;
+        self.error_code=0;
+        self.error_text=String();
+        self.cursor=-1;
+        self.closed=false;
+    }
+    public function add_column(name:string,
+                               type_name:string):void {
+        self.columns.push(name);
+        self.column_types.push(type_name);
+    }
+    public function append_value(value:SqlValue):void {
+        self.kinds.push(value.kind);
+        self.ints.push(value.int_value);
+        self.doubles.push(value.double_value);
+        self.cell_offsets.push(self.cell_data.length());
+        if value.kind==3 {
+            if value.bool_value {
+                self.cell_data.append("true");
+                self.cell_lengths.push(4);
+            }else {
+                self.cell_data.append("false");
+                self.cell_lengths.push(5);
+            }
+        }else {
+            if value.kind==4 || value.kind==5 {
+                self.cell_lengths.push(
+                    value.text_value.length());
+                self.cell_data.append_owned(
+                    value.text_value.clone());
+            }else {
+                self.cell_lengths.push(0);
+            }
+        }
+    }
+    public const function column_count():long long {
+        return self.columns.length();
+    }
+    public const function row_count():long long {
+        if self.columns.length()==0 {return 0;}
+        return self.kinds.length()/self.columns.length();
+    }
+    public const function column_index(name:string):long long {
+        for i in range(0,self.columns.length()) {
+            if self.columns.at(i)==name {return i;}
+        }
+        return -1;
+    }
+    public const function column_name(col:long long):String {
+        if col<0 || col>=self.columns.length() {
+            return String();
+        }
+        return String.from(self.columns.at(col));
+    }
+    public const function column_type(col:long long):String {
+        if col<0 || col>=self.column_types.length() {
+            return String();
+        }
+        return String.from(self.column_types.at(col));
+    }
+    public const function value_at(row:long long,
+                                   col:long long):SqlValue {
+        let at=row*self.columns.length()+col;
+        if row<0 || col<0 || col>=self.columns.length()
+            || at>=self.kinds.length() {
+            return sql_null();
+        }
+        let kind=self.kinds.at(at);
+        let start=self.cell_offsets.at(at);
+        let text=self.cell_data.substring(
+            start,start+self.cell_lengths.at(at));
+        let flag=false;
+        if kind==3 && text.equals_text("true") {flag=true;}
+        return SqlValue(kind,self.ints.at(at),
+            self.doubles.at(at),flag,move text);
+    }
+    public const function is_null_at(row:long long,
+                                     col:long long):bool {
+        let at=row*self.columns.length()+col;
+        if row<0 || col<0 || col>=self.columns.length()
+            || at>=self.kinds.length() {
+            return true;
+        }
+        return self.kinds.at(at)==0;
+    }
+    // Go Rows.Next/Err/Close.
+    public function next():bool {
+        if self.closed {return false;}
+        if self.cursor+1>=self.row_count() {
+            self.cursor=self.row_count();
+            return false;
+        }
+        self.cursor=self.cursor+1;
+        return true;
+    }
+    public const function err():long long {
+        return self.error_code;
+    }
+    public function close():void {self.closed=true;}
+    public const function current_row():long long {
+        return self.cursor;
+    }
+    // Typed scans of the current row (after next()).
+    public const function scan_value(col:long long)
+            :Result<SqlValue,int> {
+        if self.cursor<0
+            || self.cursor>=self.row_count()
+            || col<0 || col>=self.columns.length() {
+            return Result<SqlValue,int>.err(2002);
+        }
+        return Result<SqlValue,int>.ok(
+            self.value_at(self.cursor,col));
+    }
+    public const function scan_int(col:long long)
+            :Result<long long,int> {
+        let value=self.scan_value(col);
+        if value.is_err() {
+            return Result<long long,int>.err(
+                value.unwrap_err());
+        }
+        let inner=value.take();
+        return inner.as_int();
+    }
+    public const function scan_double(col:long long)
+            :Result<double,int> {
+        let value=self.scan_value(col);
+        if value.is_err() {
+            return Result<double,int>.err(
+                value.unwrap_err());
+        }
+        let inner=value.take();
+        return inner.as_double();
+    }
+    public const function scan_bool(col:long long)
+            :Result<bool,int> {
+        let value=self.scan_value(col);
+        if value.is_err() {
+            return Result<bool,int>.err(value.unwrap_err());
+        }
+        let inner=value.take();
+        return inner.as_bool();
+    }
+    public const function scan_text(col:long long)
+            :Result<String,int> {
+        let value=self.scan_value(col);
+        if value.is_err() {
+            return Result<String,int>.err(
+                value.unwrap_err());
+        }
+        let inner=value.take();
+        return inner.as_text();
+    }
+    public const function scan_blob(col:long long)
+            :Result<String,int> {
+        return self.scan_text(col);
+    }
+    public const function scan_null_int(col:long long)
+            :SqlNullInt {
+        let value=self.value_at(self.cursor,col);
+        return value.as_null_int();
+    }
+    public const function scan_null_double(col:long long)
+            :SqlNullDouble {
+        let value=self.value_at(self.cursor,col);
+        return value.as_null_double();
+    }
+    public const function scan_null_bool(col:long long)
+            :SqlNullBool {
+        let value=self.value_at(self.cursor,col);
+        return value.as_null_bool();
+    }
+    public const function scan_null_text(col:long long)
+            :SqlNullText {
+        let value=self.value_at(self.cursor,col);
+        return value.as_null_text();
+    }
+    public const function scan_int_name(name:string)
+            :Result<long long,int> {
+        let col=self.column_index(name);
+        if col<0 {return Result<long long,int>.err(2002);}
+        return self.scan_int(col);
+    }
+    public const function scan_text_name(name:string)
+            :Result<String,int> {
+        let col=self.column_index(name);
+        if col<0 {return Result<String,int>.err(2002);}
+        return self.scan_text(col);
+    }
+    // One detached row (Go Row from QueryRow).
+    public const function row_at(row:long long):SqlRow {
+        let out=SqlRow();
+        for c in range(0,self.columns.length()) {
+            out.columns.push(self.columns.at(c));
+            out.column_types.push(
+                self.column_types.at(c));
+            out.append_value(self.value_at(row,c));
+        }
+        return move out;
+    }
+}
+
+// ---- Config / DSN ----
+class SqlConfig {
+    public let driver:String;
+    public let host:String;
+    public let port:long long;
+    public let user:String;
+    public let password:String;
+    public let database:String;
+    public let path:String;
+    public let use_tls:bool;
+    public let connect_timeout_ms:long long;
+    public constructor(driver:string) {
+        self.driver=String.from(driver);
+        self.host=String.from("127.0.0.1");
+        self.port=0;
+        self.user=String();
+        self.password=String();
+        self.database=String();
+        self.path=String();
+        self.use_tls=false;
+        self.connect_timeout_ms=10000;
+    }
+    public function clone():SqlConfig {
+        let out=SqlConfig(self.driver.to_string());
+        out.host.clear();
+        out.host.append_owned(self.host.clone());
+        out.port=self.port;
+        out.user.clear();
+        out.user.append_owned(self.user.clone());
+        out.password.clear();
+        out.password.append_owned(self.password.clone());
+        out.database.clear();
+        out.database.append_owned(self.database.clone());
+        out.path.clear();
+        out.path.append_owned(self.path.clone());
+        out.use_tls=self.use_tls;
+        out.connect_timeout_ms=self.connect_timeout_ms;
+        return move out;
+    }
+    public const function normalized_driver():String {
+        let name=self.driver.lower();
+        if name.equals_text("postgres")
+            || name.equals_text("postgresql")
+            || name.equals_text("pgx")
+            || name.equals_text("pq") {
+            return String.from("postgres");
+        }
+        if name.equals_text("mysql")
+            || name.equals_text("mariadb") {
+            return String.from("mysql");
+        }
+        if name.equals_text("sqlite")
+            || name.equals_text("sqlite3") {
+            return String.from("sqlite");
+        }
+        return String();
+    }
+    public const function default_port():long long {
+        if self.port>0 {return self.port;}
+        let name=self.normalized_driver();
+        if name.equals_text("postgres") {return 5432;}
+        if name.equals_text("mysql") {return 3306;}
+        return 0;
+    }
+}
+function sql_drivers():Vector<string> {
+    let out=Vector<string>();
+    out.push("postgres");
+    out.push("mysql");
+    out.push("sqlite");
+    return move out;
+}
+function sqli_find(text:String,needle:string,
+                   from:long long):long long {
+    let n=(long long)len(needle);
+    let at=from;
+    while at+n<=text.length() {
+        let part=text.substring(at,at+n);
+        if part.equals_text(needle) {return at;}
+        at=at+1;
+    }
+    return -1;
+}
+function sqli_url_decode(text:String):String {
+    let out=String();
+    let i:long long=0;
+    while i<text.length() {
+        let b=text.byte_at(i);
+        if b==37 && i+2<text.length() {
+            let hi=sqli_hex(text.byte_at(i+1));
+            let lo=sqli_hex(text.byte_at(i+2));
+            if hi>=0 && lo>=0 {
+                out.append_byte(
+                    (unsigned char)(hi*16+lo));
+                i=i+3;
+                continue;
+            }
+        }
+        if b==43 {out.append_byte(32);}
+        else {out.append_byte(b);}
+        i=i+1;
+    }
+    return move out;
+}
+function sqli_hex(b:unsigned char):long long {
+    if b>=48 && b<=57 {return (long long)b-48;}
+    if b>=97 && b<=102 {return (long long)b-87;}
+    if b>=65 && b<=70 {return (long long)b-55;}
+    return -1;
+}
+// DSN forms (Go driver conventions, unified):
+//   postgres://user:pass@host:port/db?sslmode=require
+//   mysql://user:pass@host:port/db?tls=true
+//   sqlite path, :memory:, or sqlite://path
+// Query keys: sslmode=disable|require, tls=true|false,
+// connect_timeout_ms=N. Percent-decoding for user/pass/db.
+function sql_parse_dsn(driver:string,dsn:string)
+        :Result<SqlConfig,int> {
+    let config=SqlConfig(driver);
+    let normalized=config.normalized_driver();
+    if normalized.length()==0 {
+        return Result<SqlConfig,int>.err(2000);
+    }
+    let name=config.normalized_driver();
+    let text=String.from(dsn);
+    if name.equals_text("sqlite") {
+        let path=text.clone();
+        if path.starts_with_text("sqlite://") {
+            let trimmed_path=path.substring(9,path.length());
+            path.clear();
+            path.append_owned(move trimmed_path);
+        }
+        if path.length()==0 {
+            return Result<SqlConfig,int>.err(2005);
+        }
+        config.path.clear();
+        config.path.append_owned(move path);
+        return Result<SqlConfig,int>.ok(move config);
+    }
+    let rest=text.clone();
+    let scheme=sqli_find(rest.clone(),"://",0);
+    if scheme>=0 {
+        let trimmed_rest=rest.substring(scheme+3,rest.length());
+        rest.clear();
+        rest.append_owned(move trimmed_rest);
+    }
+    let query_at=sqli_find(rest.clone(),"?",0);
+    let query=String();
+    if query_at>=0 {
+        let trimmed_query=rest.substring(query_at+1,rest.length());
+        query.clear();
+        query.append_owned(move trimmed_query);
+        let trimmed_rest=rest.substring(0,query_at);
+        rest.clear();
+        rest.append_owned(move trimmed_rest);
+    }
+    let slash=sqli_find(rest.clone(),"/",0);
+    if slash>=0 {
+        let db=rest.substring(slash+1,rest.length());
+        config.database.clear();
+        config.database.append_owned(sqli_url_decode(move db));
+        let trimmed_rest=rest.substring(0,slash);
+        rest.clear();
+        rest.append_owned(move trimmed_rest);
+    }
+    let at_sign:long long=-1;
+    for i in range(0,rest.length()) {
+        if rest.byte_at(i)==64 {at_sign=i;}
+    }
+    if at_sign>=0 {
+        let auth=rest.substring(0,at_sign);
+        let trimmed_rest=rest.substring(at_sign+1,rest.length());
+        rest.clear();
+        rest.append_owned(move trimmed_rest);
+        let colon=sqli_find(auth.clone(),":",0);
+        if colon>=0 {
+            config.user.clear();
+            config.user.append_owned(sqli_url_decode(
+                auth.substring(0,colon)));
+            config.password.clear();
+            config.password.append_owned(
+                sqli_url_decode(auth.substring(
+                    colon+1,auth.length())));
+        }else {
+            config.user.clear();
+            config.user.append_owned(sqli_url_decode(auth.clone()));
+        }
+    }
+    if rest.length()>0 {
+        let colon:long long=-1;
+        for i in range(0,rest.length()) {
+            if rest.byte_at(i)==58 {colon=i;}
+        }
+        if colon>=0 {
+            config.host.clear();
+            config.host.append_owned(rest.substring(0,colon));
+            let port_text=rest.substring(
+                colon+1,rest.length());
+            let parsed=pyi_parse_i64(
+                port_text.to_string());
+            // Item 28-D: port must be 1..65535 (70000 and
+            // negatives were accepted and failed later at
+            // connect time with a misleading error).
+            if parsed.is_err() || parsed.unwrap()<1
+                || parsed.unwrap()>65535 {
+                return Result<SqlConfig,int>.err(2005);
+            }
+            config.port=parsed.unwrap();
+            // Strip IPv6 brackets: [::1] -> ::1 for connect.
+            if config.host.length()>=2
+                && config.host.byte_at(0)==91
+                && config.host.byte_at(
+                    config.host.length()-1)==93 {
+                let bare=config.host.substring(
+                    1,config.host.length()-1);
+                config.host.clear();
+                config.host.append_owned(move bare);
+            }
+        }else {
+            config.host.clear();
+            config.host.append_owned(rest.clone());
+        }
+    }
+    if config.host.length()==0
+        || config.user.length()==0 {
+        return Result<SqlConfig,int>.err(2005);
+    }
+    let applied=sqli_apply_dsn_query(move config,
+                                     move query);
+    return Result<SqlConfig,int>.ok(move applied);
+}
+function sqli_apply_dsn_query(config:SqlConfig,
+        query:String):SqlConfig {
+    let pairs=query.split_byte(38);
+    while pairs.length()>0 {
+        let pair=pairs.remove(0);
+        if pair.length()==0 {continue;}
+        let eq=sqli_find(pair.clone(),"=",0);
+        if eq<0 {continue;}
+        let key_raw=pair.substring(0,eq);
+        let key=key_raw.lower();
+        let value_raw=pair.substring(eq+1,pair.length());
+        let value=value_raw.lower();
+        if key.equals_text("sslmode") {
+            if value.equals_text("require")
+                || value.equals_text("verify-ca")
+                || value.equals_text("verify-full") {
+                config.use_tls=true;
+            }
+        }
+        if key.equals_text("tls") {
+            if value.equals_text("true")
+                || value.equals_text("skip-verify")
+                || value.equals_text("preferred") {
+                config.use_tls=true;
+            }
+        }
+        if key.equals_text("connect_timeout_ms") {
+            let parsed=pyi_parse_i64(value.to_string());
+            // Item 28-D: ignore a negative timeout instead
+            // of storing it (deadline math assumed >= 0).
+            if parsed.is_ok() && parsed.unwrap()>=0 {
+                config.connect_timeout_ms=
+                    parsed.unwrap();
+            }
+        }
+    }
+    return move config;
+}
+
+
+// ---- Pool stats (Go sql.DBStats) ----
+class SqlStats {
+    public let max_open:long long;
+    public let open:long long;
+    public let in_use:long long;
+    public let idle:long long;
+    public let wait_count:long long;
+    public let wait_duration_ms:long long;
+    public let max_idle_closed:long long;
+    public let max_idle_time_closed:long long;
+    public let max_lifetime_closed:long long;
+    public let open_errors:long long;
+    public let queries:long long;
+    public let execs:long long;
+    public constructor() {
+        self.max_open=0;
+        self.open=0;
+        self.in_use=0;
+        self.idle=0;
+        self.wait_count=0;
+        self.wait_duration_ms=0;
+        self.max_idle_closed=0;
+        self.max_idle_time_closed=0;
+        self.max_lifetime_closed=0;
+        self.open_errors=0;
+        self.queries=0;
+        self.execs=0;
+    }
+}
+function sqli_now_ms():long long {
+    return time_monotonic_ns()/1000000;
+}
+function sqli_sleep_ms(ms:long long):void {
+    let slept=time_sleep((double)ms/1000.0);
+    if slept.is_err() {return;}
+}

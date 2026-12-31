@@ -1,0 +1,1165 @@
+// SPDX-License-Identifier: MIT
+import "terminal.nx";
+import "vt_charset.nx";
+
+// VtEmulator class (parser and emulator
+// subset; design and remainder are documented
+// at the top of std/vt.nx). Split from
+// std/vt.nx for the
+// 1,200-line file cap; import
+// "std/vt.nx" for the full surface (this
+// file is not a standalone entry point,
+// though importing it directly also works).
+
+class VtEmulator {
+    private let screen:ScreenBuffer;
+    private let inactive:ScreenBuffer;
+    private let in_alt:bool;
+    private let cx:long long;
+    private let cy:long long;
+    private let other_cx:long long;
+    private let other_cy:long long;
+    private let saved_cx:long long;
+    private let saved_cy:long long;
+    private let saved_style:AnsiStyle;
+    private let saved_wrap:bool;
+    private let style:AnsiStyle;
+    private let scroll_top:long long;
+    private let scroll_bottom:long long;
+    private let wrap_pending:bool;
+    private let autowrap:bool;
+    private let insert_mode:bool;
+    private let origin_mode:bool;
+    private let newline_mode:bool;
+    private let cursor_visible:bool;
+    private let app_cursor_keys:bool;
+    private let bracketed_paste:bool;
+    private let mouse_mode:long long;
+    private let title:String;
+    private let link_uri:String;
+    private let cwd_uri:String;
+    private let replies:String;
+    private let bell_count:long long;
+    private let ignored_count:long long;
+    private let clipboard_count:long long;
+    private let g0_special:bool;
+    private let g1_special:bool;
+    private let use_g1:bool;
+    private let last_x:long long;
+    private let last_y:long long;
+    private let last_valid:bool;
+    // Parser: 0 ground, 1 esc, 2 csi, 3 osc,
+    // 4 string (dcs/apc/pm/sos), 5 charset designate.
+    private let state:long long;
+    private let csi_buf:String;
+    private let osc_buf:String;
+    private let osc_esc:bool;
+    private let string_esc:bool;
+    private let charset_slot:long long;
+    private let pending_utf8:String;
+    private let csi_prefix:long long;
+    private let param_values:Vector<long long>;
+    private let param_colon:Vector<long long>;
+    // Internal: use vt_new().
+    public constructor(w:long long,h:long long) {
+        self.screen=ScreenBuffer(w,h);
+        self.inactive=ScreenBuffer(w,h);
+        self.in_alt=false;
+        self.cx=0;
+        self.cy=0;
+        self.other_cx=0;
+        self.other_cy=0;
+        self.saved_cx=0;
+        self.saved_cy=0;
+        self.saved_style=ansi_style_default();
+        self.saved_wrap=false;
+        self.style=ansi_style_default();
+        self.scroll_top=0;
+        self.scroll_bottom=h-1;
+        self.wrap_pending=false;
+        self.autowrap=true;
+        self.insert_mode=false;
+        self.origin_mode=false;
+        self.newline_mode=false;
+        self.cursor_visible=true;
+        self.app_cursor_keys=false;
+        self.bracketed_paste=false;
+        self.mouse_mode=0;
+        self.title=String();
+        self.link_uri=String();
+        self.cwd_uri=String();
+        self.replies=String();
+        self.bell_count=0;
+        self.ignored_count=0;
+        self.clipboard_count=0;
+        self.g0_special=false;
+        self.g1_special=false;
+        self.use_g1=false;
+        self.last_x=0;
+        self.last_y=0;
+        self.last_valid=false;
+        self.state=0;
+        self.csi_buf=String();
+        self.osc_buf=String();
+        self.osc_esc=false;
+        self.string_esc=false;
+        self.charset_slot=0;
+        self.pending_utf8=String();
+        self.csi_prefix=0;
+        self.param_values=Vector<long long>();
+        self.param_colon=Vector<long long>();
+    }
+    public function init_screens():void {
+        self.screen.init_cells();
+        self.inactive.init_cells();
+    }
+    public const function width():long long {
+        return self.screen.width();
+    }
+    public const function height():long long {
+        return self.screen.height();
+    }
+    public const function cursor_x():long long {
+        return self.cx;
+    }
+    public const function cursor_y():long long {
+        return self.cy;
+    }
+    public const function in_alt_screen():bool {
+        return self.in_alt;
+    }
+    public const function is_cursor_visible():bool {
+        return self.cursor_visible;
+    }
+    public const function is_bracketed_paste():bool {
+        return self.bracketed_paste;
+    }
+    public const function is_app_cursor_keys():bool {
+        return self.app_cursor_keys;
+    }
+    public const function mouse_mode_value():long long {
+        return self.mouse_mode;
+    }
+    public const function is_wrap_pending():bool {
+        return self.wrap_pending;
+    }
+    public const function scroll_region_top():long long {
+        return self.scroll_top;
+    }
+    public const function scroll_region_bottom()
+            :long long {
+        return self.scroll_bottom;
+    }
+    public const function current_style():AnsiStyle {
+        return self.style.clone();
+    }
+    public const function title_text():String {
+        return self.title.clone();
+    }
+    public const function hyperlink_uri():String {
+        return self.link_uri.clone();
+    }
+    public const function cwd_uri_text():String {
+        return self.cwd_uri.clone();
+    }
+    public const function bells():long long {
+        return self.bell_count;
+    }
+    public const function ignored():long long {
+        return self.ignored_count;
+    }
+    public const function clipboard_payloads()
+            :long long {
+        return self.clipboard_count;
+    }
+    public const function parser_state():long long {
+        return self.state;
+    }
+    public const function cell_at(x:long long,
+            y:long long):Option<TermCell> {
+        return self.screen.cell_at(x,y);
+    }
+    public const function line_text(y:long long)
+            :String {
+        return self.screen.line_text(y);
+    }
+    public const function screen_clone():ScreenBuffer {
+        return self.screen.clone();
+    }
+    public function take_replies():String {
+        let out=self.replies.clone();
+        self.replies.clear();
+        return move out;
+    }
+    public function resize(new_w:long long,
+            new_h:long long):bool {
+        let ok_main=self.screen.resize(new_w,new_h);
+        if !ok_main {return false;}
+        let ok_alt=self.inactive.resize(new_w,new_h);
+        if self.scroll_bottom>=new_h {
+            self.scroll_bottom=new_h-1;
+        }
+        if self.scroll_top>self.scroll_bottom {
+            self.scroll_top=0;
+            self.scroll_bottom=new_h-1;
+        }
+        self.clamp_cursor();
+        self.wrap_pending=false;
+        return true;
+    }
+    private function clamp_cursor():void {
+        if self.cx<0 {self.cx=0;}
+        if self.cy<0 {self.cy=0;}
+        if self.cx>=self.width() {
+            self.cx=self.width()-1;
+        }
+        if self.cy>=self.height() {
+            self.cy=self.height()-1;
+        }
+    }
+    public function feed_text(text:string):void {
+        self.feed(String.from(text));
+    }
+    public function feed(data:String):void {
+        let scan_data=String();
+        if self.pending_utf8.length()>0 {
+            scan_data.append_owned(
+                self.pending_utf8.clone());
+            self.pending_utf8.clear();
+        }
+        scan_data.append_owned(move data);
+        let scan=AnsiTextScanner(move scan_data);
+        let i:long long=0;
+        let total=scan.length();
+        while i<total {
+            let b=(long long)scan.byte_at(i);
+            if self.state==0 {
+                if b==27 {
+                    self.state=1;
+                    i=i+1;
+                }else {
+                    if b<32 || b==127 {
+                        self.control(b);
+                        i=i+1;
+                    }else {
+                        let decoded=scan.decode_at(i);
+                        if decoded.status==2 {
+                            // Split UTF-8: stash the
+                            // tail for the next feed.
+                            let tail=scan.slice(i,total);
+                            self.pending_utf8.clear();
+                            self.pending_utf8
+                                .append_owned(
+                                    move tail);
+                            i=total;
+                        }else {
+                            self.print_cp(decoded.cp);
+                            i=decoded.next;
+                        }
+                    }
+                }
+            }else {
+                if self.state==1 {
+                    i=self.escape_byte(b,i);
+                }else {
+                    if self.state==2 {
+                        i=self.csi_byte(b,i);
+                    }else {
+                        if self.state==3 {
+                            i=self.osc_byte(b,i);
+                        }else {
+                            if self.state==4 {
+                                i=self.string_byte(b,i);
+                            }else {
+                                self.designate(b);
+                                self.state=0;
+                                i=i+1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    private function control(b:long long):void {
+        if b==7 {
+            self.bell_count=self.bell_count+1;
+            return;
+        }
+        if b==8 {
+            self.wrap_pending=false;
+            if self.cx>0 {self.cx=self.cx-1;}
+            return;
+        }
+        if b==9 {
+            self.wrap_pending=false;
+            let next_tab=(self.cx/8+1)*8;
+            if next_tab>=self.width() {
+                next_tab=self.width()-1;
+            }
+            self.cx=next_tab;
+            return;
+        }
+        if b==10 || b==11 || b==12 {
+            self.line_feed();
+            if self.newline_mode {self.cx=0;}
+            return;
+        }
+        if b==13 {
+            self.wrap_pending=false;
+            self.cx=0;
+            return;
+        }
+        if b==14 {self.use_g1=true; return;}
+        if b==15 {self.use_g1=false; return;}
+        // Other C0 (incl. DEL): ignored.
+        self.ignored_count=self.ignored_count+1;
+    }
+    private function line_feed():void {
+        self.wrap_pending=false;
+        if self.cy==self.scroll_bottom {
+            self.screen.scroll_up_region(
+                self.scroll_top,self.scroll_bottom,1,
+                self.style);
+        }else {
+            if self.cy<self.height()-1 {
+                self.cy=self.cy+1;
+            }
+        }
+    }
+    private function reverse_index():void {
+        self.wrap_pending=false;
+        if self.cy==self.scroll_top {
+            self.screen.scroll_down_region(
+                self.scroll_top,self.scroll_bottom,1,
+                self.style);
+        }else {
+            if self.cy>0 {self.cy=self.cy-1;}
+        }
+    }
+    private function dec_special(cp:long long)
+            :long long {
+        return vti_dec_special(cp);
+    }
+    private function print_cp(raw_cp:long long):void {
+        let cp=raw_cp;
+        let special=self.g0_special;
+        if self.use_g1 {special=self.g1_special;}
+        if special && cp>=95 && cp<=126 {
+            cp=self.dec_special(cp);
+        }
+        let char_w=ansi_char_width(cp);
+        if char_w==0 {
+            // Combining: attach to last printed cell.
+            if self.last_valid {
+                let found=self.screen.cell_at(
+                    self.last_x,self.last_y);
+                if found.is_some() {
+                    let cell=found.take();
+                    let placed=self.screen.set_cell(
+                        self.last_x,self.last_y,
+                        TermCell(cell.cp,cp,cell.fg,
+                            cell.bg,cell.attrs));
+                }
+            }
+            return;
+        }
+        if self.wrap_pending {
+            self.wrap_pending=false;
+            self.cx=0;
+            self.line_feed();
+        }
+        if char_w==2 && self.cx==self.width()-1 {
+            if self.autowrap {
+                self.cx=0;
+                self.line_feed();
+            }else {
+                let blank=term_cell_styled_blank(
+                    self.style);
+                let placed=self.screen.set_cell(
+                    self.cx,self.cy,blank);
+                self.last_x=self.cx;
+                self.last_y=self.cy;
+                self.last_valid=true;
+                return;
+            }
+        }
+        if self.insert_mode {
+            self.screen.insert_chars_at(self.cx,
+                self.cy,char_w,self.style);
+        }
+        let cell=term_cell_char(cp,self.style);
+        let placed=self.screen.set_cell(self.cx,
+            self.cy,cell);
+        self.last_x=self.cx;
+        self.last_y=self.cy;
+        self.last_valid=true;
+        if self.cx+char_w>=self.width() {
+            self.cx=self.width()-1;
+            if self.autowrap {
+                self.wrap_pending=true;
+            }
+        }else {
+            self.cx=self.cx+char_w;
+        }
+    }
+    private function escape_byte(b:long long,
+            at:long long):long long {
+        if b==91 {
+            self.state=2;
+            self.csi_buf.clear();
+            return at+1;
+        }
+        if b==93 {
+            self.state=3;
+            self.osc_buf.clear();
+            self.osc_esc=false;
+            return at+1;
+        }
+        if b==80 || b==88 || b==94 || b==95 {
+            // DCS/SOS/PM/APC string: consumed and
+            // counted (sixel/kitty graphics remainder).
+            self.state=4;
+            self.string_esc=false;
+            self.ignored_count=self.ignored_count+1;
+            return at+1;
+        }
+        if b==40 || b==41 || b==42 || b==43 {
+            self.charset_slot=b-40;
+            self.state=5;
+            return at+1;
+        }
+        self.state=0;
+        if b==55 {self.save_cursor();}
+        if b==56 {self.restore_cursor();}
+        if b==68 {self.line_feed();}
+        if b==69 {
+            self.cx=0;
+            self.line_feed();
+        }
+        if b==77 {self.reverse_index();}
+        if b==99 {self.full_reset();}
+        if b==61 || b==62 || b==72 {
+            // Keypad modes, tab set: accepted, no-op.
+        }
+        if b!=55 && b!=56 && b!=68 && b!=69 && b!=77
+                && b!=99 && b!=61 && b!=62 && b!=72 {
+            self.ignored_count=self.ignored_count+1;
+        }
+        return at+1;
+    }
+    private function designate(b:long long):void {
+        let special=b==48;
+        if self.charset_slot==0 {
+            self.g0_special=special;
+        }
+        if self.charset_slot==1 {
+            self.g1_special=special;
+        }
+    }
+    private function save_cursor():void {
+        self.saved_cx=self.cx;
+        self.saved_cy=self.cy;
+        self.saved_style=self.style.clone();
+        self.saved_wrap=self.wrap_pending;
+    }
+    private function restore_cursor():void {
+        self.cx=self.saved_cx;
+        self.cy=self.saved_cy;
+        self.style=self.saved_style.clone();
+        self.wrap_pending=self.saved_wrap;
+        self.clamp_cursor();
+    }
+    private function full_reset():void {
+        if self.in_alt {self.leave_alt();}
+        self.screen.clear();
+        self.cx=0;
+        self.cy=0;
+        self.style=ansi_style_default();
+        self.scroll_top=0;
+        self.scroll_bottom=self.height()-1;
+        self.wrap_pending=false;
+        self.autowrap=true;
+        self.insert_mode=false;
+        self.origin_mode=false;
+        self.newline_mode=false;
+        self.cursor_visible=true;
+        self.g0_special=false;
+        self.g1_special=false;
+        self.use_g1=false;
+        self.last_valid=false;
+    }
+    private function enter_alt(clear:bool):void {
+        if self.in_alt {return;}
+        self.swap_screens();
+        self.in_alt=true;
+        if clear {
+            self.screen.clear();
+            self.cx=0;
+            self.cy=0;
+        }
+        self.wrap_pending=false;
+    }
+    private function leave_alt():void {
+        if !self.in_alt {return;}
+        self.swap_screens();
+        self.in_alt=false;
+        self.wrap_pending=false;
+    }
+    private function swap_screens():void {
+        let tmp=self.screen.clone();
+        self.screen.copy_from(self.inactive.clone());
+        self.inactive.copy_from(move tmp);
+        let tmp_x=self.cx;
+        let tmp_y=self.cy;
+        self.cx=self.other_cx;
+        self.cy=self.other_cy;
+        self.other_cx=tmp_x;
+        self.other_cy=tmp_y;
+        self.clamp_cursor();
+    }
+    private function csi_byte(b:long long,
+            at:long long):long long {
+        if b>=64 && b<=126 {
+            self.state=0;
+            self.dispatch_csi(b);
+            return at+1;
+        }
+        if b==27 {
+            // Aborted sequence; ESC starts a new one.
+            self.state=1;
+            self.ignored_count=self.ignored_count+1;
+            return at+1;
+        }
+        if b>=32 && b<=63 {
+            if self.csi_buf.length()<256 {
+                self.csi_buf.append_byte(
+                    (unsigned char)b);
+            }
+            return at+1;
+        }
+        // Control inside CSI executes immediately
+        // (xterm behavior) and the sequence continues.
+        if b<32 {self.control(b);}
+        return at+1;
+    }
+    private function osc_byte(b:long long,
+            at:long long):long long {
+        if self.osc_esc {
+            self.osc_esc=false;
+            self.state=0;
+            if b==92 {self.dispatch_osc();}
+            return at+1;
+        }
+        if b==7 {
+            self.state=0;
+            self.dispatch_osc();
+            return at+1;
+        }
+        if b==27 {
+            self.osc_esc=true;
+            return at+1;
+        }
+        if self.osc_buf.length()<8192 {
+            self.osc_buf.append_byte(
+                (unsigned char)b);
+        }
+        return at+1;
+    }
+    private function string_byte(b:long long,
+            at:long long):long long {
+        if self.string_esc {
+            self.string_esc=false;
+            self.state=0;
+            return at+1;
+        }
+        if b==27 {self.string_esc=true;}
+        return at+1;
+    }
+    private function dispatch_osc():void {
+        let payload=self.osc_buf.clone();
+        self.osc_buf.clear();
+        // Split "code;rest".
+        let semi:long long=-1;
+        for i in range(0,payload.length()) {
+            if payload.byte_at(i)==59 && semi<0 {
+                semi=i;
+            }
+        }
+        if semi<0 {
+            self.ignored_count=self.ignored_count+1;
+            return;
+        }
+        let code:long long=0;
+        for i in range(0,semi) {
+            let digit=(long long)payload.byte_at(i);
+            if digit>=48 && digit<=57 {
+                code=code*10+(digit-48);
+            }
+        }
+        let rest=payload.substring(semi+1,
+            payload.length());
+        if code==0 || code==1 || code==2 {
+            self.title.clear();
+            self.title.append_owned(move rest);
+            return;
+        }
+        if code==7 {
+            self.cwd_uri.clear();
+            self.cwd_uri.append_owned(move rest);
+            return;
+        }
+        if code==8 {
+            // params;uri -- keep the uri part.
+            let second:long long=-1;
+            for i in range(0,rest.length()) {
+                if rest.byte_at(i)==59 && second<0 {
+                    second=i;
+                }
+            }
+            self.link_uri.clear();
+            if second>=0 {
+                let uri=rest.substring(second+1,
+                    rest.length());
+                self.link_uri.append_owned(move uri);
+            }
+            return;
+        }
+        if code==52 {
+            self.clipboard_count=
+                self.clipboard_count+1;
+            return;
+        }
+        self.ignored_count=self.ignored_count+1;
+    }
+    // Parse csi_buf into param_values/param_colon.
+    // param_colon[k]=1 when parameter k was separated
+    // from k-1 by ':' (subparameter). Empty = -1.
+    private function parse_params():void {
+        self.param_values.clear();
+        self.param_colon.clear();
+        self.csi_prefix=0;
+        let start:long long=0;
+        if self.csi_buf.length()>0 {
+            let first=(long long)self.csi_buf.byte_at(0);
+            if first==63 || first==60 || first==61
+                    || first==62 {
+                self.csi_prefix=first;
+                start=1;
+            }
+        }
+        let value:long long=-1;
+        let colon_next:long long=0;
+        let saw_any=false;
+        for i in range(start,self.csi_buf.length()) {
+            let b=(long long)self.csi_buf.byte_at(i);
+            if b==59 || b==58 {
+                self.param_values.push(value);
+                self.param_colon.push(colon_next);
+                value=-1;
+                if b==58 {colon_next=1;}
+                else {colon_next=0;}
+                saw_any=true;
+            }else {
+                if b>=48 && b<=57 {
+                    if value<0 {value=0;}
+                    value=value*10+(b-48);
+                    if value>100000000 {
+                        value=100000000;
+                    }
+                    saw_any=true;
+                }
+            }
+        }
+        if saw_any || self.csi_buf.length()>start {
+            self.param_values.push(value);
+            self.param_colon.push(colon_next);
+        }
+    }
+    private const function param(index:long long,
+            fallback:long long):long long {
+        if index>=self.param_values.length() {
+            return fallback;
+        }
+        let value=self.param_values.at(index);
+        if value<0 {return fallback;}
+        return value;
+    }
+    private const function param_count():long long {
+        return self.param_values.length();
+    }
+    private function dispatch_csi(final:long long)
+            :void {
+        self.parse_params();
+        let prefix=self.csi_prefix;
+        if final==109 && prefix==0 {
+            self.apply_sgr();
+            return;
+        }
+        if (final==104 || final==108) {
+            self.dispatch_mode(final==104);
+            return;
+        }
+        if prefix!=0 {
+            if final==99 && prefix==62 {
+                // Secondary DA reply (labelled
+                // values: VT220-class, version 10).
+                self.reply_csi(">1;10;0c");
+                return;
+            }
+            self.ignored_count=self.ignored_count+1;
+            return;
+        }
+        let n=self.param(0,1);
+        if n<1 {n=1;}
+        if final==65 {
+            self.wrap_pending=false;
+            self.cy=self.cy-n;
+            self.clamp_cursor();
+            return;
+        }
+        if final==66 || final==101 {
+            self.wrap_pending=false;
+            self.cy=self.cy+n;
+            self.clamp_cursor();
+            return;
+        }
+        if final==67 || final==97 {
+            self.wrap_pending=false;
+            self.cx=self.cx+n;
+            self.clamp_cursor();
+            return;
+        }
+        if final==68 {
+            self.wrap_pending=false;
+            self.cx=self.cx-n;
+            self.clamp_cursor();
+            return;
+        }
+        if final==69 {
+            self.wrap_pending=false;
+            self.cx=0;
+            self.cy=self.cy+n;
+            self.clamp_cursor();
+            return;
+        }
+        if final==70 {
+            self.wrap_pending=false;
+            self.cx=0;
+            self.cy=self.cy-n;
+            self.clamp_cursor();
+            return;
+        }
+        if final==71 || final==96 {
+            self.wrap_pending=false;
+            self.cx=n-1;
+            self.clamp_cursor();
+            return;
+        }
+        if final==100 {
+            self.wrap_pending=false;
+            self.cy=n-1;
+            self.clamp_cursor();
+            return;
+        }
+        if final==72 || final==102 {
+            self.wrap_pending=false;
+            let row=self.param(0,1);
+            let col=self.param(1,1);
+            if self.origin_mode {
+                self.cy=self.scroll_top+row-1;
+                self.cx=col-1;
+                if self.cy>self.scroll_bottom {
+                    self.cy=self.scroll_bottom;
+                }
+            }else {
+                self.cy=row-1;
+                self.cx=col-1;
+            }
+            self.clamp_cursor();
+            return;
+        }
+        if final==74 {
+            self.erase_display(self.param(0,0));
+            return;
+        }
+        if final==75 {
+            self.erase_line(self.param(0,0));
+            return;
+        }
+        if final==88 {
+            self.screen.erase_chars_at(self.cx,
+                self.cy,n,self.style);
+            return;
+        }
+        if final==80 {
+            self.screen.delete_chars_at(self.cx,
+                self.cy,n,self.style);
+            return;
+        }
+        if final==64 {
+            self.screen.insert_chars_at(self.cx,
+                self.cy,n,self.style);
+            return;
+        }
+        if final==76 {
+            if self.cy>=self.scroll_top
+                    && self.cy<=self.scroll_bottom {
+                self.screen.insert_lines_at(self.cy,
+                    self.scroll_top,
+                    self.scroll_bottom,n,self.style);
+            }
+            return;
+        }
+        if final==77 {
+            if self.cy>=self.scroll_top
+                    && self.cy<=self.scroll_bottom {
+                self.screen.delete_lines_at(self.cy,
+                    self.scroll_top,
+                    self.scroll_bottom,n,self.style);
+            }
+            return;
+        }
+        if final==83 {
+            self.screen.scroll_up_region(
+                self.scroll_top,self.scroll_bottom,n,
+                self.style);
+            return;
+        }
+        if final==84 {
+            // CSI ... T with >1 param is window
+            // manipulation / mouse highlight in some
+            // terminals; single-param is scroll down.
+            if self.param_count()<=1 {
+                self.screen.scroll_down_region(
+                    self.scroll_top,
+                    self.scroll_bottom,n,self.style);
+            }else {
+                self.ignored_count=
+                    self.ignored_count+1;
+            }
+            return;
+        }
+        if final==114 {
+            let top=self.param(0,1);
+            let bottom=self.param(1,self.height());
+            if top<1 {top=1;}
+            if bottom>self.height() {
+                bottom=self.height();
+            }
+            if top<bottom {
+                self.scroll_top=top-1;
+                self.scroll_bottom=bottom-1;
+            }else {
+                if top==bottom {
+                    self.scroll_top=top-1;
+                    self.scroll_bottom=bottom-1;
+                }
+            }
+            self.cx=0;
+            if self.origin_mode {
+                self.cy=self.scroll_top;
+            }else {self.cy=0;}
+            self.wrap_pending=false;
+            return;
+        }
+        if final==115 {
+            self.save_cursor();
+            return;
+        }
+        if final==117 {
+            // SCO restore; kitty CSI =flags u and
+            // CSI >flags u are prefix forms handled
+            // above as ignored (labelled).
+            self.restore_cursor();
+            return;
+        }
+        if final==110 {
+            let query=self.param(0,0);
+            if query==5 {
+                self.reply_csi("0n");
+            }
+            if query==6 {
+                let out=String();
+                out.append_i64(self.cy+1);
+                out.append(";");
+                out.append_i64(self.cx+1);
+                out.append("R");
+                self.reply_csi_owned(move out);
+            }
+            return;
+        }
+        if final==99 {
+            // Primary DA: VT220 with ANSI color
+            // (labelled claim; this emulator renders
+            // the subset in the module header).
+            self.reply_csi("?62;22c");
+            return;
+        }
+        if final==113 {
+            // Cursor shape (DECSCUSR, space q) and
+            // DECSCL etc: accepted, not tracked.
+            return;
+        }
+        self.ignored_count=self.ignored_count+1;
+    }
+    private function reply_csi(body:string):void {
+        self.replies.append_byte(27);
+        self.replies.append("[");
+        self.replies.append(body);
+    }
+    private function reply_csi_owned(body:String)
+            :void {
+        self.replies.append_byte(27);
+        self.replies.append("[");
+        self.replies.append_owned(move body);
+    }
+    private function erase_display(mode:long long)
+            :void {
+        self.wrap_pending=false;
+        let blank=term_cell_styled_blank(self.style);
+        if mode==0 {
+            self.erase_line(0);
+            for row in range(self.cy+1,self.height()) {
+                self.screen.fill_rect(0,row,
+                    self.width(),1,blank);
+            }
+            return;
+        }
+        if mode==1 {
+            self.erase_line(1);
+            for row in range(0,self.cy) {
+                self.screen.fill_rect(0,row,
+                    self.width(),1,blank);
+            }
+            return;
+        }
+        if mode==2 || mode==3 {
+            self.screen.clear_with(self.style);
+            return;
+        }
+        self.ignored_count=self.ignored_count+1;
+    }
+    private function erase_line(mode:long long):void {
+        self.wrap_pending=false;
+        let blank=term_cell_styled_blank(self.style);
+        if mode==0 {
+            self.screen.fill_rect(self.cx,self.cy,
+                self.width()-self.cx,1,blank);
+            return;
+        }
+        if mode==1 {
+            self.screen.fill_rect(0,self.cy,
+                self.cx+1,1,blank);
+            return;
+        }
+        if mode==2 {
+            self.screen.fill_rect(0,self.cy,
+                self.width(),1,blank);
+            return;
+        }
+        self.ignored_count=self.ignored_count+1;
+    }
+    private function dispatch_mode(on:bool):void {
+        let private_mode=self.csi_prefix==63;
+        for index in range(0,self.param_count()) {
+            let code=self.param(index,0);
+            if private_mode {
+                self.private_mode(code,on);
+            }else {
+                if code==4 {self.insert_mode=on;}
+                if code==20 {self.newline_mode=on;}
+                if code!=4 && code!=20 {
+                    self.ignored_count=
+                        self.ignored_count+1;
+                }
+            }
+        }
+    }
+    private function private_mode(code:long long,
+            on:bool):void {
+        if code==1 {self.app_cursor_keys=on; return;}
+        if code==6 {
+            self.origin_mode=on;
+            self.cx=0;
+            if on {self.cy=self.scroll_top;}
+            else {self.cy=0;}
+            self.wrap_pending=false;
+            return;
+        }
+        if code==7 {
+            self.autowrap=on;
+            if !on {self.wrap_pending=false;}
+            return;
+        }
+        if code==25 {
+            self.cursor_visible=on;
+            return;
+        }
+        if code==47 || code==1047 {
+            if on {self.enter_alt(false);}
+            else {self.leave_alt();}
+            return;
+        }
+        if code==1048 {
+            if on {self.save_cursor();}
+            else {self.restore_cursor();}
+            return;
+        }
+        if code==1049 {
+            if on {
+                self.save_cursor();
+                self.enter_alt(true);
+            }else {
+                self.leave_alt();
+                self.restore_cursor();
+            }
+            return;
+        }
+        if code==2004 {
+            self.bracketed_paste=on;
+            return;
+        }
+        if code==1000 || code==1002 || code==1003
+                || code==1006 {
+            if on {self.mouse_mode=code;}
+            else {
+                if self.mouse_mode==code {
+                    self.mouse_mode=0;
+                }
+            }
+            return;
+        }
+        if code==12 || code==1046 {
+            // Cursor blink / alt-screen switch
+            // enable: accepted, not tracked.
+            return;
+        }
+        self.ignored_count=self.ignored_count+1;
+    }
+    private function apply_sgr():void {
+        if self.param_count()==0 {
+            self.style=ansi_style_default();
+            return;
+        }
+        let index:long long=0;
+        while index<self.param_count() {
+            let code=self.param(index,0);
+            let colon=self.param_colon.at(index);
+            if colon==1 {
+                // Subparameter of the previous code
+                // (e.g. underline style 4:3): consumed
+                // with its parent, not a code itself.
+                index=index+1;
+            }else {
+                index=self.apply_sgr_code(index,code);
+            }
+        }
+    }
+    // Returns the next parameter index.
+    private function apply_sgr_code(index:long long,
+            code:long long):long long {
+        let fg=self.style.fg;
+        let bg=self.style.bg;
+        let attrs=self.style.attrs;
+        if code==0 {
+            self.style=ansi_style_default();
+            return index+1;
+        }
+        if code==1 {attrs=attrs|1;}
+        if code==2 {attrs=attrs|2;}
+        if code==3 {attrs=attrs|4;}
+        if code==4 {attrs=attrs|8;}
+        if code==5 || code==6 {attrs=attrs|16;}
+        if code==7 {attrs=attrs|32;}
+        if code==8 {attrs=attrs|64;}
+        if code==9 {attrs=attrs|128;}
+        if code==21 {attrs=attrs&~1;}
+        if code==22 {attrs=attrs&~3;}
+        if code==23 {attrs=attrs&~4;}
+        if code==24 {attrs=attrs&~8;}
+        if code==25 {attrs=attrs&~16;}
+        if code==27 {attrs=attrs&~32;}
+        if code==28 {attrs=attrs&~64;}
+        if code==29 {attrs=attrs&~128;}
+        if code>=30 && code<=37 {
+            fg=1+(code-30);
+        }
+        if code==39 {fg=0;}
+        if code>=40 && code<=47 {
+            bg=1+(code-40);
+        }
+        if code==49 {bg=0;}
+        if code>=90 && code<=97 {
+            fg=1+8+(code-90);
+        }
+        if code>=100 && code<=107 {
+            bg=1+8+(code-100);
+        }
+        self.style=AnsiStyle(fg,bg,attrs);
+        if code==38 || code==48 || code==58 {
+            return self.apply_sgr_color(index,code);
+        }
+        return index+1;
+    }
+    // 38/48/58 extended color: ;5;n or ;2;r;g;b
+    // (colon forms 38:5:n, 38:2::r:g:b also parse:
+    // subparameters arrive as following entries).
+    private function apply_sgr_color(index:long long,
+            code:long long):long long {
+        let next=index+1;
+        if next>=self.param_count() {return next;}
+        let form=self.param(next,-1);
+        if form==5 {
+            if next+1>=self.param_count() {
+                return next+1;
+            }
+            let palette=self.param(next+1,0);
+            if palette>=0 && palette<=255
+                    && code!=58 {
+                let encoded=17+palette;
+                if code==38 {
+                    self.style=self.style
+                        .with_fg(encoded);
+                }else {
+                    self.style=self.style
+                        .with_bg(encoded);
+                }
+            }
+            return next+2;
+        }
+        if form==2 {
+            // Skip an optional colorspace id in the
+            // colon form 38:2::<r>:<g>:<b>: it shows
+            // up as an empty (-1) subparameter.
+            let at=next+1;
+            if at<self.param_count()
+                    && self.param_values.at(at)<0 {
+                at=at+1;
+            }
+            if at+2>=self.param_count() {
+                return self.param_count();
+            }
+            let r=self.param(at,0);
+            let g=self.param(at+1,0);
+            let b=self.param(at+2,0);
+            if code!=58 {
+                let made=ansi_color_rgb(r,g,b);
+                if made.is_ok() {
+                    let encoded=made.take();
+                    if code==38 {
+                        self.style=self.style
+                            .with_fg(encoded);
+                    }else {
+                        self.style=self.style
+                            .with_bg(encoded);
+                    }
+                }else {
+                    let dropped=made.take_err();
+                }
+            }
+            return at+3;
+        }
+        return next;
+    }
+}

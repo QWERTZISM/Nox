@@ -1,0 +1,1197 @@
+// SPDX-License-Identifier: MIT
+// Python decimal module (stdlib tier 3) subset: exact base-10
+// arithmetic on digit strings. A PyDecimal is sign (0/1) x
+// digits x 10^exponent, digits without leading zeros ("0" for
+// zero, sign and exponent preserved, so Decimal("-0.00") keeps
+// both). Operations take a PyDecimalContext (precision and
+// rounding mode); the *_ctx forms are explicit and the plain
+// forms use the module context (default prec=28,
+// ROUND_HALF_EVEN, like Python getcontext/setcontext).
+// Errors: Result err 1 = ValueError/InvalidOperation (malformed
+// string, quantize result wider than precision, 0/0, bad
+// context), err 2 = OverflowError/resource limit (exponent or
+// digit count beyond the caps below, to_int overflow),
+// err 3 = DivisionByZero. Infinity/NaN, exp/ln/log10,
+// non-integer power, and context traps/flags are remainder;
+// parse rejects 'Infinity'/'NaN'. Caps: at most 100000 digits
+// and |exponent| <= 999999 in parsed values; alignment in
+// add/sub is capped at 200000 digits (err 2 beyond).
+import "common.nx";
+
+class PyDecimal {
+    private let sign_value:long long;
+    private let digit_text:String;
+    private let exponent_value:long long;
+    public constructor(sign:long long,digits:String,exponent:long long) {
+        self.sign_value=sign;
+        self.digit_text=pyi_dec_strip_leading(move digits);
+        self.exponent_value=exponent;
+    }
+    public const function clone():PyDecimal {
+        return PyDecimal(self.sign_value,self.digit_text.clone(),
+            self.exponent_value);
+    }
+    public const function sign():long long {return self.sign_value;}
+    public const function digits():String {
+        return self.digit_text.clone();
+    }
+    public const function exponent():long long {
+        return self.exponent_value;
+    }
+    public const function is_zero():bool {
+        return self.digit_text.length()==1
+            && self.digit_text.byte_at(0)==48;
+    }
+    public const function is_signed():bool {return self.sign_value==1;}
+    // Exponent of the most significant digit (Python adjusted()).
+    public const function adjusted():long long {
+        if self.is_zero() {return 0;}
+        return self.exponent_value+self.digit_text.length()-1;
+    }
+    public const function is_integral():bool {
+        if self.exponent_value>=0 {return true;}
+        let frac=-self.exponent_value;
+        if frac>=self.digit_text.length() {return self.is_zero();}
+        for i in range(0,frac) {
+            let index=self.digit_text.length()-1-i;
+            if self.digit_text.byte_at(index)!=48 {return false;}
+        }
+        return true;
+    }
+}
+
+struct PyDecimalContext { prec:long long; rounding:string; }
+
+function decimal_ROUND_HALF_EVEN():string {return "ROUND_HALF_EVEN";}
+function decimal_ROUND_HALF_UP():string {return "ROUND_HALF_UP";}
+function decimal_ROUND_HALF_DOWN():string {return "ROUND_HALF_DOWN";}
+function decimal_ROUND_UP():string {return "ROUND_UP";}
+function decimal_ROUND_DOWN():string {return "ROUND_DOWN";}
+function decimal_ROUND_CEILING():string {return "ROUND_CEILING";}
+function decimal_ROUND_FLOOR():string {return "ROUND_FLOOR";}
+function decimal_ROUND_05UP():string {return "ROUND_05UP";}
+
+function pyi_dec_valid_rounding(mode:string):bool {
+    return mode=="ROUND_HALF_EVEN" || mode=="ROUND_HALF_UP"
+        || mode=="ROUND_HALF_DOWN" || mode=="ROUND_UP"
+        || mode=="ROUND_DOWN" || mode=="ROUND_CEILING"
+        || mode=="ROUND_FLOOR" || mode=="ROUND_05UP";
+}
+function decimal_context(prec:long long,rounding:string):Result<PyDecimalContext,int> {
+    if prec<1 || prec>100000 || !pyi_dec_valid_rounding(rounding) {
+        return Result<PyDecimalContext,int>.err(1);
+    }
+    return Result<PyDecimalContext,int>.ok(
+        PyDecimalContext(prec,rounding));
+}
+function decimal_default_context():PyDecimalContext {
+    return PyDecimalContext(28,"ROUND_HALF_EVEN");
+}
+static let decimal_global_prec:long long=28;
+static let decimal_global_rounding:string="ROUND_HALF_EVEN";
+function decimal_getcontext():PyDecimalContext {
+    return PyDecimalContext(decimal_global_prec,
+        decimal_global_rounding);
+}
+function decimal_setcontext(context:PyDecimalContext):Result<long long,int> {
+    if context.prec<1 || context.prec>100000
+        || !pyi_dec_valid_rounding(context.rounding) {
+        return Result<long long,int>.err(1);
+    }
+    decimal_global_prec=context.prec;
+    decimal_global_rounding=context.rounding;
+    return Result<long long,int>.ok(context.prec);
+}
+
+// ---- digit-string magnitude helpers ----
+function pyi_dec_strip_leading(digits:String):String {
+    let start:long long=0;
+    while start+1<digits.length() && digits.byte_at(start)==48 {
+        start=start+1;
+    }
+    if start==0 {return move digits;}
+    return digits.substring(start,digits.length());
+}
+function pyi_dec_cmp_mag(a:string,b:string):long long {
+    if (long long)len(a)!=(long long)len(b) {
+        if (long long)len(a)<(long long)len(b) {return -1;}
+        return 1;
+    }
+    return pyi_str_cmp(a,b);
+}
+function pyi_dec_add_mag(a:string,b:string):String {
+    let out=String();
+    let i=(long long)len(a)-1;
+    let j=(long long)len(b)-1;
+    let carry:long long=0;
+    let reversed=String();
+    while i>=0 || j>=0 || carry>0 {
+        let sum=carry;
+        if i>=0 {sum=sum+((long long)a[i]-48);i=i-1;}
+        if j>=0 {sum=sum+((long long)b[j]-48);j=j-1;}
+        reversed.append_byte((unsigned char)(48+sum%10));
+        carry=sum/10;
+    }
+    let k=reversed.length()-1;
+    while k>=0 {
+        out.append_byte(reversed.byte_at(k));
+        k=k-1;
+    }
+    return pyi_dec_strip_leading(move out);
+}
+// Requires a >= b.
+function pyi_dec_sub_mag(a:string,b:string):String {
+    let reversed=String();
+    let i=(long long)len(a)-1;
+    let j=(long long)len(b)-1;
+    let carry_in:long long=0;
+    while i>=0 {
+        let delta=(long long)a[i]-48-carry_in;
+        if j>=0 {delta=delta-((long long)b[j]-48);j=j-1;}
+        if delta<0 {delta=delta+10;carry_in=1;}
+        else {carry_in=0;}
+        reversed.append_byte((unsigned char)(48+delta));
+        i=i-1;
+    }
+    let out=String();
+    let k=reversed.length()-1;
+    while k>=0 {
+        out.append_byte(reversed.byte_at(k));
+        k=k-1;
+    }
+    return pyi_dec_strip_leading(move out);
+}
+function pyi_dec_mul_mag(a:string,b:string):String {
+    if a=="0" || b=="0" {return String.from("0");}
+    let la=(long long)len(a);
+    let lb=(long long)len(b);
+    let cells=Vector<long long>();
+    for i in range(0,la+lb) {cells.push(0);}
+    let i=la-1;
+    while i>=0 {
+        let da=(long long)a[i]-48;
+        let j=lb-1;
+        while j>=0 {
+            let db=(long long)b[j]-48;
+            let index=i+j+1;
+            cells.set(index,cells.at(index)+da*db);
+            j=j-1;
+        }
+        i=i-1;
+    }
+    let k=la+lb-1;
+    while k>0 {
+        let carry=cells.at(k)/10;
+        cells.set(k,cells.at(k)%10);
+        cells.set(k-1,cells.at(k-1)+carry);
+        k=k-1;
+    }
+    let out=String();
+    for index in range(0,la+lb) {
+        out.append_byte((unsigned char)(48+cells.at(index)));
+    }
+    return pyi_dec_strip_leading(move out);
+}
+function pyi_dec_mul_small(a:string,m:long long):String {
+    if m==0 || a=="0" {return String.from("0");}
+    let reversed=String();
+    let i=(long long)len(a)-1;
+    let carry:long long=0;
+    while i>=0 {
+        let value=((long long)a[i]-48)*m+carry;
+        reversed.append_byte((unsigned char)(48+value%10));
+        carry=value/10;
+        i=i-1;
+    }
+    while carry>0 {
+        reversed.append_byte((unsigned char)(48+carry%10));
+        carry=carry/10;
+    }
+    let out=String();
+    let k=reversed.length()-1;
+    while k>=0 {
+        out.append_byte(reversed.byte_at(k));
+        k=k-1;
+    }
+    return pyi_dec_strip_leading(move out);
+}
+function pyi_dec_add_small(a:string,m:long long):String {
+    let b=pyi_i64_text(m);
+    return pyi_dec_add_mag(a,b.to_string());
+}
+class PyDecDivMod {
+    private let quotient_text:String;
+    private let remainder_text:String;
+    public constructor(quotient:String,remainder:String) {
+        self.quotient_text=move quotient;
+        self.remainder_text=move remainder;
+    }
+    public const function quotient():String {
+        return self.quotient_text.clone();
+    }
+    public const function remainder():String {
+        return self.remainder_text.clone();
+    }
+}
+// Integer long division of magnitudes; b must not be "0".
+function pyi_dec_divmod_mag(a:string,b:string):PyDecDivMod {
+    let quotient=String();
+    let remainder=String.from("0");
+    for i in range(0,(long long)len(a)) {
+        // remainder = remainder*10 + next digit
+        if remainder.length()==1 && remainder.byte_at(0)==48 {
+            remainder.clear();
+            remainder.append_byte(a[i]);
+        }else {
+            remainder.append_byte(a[i]);
+        }
+        let stripped=pyi_dec_strip_leading(remainder.clone());
+        remainder.clear();
+        remainder.append_owned(move stripped);
+        let digit:long long=0;
+        let trial=String.from("0");
+        for candidate in range(1,10) {
+            let product=pyi_dec_mul_small(b,candidate);
+            if pyi_dec_cmp_mag(product.to_string(),
+                    remainder.to_string())<=0 {
+                digit=candidate;
+                trial.clear();
+                trial.append_owned(move product);
+            }else {
+                drop(product);
+            }
+        }
+        quotient.append_byte((unsigned char)(48+digit));
+        if digit>0 {
+            let next=pyi_dec_sub_mag(remainder.to_string(),
+                trial.to_string());
+            remainder.clear();
+            remainder.append_owned(move next);
+        }
+    }
+    return PyDecDivMod(pyi_dec_strip_leading(move quotient),
+        move remainder);
+}
+
+// Round sign/digits/exponent to a target exponent. sticky means
+// further nonzero digits exist beyond `digits` (division).
+function pyi_dec_round_exp(sign:long long,digits:String,exponent:long long,target_exp:long long,mode:string,sticky:bool):PyDecimal {
+    let is_zero=digits.length()==1 && digits.byte_at(0)==48;
+    if is_zero && !sticky {
+        return PyDecimal(sign,String.from("0"),target_exp);
+    }
+    if exponent>=target_exp {
+        let padded=digits.clone();
+        if !is_zero {
+            padded.append_repeat("0",exponent-target_exp);
+        }
+        return PyDecimal(sign,move padded,target_exp);
+    }
+    let drop_count=target_exp-exponent;
+    let kept_len=digits.length()-drop_count;
+    let kept=String.from("");
+    let discarded=String.from("");
+    if kept_len>=0 {
+        kept.clear();
+        kept.append_owned(digits.substring(0,kept_len));
+        discarded.clear();
+        discarded.append_owned(
+            digits.substring(kept_len,digits.length()));
+    }else {
+        discarded.clear();
+        discarded.append_repeat("0",-kept_len);
+        discarded.append_owned(digits.clone());
+    }
+    let any_nonzero=sticky;
+    let rest_nonzero=sticky;
+    for i in range(0,discarded.length()) {
+        if discarded.byte_at(i)!=48 {
+            any_nonzero=true;
+            if i>0 {rest_nonzero=true;}
+        }
+    }
+    let first_digit:long long=0;
+    if discarded.length()>0 {
+        first_digit=(long long)discarded.byte_at(0)-48;
+    }
+    let last_kept:long long=0;
+    if kept.length()>0 {
+        last_kept=(long long)kept.byte_at(kept.length()-1)-48;
+    }
+    let increment=false;
+    if mode=="ROUND_UP" {increment=any_nonzero;}
+    if mode=="ROUND_DOWN" {increment=false;}
+    if mode=="ROUND_CEILING" {increment=sign==0 && any_nonzero;}
+    if mode=="ROUND_FLOOR" {increment=sign==1 && any_nonzero;}
+    if mode=="ROUND_HALF_UP" {increment=first_digit>=5;}
+    if mode=="ROUND_HALF_DOWN" {
+        increment=first_digit>5 || (first_digit==5 && rest_nonzero);
+    }
+    if mode=="ROUND_HALF_EVEN" {
+        increment=first_digit>5
+            || (first_digit==5 && rest_nonzero)
+            || (first_digit==5 && !rest_nonzero && last_kept%2==1);
+    }
+    if mode=="ROUND_05UP" {
+        increment=any_nonzero && (last_kept==0 || last_kept==5);
+    }
+    if increment {
+        if kept.length()==0 {
+            kept.append("1");
+        }else {
+            let bumped=pyi_dec_add_small(kept.to_string(),1);
+            kept.clear();
+            kept.append_owned(move bumped);
+        }
+    }
+    if kept.length()==0 {kept.append("0");}
+    return PyDecimal(sign,move kept,target_exp);
+}
+// Apply context precision (rounding) to an exact result.
+function pyi_dec_apply_context(sign:long long,digits:String,exponent:long long,context:PyDecimalContext,sticky:bool):PyDecimal {
+    if digits.length()<=context.prec && !sticky {
+        return PyDecimal(sign,move digits,exponent);
+    }
+    let target_exp=exponent+(digits.length()-context.prec);
+    let rounded=pyi_dec_round_exp(sign,move digits,exponent,
+        target_exp,context.rounding,sticky);
+    // Increment overflow (999 -> 1000) drops the trailing zero
+    // and raises the exponent, keeping prec digits.
+    let result_digits=rounded.digits();
+    let result_exp=rounded.exponent();
+    while result_digits.length()>context.prec
+        && result_digits.byte_at(result_digits.length()-1)==48 {
+        let trimmed=result_digits.substring(0,
+            result_digits.length()-1);
+        result_digits.clear();
+        result_digits.append_owned(move trimmed);
+        result_exp=result_exp+1;
+    }
+    return PyDecimal(rounded.sign(),move result_digits,result_exp);
+}
+
+// ---- constructors ----
+function decimal_from_int(value:long long):PyDecimal {
+    let text=pyi_i64_text(value);
+    if value<0 {
+        return PyDecimal(1,text.substring(1,text.length()),0);
+    }
+    return PyDecimal(0,move text,0);
+}
+function decimal_zero():PyDecimal {
+    return PyDecimal(0,String.from("0"),0);
+}
+function decimal_one():PyDecimal {
+    return PyDecimal(0,String.from("1"),0);
+}
+// Parse Python Decimal string syntax: optional sign, digits with
+// optional fraction and exponent, single underscores between
+// digits, surrounding whitespace.
+function decimal_from_string(text:string):Result<PyDecimal,int> {
+    let trimmed=pyi_trim(text);
+    let n=(long long)len(trimmed);
+    if n==0 {return Result<PyDecimal,int>.err(1);}
+    let i:long long=0;
+    let sign:long long=0;
+    if trimmed[0]==43 || trimmed[0]==45 {
+        if trimmed[0]==45 {sign=1;}
+        i=1;
+    }
+    let digits=String();
+    let frac_digits:long long=0;
+    let seen_dot=false;
+    let seen_digit=false;
+    let prev_digit=false;
+    while i<n {
+        let b=trimmed[i];
+        if b==95 {
+            if !prev_digit {return Result<PyDecimal,int>.err(1);}
+            prev_digit=false;
+            i=i+1;
+            continue;
+        }
+        if b==46 {
+            if seen_dot {return Result<PyDecimal,int>.err(1);}
+            seen_dot=true;
+            prev_digit=false;
+            i=i+1;
+            continue;
+        }
+        if !pyi_is_digit(b) {break;}
+        digits.append_byte(b);
+        if seen_dot {frac_digits=frac_digits+1;}
+        seen_digit=true;
+        prev_digit=true;
+        i=i+1;
+    }
+    if !seen_digit {return Result<PyDecimal,int>.err(1);}
+    if i>0 && trimmed[i-1]==95 {
+        return Result<PyDecimal,int>.err(1);
+    }
+    let explicit_exp:long long=0;
+    if i<n && (trimmed[i]==101 || trimmed[i]==69) {
+        i=i+1;
+        let exp_sign:long long=1;
+        if i<n && (trimmed[i]==43 || trimmed[i]==45) {
+            if trimmed[i]==45 {exp_sign=-1;}
+            i=i+1;
+        }
+        let exp_digits:long long=0;
+        let exp_value:long long=0;
+        let exp_prev_digit=false;
+        while i<n {
+            let b=trimmed[i];
+            if b==95 {
+                if !exp_prev_digit {
+                    return Result<PyDecimal,int>.err(1);
+                }
+                exp_prev_digit=false;
+                i=i+1;
+                continue;
+            }
+            if !pyi_is_digit(b) {break;}
+            if exp_value<=999999 {
+                exp_value=exp_value*10+((long long)b-48);
+            }
+            exp_digits=exp_digits+1;
+            exp_prev_digit=true;
+            i=i+1;
+        }
+        if exp_digits==0 || !exp_prev_digit {
+            return Result<PyDecimal,int>.err(1);
+        }
+        explicit_exp=exp_sign*exp_value;
+    }
+    if i!=n {return Result<PyDecimal,int>.err(1);}
+    if digits.length()>100000 {
+        return Result<PyDecimal,int>.err(2);
+    }
+    let exponent=explicit_exp-frac_digits;
+    if exponent>999999 || exponent<-999999 {
+        return Result<PyDecimal,int>.err(2);
+    }
+    return Result<PyDecimal,int>.ok(PyDecimal(sign,move digits,
+        exponent));
+}
+// Exact binary float value, like Decimal(float). Err 1 for
+// inf/nan.
+function decimal_from_double(value:double):Result<PyDecimal,int> {
+    if value!=value || value>1.7976931348623157e308
+        || value<-1.7976931348623157e308 {
+        return Result<PyDecimal,int>.err(1);
+    }
+    if value==0.0 {
+        if 1.0/value<0.0 {
+            return Result<PyDecimal,int>.ok(
+                PyDecimal(1,String.from("0"),0));
+        }
+        return Result<PyDecimal,int>.ok(decimal_zero());
+    }
+    let sign:long long=0;
+    let magnitude=value;
+    if value<0.0 {sign=1;magnitude=-value;}
+    // value = mantissa * 2^binary_exp, mantissa an integer of at
+    // most 53 bits.
+    let binary_exp:long long=0;
+    while magnitude>=9007199254740992.0 {
+        magnitude=magnitude/2.0;
+        binary_exp=binary_exp+1;
+    }
+    while magnitude!=(double)(long long)magnitude {
+        magnitude=magnitude*2.0;
+        binary_exp=binary_exp-1;
+    }
+    let mantissa=pyi_u64_text((unsigned long long)(long long)magnitude);
+    if binary_exp>=0 {
+        let digits=mantissa.clone();
+        for step in range(0,binary_exp) {
+            let doubled=pyi_dec_mul_small(digits.to_string(),2);
+            digits.clear();
+            digits.append_owned(move doubled);
+        }
+        return Result<PyDecimal,int>.ok(PyDecimal(sign,move digits,0));
+    }
+    // m * 2^-k = m * 5^k * 10^-k.
+    let k=-binary_exp;
+    let digits=mantissa.clone();
+    for step in range(0,k) {
+        let scaled=pyi_dec_mul_small(digits.to_string(),5);
+        digits.clear();
+        digits.append_owned(move scaled);
+    }
+    return Result<PyDecimal,int>.ok(PyDecimal(sign,move digits,-k));
+}
+
+// ---- formatting ----
+// Python str(Decimal): fixed notation when exponent <= 0 and
+// adjusted >= -6, else scientific d[.ddd]E±adjusted.
+function decimal_to_string(value:PyDecimal):String {
+    let digits=value.digits();
+    let exponent=value.exponent();
+    let out=String();
+    if value.sign()==1 {out.append("-");}
+    let adjusted=exponent+digits.length()-1;
+    if exponent<=0 && adjusted>=-6 {
+        if exponent==0 {
+            out.append_owned(digits.clone());
+            return move out;
+        }
+        let point=digits.length()+exponent;
+        if point>0 {
+            out.append_owned(digits.substring(0,point));
+            out.append(".");
+            out.append_owned(digits.substring(point,
+                digits.length()));
+        }else {
+            out.append("0.");
+            out.append_repeat("0",-point);
+            out.append_owned(digits.clone());
+        }
+        return move out;
+    }
+    out.append_owned(digits.substring(0,1));
+    if digits.length()>1 {
+        out.append(".");
+        out.append_owned(digits.substring(1,digits.length()));
+    }
+    out.append("E");
+    if adjusted>=0 {out.append("+");}
+    out.append_owned(pyi_i64_text(adjusted));
+    return move out;
+}
+function decimal_repr(value:PyDecimal):String {
+    let out=String.from("Decimal('");
+    out.append_owned(decimal_to_string(value.clone()));
+    out.append("')");
+    return move out;
+}
+// Python to_eng_string: exponent a multiple of 3 in scientific
+// form, fixed form otherwise as in str().
+function decimal_to_eng_string(value:PyDecimal):String {
+    let digits=value.digits();
+    let exponent=value.exponent();
+    let adjusted=exponent+digits.length()-1;
+    if exponent<=0 && adjusted>=-6 {
+        return decimal_to_string(value.clone());
+    }
+    let eng_exp=adjusted;
+    let rem=eng_exp%3;
+    if rem<0 {rem=rem+3;}
+    eng_exp=eng_exp-rem;
+    let point=adjusted-eng_exp+1;
+    let coefficient=digits.clone();
+    while coefficient.length()<point {
+        coefficient.append("0");
+    }
+    let out=String();
+    if value.sign()==1 {out.append("-");}
+    out.append_owned(coefficient.substring(0,point));
+    if coefficient.length()>point {
+        out.append(".");
+        out.append_owned(coefficient.substring(point,
+            coefficient.length()));
+    }
+    if eng_exp!=0 {
+        out.append("E");
+        if eng_exp>0 {out.append("+");}
+        out.append_owned(pyi_i64_text(eng_exp));
+    }
+    return move out;
+}
+
+// ---- comparison ----
+function decimal_compare(a:PyDecimal,b:PyDecimal):long long {
+    if a.is_zero() && b.is_zero() {return 0;}
+    if a.sign()!=b.sign() {
+        if a.sign()==1 {return -1;}
+        return 1;
+    }
+    let a_digits=a.digits();
+    let b_digits=b.digits();
+    let a_adjusted=a.exponent()+a_digits.length();
+    let b_adjusted=b.exponent()+b_digits.length();
+    let magnitude:long long=0;
+    if a_adjusted!=b_adjusted {
+        if a_adjusted<b_adjusted {magnitude=-1;}
+        else {magnitude=1;}
+    }else {
+        let limit=a_digits.length();
+        if b_digits.length()>limit {limit=b_digits.length();}
+        for i in range(0,limit) {
+            let da:long long=48;
+            let db:long long=48;
+            if i<a_digits.length() {
+                da=(long long)a_digits.byte_at(i);
+            }
+            if i<b_digits.length() {
+                db=(long long)b_digits.byte_at(i);
+            }
+            if da!=db {
+                if da<db {magnitude=-1;}
+                else {magnitude=1;}
+                break;
+            }
+        }
+    }
+    if a.sign()==1 {return -magnitude;}
+    return magnitude;
+}
+function decimal_eq(a:PyDecimal,b:PyDecimal):bool {
+    return decimal_compare(move a,move b)==0;
+}
+function decimal_ne(a:PyDecimal,b:PyDecimal):bool {
+    return decimal_compare(move a,move b)!=0;
+}
+function decimal_lt(a:PyDecimal,b:PyDecimal):bool {
+    return decimal_compare(move a,move b)<0;
+}
+function decimal_le(a:PyDecimal,b:PyDecimal):bool {
+    return decimal_compare(move a,move b)<=0;
+}
+function decimal_gt(a:PyDecimal,b:PyDecimal):bool {
+    return decimal_compare(move a,move b)>0;
+}
+function decimal_ge(a:PyDecimal,b:PyDecimal):bool {
+    return decimal_compare(move a,move b)>=0;
+}
+function decimal_max_ctx(a:PyDecimal,b:PyDecimal,context:PyDecimalContext):PyDecimal {
+    if decimal_compare(a.clone(),b.clone())<0 {
+        let digits=b.digits();
+        return pyi_dec_apply_context(b.sign(),move digits,
+            b.exponent(),context,false);
+    }
+    let digits=a.digits();
+    return pyi_dec_apply_context(a.sign(),move digits,
+        a.exponent(),context,false);
+}
+function decimal_min_ctx(a:PyDecimal,b:PyDecimal,context:PyDecimalContext):PyDecimal {
+    if decimal_compare(a.clone(),b.clone())>0 {
+        let digits=b.digits();
+        return pyi_dec_apply_context(b.sign(),move digits,
+            b.exponent(),context,false);
+    }
+    let digits=a.digits();
+    return pyi_dec_apply_context(a.sign(),move digits,
+        a.exponent(),context,false);
+}
+
+// ---- arithmetic ----
+function pyi_dec_addsub(a:PyDecimal,b:PyDecimal,subtract:bool,context:PyDecimalContext):Result<PyDecimal,int> {
+    let a_sign=a.sign();
+    let b_sign=b.sign();
+    if subtract {b_sign=1-b_sign;}
+    let exponent=a.exponent();
+    if b.exponent()<exponent {exponent=b.exponent();}
+    let a_shift=a.exponent()-exponent;
+    let b_shift=b.exponent()-exponent;
+    if a_shift>200000 || b_shift>200000 {
+        return Result<PyDecimal,int>.err(2);
+    }
+    let a_digits=a.digits();
+    if !a.is_zero() {a_digits.append_repeat("0",a_shift);}
+    let b_digits=b.digits();
+    if !b.is_zero() {b_digits.append_repeat("0",b_shift);}
+    let result_sign=a_sign;
+    let result_digits=String.from("0");
+    if a_sign==b_sign {
+        let sum=pyi_dec_add_mag(a_digits.to_string(),
+            b_digits.to_string());
+        result_digits.clear();
+        result_digits.append_owned(move sum);
+        result_sign=a_sign;
+    }else {
+        let cmp=pyi_dec_cmp_mag(a_digits.to_string(),
+            b_digits.to_string());
+        if cmp==0 {
+            result_sign=0;
+            if context.rounding=="ROUND_FLOOR" {result_sign=1;}
+        }
+        if cmp>0 {
+            let delta=pyi_dec_sub_mag(a_digits.to_string(),
+                b_digits.to_string());
+            result_digits.clear();
+            result_digits.append_owned(move delta);
+            result_sign=a_sign;
+        }
+        if cmp<0 {
+            let delta=pyi_dec_sub_mag(b_digits.to_string(),
+                a_digits.to_string());
+            result_digits.clear();
+            result_digits.append_owned(move delta);
+            result_sign=b_sign;
+        }
+    }
+    return Result<PyDecimal,int>.ok(pyi_dec_apply_context(
+        result_sign,move result_digits,exponent,context,false));
+}
+function decimal_add_ctx(a:PyDecimal,b:PyDecimal,context:PyDecimalContext):Result<PyDecimal,int> {
+    return pyi_dec_addsub(move a,move b,false,context);
+}
+function decimal_sub_ctx(a:PyDecimal,b:PyDecimal,context:PyDecimalContext):Result<PyDecimal,int> {
+    return pyi_dec_addsub(move a,move b,true,context);
+}
+function decimal_add(a:PyDecimal,b:PyDecimal):Result<PyDecimal,int> {
+    return decimal_add_ctx(move a,move b,decimal_getcontext());
+}
+function decimal_sub(a:PyDecimal,b:PyDecimal):Result<PyDecimal,int> {
+    return decimal_sub_ctx(move a,move b,decimal_getcontext());
+}
+function decimal_mul_ctx(a:PyDecimal,b:PyDecimal,context:PyDecimalContext):Result<PyDecimal,int> {
+    let a_digits=a.digits();
+    let b_digits=b.digits();
+    if a_digits.length()+b_digits.length()>200000 {
+        return Result<PyDecimal,int>.err(2);
+    }
+    let sign=a.sign()^b.sign();
+    let product=pyi_dec_mul_mag(a_digits.to_string(),
+        b_digits.to_string());
+    let exponent=a.exponent()+b.exponent();
+    return Result<PyDecimal,int>.ok(pyi_dec_apply_context(sign,
+        move product,exponent,context,false));
+}
+function decimal_mul(a:PyDecimal,b:PyDecimal):Result<PyDecimal,int> {
+    return decimal_mul_ctx(move a,move b,decimal_getcontext());
+}
+function decimal_div_ctx(a:PyDecimal,b:PyDecimal,context:PyDecimalContext):Result<PyDecimal,int> {
+    if b.is_zero() {
+        if a.is_zero() {return Result<PyDecimal,int>.err(1);}
+        return Result<PyDecimal,int>.err(3);
+    }
+    let sign=a.sign()^b.sign();
+    let ideal_exp=a.exponent()-b.exponent();
+    if a.is_zero() {
+        return Result<PyDecimal,int>.ok(PyDecimal(sign,
+            String.from("0"),ideal_exp));
+    }
+    let a_digits=a.digits();
+    let b_digits=b.digits();
+    let divmod=pyi_dec_divmod_mag(a_digits.to_string(),
+        b_digits.to_string());
+    let quotient=divmod.quotient();
+    let remainder=divmod.remainder();
+    let digits=String.from("");
+    let exponent:long long=0;
+    let sticky=false;
+    if !(quotient.length()==1 && quotient.byte_at(0)==48) {
+        // Integer part present.
+        let int_digits=quotient.length();
+        digits.clear();
+        digits.append_owned(quotient.clone());
+        let rem=remainder.clone();
+        while digits.length()<context.prec+2
+            && !(rem.length()==1 && rem.byte_at(0)==48) {
+            rem.append("0");
+            let step=pyi_dec_divmod_mag(rem.to_string(),
+                b_digits.to_string());
+            let step_q=step.quotient();
+            digits.append_owned(step_q.clone());
+            let step_r=step.remainder();
+            rem.clear();
+            rem.append_owned(move step_r);
+        }
+        sticky=!(rem.length()==1 && rem.byte_at(0)==48);
+        exponent=ideal_exp-(digits.length()-int_digits);
+    }else {
+        // Quotient below 1: generate fractional digits, skipping
+        // leading zeros.
+        let rem=remainder.clone();
+        let leading_zeros:long long=0;
+        let started=false;
+        while digits.length()<context.prec+2
+            && !(rem.length()==1 && rem.byte_at(0)==48) {
+            rem.append("0");
+            let step=pyi_dec_divmod_mag(rem.to_string(),
+                b_digits.to_string());
+            let step_q=step.quotient();
+            let step_r=step.remainder();
+            rem.clear();
+            rem.append_owned(move step_r);
+            if !started
+                && step_q.length()==1 && step_q.byte_at(0)==48 {
+                leading_zeros=leading_zeros+1;
+            }else {
+                started=true;
+                digits.append_owned(step_q.clone());
+            }
+        }
+        sticky=!(rem.length()==1 && rem.byte_at(0)==48);
+        exponent=ideal_exp-leading_zeros-digits.length();
+    }
+    return Result<PyDecimal,int>.ok(pyi_dec_apply_context(sign,
+        move digits,exponent,context,sticky));
+}
+function decimal_div(a:PyDecimal,b:PyDecimal):Result<PyDecimal,int> {
+    return decimal_div_ctx(move a,move b,decimal_getcontext());
+}
+
+// Unary operations. copy_* are exact; neg/abs/plus apply the
+// context like Python unary -/+ and abs().
+function decimal_copy_negate(a:PyDecimal):PyDecimal {
+    let digits=a.digits();
+    return PyDecimal(1-a.sign(),move digits,a.exponent());
+}
+function decimal_copy_abs(a:PyDecimal):PyDecimal {
+    let digits=a.digits();
+    return PyDecimal(0,move digits,a.exponent());
+}
+function decimal_copy_sign(a:PyDecimal,b:PyDecimal):PyDecimal {
+    let digits=a.digits();
+    return PyDecimal(b.sign(),move digits,a.exponent());
+}
+function decimal_neg_ctx(a:PyDecimal,context:PyDecimalContext):PyDecimal {
+    let digits=a.digits();
+    return pyi_dec_apply_context(1-a.sign(),move digits,
+        a.exponent(),context,false);
+}
+function decimal_abs_ctx(a:PyDecimal,context:PyDecimalContext):PyDecimal {
+    let digits=a.digits();
+    return pyi_dec_apply_context(0,move digits,a.exponent(),
+        context,false);
+}
+function decimal_plus_ctx(a:PyDecimal,context:PyDecimalContext):PyDecimal {
+    let digits=a.digits();
+    return pyi_dec_apply_context(a.sign(),move digits,
+        a.exponent(),context,false);
+}
+function decimal_neg(a:PyDecimal):PyDecimal {
+    return decimal_neg_ctx(move a,decimal_getcontext());
+}
+function decimal_abs(a:PyDecimal):PyDecimal {
+    return decimal_abs_ctx(move a,decimal_getcontext());
+}
+
+// normalize: strip trailing zeros, then apply context precision.
+function decimal_normalize_ctx(a:PyDecimal,context:PyDecimalContext):PyDecimal {
+    if a.is_zero() {
+        return PyDecimal(a.sign(),String.from("0"),0);
+    }
+    let digits=a.digits();
+    let exponent=a.exponent();
+    while digits.length()>1
+        && digits.byte_at(digits.length()-1)==48 {
+        let trimmed=digits.substring(0,digits.length()-1);
+        digits.clear();
+        digits.append_owned(move trimmed);
+        exponent=exponent+1;
+    }
+    return pyi_dec_apply_context(a.sign(),move digits,exponent,
+        context,false);
+}
+function decimal_normalize(a:PyDecimal):PyDecimal {
+    return decimal_normalize_ctx(move a,decimal_getcontext());
+}
+// quantize to a target exponent; err 1 when the result would
+// have more digits than the context precision (InvalidOperation).
+function decimal_quantize_ctx(a:PyDecimal,target_exp:long long,context:PyDecimalContext):Result<PyDecimal,int> {
+    if target_exp>999999 || target_exp<-999999 {
+        return Result<PyDecimal,int>.err(1);
+    }
+    let digits=a.digits();
+    let rounded=pyi_dec_round_exp(a.sign(),move digits,
+        a.exponent(),target_exp,context.rounding,false);
+    let result_digits=rounded.digits();
+    if result_digits.length()>context.prec {
+        return Result<PyDecimal,int>.err(1);
+    }
+    return Result<PyDecimal,int>.ok(move rounded);
+}
+function decimal_quantize(a:PyDecimal,target_exp:long long):Result<PyDecimal,int> {
+    return decimal_quantize_ctx(move a,target_exp,
+        decimal_getcontext());
+}
+function decimal_quantize_like_ctx(a:PyDecimal,template:PyDecimal,context:PyDecimalContext):Result<PyDecimal,int> {
+    return decimal_quantize_ctx(move a,template.exponent(),context);
+}
+function decimal_to_integral_value_ctx(a:PyDecimal,context:PyDecimalContext):Result<PyDecimal,int> {
+    return decimal_quantize_ctx(move a,0,context);
+}
+// scaleb: shift the exponent exactly (context precision is not
+// applied here; Python scaleb applies it -- documented).
+function decimal_scaleb(a:PyDecimal,shift:long long):Result<PyDecimal,int> {
+    let exponent=a.exponent()+shift;
+    if exponent>999999 || exponent<-999999 {
+        return Result<PyDecimal,int>.err(2);
+    }
+    let digits=a.digits();
+    return Result<PyDecimal,int>.ok(PyDecimal(a.sign(),move digits,
+        exponent));
+}
+
+// Conversions out.
+function decimal_to_int(a:PyDecimal):Result<long long,int> {
+    let digits=a.digits();
+    let exponent=a.exponent();
+    let int_digits=String.from("");
+    if exponent>=0 {
+        int_digits.clear();
+        int_digits.append_owned(digits.clone());
+        int_digits.append_repeat("0",exponent);
+    }else {
+        let keep=digits.length()+exponent;
+        if keep<=0 {
+            return Result<long long,int>.ok(0);
+        }
+        int_digits.clear();
+        int_digits.append_owned(digits.substring(0,keep));
+    }
+    let stripped=pyi_dec_strip_leading(int_digits.clone());
+    if stripped.length()>19 {
+        return Result<long long,int>.err(2);
+    }
+    let magnitude:unsigned long long=0;
+    for i in range(0,stripped.length()) {
+        magnitude=magnitude*10
+            +(unsigned long long)(stripped.byte_at(i)-48);
+    }
+    let limit:unsigned long long=9223372036854775807;
+    if a.sign()==1 {limit=limit+1;}
+    if magnitude>limit {return Result<long long,int>.err(2);}
+    if a.sign()==1 {
+        if magnitude==9223372036854775807+1 {
+            return Result<long long,int>.ok(-9223372036854775807-1);
+        }
+        return Result<long long,int>.ok(-(long long)magnitude);
+    }
+    return Result<long long,int>.ok((long long)magnitude);
+}
+function decimal_to_double(a:PyDecimal):double {
+    let text=decimal_to_string(a.clone());
+    return pyi_parse_double_raw(text.to_string());
+}
+// ---- completion tranche (Xu-queue B): remainder, fma, sqrt,
+function decimal_is_finite(a:PyDecimal):bool {return true;}
+function decimal_is_infinite(a:PyDecimal):bool {return false;}
+function decimal_is_nan(a:PyDecimal):bool {return false;}
+function decimal_is_normal(a:PyDecimal):bool {return !a.is_zero();}
+function decimal_is_subnormal(a:PyDecimal):bool {return false;}
+function decimal_compare_total(a:PyDecimal,b:PyDecimal):long long {
+    if a.sign()!=b.sign() {if a.sign()==1 {return -1;} return 1;}
+    let cmp=decimal_compare(a.clone(),b.clone());
+    if cmp!=0 {return cmp;}
+    if a.exponent()==b.exponent() {return 0;}
+    let exp_cmp:long long=1;
+    if a.exponent()<b.exponent() {exp_cmp=-1;}
+    if a.sign()==1 {return -exp_cmp;}
+    return exp_cmp;}
+function decimal_to_integral_exact(a:PyDecimal,rounding:string) :Result<PyDecimal,int> {
+    if !pyi_dec_valid_rounding(rounding) {return Result<PyDecimal,int>.err(1);}
+    if a.exponent()>=0 {return Result<PyDecimal,int>.ok(a.clone());}
+    let digits=a.digits();
+    return Result<PyDecimal,int>.ok(pyi_dec_round_exp(a.sign(), move digits,a.exponent(),0,rounding,false));}
+// Remainder core: near=false truncated quotient, remainder
+function pyi_dec_remainder(a:PyDecimal,b:PyDecimal, context:PyDecimalContext,near:bool):Result<PyDecimal,int> {
+    if b.is_zero() {return Result<PyDecimal,int>.err(3);}
+    let exponent=a.exponent();
+    if b.exponent()<exponent {exponent=b.exponent();}
+    let a_shift=a.exponent()-exponent;let b_shift=b.exponent()-exponent;
+    if a_shift>200000 || b_shift>200000 {return Result<PyDecimal,int>.err(2);}
+    let a_digits=a.digits();
+    if !a.is_zero() {a_digits.append_repeat("0",a_shift);}
+    let b_digits=b.digits();
+    if !b.is_zero() {b_digits.append_repeat("0",b_shift);}
+    let dm=pyi_dec_divmod_mag(a_digits.to_string(),b_digits.to_string());
+    let quotient=dm.quotient();let remainder=dm.remainder();
+    if quotient.length()>context.prec && !(quotient.length()==1 && quotient.byte_at(0)==48) {return Result<PyDecimal,int>.err(1);}
+    let sign=a.sign();let result_digits=remainder.clone();
+    if near && !(remainder.length()==1 && remainder.byte_at(0)==48) {
+        let twice=pyi_dec_mul_small(remainder.to_string(),2);
+        let cmp=pyi_dec_cmp_mag(twice.to_string(),b_digits.to_string());
+        let q_odd=quotient.byte_at(quotient.length()-1)%2==1;
+        if cmp>0 || (cmp==0 && q_odd) {
+            result_digits.clear();
+            result_digits.append_owned(pyi_dec_sub_mag( b_digits.to_string(),remainder.to_string()));sign=1-sign;
+        }
+    }
+    return Result<PyDecimal,int>.ok(PyDecimal(sign, move result_digits,exponent));}
+function decimal_remainder_ctx(a:PyDecimal,b:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {
+    return pyi_dec_remainder(move a,move b,context,false);}
+function decimal_remainder_near_ctx(a:PyDecimal,b:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {
+    return pyi_dec_remainder(move a,move b,context,true);}
+// fma: a*b+c with a single context rounding at the end.
+function decimal_fma_ctx(a:PyDecimal,b:PyDecimal,c:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {
+    let a_digits=a.digits();let b_digits=b.digits();
+    if a_digits.length()+b_digits.length()>200000 {return Result<PyDecimal,int>.err(2);}
+    let product=PyDecimal(a.sign()^b.sign(),pyi_dec_mul_mag( a_digits.to_string(),b_digits.to_string()), a.exponent()+b.exponent());
+    let wide=PyDecimalContext(1000000,context.rounding);let sum=pyi_dec_addsub(move product,move c,false,wide);
+    if sum.is_err() {return move sum;}
+    let exact=sum.take();let digits=exact.digits();
+    return Result<PyDecimal,int>.ok(pyi_dec_apply_context( exact.sign(),move digits,exact.exponent(),context,false));
+}
+// sqrt: correctly rounded to context precision (half-even
+function decimal_sqrt_ctx(a:PyDecimal,context:PyDecimalContext) :Result<PyDecimal,int> {
+    if a.sign()==1 && !a.is_zero() {return Result<PyDecimal,int>.err(1);}
+    if context.prec>10000 {return Result<PyDecimal,int>.err(2);}
+    if a.is_zero() {
+        let exp=a.exponent()/2;
+        if a.exponent()<0 && a.exponent()%2!=0 {exp=exp-1;}
+        return Result<PyDecimal,int>.ok(PyDecimal(a.sign(), String.from("0"),exp));
+    }
+    let digits=a.digits();let exponent=a.exponent();let sticky=false;let keep=2*context.prec+6;
+    if digits.length()>keep {
+        for i in range(keep,digits.length()) {
+            if digits.byte_at(i)!=48 {sticky=true;}
+        }
+        let prefix=digits.substring(0,keep);exponent=exponent+(digits.length()-keep);
+        digits.clear();digits.append_owned(move prefix);
+    }
+    let adjusted=exponent+digits.length()-1;let root_adjusted=adjusted/2;
+    if adjusted<0 && adjusted%2!=0 {root_adjusted=root_adjusted-1;}
+    let target_exp=root_adjusted-context.prec+1;let guard_exp=target_exp-2;
+    let scale=exponent-2*guard_exp;
+    while scale<0 {guard_exp=guard_exp-1;scale=scale+2;}
+    let scaled=digits.clone();scaled.append_repeat("0",scale);let x=String.from("1");
+    x.append_repeat("0",(scaled.length()+1)/2);let iterations:long long=0;
+    while iterations<10000 {
+        iterations=iterations+1;let dm=pyi_dec_divmod_mag(scaled.to_string(),x.to_string());
+        let quotient=dm.quotient();let sum=pyi_dec_add_mag(x.to_string(),quotient.to_string());
+        let half=pyi_dec_divmod_mag(sum.to_string(),"2");let y=half.quotient();
+        if pyi_dec_cmp_mag(y.to_string(),x.to_string())>=0 {break;}
+        x.clear();x.append_owned(move y);
+    }
+    let square=pyi_dec_mul_mag(x.to_string(),x.to_string());
+    if pyi_dec_cmp_mag(square.to_string(),scaled.to_string())!=0 {sticky=true;}
+    let rounded=pyi_dec_round_exp(0,x.clone(),guard_exp,target_exp, "ROUND_HALF_EVEN",sticky);
+    let result_digits=rounded.digits();let result_exp=rounded.exponent();
+    if !sticky {
+        let ideal=a.exponent()/2;
+        if a.exponent()<0 && a.exponent()%2!=0 {ideal=ideal-1;}
+        while result_exp<ideal && result_digits.length()>1 && result_digits.byte_at(result_digits.length()-1)==48 {
+            let trimmed=result_digits.substring(0,result_digits.length()-1);
+            result_digits.clear();result_digits.append_owned(move trimmed);result_exp=result_exp+1;
+        }
+    }
+    return Result<PyDecimal,int>.ok(pyi_dec_apply_context(0, move result_digits,result_exp,context,false));
+}
+// Integer power. 0**0 err 1 (Python InvalidOperation);
+function decimal_pow_int_ctx(a:PyDecimal,exponent:long long, context:PyDecimalContext):Result<PyDecimal,int> {
+    if a.is_zero() {
+        if exponent==0 {return Result<PyDecimal,int>.err(1);}
+        if exponent<0 {return Result<PyDecimal,int>.err(3);}
+        return Result<PyDecimal,int>.ok(PyDecimal(a.sign(), String.from("0"),a.exponent()*exponent));
+    }
+    let magnitude=exponent;
+    if magnitude<0 {magnitude=-magnitude;}
+    let base_digits=a.digits();
+    if magnitude>0 && base_digits.length()>1 && magnitude>200000/base_digits.length() {return Result<PyDecimal,int>.err(2);}
+    let result_digits=String.from("1");let factor=base_digits.clone();let e=magnitude;
+    while e>0 {
+        if e%2==1 {
+            let next=pyi_dec_mul_mag(result_digits.to_string(), factor.to_string());
+            result_digits.clear();result_digits.append_owned(move next);
+        }
+        e=e/2;
+        if e>0 {
+            let squared=pyi_dec_mul_mag(factor.to_string(), factor.to_string());
+            factor.clear();factor.append_owned(move squared);
+        }
+    }
+    let sign:long long=0;
+    if a.sign()==1 && magnitude%2==1 {sign=1;}
+    let result_exp=a.exponent()*magnitude;
+    if exponent>=0 {
+        return Result<PyDecimal,int>.ok(pyi_dec_apply_context(sign, move result_digits,result_exp,context,false));
+    }
+    let exact=PyDecimal(sign,move result_digits,result_exp);
+    return decimal_div_ctx(decimal_one(),move exact,context);}
+// Coefficient of exactly prec digits: least significant prec
+function pyi_dec_coefficient(a:PyDecimal,prec:long long):String {
+    let digits=a.digits();let out=String();
+    if digits.length()>prec {
+        out.append_owned(digits.substring( digits.length()-prec,digits.length()));
+        return move out;
+    }
+    out.append_repeat("0",prec-digits.length());out.append_owned(move digits);
+    return move out;}
+function decimal_rotate_ctx(a:PyDecimal,places:long long, context:PyDecimalContext):PyDecimal {
+    let prec=context.prec;let coeff=pyi_dec_coefficient(a.clone(),prec);
+    let shift=places%prec;
+    if shift<0 {shift=shift+prec;}
+    let out=String();
+    for i in range(0,prec) {out.append_byte(coeff.byte_at((i+shift)%prec));}
+    return PyDecimal(a.sign(),move out,a.exponent());}
+function decimal_shift_ctx(a:PyDecimal,places:long long, context:PyDecimalContext):PyDecimal {
+    let prec=context.prec;let coeff=pyi_dec_coefficient(a.clone(),prec);
+    let out=String();
+    for i in range(0,prec) {
+        let source=i+places;
+        if source>=0 && source<prec {
+            out.append_byte(coeff.byte_at(source));
+        }else {out.append_byte(48);}
+    }
+    return PyDecimal(a.sign(),move out,a.exponent());}
+function pyi_dec_logical_operand(a:PyDecimal,prec:long long):bool {
+    if a.sign()!=0 || a.exponent()!=0 {return false;}
+    let digits=a.digits();
+    if digits.length()>prec {return false;}
+    for i in range(0,digits.length()) {
+        let b=digits.byte_at(i);
+        if b!=48 && b!=49 {return false;}
+    }
+    return true;}
+// op: 0 and, 1 or, 2 xor. Err 1 for non-logical operands.
+function pyi_dec_logical(a:PyDecimal,b:PyDecimal, context:PyDecimalContext,op:long long):Result<PyDecimal,int> {
+    if !pyi_dec_logical_operand(a.clone(),context.prec) || !pyi_dec_logical_operand(b.clone(),context.prec) {return Result<PyDecimal,int>.err(1);}
+    let left=pyi_dec_coefficient(a.clone(),context.prec);let right=pyi_dec_coefficient(b.clone(),context.prec);
+    let out=String();
+    for i in range(0,context.prec) {
+        let lb=left.byte_at(i)==49;let rb=right.byte_at(i)==49;let bit=false;
+        if op==0 {bit=lb && rb;}
+        if op==1 {bit=lb || rb;}
+        if op==2 {bit=lb!=rb;}
+        if bit {out.append_byte(49);} else {out.append_byte(48);}
+    }
+    return Result<PyDecimal,int>.ok(PyDecimal(0,move out,0));}
+function decimal_logical_and_ctx(a:PyDecimal,b:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {
+    return pyi_dec_logical(move a,move b,context,0);}
+function decimal_logical_or_ctx(a:PyDecimal,b:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {
+    return pyi_dec_logical(move a,move b,context,1);}
+function decimal_logical_xor_ctx(a:PyDecimal,b:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {
+    return pyi_dec_logical(move a,move b,context,2);}
+function decimal_logical_invert_ctx(a:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {
+    if a.sign()!=0 || a.exponent()!=0 {return Result<PyDecimal,int>.err(1);}
+    let digits=a.digits();
+    for i in range(0,digits.length()) {
+        let b=digits.byte_at(i);
+        if b!=48 && b!=49 {return Result<PyDecimal,int>.err(1);}
+    }
+    let coeff=pyi_dec_coefficient(a.clone(),context.prec);let out=String();
+    for i in range(0,context.prec) {
+        if coeff.byte_at(i)==49 {out.append_byte(48);}
+        else {out.append_byte(49);}
+    }
+    return Result<PyDecimal,int>.ok(PyDecimal(0,move out,0));}
+// next_plus/minus/toward, Python default Emin (-999999):
+function decimal_next_plus_ctx(a:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {
+    let etiny=-999999-context.prec+1;
+    if a.is_zero() {return Result<PyDecimal,int>.ok(PyDecimal(0,String.from("1"),etiny));}
+    let digits=a.digits();let rounded=pyi_dec_apply_context(a.sign(),move digits, a.exponent(),context,false);
+    let step_exp=rounded.adjusted()-context.prec+1;
+    if rounded.sign()==1 {
+        let coeff=rounded.digits();coeff.append_repeat("0",context.prec-coeff.length());
+        let power_of_ten=coeff.byte_at(0)==49;
+        for i in range(1,coeff.length()) {
+            if coeff.byte_at(i)!=48 {power_of_ten=false;}
+        }
+        if power_of_ten {step_exp=step_exp-1;}
+    }
+    if step_exp<etiny {step_exp=etiny;}
+    let step=PyDecimal(0,String.from("1"),step_exp);let wide=PyDecimalContext(1000000,context.rounding);
+    let sum=pyi_dec_addsub(rounded.clone(),move step,false,wide);
+    if sum.is_err() {return move sum;}
+    let exact=sum.take();
+    if exact.is_zero() {return Result<PyDecimal,int>.ok(PyDecimal(exact.sign(),String.from("0"),etiny));}
+    let result_digits=exact.digits();
+    return Result<PyDecimal,int>.ok(pyi_dec_apply_context( exact.sign(),move result_digits,exact.exponent(),context,false));
+}
+function decimal_next_minus_ctx(a:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {
+    let negated=decimal_copy_negate(a.clone());let stepped=decimal_next_plus_ctx(move negated,context);
+    if stepped.is_err() {return move stepped;}
+    return Result<PyDecimal,int>.ok( decimal_copy_negate(stepped.take()));}
+function decimal_next_toward_ctx(a:PyDecimal,b:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {
+    let cmp=decimal_compare(a.clone(),b.clone());
+    if cmp==0 {
+        let digits=a.digits();
+        return Result<PyDecimal,int>.ok(pyi_dec_apply_context( a.sign(),move digits,a.exponent(),context,false));
+    }
+    if cmp<0 {return decimal_next_plus_ctx(move a,context);}
+    return decimal_next_minus_ctx(move a,context);}

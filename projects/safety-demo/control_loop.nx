@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+// Item 20 (safety / real-time profile) demonstration:
+// deterministic fixed-period PID-ish control loop.
+//
+// Honest scope: this is a host-run demonstration of the coding
+// rules the item-20 profile is meant to check. It is NOT a
+// certified safety component, it drives no hardware, and its
+// "period" is a simulated fixed step (10 ms of model time per
+// iteration), not a measured or guaranteed wall-clock period.
+// See README.md in this directory and
+// evidence/safety-item20-traceability.md for what is and is
+// not claimed.
+//
+// Coding rules exercised here, by construction:
+//   * Bounded iterations: exactly 32 steps, counted by a loop
+//     variable that strictly increases to a literal bound.
+//   * Fixed-size arrays only: setpoint/disturbance schedules
+//     are int[32] literals; every index is the loop counter,
+//     which is in [0, 32) at each use.
+//   * No allocation in the loop: no Vector/HashMap/String
+//     growth, no concat/substr, no imports at all. All state
+//     is scalar locals plus the two fixed arrays.
+//   * No recursion, no unsafe, no extern, no float: all
+//     arithmetic is integer milli-units, so the trace is
+//     bit-for-bit reproducible on any target with the same
+//     checked-i32 semantics (no FP rounding modes involved).
+//   * No panic path reachable by construction (range argument
+//     below); the compiler's checked arithmetic and bounds
+//     checks remain as the backstop, they are not removed.
+//   * Determinism: no clock, no randomness, no input, no
+//     environment. Same source => same trace and checksum.
+//
+// Range argument (why no checked operation can trap):
+//   u is clamped to [-1500, 1500] and disturbance is in
+//   [-150, 0], so the plant target u+disturbance is in
+//   [-1650, 1350]. y starts at 0 and each step moves y by
+//   trunc((target-y)/4), which never overshoots the target,
+//   so y stays in [-1650, 1500] forever.
+//   setpoint is in [600, 1000], so error = setpoint-y is in
+//   [-900, 2650]. integral is clamped to [-8000, 8000] after
+//   each addition; before clamping it is in [-8900, 10650].
+//   derivative = error - previous_error is in [-3550, 3550]
+//   (previous_error starts at 0 and is always a past error).
+//   The PID numerator 600*error + 180*integral +
+//   80*derivative is therefore within about
+//   [-2,264,000, 3,314,000], far inside i32. Both divisions
+//   are by non-zero literals (1000 and 4), so no div-by-zero
+//   and no INT_MIN/-1 case exists. The checksum stays in
+//   [0, 1000003) by the modulo, and checksum*33 plus the
+//   positive step terms stays below 34,000,000.
+
+function clamp(value: int, low: int, high: int): int {
+    if value < low { return low; }
+    if value > high { return high; }
+    return value;
+}
+
+// Fixed schedules, one entry per step. Setpoint steps from
+// 1000 to 600 milli-units at step 20; a -150 milli-unit load
+// disturbance is applied at steps 12 and 13 only.
+let setpoint: int[32] = [
+    1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000,
+    1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000,
+    1000, 1000, 1000, 1000, 600, 600, 600, 600,
+    600, 600, 600, 600, 600, 600, 600, 600
+];
+let disturbance: int[32] = [
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, -150, -150, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0
+];
+
+// Controller state (milli-units) and first-order plant state.
+let y: int = 0;
+let integral: int = 0;
+let previous_error: int = 0;
+let checksum: int = 0;
+
+print("safety-demo control_loop period_ms 10 steps 32");
+let step: int = 0;
+while step < 32 {
+    let sp: int = setpoint[step];
+    let dist: int = disturbance[step];
+    let error: int = sp - y;
+    // Anti-windup: the integral accumulator is clamped every
+    // step, so it can never grow without bound.
+    integral = clamp(integral + error, -8000, 8000);
+    let derivative: int = error - previous_error;
+    previous_error = error;
+    // Gains in milli-units: Kp=600, Ki=180, Kd=80, scaled by
+    // 1/1000. Output is saturated to [-1500, 1500].
+    let u: int = clamp(
+        (600 * error + 180 * integral + 80 * derivative) / 1000,
+        -1500, 1500);
+    // First-order plant: y moves one quarter of the way
+    // toward u+disturbance each fixed period. Integer
+    // division truncates toward zero (SEMANTICS S3.3).
+    y = y + (u + dist - y) / 4;
+    // Rolling checksum over the observable trace. All terms
+    // are made positive by the +2000 offsets (y and u are
+    // both above -2000 by the range argument), so the
+    // modulo result is in [0, 1000003). This is a change
+    // detector for the trace, not a cryptographic hash.
+    checksum = (checksum * 33 + (y + 2000) + (u + 2000) * 7
+        + step) % 1000003;
+    print("step", step, "t_ms", step * 10, "sp", sp,
+        "err", error, "u", u, "y", y);
+    step = step + 1;
+}
+print("final_y", y);
+print("checksum", checksum);

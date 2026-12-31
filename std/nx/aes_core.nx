@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: MIT
+// AES core (split from aes.nx for the 1,200-line structure
+// cap, behavior-identical): scalar GF(2^8) S-box for key
+// expansion, bitsliced plane state/transpose helpers, the
+// Pyi3aSched round function (single-block crypt, four-block
+// crypt4, CTR bulk), key schedule and constant-time compare.
+// Public modes (ECB/CBC/CTR/GCM, PKCS#7) live in aes.nx,
+// which imports this module; import aes.nx, not this file.
+// See aes.nx header for the design/constant-time labels.
+// 0.112: imports only the pure core modules, not common.nx,
+// so AES programs no longer link the host seam/libcrypto
+// transitively.
+import "../vector.nx";
+import "../string.nx";
+import "../outcome.nx";
+
+// ---- Scalar GF(2^8) S-box (key expansion only) ----
+function pyi3a_xtime(x:long long):long long {
+    let r=x*2;
+    let mask=0-((r>>8)&1);
+    r=r^(283&mask);
+    return r&255;
+}
+function pyi3a_gf_mul(a:long long,b:long long):long long {
+    let res:long long=0;
+    let aa=a;
+    let bb=b;
+    for i in range(0,8) {
+        let mask=0-(bb&1);
+        res=res^(aa&mask);
+        aa=pyi3a_xtime(aa);
+        bb=bb/2;
+    }
+    return res&255;
+}
+function pyi3a_rotl8(v:long long,n:long long):long long {
+    return ((v<<n)|(v>>(8-n)))&255;
+}
+// GF(2^8) inverse by addition chain for x^254 (0 maps to 0).
+function pyi3a_gf_inv(x:long long):long long {
+    let x2=pyi3a_gf_mul(x,x);
+    let x3=pyi3a_gf_mul(x2,x);
+    let x6=pyi3a_gf_mul(x3,x3);
+    let x7=pyi3a_gf_mul(x6,x);
+    let x14=pyi3a_gf_mul(x7,x7);
+    let x15=pyi3a_gf_mul(x14,x);
+    let x30=pyi3a_gf_mul(x15,x15);
+    let x31=pyi3a_gf_mul(x30,x);
+    let x62=pyi3a_gf_mul(x31,x31);
+    let x63=pyi3a_gf_mul(x62,x);
+    let x126=pyi3a_gf_mul(x63,x63);
+    let x127=pyi3a_gf_mul(x126,x);
+    return pyi3a_gf_mul(x127,x127);
+}
+function pyi3a_sbox_byte(x:long long):long long {
+    let inv=pyi3a_gf_inv(x);
+    return (inv^pyi3a_rotl8(inv,1)^pyi3a_rotl8(inv,2)
+        ^pyi3a_rotl8(inv,3)^pyi3a_rotl8(inv,4)^99)&255;
+}
+
+// ---- Bitsliced state: 8 planes, each a 16-bit mask in a long long ----
+struct Pyi3aPlanes {
+    p0:long long; p1:long long; p2:long long; p3:long long;
+    p4:long long; p5:long long; p6:long long; p7:long long;
+}
+function pyi3a_xor_planes(a:Pyi3aPlanes,b:Pyi3aPlanes):Pyi3aPlanes {
+    return Pyi3aPlanes(a.p0^b.p0,a.p1^b.p1,a.p2^b.p2,a.p3^b.p3,
+        a.p4^b.p4,a.p5^b.p5,a.p6^b.p6,a.p7^b.p7);
+}
+function pyi3a_block_planes(data:String,off:long long):Pyi3aPlanes {
+    // Transpose 16 bytes at data[off..off+16] into planes.
+    let p0:long long=0;let p1:long long=0;
+    let p2:long long=0;let p3:long long=0;
+    let p4:long long=0;let p5:long long=0;
+    let p6:long long=0;let p7:long long=0;
+    for i in range(0,16) {
+        let b=(long long)data.byte_at(off+i);
+        p0=p0|((b&1)<<i);
+        p1=p1|(((b>>1)&1)<<i);
+        p2=p2|(((b>>2)&1)<<i);
+        p3=p3|(((b>>3)&1)<<i);
+        p4=p4|(((b>>4)&1)<<i);
+        p5=p5|(((b>>5)&1)<<i);
+        p6=p6|(((b>>6)&1)<<i);
+        p7=p7|(((b>>7)&1)<<i);
+    }
+    return Pyi3aPlanes(p0,p1,p2,p3,p4,p5,p6,p7);
+}
+function pyi3a_plane_byte(p:Pyi3aPlanes,i:long long):long long {
+    return ((p.p0>>i)&1)|(((p.p1>>i)&1)<<1)|(((p.p2>>i)&1)<<2)
+        |(((p.p3>>i)&1)<<3)|(((p.p4>>i)&1)<<4)|(((p.p5>>i)&1)<<5)
+        |(((p.p6>>i)&1)<<6)|(((p.p7>>i)&1)<<7);
+}
+function pyi3a_append_planes(out:String,p:Pyi3aPlanes):String {
+    // Takes ownership of out and returns it extended (no copy).
+    for i in range(0,16) {
+        out.append_byte((unsigned char)pyi3a_plane_byte(p,i));
+    }
+    return move out;
+}
+
+
+
+// 8x8 bit-matrix transpose by SWAR delta swaps (P4): input
+// byte r holds bits at positions 8*r+c; output byte c holds
+// bit r iff input byte r had bit c. It is an involution, so
+// the same routine transposes bytes into plane chunks and
+// plane chunks back into bytes. Masks are public constants;
+// no secret-indexed lookup.
+function pyi3a_transpose8(w:long long):long long {
+    let x=w;
+    let t=((x>>7)^x)&47851476196393130;
+    x=x^t^(t<<7);
+    t=((x>>14)^x)&225176545447116;
+    x=x^t^(t<<14);
+    t=((x>>28)^x)&4042322160;
+    x=x^t^(t<<28);
+    return x;
+}
+// Plane chunks for 8 consecutive bytes packed little-endian
+// in w (byte i at bits 8*i): chunk p_b, bit i, is bit b of
+// byte i. Callers OR chunk.p_b<<(group*8) into the planes.
+function pyi3a_chunk_planes(w:long long):Pyi3aPlanes {
+    let t=pyi3a_transpose8(w);
+    return Pyi3aPlanes(t&255,(t>>8)&255,(t>>16)&255,
+        (t>>24)&255,(t>>32)&255,(t>>40)&255,(t>>48)&255,
+        (t>>56)&255);
+}
+// Inverse of pyi3a_chunk_planes for the 8 bytes at plane
+// positions off..off+8: byte i of the result (bits 8*i) is
+// the state byte at position off+i.
+function pyi3a_group_word(p:Pyi3aPlanes,off:long long):long long {
+    let t=((p.p0>>off)&255)|(((p.p1>>off)&255)<<8)
+        |(((p.p2>>off)&255)<<16)|(((p.p3>>off)&255)<<24)
+        |(((p.p4>>off)&255)<<32)|(((p.p5>>off)&255)<<40)
+        |(((p.p6>>off)&255)<<48)|(((p.p7>>off)&255)<<56);
+    return pyi3a_transpose8(t);
+}
+// Pack 8 bytes given as two big-endian u32 words (the
+// load_u32be form) little-endian into one word: byte 0 of
+// the 8 is the low byte. Byte swaps are public-mask SWAR.
+function pyi3a_word64be(hi:unsigned long long,
+        lo:unsigned long long):long long {
+    let a=(long long)hi;
+    let b=(long long)lo;
+    let a_swap=((a&255)<<24)|(((a>>8)&255)<<16)
+        |(((a>>16)&255)<<8)|((a>>24)&255);
+    let b_swap=((b&255)<<24)|(((b>>8)&255)<<16)
+        |(((b>>16)&255)<<8)|((b>>24)&255);
+    return a_swap|(b_swap<<32);
+}
+function pyi3a_inc_counter(block:String,inc32_only:bool):String {
+    // Increment counter (full 128-bit, or low 32 bits for GCM).
+    let ctr=block.clone();
+    let i:long long=15;
+    let low:long long=0;
+    if inc32_only {low=12;}
+    while i>=low {
+        let b=(long long)ctr.byte_at(i)+1;
+        ctr.set_byte(i,(unsigned char)(b%256));
+        if b<256 {break;}
+        i=i-1;
+    }
+    return move ctr;
+}
+class Pyi3aSched {
+    public let rk:Vector<Pyi3aPlanes>;
+    public let rk4:Vector<Pyi3aPlanes>;
+    public let nr:long long;
+    public constructor(rk:Vector<Pyi3aPlanes>,
+            rk4:Vector<Pyi3aPlanes>,nr:long long) {
+        self.rk=move rk;
+        self.rk4=move rk4;
+        self.nr=nr;
+    }
+    // Bitsliced round function, one block in 16-bit planes.
+    // ShiftRows (the h* values, encrypt) and InvShiftRows
+    // (decrypt) are lane-uniform SWAR masked shifts (P4):
+    // row r rotates by r columns, i.e. plane bits at
+    // positions col*4+r move to ((col-r)%4)*4+r (encrypt);
+    // each term selects one row's positions with a public
+    // mask repeated per lane, so the same form serves the
+    // 16-bit planes here and the 64-bit planes in crypt4.
+    public const function crypt(state:Pyi3aPlanes,
+            encrypt:bool):Pyi3aPlanes {
+        let p0=state.p0;let p1=state.p1;let p2=state.p2;let p3=state.p3;let p4=state.p4;let p5=state.p5;let p6=state.p6;let p7=state.p7;
+        if encrypt {
+                let rk1=self.rk.at(0);let k2=p0^rk1.p0;let k3=p1^rk1.p1;let k4=p2^rk1.p2;
+                let k5=p3^rk1.p3;let k6=p4^rk1.p4;let k7=p5^rk1.p5;let k8=p6^rk1.p6;
+                let k9=p7^rk1.p7;
+                p0=k2;
+                p1=k3;
+                p2=k4;
+                p3=k5;
+                p4=k6;
+                p5=k7;
+                p6=k8;
+                p7=k9;
+            for round in range(1,self.nr) {
+                let t10=p4^p5^p6;let t11=p1^p4^p6^p7;let t12=p2^p3^p5^p7;let t13=p5^p7;
+                let t14=p0^p1^p2^p3^p4^p6^p7;let t15=p1^p2^p4^p5^p6;let t16=p5;let t17=p1^p3^p4;
+                let s18=t10^t12;let s19=t12;let s20=t11^t13;let s21=t13;
+                let n22=s18^s19^s21;let n23=s18^s20^s21;let n24=s19^s21;let n25=s18^s20;
+                let m26=(t10&t14);let m27=(t10&t15)^(t11&t14);let m28=(t10&t16)^(t11&t15)^(t12&t14);let m29=(t10&t17)^(t11&t16)^(t12&t15)^(t13&t14);
+                let m30=(t11&t17)^(t12&t16)^(t13&t15);let m31=(t12&t17)^(t13&t16);let m32=(t13&t17);let m33=m26^m30;
+                let m34=m27^m30^m31;let m35=m28^m31^m32;let m36=m29^m32;let s37=t14^t16;
+                let s38=t16;let s39=t15^t17;let s40=t17;let n41=n22^m33^s37;
+                let n42=n23^m34^s38;let n43=n24^m35^s39;let n44=n25^m36^s40;let s45=n41^n43;
+                let s46=n43;let s47=n42^n44;let s48=n44;let s49=s45^s47;
+                let s50=s47;let s51=s46^s48;let s52=s48;let s53=s49^s51;
+                let s54=s51;let s55=s50^s52;let s56=s52;let m57=(s53&s49);
+                let m58=(s53&s50)^(s54&s49);let m59=(s53&s51)^(s54&s50)^(s55&s49);let m60=(s53&s52)^(s54&s51)^(s55&s50)^(s56&s49);let m61=(s54&s52)^(s55&s51)^(s56&s50);
+                let m62=(s55&s52)^(s56&s51);let m63=(s56&s52);let m64=m57^m61;let m65=m58^m61^m62;
+                let m66=m59^m62^m63;let m67=m60^m63;let m68=(m64&s45);let m69=(m64&s46)^(m65&s45);
+                let m70=(m64&s47)^(m65&s46)^(m66&s45);let m71=(m64&s48)^(m65&s47)^(m66&s46)^(m67&s45);let m72=(m65&s48)^(m66&s47)^(m67&s46);let m73=(m66&s48)^(m67&s47);
+                let m74=(m67&s48);let m75=m68^m72;let m76=m69^m72^m73;let m77=m70^m73^m74;
+                let m78=m71^m74;let m79=(t10&m75);let m80=(t10&m76)^(t11&m75);let m81=(t10&m77)^(t11&m76)^(t12&m75);
+                let m82=(t10&m78)^(t11&m77)^(t12&m76)^(t13&m75);let m83=(t11&m78)^(t12&m77)^(t13&m76);let m84=(t12&m78)^(t13&m77);let m85=(t13&m78);
+                let m86=m79^m83;let m87=m80^m83^m84;let m88=m81^m84^m85;let m89=m82^m85;
+                let x90=t10^t14;let x91=t11^t15;let x92=t12^t16;let x93=t13^t17;
+                let m94=(x90&m75);let m95=(x90&m76)^(x91&m75);let m96=(x90&m77)^(x91&m76)^(x92&m75);let m97=(x90&m78)^(x91&m77)^(x92&m76)^(x93&m75);
+                let m98=(x91&m78)^(x92&m77)^(x93&m76);let m99=(x92&m78)^(x93&m77);let m100=(x93&m78);let m101=m94^m98;
+                let m102=m95^m98^m99;let m103=m96^m99^m100;let m104=m97^m100;let t105=m86^m87^m88^m101^m103^65535;
+                let t106=m86^m101^m102^m103^m104^65535;let t107=m86^m87^m89^m101^m104;let t108=m86^m101^m103;let t109=m88^m101^m102^m104;
+                let t110=m87^m89^m102^m103^m104^65535;let t111=m86^m88^m89^65535;let t112=m86^m87^m88^m89^m102^m103;let h113=((t105&4369)|((t105>>4)&546)|((t105<<12)&8192)|((t105>>8)&68)|((t105<<8)&17408)|((t105>>12)&8)|((t105<<4)&34944));
+                let h114=((t106&4369)|((t106>>4)&546)|((t106<<12)&8192)|((t106>>8)&68)|((t106<<8)&17408)|((t106>>12)&8)|((t106<<4)&34944));let h115=((t107&4369)|((t107>>4)&546)|((t107<<12)&8192)|((t107>>8)&68)|((t107<<8)&17408)|((t107>>12)&8)|((t107<<4)&34944));let h116=((t108&4369)|((t108>>4)&546)|((t108<<12)&8192)|((t108>>8)&68)|((t108<<8)&17408)|((t108>>12)&8)|((t108<<4)&34944));let h117=((t109&4369)|((t109>>4)&546)|((t109<<12)&8192)|((t109>>8)&68)|((t109<<8)&17408)|((t109>>12)&8)|((t109<<4)&34944));
+                let h118=((t110&4369)|((t110>>4)&546)|((t110<<12)&8192)|((t110>>8)&68)|((t110<<8)&17408)|((t110>>12)&8)|((t110<<4)&34944));let h119=((t111&4369)|((t111>>4)&546)|((t111<<12)&8192)|((t111>>8)&68)|((t111<<8)&17408)|((t111>>12)&8)|((t111<<4)&34944));let h120=((t112&4369)|((t112>>4)&546)|((t112<<12)&8192)|((t112>>8)&68)|((t112<<8)&17408)|((t112>>12)&8)|((t112<<4)&34944));let r121=(((h113>>1)&30583)|((h113<<3)&34952));
+                let r122=(((h114>>1)&30583)|((h114<<3)&34952));let r123=(((h115>>1)&30583)|((h115<<3)&34952));let r124=(((h116>>1)&30583)|((h116<<3)&34952));let r125=(((h117>>1)&30583)|((h117<<3)&34952));
+                let r126=(((h118>>1)&30583)|((h118<<3)&34952));let r127=(((h119>>1)&30583)|((h119<<3)&34952));let r128=(((h120>>1)&30583)|((h120<<3)&34952));let r129=(((h113>>2)&13107)|((h113<<2)&52428));
+                let r130=(((h114>>2)&13107)|((h114<<2)&52428));let r131=(((h115>>2)&13107)|((h115<<2)&52428));let r132=(((h116>>2)&13107)|((h116<<2)&52428));let r133=(((h117>>2)&13107)|((h117<<2)&52428));
+                let r134=(((h118>>2)&13107)|((h118<<2)&52428));let r135=(((h119>>2)&13107)|((h119<<2)&52428));let r136=(((h120>>2)&13107)|((h120<<2)&52428));let r137=(((h113>>3)&4369)|((h113<<1)&61166));
+                let r138=(((h114>>3)&4369)|((h114<<1)&61166));let r139=(((h115>>3)&4369)|((h115<<1)&61166));let r140=(((h116>>3)&4369)|((h116<<1)&61166));let r141=(((h117>>3)&4369)|((h117<<1)&61166));
+                let r142=(((h118>>3)&4369)|((h118<<1)&61166));let r143=(((h119>>3)&4369)|((h119<<1)&61166));let r144=(((h120>>3)&4369)|((h120<<1)&61166));let y145=h120;
+                let y146=h113^h120;let y147=h114;let y148=h115^h120;let y149=h116^h120;
+                let y150=h117;let y151=h118;let y152=h119;let y153=r128;
+                let y154=r121^r128;let y155=r122;let y156=r123^r128;let y157=r124^r128;
+                let y158=r125;let y159=r126;let y160=r127;let z161=y145^y153^r121^r129^r137;
+                let z162=y146^y154^r122^r130^r138;let z163=y147^y155^r123^r131^r139;let z164=y148^y156^r124^r132^r140;let z165=y149^y157^r125^r133^r141;
+                let z166=y150^y158^r126^r134^r142;let z167=y151^y159^r127^r135^r143;let z168=y152^y160^r128^r136^r144;let rk169=self.rk.at(round);
+                let k170=z161^rk169.p0;let k171=z162^rk169.p1;let k172=z163^rk169.p2;let k173=z164^rk169.p3;
+                let k174=z165^rk169.p4;let k175=z166^rk169.p5;let k176=z167^rk169.p6;let k177=z168^rk169.p7;
+                p0=k170;
+                p1=k171;
+                p2=k172;
+                p3=k173;
+                p4=k174;
+                p5=k175;
+                p6=k176;
+                p7=k177;
+            }
+                let t178=p4^p5^p6;let t179=p1^p4^p6^p7;let t180=p2^p3^p5^p7;let t181=p5^p7;
+                let t182=p0^p1^p2^p3^p4^p6^p7;let t183=p1^p2^p4^p5^p6;let t184=p5;let t185=p1^p3^p4;
+                let s186=t178^t180;let s187=t180;let s188=t179^t181;let s189=t181;
+                let n190=s186^s187^s189;let n191=s186^s188^s189;let n192=s187^s189;let n193=s186^s188;
+                let m194=(t178&t182);let m195=(t178&t183)^(t179&t182);let m196=(t178&t184)^(t179&t183)^(t180&t182);let m197=(t178&t185)^(t179&t184)^(t180&t183)^(t181&t182);
+                let m198=(t179&t185)^(t180&t184)^(t181&t183);let m199=(t180&t185)^(t181&t184);let m200=(t181&t185);let m201=m194^m198;
+                let m202=m195^m198^m199;let m203=m196^m199^m200;let m204=m197^m200;let s205=t182^t184;
+                let s206=t184;let s207=t183^t185;let s208=t185;let n209=n190^m201^s205;
+                let n210=n191^m202^s206;let n211=n192^m203^s207;let n212=n193^m204^s208;let s213=n209^n211;
+                let s214=n211;let s215=n210^n212;let s216=n212;let s217=s213^s215;
+                let s218=s215;let s219=s214^s216;let s220=s216;let s221=s217^s219;
+                let s222=s219;let s223=s218^s220;let s224=s220;let m225=(s221&s217);
+                let m226=(s221&s218)^(s222&s217);let m227=(s221&s219)^(s222&s218)^(s223&s217);let m228=(s221&s220)^(s222&s219)^(s223&s218)^(s224&s217);let m229=(s222&s220)^(s223&s219)^(s224&s218);
+                let m230=(s223&s220)^(s224&s219);let m231=(s224&s220);let m232=m225^m229;let m233=m226^m229^m230;
+                let m234=m227^m230^m231;let m235=m228^m231;let m236=(m232&s213);let m237=(m232&s214)^(m233&s213);
+                let m238=(m232&s215)^(m233&s214)^(m234&s213);let m239=(m232&s216)^(m233&s215)^(m234&s214)^(m235&s213);let m240=(m233&s216)^(m234&s215)^(m235&s214);let m241=(m234&s216)^(m235&s215);
+                let m242=(m235&s216);let m243=m236^m240;let m244=m237^m240^m241;let m245=m238^m241^m242;
+                let m246=m239^m242;let m247=(t178&m243);let m248=(t178&m244)^(t179&m243);let m249=(t178&m245)^(t179&m244)^(t180&m243);
+                let m250=(t178&m246)^(t179&m245)^(t180&m244)^(t181&m243);let m251=(t179&m246)^(t180&m245)^(t181&m244);let m252=(t180&m246)^(t181&m245);let m253=(t181&m246);
+                let m254=m247^m251;let m255=m248^m251^m252;let m256=m249^m252^m253;let m257=m250^m253;
+                let x258=t178^t182;let x259=t179^t183;let x260=t180^t184;let x261=t181^t185;
+                let m262=(x258&m243);let m263=(x258&m244)^(x259&m243);let m264=(x258&m245)^(x259&m244)^(x260&m243);let m265=(x258&m246)^(x259&m245)^(x260&m244)^(x261&m243);
+                let m266=(x259&m246)^(x260&m245)^(x261&m244);let m267=(x260&m246)^(x261&m245);let m268=(x261&m246);let m269=m262^m266;
+                let m270=m263^m266^m267;let m271=m264^m267^m268;let m272=m265^m268;let t273=m254^m255^m256^m269^m271^65535;
+                let t274=m254^m269^m270^m271^m272^65535;let t275=m254^m255^m257^m269^m272;let t276=m254^m269^m271;let t277=m256^m269^m270^m272;
+                let t278=m255^m257^m270^m271^m272^65535;let t279=m254^m256^m257^65535;let t280=m254^m255^m256^m257^m270^m271;let h281=((t273&4369)|((t273>>4)&546)|((t273<<12)&8192)|((t273>>8)&68)|((t273<<8)&17408)|((t273>>12)&8)|((t273<<4)&34944));
+                let h282=((t274&4369)|((t274>>4)&546)|((t274<<12)&8192)|((t274>>8)&68)|((t274<<8)&17408)|((t274>>12)&8)|((t274<<4)&34944));let h283=((t275&4369)|((t275>>4)&546)|((t275<<12)&8192)|((t275>>8)&68)|((t275<<8)&17408)|((t275>>12)&8)|((t275<<4)&34944));let h284=((t276&4369)|((t276>>4)&546)|((t276<<12)&8192)|((t276>>8)&68)|((t276<<8)&17408)|((t276>>12)&8)|((t276<<4)&34944));let h285=((t277&4369)|((t277>>4)&546)|((t277<<12)&8192)|((t277>>8)&68)|((t277<<8)&17408)|((t277>>12)&8)|((t277<<4)&34944));
+                let h286=((t278&4369)|((t278>>4)&546)|((t278<<12)&8192)|((t278>>8)&68)|((t278<<8)&17408)|((t278>>12)&8)|((t278<<4)&34944));let h287=((t279&4369)|((t279>>4)&546)|((t279<<12)&8192)|((t279>>8)&68)|((t279<<8)&17408)|((t279>>12)&8)|((t279<<4)&34944));let h288=((t280&4369)|((t280>>4)&546)|((t280<<12)&8192)|((t280>>8)&68)|((t280<<8)&17408)|((t280>>12)&8)|((t280<<4)&34944));let rk289=self.rk.at(self.nr);
+                let k290=h281^rk289.p0;let k291=h282^rk289.p1;let k292=h283^rk289.p2;let k293=h284^rk289.p3;
+                let k294=h285^rk289.p4;let k295=h286^rk289.p5;let k296=h287^rk289.p6;let k297=h288^rk289.p7;
+                p0=k290;
+                p1=k291;
+                p2=k292;
+                p3=k293;
+                p4=k294;
+                p5=k295;
+                p6=k296;
+                p7=k297;
+        }else {
+                let rk298=self.rk.at(self.nr);let k299=p0^rk298.p0;let k300=p1^rk298.p1;let k301=p2^rk298.p2;
+                let k302=p3^rk298.p3;let k303=p4^rk298.p4;let k304=p5^rk298.p5;let k305=p6^rk298.p6;
+                let k306=p7^rk298.p7;
+                p0=k299;
+                p1=k300;
+                p2=k301;
+                p3=k302;
+                p4=k303;
+                p5=k304;
+                p6=k305;
+                p7=k306;
+            let round=self.nr-1;
+            while round>=1 {
+                let h307=((p0&4369)|((p0<<4)&8736)|((p0>>12)&2)|((p0>>8)&68)|((p0<<8)&17408)|((p0<<12)&32768)|((p0>>4)&2184));let h308=((p1&4369)|((p1<<4)&8736)|((p1>>12)&2)|((p1>>8)&68)|((p1<<8)&17408)|((p1<<12)&32768)|((p1>>4)&2184));let h309=((p2&4369)|((p2<<4)&8736)|((p2>>12)&2)|((p2>>8)&68)|((p2<<8)&17408)|((p2<<12)&32768)|((p2>>4)&2184));let h310=((p3&4369)|((p3<<4)&8736)|((p3>>12)&2)|((p3>>8)&68)|((p3<<8)&17408)|((p3<<12)&32768)|((p3>>4)&2184));
+                let h311=((p4&4369)|((p4<<4)&8736)|((p4>>12)&2)|((p4>>8)&68)|((p4<<8)&17408)|((p4<<12)&32768)|((p4>>4)&2184));let h312=((p5&4369)|((p5<<4)&8736)|((p5>>12)&2)|((p5>>8)&68)|((p5<<8)&17408)|((p5<<12)&32768)|((p5>>4)&2184));let h313=((p6&4369)|((p6<<4)&8736)|((p6>>12)&2)|((p6>>8)&68)|((p6<<8)&17408)|((p6<<12)&32768)|((p6>>4)&2184));let h314=((p7&4369)|((p7<<4)&8736)|((p7>>12)&2)|((p7>>8)&68)|((p7<<8)&17408)|((p7<<12)&32768)|((p7>>4)&2184));
+                let t315=h307^h308^h309^h311^h312^h313^h314;let t316=h310^h311^h312^h313;let t317=h307^h311^h312^h313^65535;let t318=h308^h309^h313^h314;
+                let t319=h307^h308^h310^h312^h313;let t320=h309^h310^h312^65535;let t321=h309^h311^h314;let t322=h308^h309^h312;
+                let s323=t315^t317;let s324=t317;let s325=t316^t318;let s326=t318;
+                let n327=s323^s324^s326;let n328=s323^s325^s326;let n329=s324^s326;let n330=s323^s325;
+                let m331=(t315&t319);let m332=(t315&t320)^(t316&t319);let m333=(t315&t321)^(t316&t320)^(t317&t319);let m334=(t315&t322)^(t316&t321)^(t317&t320)^(t318&t319);
+                let m335=(t316&t322)^(t317&t321)^(t318&t320);let m336=(t317&t322)^(t318&t321);let m337=(t318&t322);let m338=m331^m335;
+                let m339=m332^m335^m336;let m340=m333^m336^m337;let m341=m334^m337;let s342=t319^t321;
+                let s343=t321;let s344=t320^t322;let s345=t322;let n346=n327^m338^s342;
+                let n347=n328^m339^s343;let n348=n329^m340^s344;let n349=n330^m341^s345;let s350=n346^n348;
+                let s351=n348;let s352=n347^n349;let s353=n349;let s354=s350^s352;
+                let s355=s352;let s356=s351^s353;let s357=s353;let s358=s354^s356;
+                let s359=s356;let s360=s355^s357;let s361=s357;let m362=(s358&s354);
+                let m363=(s358&s355)^(s359&s354);let m364=(s358&s356)^(s359&s355)^(s360&s354);let m365=(s358&s357)^(s359&s356)^(s360&s355)^(s361&s354);let m366=(s359&s357)^(s360&s356)^(s361&s355);
+                let m367=(s360&s357)^(s361&s356);let m368=(s361&s357);let m369=m362^m366;let m370=m363^m366^m367;
+                let m371=m364^m367^m368;let m372=m365^m368;let m373=(m369&s350);let m374=(m369&s351)^(m370&s350);
+                let m375=(m369&s352)^(m370&s351)^(m371&s350);let m376=(m369&s353)^(m370&s352)^(m371&s351)^(m372&s350);let m377=(m370&s353)^(m371&s352)^(m372&s351);let m378=(m371&s353)^(m372&s352);
+                let m379=(m372&s353);let m380=m373^m377;let m381=m374^m377^m378;let m382=m375^m378^m379;
+                let m383=m376^m379;let m384=(t315&m380);let m385=(t315&m381)^(t316&m380);let m386=(t315&m382)^(t316&m381)^(t317&m380);
+                let m387=(t315&m383)^(t316&m382)^(t317&m381)^(t318&m380);let m388=(t316&m383)^(t317&m382)^(t318&m381);let m389=(t317&m383)^(t318&m382);let m390=(t318&m383);
+                let m391=m384^m388;let m392=m385^m388^m389;let m393=m386^m389^m390;let m394=m387^m390;
+                let x395=t315^t319;let x396=t316^t320;let x397=t317^t321;let x398=t318^t322;
+                let m399=(x395&m380);let m400=(x395&m381)^(x396&m380);let m401=(x395&m382)^(x396&m381)^(x397&m380);let m402=(x395&m383)^(x396&m382)^(x397&m381)^(x398&m380);
+                let m403=(x396&m383)^(x397&m382)^(x398&m381);let m404=(x397&m383)^(x398&m382);let m405=(x398&m383);let m406=m399^m403;
+                let m407=m400^m403^m404;let m408=m401^m404^m405;let m409=m402^m405;let t410=m392^m393^m394^m406;
+                let t411=m391^m392^m394;let t412=m392^m394^m407;let t413=m392^m393^m407;let t414=m391^m393^m394^m407^m409;
+                let t415=m408;let t416=m393^m394^m407^m408^m409;let t417=m394^m408;let rk418=self.rk.at(round);
+                let k419=t410^rk418.p0;let k420=t411^rk418.p1;let k421=t412^rk418.p2;let k422=t413^rk418.p3;
+                let k423=t414^rk418.p4;let k424=t415^rk418.p5;let k425=t416^rk418.p6;let k426=t417^rk418.p7;
+                let y427=k426;let y428=k419^k426;let y429=k420;let y430=k421^k426;
+                let y431=k422^k426;let y432=k423;let y433=k424;let y434=k425;
+                let y435=y434;let y436=y427^y434;let y437=y428;let y438=y429^y434;
+                let y439=y430^y434;let y440=y431;let y441=y432;let y442=y433;
+                let y443=y442;let y444=y435^y442;let y445=y436;let y446=y437^y442;
+                let y447=y438^y442;let y448=y439;let y449=y440;let y450=y441;
+                let w451=y443^y435^y427;let w452=y444^y436^y428;let w453=y445^y437^y429;let w454=y446^y438^y430;
+                let w455=y447^y439^y431;let w456=y448^y440^y432;let w457=y449^y441^y433;let w458=y450^y442^y434;
+                let r459=(((k419>>1)&30583)|((k419<<3)&34952));let r460=(((k420>>1)&30583)|((k420<<3)&34952));let r461=(((k421>>1)&30583)|((k421<<3)&34952));let r462=(((k422>>1)&30583)|((k422<<3)&34952));
+                let r463=(((k423>>1)&30583)|((k423<<3)&34952));let r464=(((k424>>1)&30583)|((k424<<3)&34952));let r465=(((k425>>1)&30583)|((k425<<3)&34952));let r466=(((k426>>1)&30583)|((k426<<3)&34952));
+                let y467=r466;let y468=r459^r466;let y469=r460;let y470=r461^r466;
+                let y471=r462^r466;let y472=r463;let y473=r464;let y474=r465;
+                let y475=y474;let y476=y467^y474;let y477=y468;let y478=y469^y474;
+                let y479=y470^y474;let y480=y471;let y481=y472;let y482=y473;
+                let y483=y482;let y484=y475^y482;let y485=y476;let y486=y477^y482;
+                let y487=y478^y482;let y488=y479;let y489=y480;let y490=y481;
+                let w491=y483^y467^r459;let w492=y484^y468^r460;let w493=y485^y469^r461;let w494=y486^y470^r462;
+                let w495=y487^y471^r463;let w496=y488^y472^r464;let w497=y489^y473^r465;let w498=y490^y474^r466;
+                let r499=(((k419>>2)&13107)|((k419<<2)&52428));let r500=(((k420>>2)&13107)|((k420<<2)&52428));let r501=(((k421>>2)&13107)|((k421<<2)&52428));let r502=(((k422>>2)&13107)|((k422<<2)&52428));
+                let r503=(((k423>>2)&13107)|((k423<<2)&52428));let r504=(((k424>>2)&13107)|((k424<<2)&52428));let r505=(((k425>>2)&13107)|((k425<<2)&52428));let r506=(((k426>>2)&13107)|((k426<<2)&52428));
+                let y507=r506;let y508=r499^r506;let y509=r500;let y510=r501^r506;
+                let y511=r502^r506;let y512=r503;let y513=r504;let y514=r505;
+                let y515=y514;let y516=y507^y514;let y517=y508;let y518=y509^y514;
+                let y519=y510^y514;let y520=y511;let y521=y512;let y522=y513;
+                let y523=y522;let y524=y515^y522;let y525=y516;let y526=y517^y522;
+                let y527=y518^y522;let y528=y519;let y529=y520;let y530=y521;
+                let w531=y523^y515^r499;let w532=y524^y516^r500;let w533=y525^y517^r501;let w534=y526^y518^r502;
+                let w535=y527^y519^r503;let w536=y528^y520^r504;let w537=y529^y521^r505;let w538=y530^y522^r506;
+                let r539=(((k419>>3)&4369)|((k419<<1)&61166));let r540=(((k420>>3)&4369)|((k420<<1)&61166));let r541=(((k421>>3)&4369)|((k421<<1)&61166));let r542=(((k422>>3)&4369)|((k422<<1)&61166));
+                let r543=(((k423>>3)&4369)|((k423<<1)&61166));let r544=(((k424>>3)&4369)|((k424<<1)&61166));let r545=(((k425>>3)&4369)|((k425<<1)&61166));let r546=(((k426>>3)&4369)|((k426<<1)&61166));
+                let y547=r546;let y548=r539^r546;let y549=r540;let y550=r541^r546;
+                let y551=r542^r546;let y552=r543;let y553=r544;let y554=r545;
+                let y555=y554;let y556=y547^y554;let y557=y548;let y558=y549^y554;
+                let y559=y550^y554;let y560=y551;let y561=y552;let y562=y553;
+                let y563=y562;let y564=y555^y562;let y565=y556;let y566=y557^y562;
+                let y567=y558^y562;let y568=y559;let y569=y560;let y570=y561;
+                let w571=y563^r539;let w572=y564^r540;let w573=y565^r541;let w574=y566^r542;
+                let w575=y567^r543;let w576=y568^r544;let w577=y569^r545;let w578=y570^r546;
+                let z579=w451^w491^w531^w571;let z580=w452^w492^w532^w572;let z581=w453^w493^w533^w573;let z582=w454^w494^w534^w574;
+                let z583=w455^w495^w535^w575;let z584=w456^w496^w536^w576;let z585=w457^w497^w537^w577;let z586=w458^w498^w538^w578;
+                p0=z579;
+                p1=z580;
+                p2=z581;
+                p3=z582;
+                p4=z583;
+                p5=z584;
+                p6=z585;
+                p7=z586;
+                round=round-1;
+            }
+                let h587=((p0&4369)|((p0<<4)&8736)|((p0>>12)&2)|((p0>>8)&68)|((p0<<8)&17408)|((p0<<12)&32768)|((p0>>4)&2184));let h588=((p1&4369)|((p1<<4)&8736)|((p1>>12)&2)|((p1>>8)&68)|((p1<<8)&17408)|((p1<<12)&32768)|((p1>>4)&2184));let h589=((p2&4369)|((p2<<4)&8736)|((p2>>12)&2)|((p2>>8)&68)|((p2<<8)&17408)|((p2<<12)&32768)|((p2>>4)&2184));let h590=((p3&4369)|((p3<<4)&8736)|((p3>>12)&2)|((p3>>8)&68)|((p3<<8)&17408)|((p3<<12)&32768)|((p3>>4)&2184));
+                let h591=((p4&4369)|((p4<<4)&8736)|((p4>>12)&2)|((p4>>8)&68)|((p4<<8)&17408)|((p4<<12)&32768)|((p4>>4)&2184));let h592=((p5&4369)|((p5<<4)&8736)|((p5>>12)&2)|((p5>>8)&68)|((p5<<8)&17408)|((p5<<12)&32768)|((p5>>4)&2184));let h593=((p6&4369)|((p6<<4)&8736)|((p6>>12)&2)|((p6>>8)&68)|((p6<<8)&17408)|((p6<<12)&32768)|((p6>>4)&2184));let h594=((p7&4369)|((p7<<4)&8736)|((p7>>12)&2)|((p7>>8)&68)|((p7<<8)&17408)|((p7<<12)&32768)|((p7>>4)&2184));
+                let t595=h587^h588^h589^h591^h592^h593^h594;let t596=h590^h591^h592^h593;let t597=h587^h591^h592^h593^65535;let t598=h588^h589^h593^h594;
+                let t599=h587^h588^h590^h592^h593;let t600=h589^h590^h592^65535;let t601=h589^h591^h594;let t602=h588^h589^h592;
+                let s603=t595^t597;let s604=t597;let s605=t596^t598;let s606=t598;
+                let n607=s603^s604^s606;let n608=s603^s605^s606;let n609=s604^s606;let n610=s603^s605;
+                let m611=(t595&t599);let m612=(t595&t600)^(t596&t599);let m613=(t595&t601)^(t596&t600)^(t597&t599);let m614=(t595&t602)^(t596&t601)^(t597&t600)^(t598&t599);
+                let m615=(t596&t602)^(t597&t601)^(t598&t600);let m616=(t597&t602)^(t598&t601);let m617=(t598&t602);let m618=m611^m615;
+                let m619=m612^m615^m616;let m620=m613^m616^m617;let m621=m614^m617;let s622=t599^t601;
+                let s623=t601;let s624=t600^t602;let s625=t602;let n626=n607^m618^s622;
+                let n627=n608^m619^s623;let n628=n609^m620^s624;let n629=n610^m621^s625;let s630=n626^n628;
+                let s631=n628;let s632=n627^n629;let s633=n629;let s634=s630^s632;
+                let s635=s632;let s636=s631^s633;let s637=s633;let s638=s634^s636;
+                let s639=s636;let s640=s635^s637;let s641=s637;let m642=(s638&s634);
+                let m643=(s638&s635)^(s639&s634);let m644=(s638&s636)^(s639&s635)^(s640&s634);let m645=(s638&s637)^(s639&s636)^(s640&s635)^(s641&s634);let m646=(s639&s637)^(s640&s636)^(s641&s635);
+                let m647=(s640&s637)^(s641&s636);let m648=(s641&s637);let m649=m642^m646;let m650=m643^m646^m647;
+                let m651=m644^m647^m648;let m652=m645^m648;let m653=(m649&s630);let m654=(m649&s631)^(m650&s630);
+                let m655=(m649&s632)^(m650&s631)^(m651&s630);let m656=(m649&s633)^(m650&s632)^(m651&s631)^(m652&s630);let m657=(m650&s633)^(m651&s632)^(m652&s631);let m658=(m651&s633)^(m652&s632);
+                let m659=(m652&s633);let m660=m653^m657;let m661=m654^m657^m658;let m662=m655^m658^m659;
+                let m663=m656^m659;let m664=(t595&m660);let m665=(t595&m661)^(t596&m660);let m666=(t595&m662)^(t596&m661)^(t597&m660);
+                let m667=(t595&m663)^(t596&m662)^(t597&m661)^(t598&m660);let m668=(t596&m663)^(t597&m662)^(t598&m661);let m669=(t597&m663)^(t598&m662);let m670=(t598&m663);
+                let m671=m664^m668;let m672=m665^m668^m669;let m673=m666^m669^m670;let m674=m667^m670;
+                let x675=t595^t599;let x676=t596^t600;let x677=t597^t601;let x678=t598^t602;
+                let m679=(x675&m660);let m680=(x675&m661)^(x676&m660);let m681=(x675&m662)^(x676&m661)^(x677&m660);let m682=(x675&m663)^(x676&m662)^(x677&m661)^(x678&m660);
+                let m683=(x676&m663)^(x677&m662)^(x678&m661);let m684=(x677&m663)^(x678&m662);let m685=(x678&m663);let m686=m679^m683;
+                let m687=m680^m683^m684;let m688=m681^m684^m685;let m689=m682^m685;let t690=m672^m673^m674^m686;
+                let t691=m671^m672^m674;let t692=m672^m674^m687;let t693=m672^m673^m687;let t694=m671^m673^m674^m687^m689;
+                let t695=m688;let t696=m673^m674^m687^m688^m689;let t697=m674^m688;let rk698=self.rk.at(0);
+                let k699=t690^rk698.p0;let k700=t691^rk698.p1;let k701=t692^rk698.p2;let k702=t693^rk698.p3;
+                let k703=t694^rk698.p4;let k704=t695^rk698.p5;let k705=t696^rk698.p6;let k706=t697^rk698.p7;
+                p0=k699;
+                p1=k700;
+                p2=k701;
+                p3=k702;
+                p4=k703;
+                p5=k704;
+                p6=k705;
+                p7=k706;
+        }
+        return Pyi3aPlanes(p0,p1,p2,p3,p4,p5,p6,p7);
+    }
+    // Same, four blocks paired in 64-bit planes (bulk path,
+    // 0.122 P4). Masks repeat every 16-bit lane; the top lane
+    // uses the sign bit as an ordinary plane bit (<< wraps by
+    // S3.5, >> is arithmetic and every >> result is masked
+    // with a mask whose top bits are clear, so sign extension
+    // never leaks into a lane). ShiftRows/InvShiftRows are the
+    // lane-uniform SWAR forms documented at crypt().
+    public const function crypt4(state:Pyi3aPlanes,
+            encrypt:bool):Pyi3aPlanes {
+        let p0=state.p0;let p1=state.p1;let p2=state.p2;let p3=state.p3;let p4=state.p4;let p5=state.p5;let p6=state.p6;let p7=state.p7;
+        if encrypt {
+                let rk1=self.rk4.at(0);let k2=p0^rk1.p0;let k3=p1^rk1.p1;let k4=p2^rk1.p2;
+                let k5=p3^rk1.p3;let k6=p4^rk1.p4;let k7=p5^rk1.p5;let k8=p6^rk1.p6;
+                let k9=p7^rk1.p7;
+                p0=k2;
+                p1=k3;
+                p2=k4;
+                p3=k5;
+                p4=k6;
+                p5=k7;
+                p6=k8;
+                p7=k9;
+            for round in range(1,self.nr) {
+                let t10=p4^p5^p6;let t11=p1^p4^p6^p7;let t12=p2^p3^p5^p7;let t13=p5^p7;
+                let t14=p0^p1^p2^p3^p4^p6^p7;let t15=p1^p2^p4^p5^p6;let t16=p5;let t17=p1^p3^p4;
+                let s18=t10^t12;let s19=t12;let s20=t11^t13;let s21=t13;
+                let n22=s18^s19^s21;let n23=s18^s20^s21;let n24=s19^s21;let n25=s18^s20;
+                let m26=(t10&t14);let m27=(t10&t15)^(t11&t14);let m28=(t10&t16)^(t11&t15)^(t12&t14);let m29=(t10&t17)^(t11&t16)^(t12&t15)^(t13&t14);
+                let m30=(t11&t17)^(t12&t16)^(t13&t15);let m31=(t12&t17)^(t13&t16);let m32=(t13&t17);let m33=m26^m30;
+                let m34=m27^m30^m31;let m35=m28^m31^m32;let m36=m29^m32;let s37=t14^t16;
+                let s38=t16;let s39=t15^t17;let s40=t17;let n41=n22^m33^s37;
+                let n42=n23^m34^s38;let n43=n24^m35^s39;let n44=n25^m36^s40;let s45=n41^n43;
+                let s46=n43;let s47=n42^n44;let s48=n44;let s49=s45^s47;
+                let s50=s47;let s51=s46^s48;let s52=s48;let s53=s49^s51;
+                let s54=s51;let s55=s50^s52;let s56=s52;let m57=(s53&s49);
+                let m58=(s53&s50)^(s54&s49);let m59=(s53&s51)^(s54&s50)^(s55&s49);let m60=(s53&s52)^(s54&s51)^(s55&s50)^(s56&s49);let m61=(s54&s52)^(s55&s51)^(s56&s50);
+                let m62=(s55&s52)^(s56&s51);let m63=(s56&s52);let m64=m57^m61;let m65=m58^m61^m62;
+                let m66=m59^m62^m63;let m67=m60^m63;let m68=(m64&s45);let m69=(m64&s46)^(m65&s45);
+                let m70=(m64&s47)^(m65&s46)^(m66&s45);let m71=(m64&s48)^(m65&s47)^(m66&s46)^(m67&s45);let m72=(m65&s48)^(m66&s47)^(m67&s46);let m73=(m66&s48)^(m67&s47);
+                let m74=(m67&s48);let m75=m68^m72;let m76=m69^m72^m73;let m77=m70^m73^m74;
+                let m78=m71^m74;let m79=(t10&m75);let m80=(t10&m76)^(t11&m75);let m81=(t10&m77)^(t11&m76)^(t12&m75);
+                let m82=(t10&m78)^(t11&m77)^(t12&m76)^(t13&m75);let m83=(t11&m78)^(t12&m77)^(t13&m76);let m84=(t12&m78)^(t13&m77);let m85=(t13&m78);
+                let m86=m79^m83;let m87=m80^m83^m84;let m88=m81^m84^m85;let m89=m82^m85;
+                let x90=t10^t14;let x91=t11^t15;let x92=t12^t16;let x93=t13^t17;
+                let m94=(x90&m75);let m95=(x90&m76)^(x91&m75);let m96=(x90&m77)^(x91&m76)^(x92&m75);let m97=(x90&m78)^(x91&m77)^(x92&m76)^(x93&m75);
+                let m98=(x91&m78)^(x92&m77)^(x93&m76);let m99=(x92&m78)^(x93&m77);let m100=(x93&m78);let m101=m94^m98;
+                let m102=m95^m98^m99;let m103=m96^m99^m100;let m104=m97^m100;let t105=m86^m87^m88^m101^m103^(0-1);
+                let t106=m86^m101^m102^m103^m104^(0-1);let t107=m86^m87^m89^m101^m104;let t108=m86^m101^m103;let t109=m88^m101^m102^m104;
+                let t110=m87^m89^m102^m103^m104^(0-1);let t111=m86^m88^m89^(0-1);let t112=m86^m87^m88^m89^m102^m103;let h113=((t105&1229782938247303441)|((t105>>4)&153687682371944994)|((t105<<12)&2305878194122661888)|((t105>>8)&19140590478557252)|((t105<<8)&4899991162510656512)|((t105>>12)&2251834173947912)|((t105<<4)&(0-8610732401905072000)));
+                let h114=((t106&1229782938247303441)|((t106>>4)&153687682371944994)|((t106<<12)&2305878194122661888)|((t106>>8)&19140590478557252)|((t106<<8)&4899991162510656512)|((t106>>12)&2251834173947912)|((t106<<4)&(0-8610732401905072000)));let h115=((t107&1229782938247303441)|((t107>>4)&153687682371944994)|((t107<<12)&2305878194122661888)|((t107>>8)&19140590478557252)|((t107<<8)&4899991162510656512)|((t107>>12)&2251834173947912)|((t107<<4)&(0-8610732401905072000)));let h116=((t108&1229782938247303441)|((t108>>4)&153687682371944994)|((t108<<12)&2305878194122661888)|((t108>>8)&19140590478557252)|((t108<<8)&4899991162510656512)|((t108>>12)&2251834173947912)|((t108<<4)&(0-8610732401905072000)));let h117=((t109&1229782938247303441)|((t109>>4)&153687682371944994)|((t109<<12)&2305878194122661888)|((t109>>8)&19140590478557252)|((t109<<8)&4899991162510656512)|((t109>>12)&2251834173947912)|((t109<<4)&(0-8610732401905072000)));
+                let h118=((t110&1229782938247303441)|((t110>>4)&153687682371944994)|((t110<<12)&2305878194122661888)|((t110>>8)&19140590478557252)|((t110<<8)&4899991162510656512)|((t110>>12)&2251834173947912)|((t110<<4)&(0-8610732401905072000)));let h119=((t111&1229782938247303441)|((t111>>4)&153687682371944994)|((t111<<12)&2305878194122661888)|((t111>>8)&19140590478557252)|((t111<<8)&4899991162510656512)|((t111>>12)&2251834173947912)|((t111<<4)&(0-8610732401905072000)));let h120=((t112&1229782938247303441)|((t112>>4)&153687682371944994)|((t112<<12)&2305878194122661888)|((t112>>8)&19140590478557252)|((t112<<8)&4899991162510656512)|((t112>>12)&2251834173947912)|((t112<<4)&(0-8610732401905072000)));let r121=(((h113>>1)&8608480567731124087)|((h113<<3)&(0-8608480567731124088)));
+                let r122=(((h114>>1)&8608480567731124087)|((h114<<3)&(0-8608480567731124088)));let r123=(((h115>>1)&8608480567731124087)|((h115<<3)&(0-8608480567731124088)));let r124=(((h116>>1)&8608480567731124087)|((h116<<3)&(0-8608480567731124088)));let r125=(((h117>>1)&8608480567731124087)|((h117<<3)&(0-8608480567731124088)));
+                let r126=(((h118>>1)&8608480567731124087)|((h118<<3)&(0-8608480567731124088)));let r127=(((h119>>1)&8608480567731124087)|((h119<<3)&(0-8608480567731124088)));let r128=(((h120>>1)&8608480567731124087)|((h120<<3)&(0-8608480567731124088)));let r129=(((h113>>2)&3689348814741910323)|((h113<<2)&(0-3689348814741910324)));
+                let r130=(((h114>>2)&3689348814741910323)|((h114<<2)&(0-3689348814741910324)));let r131=(((h115>>2)&3689348814741910323)|((h115<<2)&(0-3689348814741910324)));let r132=(((h116>>2)&3689348814741910323)|((h116<<2)&(0-3689348814741910324)));let r133=(((h117>>2)&3689348814741910323)|((h117<<2)&(0-3689348814741910324)));
+                let r134=(((h118>>2)&3689348814741910323)|((h118<<2)&(0-3689348814741910324)));let r135=(((h119>>2)&3689348814741910323)|((h119<<2)&(0-3689348814741910324)));let r136=(((h120>>2)&3689348814741910323)|((h120<<2)&(0-3689348814741910324)));let r137=(((h113>>3)&1229782938247303441)|((h113<<1)&(0-1229782938247303442)));
+                let r138=(((h114>>3)&1229782938247303441)|((h114<<1)&(0-1229782938247303442)));let r139=(((h115>>3)&1229782938247303441)|((h115<<1)&(0-1229782938247303442)));let r140=(((h116>>3)&1229782938247303441)|((h116<<1)&(0-1229782938247303442)));let r141=(((h117>>3)&1229782938247303441)|((h117<<1)&(0-1229782938247303442)));
+                let r142=(((h118>>3)&1229782938247303441)|((h118<<1)&(0-1229782938247303442)));let r143=(((h119>>3)&1229782938247303441)|((h119<<1)&(0-1229782938247303442)));let r144=(((h120>>3)&1229782938247303441)|((h120<<1)&(0-1229782938247303442)));let y145=h120;
+                let y146=h113^h120;let y147=h114;let y148=h115^h120;let y149=h116^h120;
+                let y150=h117;let y151=h118;let y152=h119;let y153=r128;
+                let y154=r121^r128;let y155=r122;let y156=r123^r128;let y157=r124^r128;
+                let y158=r125;let y159=r126;let y160=r127;let z161=y145^y153^r121^r129^r137;
+                let z162=y146^y154^r122^r130^r138;let z163=y147^y155^r123^r131^r139;let z164=y148^y156^r124^r132^r140;let z165=y149^y157^r125^r133^r141;
+                let z166=y150^y158^r126^r134^r142;let z167=y151^y159^r127^r135^r143;let z168=y152^y160^r128^r136^r144;let rk169=self.rk4.at(round);
+                let k170=z161^rk169.p0;let k171=z162^rk169.p1;let k172=z163^rk169.p2;let k173=z164^rk169.p3;
+                let k174=z165^rk169.p4;let k175=z166^rk169.p5;let k176=z167^rk169.p6;let k177=z168^rk169.p7;
+                p0=k170;
+                p1=k171;
+                p2=k172;
+                p3=k173;
+                p4=k174;
+                p5=k175;
+                p6=k176;
+                p7=k177;
+            }
+                let t178=p4^p5^p6;let t179=p1^p4^p6^p7;let t180=p2^p3^p5^p7;let t181=p5^p7;
+                let t182=p0^p1^p2^p3^p4^p6^p7;let t183=p1^p2^p4^p5^p6;let t184=p5;let t185=p1^p3^p4;
+                let s186=t178^t180;let s187=t180;let s188=t179^t181;let s189=t181;
+                let n190=s186^s187^s189;let n191=s186^s188^s189;let n192=s187^s189;let n193=s186^s188;
+                let m194=(t178&t182);let m195=(t178&t183)^(t179&t182);let m196=(t178&t184)^(t179&t183)^(t180&t182);let m197=(t178&t185)^(t179&t184)^(t180&t183)^(t181&t182);
+                let m198=(t179&t185)^(t180&t184)^(t181&t183);let m199=(t180&t185)^(t181&t184);let m200=(t181&t185);let m201=m194^m198;
+                let m202=m195^m198^m199;let m203=m196^m199^m200;let m204=m197^m200;let s205=t182^t184;
+                let s206=t184;let s207=t183^t185;let s208=t185;let n209=n190^m201^s205;
+                let n210=n191^m202^s206;let n211=n192^m203^s207;let n212=n193^m204^s208;let s213=n209^n211;
+                let s214=n211;let s215=n210^n212;let s216=n212;let s217=s213^s215;
+                let s218=s215;let s219=s214^s216;let s220=s216;let s221=s217^s219;
+                let s222=s219;let s223=s218^s220;let s224=s220;let m225=(s221&s217);
+                let m226=(s221&s218)^(s222&s217);let m227=(s221&s219)^(s222&s218)^(s223&s217);let m228=(s221&s220)^(s222&s219)^(s223&s218)^(s224&s217);let m229=(s222&s220)^(s223&s219)^(s224&s218);
+                let m230=(s223&s220)^(s224&s219);let m231=(s224&s220);let m232=m225^m229;let m233=m226^m229^m230;
+                let m234=m227^m230^m231;let m235=m228^m231;let m236=(m232&s213);let m237=(m232&s214)^(m233&s213);
+                let m238=(m232&s215)^(m233&s214)^(m234&s213);let m239=(m232&s216)^(m233&s215)^(m234&s214)^(m235&s213);let m240=(m233&s216)^(m234&s215)^(m235&s214);let m241=(m234&s216)^(m235&s215);
+                let m242=(m235&s216);let m243=m236^m240;let m244=m237^m240^m241;let m245=m238^m241^m242;
+                let m246=m239^m242;let m247=(t178&m243);let m248=(t178&m244)^(t179&m243);let m249=(t178&m245)^(t179&m244)^(t180&m243);
+                let m250=(t178&m246)^(t179&m245)^(t180&m244)^(t181&m243);let m251=(t179&m246)^(t180&m245)^(t181&m244);let m252=(t180&m246)^(t181&m245);let m253=(t181&m246);
+                let m254=m247^m251;let m255=m248^m251^m252;let m256=m249^m252^m253;let m257=m250^m253;
+                let x258=t178^t182;let x259=t179^t183;let x260=t180^t184;let x261=t181^t185;
+                let m262=(x258&m243);let m263=(x258&m244)^(x259&m243);let m264=(x258&m245)^(x259&m244)^(x260&m243);let m265=(x258&m246)^(x259&m245)^(x260&m244)^(x261&m243);
+                let m266=(x259&m246)^(x260&m245)^(x261&m244);let m267=(x260&m246)^(x261&m245);let m268=(x261&m246);let m269=m262^m266;
+                let m270=m263^m266^m267;let m271=m264^m267^m268;let m272=m265^m268;let t273=m254^m255^m256^m269^m271^(0-1);
+                let t274=m254^m269^m270^m271^m272^(0-1);let t275=m254^m255^m257^m269^m272;let t276=m254^m269^m271;let t277=m256^m269^m270^m272;
+                let t278=m255^m257^m270^m271^m272^(0-1);let t279=m254^m256^m257^(0-1);let t280=m254^m255^m256^m257^m270^m271;let h281=((t273&1229782938247303441)|((t273>>4)&153687682371944994)|((t273<<12)&2305878194122661888)|((t273>>8)&19140590478557252)|((t273<<8)&4899991162510656512)|((t273>>12)&2251834173947912)|((t273<<4)&(0-8610732401905072000)));
+                let h282=((t274&1229782938247303441)|((t274>>4)&153687682371944994)|((t274<<12)&2305878194122661888)|((t274>>8)&19140590478557252)|((t274<<8)&4899991162510656512)|((t274>>12)&2251834173947912)|((t274<<4)&(0-8610732401905072000)));let h283=((t275&1229782938247303441)|((t275>>4)&153687682371944994)|((t275<<12)&2305878194122661888)|((t275>>8)&19140590478557252)|((t275<<8)&4899991162510656512)|((t275>>12)&2251834173947912)|((t275<<4)&(0-8610732401905072000)));let h284=((t276&1229782938247303441)|((t276>>4)&153687682371944994)|((t276<<12)&2305878194122661888)|((t276>>8)&19140590478557252)|((t276<<8)&4899991162510656512)|((t276>>12)&2251834173947912)|((t276<<4)&(0-8610732401905072000)));let h285=((t277&1229782938247303441)|((t277>>4)&153687682371944994)|((t277<<12)&2305878194122661888)|((t277>>8)&19140590478557252)|((t277<<8)&4899991162510656512)|((t277>>12)&2251834173947912)|((t277<<4)&(0-8610732401905072000)));
+                let h286=((t278&1229782938247303441)|((t278>>4)&153687682371944994)|((t278<<12)&2305878194122661888)|((t278>>8)&19140590478557252)|((t278<<8)&4899991162510656512)|((t278>>12)&2251834173947912)|((t278<<4)&(0-8610732401905072000)));let h287=((t279&1229782938247303441)|((t279>>4)&153687682371944994)|((t279<<12)&2305878194122661888)|((t279>>8)&19140590478557252)|((t279<<8)&4899991162510656512)|((t279>>12)&2251834173947912)|((t279<<4)&(0-8610732401905072000)));let h288=((t280&1229782938247303441)|((t280>>4)&153687682371944994)|((t280<<12)&2305878194122661888)|((t280>>8)&19140590478557252)|((t280<<8)&4899991162510656512)|((t280>>12)&2251834173947912)|((t280<<4)&(0-8610732401905072000)));let rk289=self.rk4.at(self.nr);
+                let k290=h281^rk289.p0;let k291=h282^rk289.p1;let k292=h283^rk289.p2;let k293=h284^rk289.p3;
+                let k294=h285^rk289.p4;let k295=h286^rk289.p5;let k296=h287^rk289.p6;let k297=h288^rk289.p7;
+                p0=k290;
+                p1=k291;
+                p2=k292;
+                p3=k293;
+                p4=k294;
+                p5=k295;
+                p6=k296;
+                p7=k297;
+        }else {
+                let rk298=self.rk4.at(self.nr);let k299=p0^rk298.p0;let k300=p1^rk298.p1;let k301=p2^rk298.p2;
+                let k302=p3^rk298.p3;let k303=p4^rk298.p4;let k304=p5^rk298.p5;let k305=p6^rk298.p6;
+                let k306=p7^rk298.p7;
+                p0=k299;
+                p1=k300;
+                p2=k301;
+                p3=k302;
+                p4=k303;
+                p5=k304;
+                p6=k305;
+                p7=k306;
+            let round=self.nr-1;
+            while round>=1 {
+                let h307=((p0&1229782938247303441)|((p0<<4)&2459002917951119904)|((p0>>12)&562958543486978)|((p0>>8)&19140590478557252)|((p0<<8)&4899991162510656512)|((p0<<12)&(0-9223231297218904064))|((p0>>4)&614750729487779976));let h308=((p1&1229782938247303441)|((p1<<4)&2459002917951119904)|((p1>>12)&562958543486978)|((p1>>8)&19140590478557252)|((p1<<8)&4899991162510656512)|((p1<<12)&(0-9223231297218904064))|((p1>>4)&614750729487779976));let h309=((p2&1229782938247303441)|((p2<<4)&2459002917951119904)|((p2>>12)&562958543486978)|((p2>>8)&19140590478557252)|((p2<<8)&4899991162510656512)|((p2<<12)&(0-9223231297218904064))|((p2>>4)&614750729487779976));let h310=((p3&1229782938247303441)|((p3<<4)&2459002917951119904)|((p3>>12)&562958543486978)|((p3>>8)&19140590478557252)|((p3<<8)&4899991162510656512)|((p3<<12)&(0-9223231297218904064))|((p3>>4)&614750729487779976));
+                let h311=((p4&1229782938247303441)|((p4<<4)&2459002917951119904)|((p4>>12)&562958543486978)|((p4>>8)&19140590478557252)|((p4<<8)&4899991162510656512)|((p4<<12)&(0-9223231297218904064))|((p4>>4)&614750729487779976));let h312=((p5&1229782938247303441)|((p5<<4)&2459002917951119904)|((p5>>12)&562958543486978)|((p5>>8)&19140590478557252)|((p5<<8)&4899991162510656512)|((p5<<12)&(0-9223231297218904064))|((p5>>4)&614750729487779976));let h313=((p6&1229782938247303441)|((p6<<4)&2459002917951119904)|((p6>>12)&562958543486978)|((p6>>8)&19140590478557252)|((p6<<8)&4899991162510656512)|((p6<<12)&(0-9223231297218904064))|((p6>>4)&614750729487779976));let h314=((p7&1229782938247303441)|((p7<<4)&2459002917951119904)|((p7>>12)&562958543486978)|((p7>>8)&19140590478557252)|((p7<<8)&4899991162510656512)|((p7<<12)&(0-9223231297218904064))|((p7>>4)&614750729487779976));
+                let t315=h307^h308^h309^h311^h312^h313^h314;let t316=h310^h311^h312^h313;let t317=h307^h311^h312^h313^(0-1);let t318=h308^h309^h313^h314;
+                let t319=h307^h308^h310^h312^h313;let t320=h309^h310^h312^(0-1);let t321=h309^h311^h314;let t322=h308^h309^h312;
+                let s323=t315^t317;let s324=t317;let s325=t316^t318;let s326=t318;
+                let n327=s323^s324^s326;let n328=s323^s325^s326;let n329=s324^s326;let n330=s323^s325;
+                let m331=(t315&t319);let m332=(t315&t320)^(t316&t319);let m333=(t315&t321)^(t316&t320)^(t317&t319);let m334=(t315&t322)^(t316&t321)^(t317&t320)^(t318&t319);
+                let m335=(t316&t322)^(t317&t321)^(t318&t320);let m336=(t317&t322)^(t318&t321);let m337=(t318&t322);let m338=m331^m335;
+                let m339=m332^m335^m336;let m340=m333^m336^m337;let m341=m334^m337;let s342=t319^t321;
+                let s343=t321;let s344=t320^t322;let s345=t322;let n346=n327^m338^s342;
+                let n347=n328^m339^s343;let n348=n329^m340^s344;let n349=n330^m341^s345;let s350=n346^n348;
+                let s351=n348;let s352=n347^n349;let s353=n349;let s354=s350^s352;
+                let s355=s352;let s356=s351^s353;let s357=s353;let s358=s354^s356;
+                let s359=s356;let s360=s355^s357;let s361=s357;let m362=(s358&s354);
+                let m363=(s358&s355)^(s359&s354);let m364=(s358&s356)^(s359&s355)^(s360&s354);let m365=(s358&s357)^(s359&s356)^(s360&s355)^(s361&s354);let m366=(s359&s357)^(s360&s356)^(s361&s355);
+                let m367=(s360&s357)^(s361&s356);let m368=(s361&s357);let m369=m362^m366;let m370=m363^m366^m367;
+                let m371=m364^m367^m368;let m372=m365^m368;let m373=(m369&s350);let m374=(m369&s351)^(m370&s350);
+                let m375=(m369&s352)^(m370&s351)^(m371&s350);let m376=(m369&s353)^(m370&s352)^(m371&s351)^(m372&s350);let m377=(m370&s353)^(m371&s352)^(m372&s351);let m378=(m371&s353)^(m372&s352);
+                let m379=(m372&s353);let m380=m373^m377;let m381=m374^m377^m378;let m382=m375^m378^m379;
+                let m383=m376^m379;let m384=(t315&m380);let m385=(t315&m381)^(t316&m380);let m386=(t315&m382)^(t316&m381)^(t317&m380);
+                let m387=(t315&m383)^(t316&m382)^(t317&m381)^(t318&m380);let m388=(t316&m383)^(t317&m382)^(t318&m381);let m389=(t317&m383)^(t318&m382);let m390=(t318&m383);
+                let m391=m384^m388;let m392=m385^m388^m389;let m393=m386^m389^m390;let m394=m387^m390;
+                let x395=t315^t319;let x396=t316^t320;let x397=t317^t321;let x398=t318^t322;
+                let m399=(x395&m380);let m400=(x395&m381)^(x396&m380);let m401=(x395&m382)^(x396&m381)^(x397&m380);let m402=(x395&m383)^(x396&m382)^(x397&m381)^(x398&m380);
+                let m403=(x396&m383)^(x397&m382)^(x398&m381);let m404=(x397&m383)^(x398&m382);let m405=(x398&m383);let m406=m399^m403;
+                let m407=m400^m403^m404;let m408=m401^m404^m405;let m409=m402^m405;let t410=m392^m393^m394^m406;
+                let t411=m391^m392^m394;let t412=m392^m394^m407;let t413=m392^m393^m407;let t414=m391^m393^m394^m407^m409;
+                let t415=m408;let t416=m393^m394^m407^m408^m409;let t417=m394^m408;let rk418=self.rk4.at(round);
+                let k419=t410^rk418.p0;let k420=t411^rk418.p1;let k421=t412^rk418.p2;let k422=t413^rk418.p3;
+                let k423=t414^rk418.p4;let k424=t415^rk418.p5;let k425=t416^rk418.p6;let k426=t417^rk418.p7;
+                let y427=k426;let y428=k419^k426;let y429=k420;let y430=k421^k426;
+                let y431=k422^k426;let y432=k423;let y433=k424;let y434=k425;
+                let y435=y434;let y436=y427^y434;let y437=y428;let y438=y429^y434;
+                let y439=y430^y434;let y440=y431;let y441=y432;let y442=y433;
+                let y443=y442;let y444=y435^y442;let y445=y436;let y446=y437^y442;
+                let y447=y438^y442;let y448=y439;let y449=y440;let y450=y441;
+                let w451=y443^y435^y427;let w452=y444^y436^y428;let w453=y445^y437^y429;let w454=y446^y438^y430;
+                let w455=y447^y439^y431;let w456=y448^y440^y432;let w457=y449^y441^y433;let w458=y450^y442^y434;
+                let r459=(((k419>>1)&8608480567731124087)|((k419<<3)&(0-8608480567731124088)));let r460=(((k420>>1)&8608480567731124087)|((k420<<3)&(0-8608480567731124088)));let r461=(((k421>>1)&8608480567731124087)|((k421<<3)&(0-8608480567731124088)));let r462=(((k422>>1)&8608480567731124087)|((k422<<3)&(0-8608480567731124088)));
+                let r463=(((k423>>1)&8608480567731124087)|((k423<<3)&(0-8608480567731124088)));let r464=(((k424>>1)&8608480567731124087)|((k424<<3)&(0-8608480567731124088)));let r465=(((k425>>1)&8608480567731124087)|((k425<<3)&(0-8608480567731124088)));let r466=(((k426>>1)&8608480567731124087)|((k426<<3)&(0-8608480567731124088)));
+                let y467=r466;let y468=r459^r466;let y469=r460;let y470=r461^r466;
+                let y471=r462^r466;let y472=r463;let y473=r464;let y474=r465;
+                let y475=y474;let y476=y467^y474;let y477=y468;let y478=y469^y474;
+                let y479=y470^y474;let y480=y471;let y481=y472;let y482=y473;
+                let y483=y482;let y484=y475^y482;let y485=y476;let y486=y477^y482;
+                let y487=y478^y482;let y488=y479;let y489=y480;let y490=y481;
+                let w491=y483^y467^r459;let w492=y484^y468^r460;let w493=y485^y469^r461;let w494=y486^y470^r462;
+                let w495=y487^y471^r463;let w496=y488^y472^r464;let w497=y489^y473^r465;let w498=y490^y474^r466;
+                let r499=(((k419>>2)&3689348814741910323)|((k419<<2)&(0-3689348814741910324)));let r500=(((k420>>2)&3689348814741910323)|((k420<<2)&(0-3689348814741910324)));let r501=(((k421>>2)&3689348814741910323)|((k421<<2)&(0-3689348814741910324)));let r502=(((k422>>2)&3689348814741910323)|((k422<<2)&(0-3689348814741910324)));
+                let r503=(((k423>>2)&3689348814741910323)|((k423<<2)&(0-3689348814741910324)));let r504=(((k424>>2)&3689348814741910323)|((k424<<2)&(0-3689348814741910324)));let r505=(((k425>>2)&3689348814741910323)|((k425<<2)&(0-3689348814741910324)));let r506=(((k426>>2)&3689348814741910323)|((k426<<2)&(0-3689348814741910324)));
+                let y507=r506;let y508=r499^r506;let y509=r500;let y510=r501^r506;
+                let y511=r502^r506;let y512=r503;let y513=r504;let y514=r505;
+                let y515=y514;let y516=y507^y514;let y517=y508;let y518=y509^y514;
+                let y519=y510^y514;let y520=y511;let y521=y512;let y522=y513;
+                let y523=y522;let y524=y515^y522;let y525=y516;let y526=y517^y522;
+                let y527=y518^y522;let y528=y519;let y529=y520;let y530=y521;
+                let w531=y523^y515^r499;let w532=y524^y516^r500;let w533=y525^y517^r501;let w534=y526^y518^r502;
+                let w535=y527^y519^r503;let w536=y528^y520^r504;let w537=y529^y521^r505;let w538=y530^y522^r506;
+                let r539=(((k419>>3)&1229782938247303441)|((k419<<1)&(0-1229782938247303442)));let r540=(((k420>>3)&1229782938247303441)|((k420<<1)&(0-1229782938247303442)));let r541=(((k421>>3)&1229782938247303441)|((k421<<1)&(0-1229782938247303442)));let r542=(((k422>>3)&1229782938247303441)|((k422<<1)&(0-1229782938247303442)));
+                let r543=(((k423>>3)&1229782938247303441)|((k423<<1)&(0-1229782938247303442)));let r544=(((k424>>3)&1229782938247303441)|((k424<<1)&(0-1229782938247303442)));let r545=(((k425>>3)&1229782938247303441)|((k425<<1)&(0-1229782938247303442)));let r546=(((k426>>3)&1229782938247303441)|((k426<<1)&(0-1229782938247303442)));
+                let y547=r546;let y548=r539^r546;let y549=r540;let y550=r541^r546;
+                let y551=r542^r546;let y552=r543;let y553=r544;let y554=r545;
+                let y555=y554;let y556=y547^y554;let y557=y548;let y558=y549^y554;
+                let y559=y550^y554;let y560=y551;let y561=y552;let y562=y553;
+                let y563=y562;let y564=y555^y562;let y565=y556;let y566=y557^y562;
+                let y567=y558^y562;let y568=y559;let y569=y560;let y570=y561;
+                let w571=y563^r539;let w572=y564^r540;let w573=y565^r541;let w574=y566^r542;
+                let w575=y567^r543;let w576=y568^r544;let w577=y569^r545;let w578=y570^r546;
+                let z579=w451^w491^w531^w571;let z580=w452^w492^w532^w572;let z581=w453^w493^w533^w573;let z582=w454^w494^w534^w574;
+                let z583=w455^w495^w535^w575;let z584=w456^w496^w536^w576;let z585=w457^w497^w537^w577;let z586=w458^w498^w538^w578;
+                p0=z579;
+                p1=z580;
+                p2=z581;
+                p3=z582;
+                p4=z583;
+                p5=z584;
+                p6=z585;
+                p7=z586;
+                round=round-1;
+            }
+                let h587=((p0&1229782938247303441)|((p0<<4)&2459002917951119904)|((p0>>12)&562958543486978)|((p0>>8)&19140590478557252)|((p0<<8)&4899991162510656512)|((p0<<12)&(0-9223231297218904064))|((p0>>4)&614750729487779976));let h588=((p1&1229782938247303441)|((p1<<4)&2459002917951119904)|((p1>>12)&562958543486978)|((p1>>8)&19140590478557252)|((p1<<8)&4899991162510656512)|((p1<<12)&(0-9223231297218904064))|((p1>>4)&614750729487779976));let h589=((p2&1229782938247303441)|((p2<<4)&2459002917951119904)|((p2>>12)&562958543486978)|((p2>>8)&19140590478557252)|((p2<<8)&4899991162510656512)|((p2<<12)&(0-9223231297218904064))|((p2>>4)&614750729487779976));let h590=((p3&1229782938247303441)|((p3<<4)&2459002917951119904)|((p3>>12)&562958543486978)|((p3>>8)&19140590478557252)|((p3<<8)&4899991162510656512)|((p3<<12)&(0-9223231297218904064))|((p3>>4)&614750729487779976));
+                let h591=((p4&1229782938247303441)|((p4<<4)&2459002917951119904)|((p4>>12)&562958543486978)|((p4>>8)&19140590478557252)|((p4<<8)&4899991162510656512)|((p4<<12)&(0-9223231297218904064))|((p4>>4)&614750729487779976));let h592=((p5&1229782938247303441)|((p5<<4)&2459002917951119904)|((p5>>12)&562958543486978)|((p5>>8)&19140590478557252)|((p5<<8)&4899991162510656512)|((p5<<12)&(0-9223231297218904064))|((p5>>4)&614750729487779976));let h593=((p6&1229782938247303441)|((p6<<4)&2459002917951119904)|((p6>>12)&562958543486978)|((p6>>8)&19140590478557252)|((p6<<8)&4899991162510656512)|((p6<<12)&(0-9223231297218904064))|((p6>>4)&614750729487779976));let h594=((p7&1229782938247303441)|((p7<<4)&2459002917951119904)|((p7>>12)&562958543486978)|((p7>>8)&19140590478557252)|((p7<<8)&4899991162510656512)|((p7<<12)&(0-9223231297218904064))|((p7>>4)&614750729487779976));
+                let t595=h587^h588^h589^h591^h592^h593^h594;let t596=h590^h591^h592^h593;let t597=h587^h591^h592^h593^(0-1);let t598=h588^h589^h593^h594;
+                let t599=h587^h588^h590^h592^h593;let t600=h589^h590^h592^(0-1);let t601=h589^h591^h594;let t602=h588^h589^h592;
+                let s603=t595^t597;let s604=t597;let s605=t596^t598;let s606=t598;
+                let n607=s603^s604^s606;let n608=s603^s605^s606;let n609=s604^s606;let n610=s603^s605;
+                let m611=(t595&t599);let m612=(t595&t600)^(t596&t599);let m613=(t595&t601)^(t596&t600)^(t597&t599);let m614=(t595&t602)^(t596&t601)^(t597&t600)^(t598&t599);
+                let m615=(t596&t602)^(t597&t601)^(t598&t600);let m616=(t597&t602)^(t598&t601);let m617=(t598&t602);let m618=m611^m615;
+                let m619=m612^m615^m616;let m620=m613^m616^m617;let m621=m614^m617;let s622=t599^t601;
+                let s623=t601;let s624=t600^t602;let s625=t602;let n626=n607^m618^s622;
+                let n627=n608^m619^s623;let n628=n609^m620^s624;let n629=n610^m621^s625;let s630=n626^n628;
+                let s631=n628;let s632=n627^n629;let s633=n629;let s634=s630^s632;
+                let s635=s632;let s636=s631^s633;let s637=s633;let s638=s634^s636;
+                let s639=s636;let s640=s635^s637;let s641=s637;let m642=(s638&s634);
+                let m643=(s638&s635)^(s639&s634);let m644=(s638&s636)^(s639&s635)^(s640&s634);let m645=(s638&s637)^(s639&s636)^(s640&s635)^(s641&s634);let m646=(s639&s637)^(s640&s636)^(s641&s635);
+                let m647=(s640&s637)^(s641&s636);let m648=(s641&s637);let m649=m642^m646;let m650=m643^m646^m647;
+                let m651=m644^m647^m648;let m652=m645^m648;let m653=(m649&s630);let m654=(m649&s631)^(m650&s630);
+                let m655=(m649&s632)^(m650&s631)^(m651&s630);let m656=(m649&s633)^(m650&s632)^(m651&s631)^(m652&s630);let m657=(m650&s633)^(m651&s632)^(m652&s631);let m658=(m651&s633)^(m652&s632);
+                let m659=(m652&s633);let m660=m653^m657;let m661=m654^m657^m658;let m662=m655^m658^m659;
+                let m663=m656^m659;let m664=(t595&m660);let m665=(t595&m661)^(t596&m660);let m666=(t595&m662)^(t596&m661)^(t597&m660);
+                let m667=(t595&m663)^(t596&m662)^(t597&m661)^(t598&m660);let m668=(t596&m663)^(t597&m662)^(t598&m661);let m669=(t597&m663)^(t598&m662);let m670=(t598&m663);
+                let m671=m664^m668;let m672=m665^m668^m669;let m673=m666^m669^m670;let m674=m667^m670;
+                let x675=t595^t599;let x676=t596^t600;let x677=t597^t601;let x678=t598^t602;
+                let m679=(x675&m660);let m680=(x675&m661)^(x676&m660);let m681=(x675&m662)^(x676&m661)^(x677&m660);let m682=(x675&m663)^(x676&m662)^(x677&m661)^(x678&m660);
+                let m683=(x676&m663)^(x677&m662)^(x678&m661);let m684=(x677&m663)^(x678&m662);let m685=(x678&m663);let m686=m679^m683;
+                let m687=m680^m683^m684;let m688=m681^m684^m685;let m689=m682^m685;let t690=m672^m673^m674^m686;
+                let t691=m671^m672^m674;let t692=m672^m674^m687;let t693=m672^m673^m687;let t694=m671^m673^m674^m687^m689;
+                let t695=m688;let t696=m673^m674^m687^m688^m689;let t697=m674^m688;let rk698=self.rk4.at(0);
+                let k699=t690^rk698.p0;let k700=t691^rk698.p1;let k701=t692^rk698.p2;let k702=t693^rk698.p3;
+                let k703=t694^rk698.p4;let k704=t695^rk698.p5;let k705=t696^rk698.p6;let k706=t697^rk698.p7;
+                p0=k699;
+                p1=k700;
+                p2=k701;
+                p3=k702;
+                p4=k703;
+                p5=k704;
+                p6=k705;
+                p7=k706;
+        }
+        return Pyi3aPlanes(p0,p1,p2,p3,p4,p5,p6,p7);
+    }
+    public const function ctr(counter:String,data:String,
+            inc32_only:bool):String {
+        let out=String();
+        out.reserve(data.length());
+        let off:long long=0;
+        // Four-block bulk path (P4): counter held as four
+        // big-endian u32 words; the four counter blocks are
+        // transposed straight from word arithmetic (the
+        // counter is public; inc32_only is the GCM form).
+        let w0=counter.load_u32be(0);
+        let w1=counter.load_u32be(4);
+        let w2=counter.load_u32be(8);
+        let w3=counter.load_u32be(12);
+        while off+64<=data.length() {
+            let p0:long long=0;let p1:long long=0;
+            let p2:long long=0;let p3:long long=0;
+            let p4:long long=0;let p5:long long=0;
+            let p6:long long=0;let p7:long long=0;
+            for k in range(0,4) {
+                let kw0=w0;let kw1=w1;
+                let kw2=w2;let kw3=w3;
+                if inc32_only {
+                    kw3=(w3+(unsigned long long)k)%4294967296;
+                }else {
+                    let low=(w2<<(unsigned long long)32)|w3;
+                    let nlow=wrapping_add(low,(unsigned long long)k);
+                    let high=(w0<<(unsigned long long)32)|w1;
+                    if nlow<low {high=wrapping_add(high,(unsigned long long)1);}
+                    kw0=(high>>(unsigned long long)32)%4294967296;
+                    kw1=high%4294967296;
+                    kw2=(nlow>>(unsigned long long)32)%4294967296;
+                    kw3=nlow%4294967296;
+                }
+                let chunk_a=pyi3a_chunk_planes(
+                    pyi3a_word64be(kw0,kw1));
+                let chunk_b=pyi3a_chunk_planes(
+                    pyi3a_word64be(kw2,kw3));
+                let sa=k*16;
+                let sb=k*16+8;
+                p0=p0|(chunk_a.p0<<sa)|(chunk_b.p0<<sb);
+                p1=p1|(chunk_a.p1<<sa)|(chunk_b.p1<<sb);
+                p2=p2|(chunk_a.p2<<sa)|(chunk_b.p2<<sb);
+                p3=p3|(chunk_a.p3<<sa)|(chunk_b.p3<<sb);
+                p4=p4|(chunk_a.p4<<sa)|(chunk_b.p4<<sb);
+                p5=p5|(chunk_a.p5<<sa)|(chunk_b.p5<<sb);
+                p6=p6|(chunk_a.p6<<sa)|(chunk_b.p6<<sb);
+                p7=p7|(chunk_a.p7<<sa)|(chunk_b.p7<<sb);
+            }
+            let stream=self.crypt4(
+                Pyi3aPlanes(p0,p1,p2,p3,p4,p5,p6,p7),true);
+            for g in range(0,8) {
+                let word=pyi3a_group_word(stream,g*8);
+                for i in range(0,8) {
+                    out.append_byte(data.byte_at(off+g*8+i)
+                        ^(unsigned char)((word>>(i*8))&255));
+                }
+            }
+            if inc32_only {
+                w3=(w3+4)%4294967296;
+            }else {
+                let low=(w2<<(unsigned long long)32)|w3;
+                let nlow=wrapping_add(low,(unsigned long long)4);
+                let high=(w0<<(unsigned long long)32)|w1;
+                if nlow<low {high=wrapping_add(high,(unsigned long long)1);}
+                w0=(high>>(unsigned long long)32)%4294967296;
+                w1=high%4294967296;
+                w2=(nlow>>(unsigned long long)32)%4294967296;
+                w3=nlow%4294967296;
+            }
+            off=off+64;
+        }
+        // Tail (<64 bytes): single-block path on a counter
+        // String rebuilt from the words.
+        let ctr=String();
+        ctr.append_byte((unsigned char)((w0>>24)%256));
+        ctr.append_byte((unsigned char)((w0>>16)%256));
+        ctr.append_byte((unsigned char)((w0>>8)%256));
+        ctr.append_byte((unsigned char)(w0%256));
+        ctr.append_byte((unsigned char)((w1>>24)%256));
+        ctr.append_byte((unsigned char)((w1>>16)%256));
+        ctr.append_byte((unsigned char)((w1>>8)%256));
+        ctr.append_byte((unsigned char)(w1%256));
+        ctr.append_byte((unsigned char)((w2>>24)%256));
+        ctr.append_byte((unsigned char)((w2>>16)%256));
+        ctr.append_byte((unsigned char)((w2>>8)%256));
+        ctr.append_byte((unsigned char)(w2%256));
+        ctr.append_byte((unsigned char)((w3>>24)%256));
+        ctr.append_byte((unsigned char)((w3>>16)%256));
+        ctr.append_byte((unsigned char)((w3>>8)%256));
+        ctr.append_byte((unsigned char)(w3%256));
+        while off<data.length() {
+            let stream=self.crypt(
+                pyi3a_block_planes(ctr.clone(),0),true);
+            let take=data.length()-off;
+            if take>16 {take=16;}
+            for j in range(0,take) {
+                out.append_byte(data.byte_at(off+j)
+                    ^(unsigned char)pyi3a_plane_byte(stream,j));
+            }
+            let advanced=pyi3a_inc_counter(
+                ctr.clone(),inc32_only);
+            ctr.clear();
+            ctr.append_owned(move advanced);
+            off=off+take;
+        }
+        return move out;
+    }
+}
+// ---- Key schedule: round keys pre-transposed to planes ----
+function pyi3a_schedule(key:String):Result<Pyi3aSched,int> {
+    let klen=key.length();
+    if klen!=16 && klen!=24 && klen!=32 {
+        return Result<Pyi3aSched,int>.err(1);
+    }
+    let nk=klen/4;
+    let nr=nk+6;
+    let words=4*(nr+1);
+    let rk_bytes=key.clone();
+    let rcon:long long=1;
+    let i=nk;
+    while i<words {
+        let t0=(long long)rk_bytes.byte_at((i-1)*4);
+        let t1=(long long)rk_bytes.byte_at((i-1)*4+1);
+        let t2=(long long)rk_bytes.byte_at((i-1)*4+2);
+        let t3=(long long)rk_bytes.byte_at((i-1)*4+3);
+        if i%nk==0 {
+            let u0=pyi3a_sbox_byte(t1)^rcon;
+            let u1=pyi3a_sbox_byte(t2);
+            let u2=pyi3a_sbox_byte(t3);
+            let u3=pyi3a_sbox_byte(t0);
+            t0=u0;t1=u1;t2=u2;t3=u3;
+            rcon=pyi3a_xtime(rcon);
+        }else {
+            if nk>6 && i%nk==4 {
+                t0=pyi3a_sbox_byte(t0);
+                t1=pyi3a_sbox_byte(t1);
+                t2=pyi3a_sbox_byte(t2);
+                t3=pyi3a_sbox_byte(t3);
+            }
+        }
+        rk_bytes.append_byte((unsigned char)
+            (t0^(long long)rk_bytes.byte_at((i-nk)*4)));
+        rk_bytes.append_byte((unsigned char)
+            (t1^(long long)rk_bytes.byte_at((i-nk)*4+1)));
+        rk_bytes.append_byte((unsigned char)
+            (t2^(long long)rk_bytes.byte_at((i-nk)*4+2)));
+        rk_bytes.append_byte((unsigned char)
+            (t3^(long long)rk_bytes.byte_at((i-nk)*4+3)));
+        i=i+1;
+    }
+    let rk=Vector<Pyi3aPlanes>();
+    let rk4=Vector<Pyi3aPlanes>();
+    for round in range(0,nr+1) {
+        let k=pyi3a_block_planes(rk_bytes.clone(),round*16);
+        rk.push(k);
+        // rk4: round key duplicated into all four 16-bit
+        // lanes for the four-block bulk path (crypt4).
+        rk4.push(Pyi3aPlanes(
+            k.p0|(k.p0<<16)|(k.p0<<32)|(k.p0<<48),
+            k.p1|(k.p1<<16)|(k.p1<<32)|(k.p1<<48),
+            k.p2|(k.p2<<16)|(k.p2<<32)|(k.p2<<48),
+            k.p3|(k.p3<<16)|(k.p3<<32)|(k.p3<<48),
+            k.p4|(k.p4<<16)|(k.p4<<32)|(k.p4<<48),
+            k.p5|(k.p5<<16)|(k.p5<<32)|(k.p5<<48),
+            k.p6|(k.p6<<16)|(k.p6<<32)|(k.p6<<48),
+            k.p7|(k.p7<<16)|(k.p7<<32)|(k.p7<<48)));
+    }
+    return Result<Pyi3aSched,int>.ok(
+        Pyi3aSched(move rk,move rk4,nr));
+}
+function pyi3a_xor(a:String,b:String):String {
+    // XOR of equal-length prefix; result length is min(a,b).
+    let n=a.length();
+    if b.length()<n {n=b.length();}
+    let out=String();
+    for i in range(0,n) {out.append_byte(a.byte_at(i)^b.byte_at(i));}
+    return move out;
+}
+function pyi3a_ct_equal(a:String,b:String):bool {
+    if a.length()!=b.length() {return false;}
+    let diff:long long=0;
+    for i in range(0,a.length()) {
+        diff=diff|(long long)(a.byte_at(i)^b.byte_at(i));
+    }
+    return diff==0;
+}
+

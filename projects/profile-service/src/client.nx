@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MIT
+// Profile client (local proof, Nox Bootstrap 0.122.0).
+// Modes:
+//   ./build/profile-service load <port> <n> [path]
+//       n sequential requests, a FRESH connection per request
+//       (connection churn), 5s per-request timeout. Prints
+//       count/ok/errors/503s and p50/p95/max latency in us.
+//       Exit 1 if any request errors or is not HTTP 200.
+//       Concurrency comes from running several clients in
+//       parallel (see README); one client is deliberately
+//       sequential so its latencies are per-request, not
+//       queueing artefacts of its own pipeline.
+//   ./build/profile-service deadline <port> <dead_port>
+//       (a) GET /work?ms=400 under a 60ms context deadline:
+//           must fail fast (err 1005 deadline) instead of
+//           waiting for the slow handler.
+//       (b) GET on a dead port with a 300ms timeout: must
+//           fail (connection refused) without hanging.
+//       Exit 0 only if both fail as expected.
+//   ./build/profile-service hold <port> <count>
+//       Open <count> idle connections and hold them, then
+//       probe with one real request: against a 1-worker
+//       server whose max_connections <= count the probe must
+//       get 503 (bounded-connections backpressure). Then
+//       close every held connection, wait, and probe again:
+//       must get 200 (slots released / cleanup). Exit 0 only
+//       if 503-then-200 is observed.
+// Imported by main.nx (one binary, client modes dispatched
+// there): std: resolves against the entry directory and only
+// `nx build` stages std/, so a second bare-driver binary from
+// this directory cannot resolve std: imports. See README.
+import "std:nx/http_client";
+import "std:nx/time";
+
+function parse_or(text:string,fallback:long long):long long {
+    let parsed=pyi_parse_i64(text);
+    if parsed.is_ok() {return parsed.unwrap();}
+    return fallback;
+}
+
+function percentile(sorted:Vector<long long>,pct:long long):long long {
+    let n=sorted.length();
+    if n==0 {return 0;}
+    let idx=(pct*n+99)/100-1;
+    if idx<0 {idx=0;}
+    if idx>=n {idx=n-1;}
+    return sorted.at(idx);
+}
+
+function profile_client_main():long long {
+    let mode="load";
+    if argc()>1 {mode=arg(1);}
+
+    if mode=="load" {
+        let port:long long=18080;
+        let count:long long=100;
+        let path="/health";
+        if argc()>2 {port=parse_or(arg(2),port);}
+        if argc()>3 {count=parse_or(arg(3),count);}
+        if argc()>4 {path=arg(4);}
+        let lat_us=Vector<long long>();
+        let ok:long long=0;
+        let errors:long long=0;
+        let busy:long long=0;
+        let other:long long=0;
+        let started=time_monotonic_ns();
+        let i:long long=0;
+        while i<count {
+            let t0=time_monotonic_ns();
+            let conn=PyHTTPConnection.http("127.0.0.1",port,5000);
+            let result=conn.request("GET",path,String(),PyHeaders());
+            let elapsed_us=(time_monotonic_ns()-t0)/1000;
+            lat_us.push(elapsed_us);
+            if result.is_err() {
+                errors=errors+1;
+                let _err=result.unwrap_err();
+            }else {
+                let response=result.take();
+                if response.status==200 {ok=ok+1;}
+                else {
+                    if response.status==503 {busy=busy+1;}
+                    else {other=other+1;}
+                }
+            }
+            conn.close();
+            i=i+1;
+        }
+        let wall_ms=(time_monotonic_ns()-started)/1000000;
+        lat_us.sort();
+        print("load port",port,"path",path,"count",count,
+              "ok",ok,"errors",errors,"status503",busy,
+              "other_status",other,"wall_ms",wall_ms,
+              "p50_us",percentile(lat_us.clone(),50),
+              "p95_us",percentile(lat_us.clone(),95),
+              "max_us",percentile(lat_us.clone(),100));
+        if errors>0 || busy>0 || other>0 || ok!=count {
+            return 1;
+        }
+    }
+    if mode=="deadline" {
+        let port:long long=18080;
+        let dead_port:long long=18099;
+        if argc()>2 {port=parse_or(arg(2),port);}
+        if argc()>3 {dead_port=parse_or(arg(3),dead_port);}
+        let failures:long long=0;
+
+        let slow=context_with_timeout(context_background(),60);
+        let conn=PyHTTPConnection.http("127.0.0.1",port,5000);
+        let t0=time_monotonic_ns();
+        let timed=conn.request_ctx(slow.ctx.clone(),"GET",
+                                   "/work?ms=400",String(),
+                                   PyHeaders());
+        let slow_ms=(time_monotonic_ns()-t0)/1000000;
+        if timed.is_ok() {
+            let response=timed.take();
+            print("deadline slow UNEXPECTED ok status",
+                  response.status,"elapsed_ms",slow_ms);
+            failures=failures+1;
+        }else {
+            print("deadline slow err",timed.unwrap_err(),
+                  "elapsed_ms",slow_ms,"(60ms ctx vs 400ms handler)");
+        }
+        conn.close();
+
+        let conn2=PyHTTPConnection.http("127.0.0.1",dead_port,300);
+        let t1=time_monotonic_ns();
+        let refused=conn2.request("GET","/health",String(),
+                                  PyHeaders());
+        let dead_ms=(time_monotonic_ns()-t1)/1000000;
+        if refused.is_ok() {
+            let response=refused.take();
+            print("deadline dead-port UNEXPECTED ok status",
+                  response.status,"elapsed_ms",dead_ms);
+            failures=failures+1;
+        }else {
+            print("deadline dead-port err",refused.unwrap_err(),
+                  "elapsed_ms",dead_ms);
+        }
+        conn2.close();
+        context_clear_current();
+        if failures>0 {return 1;}
+    }
+    if mode=="hold" {
+        let port:long long=18080;
+        let count:long long=4;
+        if argc()>2 {port=parse_or(arg(2),port);}
+        if argc()>3 {count=parse_or(arg(3),count);}
+        let held=Vector<PyHTTPConnection>();
+        let opened:long long=0;
+        let i:long long=0;
+        while i<count {
+            let conn=PyHTTPConnection.http("127.0.0.1",port,5000);
+            let connected=conn.connect();
+            if connected.is_ok() {
+                let _rc=connected.unwrap();
+                opened=opened+1;
+                held.push(move conn);
+            }else {
+                let _err=connected.unwrap_err();
+                conn.close();
+                held.push(move conn);
+            }
+            i=i+1;
+        }
+        // Let the server accept and register the idle sockets.
+        let _nap=time_sleep(0.3);
+        let probe=PyHTTPConnection.http("127.0.0.1",port,5000);
+        let probed=probe.request("GET","/health",String(),
+                                 PyHeaders());
+        let probe_status:long long=-1;
+        if probed.is_ok() {
+            let response=probed.take();
+            probe_status=response.status;
+        }else {
+            let _err=probed.unwrap_err();
+        }
+        probe.close();
+        print("hold opened",opened,"probe_status",probe_status,
+              "(503 expected when count>=max_connections, 1 worker)");
+
+        while held.length()>0 {
+            let conn=held.pop();
+            conn.close();
+        }
+        let _settle=time_sleep(0.5);
+        let probe2=PyHTTPConnection.http("127.0.0.1",port,5000);
+        let probed2=probe2.request("GET","/health",String(),
+                                   PyHeaders());
+        let probe2_status:long long=-1;
+        if probed2.is_ok() {
+            let response=probed2.take();
+            probe2_status=response.status;
+        }else {
+            let _err=probed2.unwrap_err();
+        }
+        probe2.close();
+        print("hold after-close probe_status",probe2_status,
+              "(200 expected: slots released)");
+        if probe_status!=503 || probe2_status!=200 {
+            return 1;
+        }
+    }
+    if mode!="load" && mode!="deadline" && mode!="hold" {
+        print("usage: profile-service load <port> <n> [path] |",
+              "deadline <port> <dead_port> | hold <port> <count>");
+        return 2;
+    }
+    return 0;
+}

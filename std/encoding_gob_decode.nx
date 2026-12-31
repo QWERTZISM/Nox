@@ -1,0 +1,646 @@
+// SPDX-License-Identifier: MIT
+// Gob decoder (0.94): see encoding_gob.nx for the subset
+// and divergences. Type descriptions are stored with @id
+// references so forward references (a struct description
+// naming a nested type described afterwards, as Go emits)
+// resolve once every description has arrived.
+import "encoding_gob.nx";
+
+function enc_gob_has_prefix(text:String,prefix:string):bool {
+    let n=(long long)len(prefix);
+    if text.length()<n {return false;}
+    let head=text.substring(0,n);
+    return head.equals_text(prefix);
+}
+
+function enc_gob_split_top(text:String,separator:unsigned char)
+        :Vector<String> {
+    let out=Vector<String>();
+    let depth:long long=0;
+    let start:long long=0;
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if b==91 || b==123 {depth=depth+1;}
+        if b==93 || b==125 {depth=depth-1;}
+        if b==separator && depth==0 {
+            out.push(text.substring(start,i));
+            start=i+1;
+        }
+    }
+    if text.length()>0 {
+        out.push(text.substring(start,text.length()));
+    }
+    return move out;
+}
+function enc_gob_map_parts(key:String):Vector<String> {
+    // map[<k>]<v> with nested brackets in k.
+    let depth:long long=0;
+    for i in range(4,key.length()) {
+        let b=key.byte_at(i);
+        if b==91 {depth=depth+1;}
+        if b==93 {
+            if depth==0 {
+                let out=Vector<String>();
+                out.push(key.substring(4,i));
+                out.push(key.substring(i+1,key.length()));
+                return move out;
+            }
+            depth=depth-1;
+        }
+    }
+    let out=Vector<String>();
+    out.push(String.from("string"));
+    out.push(String.from("int"));
+    return move out;
+}
+
+class GobDecoder {
+    private let buf:String;
+    private let pos:long long;
+    private let eof:bool;
+    private let error:int;
+    private let msg_end:long long;
+    private let type_ids:Vector<long long>;
+    private let type_keys:Vector<String>;
+    public constructor() {
+        self.buf=String();
+        self.pos=0;
+        self.eof=false;
+        self.error=0;
+        self.msg_end=0;
+        self.type_ids=Vector<long long>();
+        self.type_keys=Vector<String>();
+    }
+    public function feed(chunk:String):void {
+        self.buf.append_owned(move chunk);
+    }
+    public function finish():void {self.eof=true;}
+    public const function input_offset():long long {
+        return self.pos;
+    }
+    private function read_uint():unsigned long long {
+        if self.error!=0 {return 0;}
+        if self.pos>=self.msg_end {
+            self.error=3103;
+            return 0;
+        }
+        let first=self.buf.byte_at(self.pos);
+        self.pos=self.pos+1;
+        if first<128 {return (unsigned long long)(first);}
+        let count=256-(long long)first;
+        if count>8 || self.pos+count>self.msg_end {
+            self.error=3103;
+            return 0;
+        }
+        let value:unsigned long long=0;
+        for i in range(0,count) {
+            value=value*256
+                +(unsigned long long)(self.buf.byte_at(self.pos));
+            self.pos=self.pos+1;
+        }
+        return value;
+    }
+    private function read_int():long long {
+        let ux=self.read_uint();
+        if self.error!=0 {return 0;}
+        if ux%2==0 {
+            if ux/2>9223372036854775807 {
+                self.error=3103;
+                return 0;
+            }
+            return (long long)(ux/2);
+        }
+        return -(long long)(ux/2)-1;
+    }
+    private function read_bytes():String {
+        let count=self.read_uint();
+        if self.error!=0 {return String();}
+        if count>(unsigned long long)(self.msg_end-self.pos) {
+            self.error=3103;
+            return String();
+        }
+        let out=self.buf.substring(
+            self.pos,self.pos+(long long)count);
+        self.pos=self.pos+(long long)count;
+        return move out;
+    }
+    private function lookup(id:long long):String {
+        if id==1 {return String.from("bool");}
+        if id==2 {return String.from("int");}
+        if id==3 {return String.from("uint64");}
+        if id==4 {return String.from("float64");}
+        if id==5 {return String.from("[]byte");}
+        if id==6 {return String.from("string");}
+        let drained=Vector<String>();
+        while self.type_keys.length()>0 {
+            drained.push(self.type_keys.remove(0));
+        }
+        let found=String();
+        let idx:long long=0;
+        while drained.length()>0 {
+            let item=drained.remove(0);
+            if self.type_ids.at(idx)==id {
+                found.clear();
+                found.append_owned(item.clone());
+            }
+            self.type_keys.push(move item);
+            idx=idx+1;
+        }
+        return move found;
+    }
+    private function register_type(id:long long,key:String):void {
+        // Replace any earlier description of the same id.
+        let drained=Vector<String>();
+        while self.type_keys.length()>0 {
+            drained.push(self.type_keys.remove(0));
+        }
+        let idx:long long=0;
+        let replaced=false;
+        while drained.length()>0 {
+            let item=drained.remove(0);
+            if self.type_ids.at(idx)==id {
+                self.type_keys.push(key.clone());
+                replaced=true;
+            }else {
+                self.type_keys.push(item.clone());
+            }
+            idx=idx+1;
+        }
+        if !replaced {
+            self.type_ids.push(id);
+            self.type_keys.push(key.clone());
+        }
+    }
+    private function resolve(key:String):String {
+        if key.length()>1 && key.byte_at(0)==64 {
+            let id_text=key.substring(1,key.length());
+            let parsed=pyi_parse_i64(id_text.to_string());
+            if parsed.is_err() {
+                self.error=3101;
+                return String();
+            }
+            let found=self.lookup(parsed.unwrap());
+            if found.length()==0 {self.error=3102;}
+            return move found;
+        }
+        return key.clone();
+    }
+    private function zero_of(key:String):GobValue {
+        let resolved=self.resolve(key.clone());
+        if resolved.equals_text("bool") {return gob_bool(false);}
+        if resolved.equals_text("int") {return gob_int(0);}
+        if resolved.equals_text("uint64") {return gob_uint(0);}
+        if resolved.equals_text("float64") {
+            return gob_float(0.0);
+        }
+        if resolved.equals_text("string") {
+            return gob_string("");
+        }
+        if resolved.equals_text("[]byte") {
+            return gob_bytes(String());
+        }
+        if resolved.length()>2 && resolved.byte_at(0)==91
+            && resolved.byte_at(1)==93 {
+            let elem=resolved.substring(2,resolved.length());
+            return gob_slice_of(self.zero_of(elem.clone()));
+        }
+        if resolved.length()>4
+            && enc_gob_has_prefix(resolved.clone(),"map[") {
+            let parts=enc_gob_map_parts(resolved.clone());
+            let key_part=parts.remove(0);
+            let value_part=parts.remove(0);
+            return gob_map_of(self.zero_of(key_part.clone()),
+                              self.zero_of(value_part.clone()));
+        }
+        // struct:Name{f:@id,...}
+        let brace=resolved.find_byte(123);
+        let name=resolved.substring(7,brace);
+        let out=gob_struct(name.to_string());
+        let inner=resolved.substring(brace+1,
+                                     resolved.length()-1);
+        if inner.length()>0 {
+            let fields=enc_gob_split_top(inner.clone(),44);
+            while fields.length()>0 {
+                let field=fields.remove(0);
+                let colon=field.find_byte(58);
+                let field_name=field.substring(0,colon);
+                let field_type=field.substring(
+                    colon+1,field.length());
+                out.field(field_name.to_string(),
+                          self.zero_of(field_type.clone()));
+            }
+        }
+        return move out;
+    }
+    private function decode_struct_value(resolved:String):GobValue {
+    if resolved.length()>7
+        && enc_gob_has_prefix(resolved.clone(),"struct:") {
+        let out=self.zero_of(resolved.clone());
+        let brace=resolved.find_byte(123);
+        let inner=resolved.substring(brace+1,
+                                     resolved.length()-1);
+        let field_names=Vector<String>();
+        let field_types=Vector<String>();
+        if inner.length()>0 {
+            let fields=enc_gob_split_top(inner.clone(),44);
+            while fields.length()>0 {
+                let field=fields.remove(0);
+                let colon=field.find_byte(58);
+                field_names.push(field.substring(0,colon));
+                field_types.push(field.substring(
+                    colon+1,field.length()));
+            }
+        }
+        let index:long long=-1;
+        while true {
+            let delta=self.read_uint();
+            if self.error!=0 {return move out;}
+            if delta==0 {break;}
+            index=index+(long long)delta;
+            if index>=field_names.length() {
+                self.error=3101;
+                return move out;
+            }
+            let drained_names=Vector<String>();
+            while field_names.length()>0 {
+                drained_names.push(field_names.remove(0));
+            }
+            let drained_types=Vector<String>();
+            while field_types.length()>0 {
+                drained_types.push(field_types.remove(0));
+            }
+            let field_name=String();
+            let field_type=String();
+            let idx:long long=0;
+            while drained_names.length()>0 {
+                let name_item=drained_names.remove(0);
+                let type_item=drained_types.remove(0);
+                if idx==index {
+                    field_name.clear();
+                    field_name.append_owned(name_item.clone());
+                    field_type.clear();
+                    field_type.append_owned(type_item.clone());
+                }
+                field_names.push(move name_item);
+                field_types.push(move type_item);
+                idx=idx+1;
+            }
+            let field_value=self.decode_value(
+                field_type.clone());
+            if self.error!=0 {return move out;}
+            out.field(field_name.to_string(),
+                      move field_value);
+        }
+        return move out;
+    }
+        self.error=3102;
+        return gob_int(0);
+    }
+    private function decode_value(key:String):GobValue {
+        let resolved=self.resolve(key.clone());
+        if self.error!=0 {return gob_int(0);}
+        if resolved.equals_text("bool") {
+            let v=self.read_uint();
+            return gob_bool(v!=0);
+        }
+        if resolved.equals_text("int") {
+            return gob_int(self.read_int());
+        }
+        if resolved.equals_text("uint64") {
+            return gob_uint(self.read_uint());
+        }
+        if resolved.equals_text("float64") {
+            let wire=self.read_uint();
+            return gob_float(enc_gob_float_from_wire(wire));
+        }
+        if resolved.equals_text("string") {
+            let bytes=self.read_bytes();
+            let out=GobValue(4);
+            out.set_text(move bytes);
+            return move out;
+        }
+        if resolved.equals_text("[]byte") {
+            return gob_bytes(self.read_bytes());
+        }
+        if resolved.length()>2 && resolved.byte_at(0)==91
+            && resolved.byte_at(1)==93 {
+            let elem=resolved.substring(2,resolved.length());
+            let count=self.read_uint();
+            if count>10000000 {
+                self.error=3103;
+                return gob_slice();
+            }
+            let out=gob_slice_of(self.zero_of(elem.clone()));
+            for i in range(0,(long long)count) {
+                out.append(self.decode_value(elem.clone()));
+                if self.error!=0 {return move out;}
+            }
+            return move out;
+        }
+        if resolved.length()>4
+            && enc_gob_has_prefix(resolved.clone(),"map[") {
+            let parts=enc_gob_map_parts(resolved.clone());
+            let key_part=parts.remove(0);
+            let value_part=parts.remove(0);
+            let count=self.read_uint();
+            if count>10000000 {
+                self.error=3103;
+                return gob_map();
+            }
+            let out=gob_map_of(self.zero_of(key_part.clone()),
+                               self.zero_of(value_part.clone()));
+            for i in range(0,(long long)count) {
+                let key_value=self.decode_value(key_part.clone());
+                let key_text=enc_gob_key_text(move key_value);
+                let entry=self.decode_value(value_part.clone());
+                if self.error!=0 {return move out;}
+                out.put(key_text.to_string(),move entry);
+            }
+            return move out;
+        }
+        if resolved.length()>7
+            && enc_gob_has_prefix(resolved.clone(),"struct:") {
+            return self.decode_struct_value(resolved.clone());
+        }
+        self.error=3102;
+        return gob_int(0);
+    }
+    // Parse a wireType description; returns the type key.
+    private function read_common():String {
+        // commonType struct: Name, Id. Returns "@<id>".
+        let delta=self.read_uint();
+        let id:long long=0;
+        if delta==1 {
+            let name=self.read_bytes();
+            if name.length()<0 {self.error=3101;}
+            delta=self.read_uint();
+            if delta!=1 {self.error=3101;return String();}
+            id=self.read_int();
+        }else {
+            if delta==2 {
+                id=self.read_int();
+            }else {
+                self.error=3101;
+                return String();
+            }
+        }
+        let end=self.read_uint();
+        if end!=0 {self.error=3101;}
+        let out=String.from("@");
+        out.append_owned(pyi_i64_text(id));
+        return move out;
+    }
+    private function read_struct_description(id:long long):void {
+        let inner=self.read_uint();
+        if inner!=1 {self.error=3101;return;}
+        // Struct common carries the name; read it here
+        // rather than via read_common (which drops it).
+        let name=String();
+        let common_delta=self.read_uint();
+        if common_delta==1 {
+            name.clear();
+            name.append_owned(self.read_bytes());
+            common_delta=self.read_uint();
+            if common_delta!=1 {
+                self.error=3101;
+                return;
+            }
+            let common_id=self.read_int();
+            if common_id!=id {self.error=3101;return;}
+        }else {
+            if common_delta==2 {
+                let common_id=self.read_int();
+                if common_id!=id {
+                    self.error=3101;
+                    return;
+                }
+            }else {
+                self.error=3101;
+                return;
+            }
+        }
+        let common_end=self.read_uint();
+        if common_end!=0 {self.error=3101;return;}
+        inner=self.read_uint();
+        if inner!=1 && inner!=0 {
+            self.error=3101;
+            return;
+        }
+        let key=String.from("struct:");
+        key.append_owned(name.clone());
+        key.append("{");
+        if inner==1 {
+            let count=self.read_uint();
+            if count>100000 {
+                self.error=3103;
+                return;
+            }
+            for i in range(0,(long long)count) {
+                if i>0 {key.append(",");}
+                let field_delta=self.read_uint();
+                if field_delta!=1 {
+                    self.error=3101;
+                    return;
+                }
+                let field_name=self.read_bytes();
+                key.append_owned(field_name.clone());
+                key.append(":@");
+                field_delta=self.read_uint();
+                if field_delta!=1 {
+                    self.error=3101;
+                    return;
+                }
+                let field_type_id=self.read_int();
+                key.append_owned(pyi_i64_text(field_type_id));
+                field_delta=self.read_uint();
+                if field_delta!=0 {
+                    self.error=3101;
+                    return;
+                }
+            }
+        }
+        key.append("}");
+        inner=self.read_uint();
+        if inner!=0 {self.error=3101;return;}
+        inner=self.read_uint();
+        if inner!=0 {self.error=3101;return;}
+        self.register_type(id,key.clone());
+    }
+    private function read_type_description(id:long long):void {
+        let delta=self.read_uint();
+        if delta==2 || delta==1 {
+            // SliceT (array decodes as slice, labelled).
+            let inner=self.read_uint();
+            if inner!=1 {self.error=3101;return;}
+            let common=self.read_common();
+            if common.length()==0 {return;}
+            inner=self.read_uint();
+            if inner!=1 {self.error=3101;return;}
+            let elem_id=self.read_int();
+            if delta==1 {
+                inner=self.read_uint();
+                if inner!=1 {self.error=3101;return;}
+                let ignored=self.read_int();
+                if ignored<0 && self.error==0 {
+                    self.error=3101;
+                    return;
+                }
+            }
+            inner=self.read_uint();
+            if inner!=0 {self.error=3101;return;}
+            inner=self.read_uint();
+            if inner!=0 {self.error=3101;return;}
+            let key=String.from("[]@");
+            key.append_owned(pyi_i64_text(elem_id));
+            self.register_type(id,key.clone());
+            return;
+        }
+        if delta==4 {
+            let inner=self.read_uint();
+            if inner!=1 {self.error=3101;return;}
+            let common=self.read_common();
+            if common.length()==0 {return;}
+            inner=self.read_uint();
+            if inner!=1 {self.error=3101;return;}
+            let key_id=self.read_int();
+            inner=self.read_uint();
+            if inner!=1 {self.error=3101;return;}
+            let elem_id=self.read_int();
+            inner=self.read_uint();
+            if inner!=0 {self.error=3101;return;}
+            inner=self.read_uint();
+            if inner!=0 {self.error=3101;return;}
+            let key=String.from("map[@");
+            key.append_owned(pyi_i64_text(key_id));
+            key.append("]@");
+            key.append_owned(pyi_i64_text(elem_id));
+            self.register_type(id,key.clone());
+            return;
+        }
+        if delta==3 {
+            self.read_struct_description(id);
+            return;
+        }
+        self.error=3102;
+    }
+    public function decode():Result<Option<GobValue>,int> {
+        while true {
+            if self.pos>=self.buf.length() {
+                if self.eof {
+                    return Result<Option<GobValue>,int>.ok(
+                        none<GobValue>());
+                }
+                return Result<Option<GobValue>,int>.ok(
+                    none<GobValue>());
+            }
+            // Peek the message length without consuming.
+            let first=self.buf.byte_at(self.pos);
+            let header:long long=1;
+            let length:unsigned long long=0;
+            if first<128 {
+                length=(unsigned long long)(first);
+            }else {
+                let count=256-(long long)first;
+                if count>8 {
+                    return Result<Option<GobValue>,int>.err(3103);
+                }
+                if self.pos+1+count>self.buf.length() {
+                    if self.eof {
+                        return Result<Option<GobValue>,
+                                      int>.err(3103);
+                    }
+                    return Result<Option<GobValue>,int>.ok(
+                        none<GobValue>());
+                }
+                header=1+count;
+                for i in range(0,count) {
+                    length=length*256+(unsigned long long)
+                        self.buf.byte_at(self.pos+1+i);
+                }
+            }
+            if length>67108864 {
+                return Result<Option<GobValue>,int>.err(3103);
+            }
+            let message_start=self.pos+header;
+            let message_end=message_start+(long long)length;
+            if message_end>self.buf.length() {
+                if self.eof {
+                    return Result<Option<GobValue>,int>.err(3103);
+                }
+                return Result<Option<GobValue>,int>.ok(
+                    none<GobValue>());
+            }
+            self.pos=message_start;
+            self.msg_end=message_end;
+            self.error=0;
+            let delta=self.read_int();
+            if self.error!=0 {
+                return Result<Option<GobValue>,int>.err(
+                    self.error);
+            }
+            if delta<0 {
+                self.read_type_description(-delta);
+                if self.error!=0 {
+                    return Result<Option<GobValue>,int>.err(
+                        self.error);
+                }
+                if self.pos!=self.msg_end {
+                    return Result<Option<GobValue>,int>.err(3101);
+                }
+                continue;
+            }
+            let id=delta;
+            let key=self.lookup(id);
+            if key.length()==0 {
+                return Result<Option<GobValue>,int>.err(3102);
+            }
+            // Non-struct top-level values carry a zero byte
+            // after the type id (gob wire rule).
+            let is_struct=enc_gob_has_prefix(key.clone(),
+                                             "struct:");
+            if !is_struct {
+                let zero=self.read_uint();
+                if self.error!=0 || zero!=0 {
+                    return Result<Option<GobValue>,int>.err(3101);
+                }
+            }
+            let value=self.decode_value(key.clone());
+            if self.error!=0 {
+                return Result<Option<GobValue>,int>.err(
+                    self.error);
+            }
+            if self.pos!=self.msg_end {
+                return Result<Option<GobValue>,int>.err(3101);
+            }
+            return Result<Option<GobValue>,int>.ok(
+                some<GobValue>(move value));
+        }
+        return Result<Option<GobValue>,int>.err(3101);
+    }
+}
+function enc_gob_key_text(value:GobValue):String {
+    if value.kind==4 || value.kind==5 {
+        return value.as_string();
+    }
+    if value.kind==1 {return pyi_i64_text(value.int_value);}
+    if value.kind==2 {return pyi_u64_text(value.uint_value);}
+    if value.kind==0 {
+        if value.bool_value {return String.from("true");}
+        return String.from("false");
+    }
+    return String();
+}
+function gob_decode(data:String):Result<GobValue,int> {
+    let decoder=GobDecoder();
+    decoder.feed(move data);
+    decoder.finish();
+    let result=decoder.decode();
+    if result.is_err() {
+        return Result<GobValue,int>.err(result.unwrap_err());
+    }
+    let value=result.take();
+    if value.is_none() {
+        return Result<GobValue,int>.err(3103);
+    }
+    return Result<GobValue,int>.ok(value.take());
+}

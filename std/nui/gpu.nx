@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MIT
+// GPU renderer for Nui (0.106): GLX/OpenGL presentation of
+// the pure-Nox framebuffer as a textured quad, with the
+// software renderer (render.nx + X11 run-length present) as
+// fallback when no GL context is available. The scene is
+// still built and painted by pure Nox; the GPU path uploads
+// pixels, rasterizes the quad, and can read back for
+// pixel-diff verification. Fixed-function pipeline (no
+// shader-source arrays cross the FFI boundary). Honest
+// label: under Xvfb this executes on Mesa llvmpipe
+// (software GL); a discrete GPU is used when the host
+// provides one, and nui_gpu_renderer() reports which.
+import "platform_x11.nx";
+
+extern function glXChooseFBConfig(dpy:long long,screen:int,attribs:string,nitems:string):long long;
+extern function glXCreateNewContext(dpy:long long,config:long long,render_type:int,share:long long,direct:int):long long;
+extern function glXCreateWindow(dpy:long long,config:long long,parent:long long,attribs:long long):long long;
+extern function glXMakeCurrent(dpy:long long,drawable:long long,ctx:long long):int;
+extern function glXSwapBuffers(dpy:long long,drawable:long long):void;
+extern function glXDestroyContext(dpy:long long,ctx:long long):void;
+extern function glXDestroyWindow(dpy:long long,win:long long):void;
+extern function glXQueryVersion(dpy:long long,major:string,minor:string):int;
+extern function glViewport(x:int,y:int,w:int,h:int):void;
+extern function glClearColor(r:float,g:float,b:float,a:float):void;
+extern function glClear(mask:unsigned int):void;
+extern function glEnable(cap:unsigned int):void;
+extern function glGenTextures(n:int,textures:string):void;
+extern function glBindTexture(target:unsigned int,texture:unsigned int):void;
+extern function glTexParameteri(target:unsigned int,pname:unsigned int,param:int):void;
+extern function glTexImage2D(target:unsigned int,level:int,internal:int,w:int,h:int,border:int,format:unsigned int,type:unsigned int,pixels:string):void;
+extern function glMatrixMode(mode:unsigned int):void;
+extern function glLoadIdentity():void;
+extern function glOrtho(left:double,right:double,bottom:double,top:double,near:double,far:double):void;
+extern function glBegin(mode:unsigned int):void;
+extern function glTexCoord2d(s:double,t:double):void;
+extern function glVertex2d(x:double,y:double):void;
+extern function glEnd():void;
+extern function glFinish():void;
+extern function glReadPixels(x:int,y:int,w:int,h:int,format:unsigned int,type:unsigned int,pixels:string):void;
+extern function glGetError():unsigned int;
+extern function glGetString(name:unsigned int):long long;
+
+static let nui_gpu_ctx:long long=0;
+static let nui_gpu_win:long long=0;
+static let nui_gpu_tex:int=0;
+static let nui_gpu_w:int=0;
+static let nui_gpu_h:int=0;
+static let nui_gpu_open_flag:bool=false;
+static let nui_gpu_last_us:long long=0;
+
+// Open a GLX context on the already-open X11 window.
+// False = caller uses the software fallback.
+function nui_gpu_open(w:int,h:int):bool {
+    let dpy=nui_x11_display();
+    if dpy==0 || nui_window_id()==0 {return false;}
+    let attribs=NuiX11Buffer(64);
+    attribs.put_int32(0,32784);
+    attribs.put_int32(4,1);
+    attribs.put_int32(8,32785);
+    attribs.put_int32(12,1);
+    attribs.put_int32(16,5);
+    attribs.put_int32(20,1);
+    attribs.put_int32(24,8);
+    attribs.put_int32(28,8);
+    attribs.put_int32(32,9);
+    attribs.put_int32(36,8);
+    attribs.put_int32(40,10);
+    attribs.put_int32(44,8);
+    attribs.put_int32(48,11);
+    attribs.put_int32(52,8);
+    attribs.put_int32(56,0);
+    let nitems=nui_x11_make_buffer(8);
+    let configs:long long=0;
+    unsafe {
+        configs=glXChooseFBConfig(dpy,0,attribs.text(),nitems);
+    }
+    if configs==0 {return false;}
+    let config:long long=0;
+    unsafe {
+        let ptr:long long*=int_to_ptr((uintptr_t)configs);
+        config=*ptr;
+        XFree(configs);
+    }
+    if config==0 {return false;}
+    unsafe {
+        nui_gpu_ctx=glXCreateNewContext(dpy,config,32788,0,1);
+    }
+    if nui_gpu_ctx==0 {return false;}
+    unsafe {
+        nui_gpu_win=glXCreateWindow(dpy,config,
+            nui_window_id(),0);
+    }
+    if nui_gpu_win==0 {return false;}
+    // GLXWindow is not an X window: no map/resize; it
+    // inherits the parent window geometry.
+    let current:int=0;
+    unsafe {
+        current=glXMakeCurrent(dpy,nui_gpu_win,nui_gpu_ctx);
+    }
+    if current==0 {return false;}
+    let tex_buf=nui_x11_make_buffer(8);
+    unsafe {
+        glGenTextures(1,tex_buf);
+    }
+    nui_gpu_tex=nui_x11_read_int(tex_buf,0);
+    nui_gpu_w=w;
+    nui_gpu_h=h;
+    nui_gpu_open_flag=true;
+    return true;
+}
+function nui_gpu_is_open():bool {return nui_gpu_open_flag;}
+function nui_gpu_close():void {
+    let dpy=nui_x11_display();
+    if dpy!=0 && nui_gpu_ctx!=0 {
+        unsafe {
+            glXMakeCurrent(dpy,0,0);
+            glXDestroyWindow(dpy,nui_gpu_win);
+            glXDestroyContext(dpy,nui_gpu_ctx);
+        }
+    }
+    nui_gpu_ctx=0;
+    nui_gpu_win=0;
+    nui_gpu_open_flag=false;
+}
+// Renderer string from GL (e.g. llvmpipe under Xvfb).
+function nui_gpu_renderer():String {
+    let out=String();
+    if !nui_gpu_open_flag {return move out;}
+    let ptr:long long=0;
+    unsafe {ptr=glGetString(7937);}
+    if ptr==0 {return move out;}
+    for i in range(0,160) {
+        let b:int=0;
+        unsafe {
+            let p:unsigned char*=int_to_ptr(
+                (uintptr_t)(ptr+i));
+            b=(int)*p;
+        }
+        if b==0 {break;}
+        out.append_byte((unsigned char)b);
+    }
+    return move out;
+}
+function nui_gpu_version():String {
+    let out=String();
+    let dpy=nui_x11_display();
+    if dpy==0 {return move out;}
+    let major=nui_x11_make_buffer(8);
+    let minor=nui_x11_make_buffer(8);
+    let ok:int=0;
+    unsafe {ok=glXQueryVersion(dpy,major,minor);}
+    if ok==0 {return move out;}
+    let a=nui_number_string(
+        (long long)nui_x11_read_int(major,0));
+    let b=nui_number_string(
+        (long long)nui_x11_read_int(minor,0));
+    out.append(a.to_string());
+    out.append(".");
+    out.append(b.to_string());
+    return move out;
+}
+// Upload ARGB pixels and draw the textured quad. Consumes
+// the pixel vector. Returns false when GPU is not open.
+function nui_gpu_present(pixels:Vector<int>,w:int,h:int):bool {
+    if !nui_gpu_open_flag {
+        nui_window_present(move pixels,w,h);
+        return false;
+    }
+    let started=nui_clock_us();
+    let bytes=nui_x11_make_zero_buffer((long long)(w*h*4));
+    for i in range(0,(long long)(w*h)) {
+        let px=pixels.at(i)|(-16777216);
+        unsafe {
+            let addr=string_addr(bytes);
+            let ptr:int*=int_to_ptr(
+                (uintptr_t)((long long)addr+i*4));
+            *ptr=px;
+        }
+    }
+    unsafe {
+        glViewport(0,0,w,h);
+        glClearColor((float)0.0,(float)0.0,(float)0.0,
+            (float)1.0);
+        glClear(16384);
+        glEnable(3553);
+        glBindTexture(3553,(unsigned int)nui_gpu_tex);
+        glTexParameteri(3553,10241,9728);
+        glTexParameteri(3553,10240,9728);
+        glTexImage2D(3553,0,32856,w,h,0,32993,5121,bytes);
+        glMatrixMode(5889);
+        glLoadIdentity();
+        glOrtho(0.0,(double)w,(double)h,0.0,-1.0,1.0);
+        glMatrixMode(5888);
+        glLoadIdentity();
+        glBegin(7);
+        glTexCoord2d(0.0,0.0);
+        glVertex2d(0.0,0.0);
+        glTexCoord2d(1.0,0.0);
+        glVertex2d((double)w,0.0);
+        glTexCoord2d(1.0,1.0);
+        glVertex2d((double)w,(double)h);
+        glTexCoord2d(0.0,1.0);
+        glVertex2d(0.0,(double)h);
+        glEnd();
+        glFinish();
+    }
+    nui_gpu_last_us=nui_clock_us()-started;
+    return true;
+}
+function nui_gpu_swap():void {
+    if nui_gpu_open_flag {
+        unsafe {
+            glXSwapBuffers(nui_x11_display(),nui_gpu_win);
+        }
+    }
+}
+function nui_gpu_last_frame_us():long long {
+    return nui_gpu_last_us;
+}
+function nui_gpu_error():int {
+    let e:unsigned int=0;
+    unsafe {e=glGetError();}
+    return (int)e;
+}
+// Read back the drawn frame (row order flipped to image
+// order). Empty vector when GPU is not open.
+function nui_gpu_readback(w:int,h:int):Vector<int> {
+    let out=Vector<int>();
+    if !nui_gpu_open_flag {return move out;}
+    let bytes=nui_x11_make_zero_buffer((long long)(w*h*4));
+    unsafe {
+        glReadPixels(0,0,w,h,32993,5121,bytes);
+        glFinish();
+    }
+    for yy in range(0,h) {
+        let src_row=(long long)(h-1-(int)yy);
+        for xx in range(0,w) {
+            let idx=src_row*(long long)w+(long long)xx;
+            let px:int=0;
+            unsafe {
+                let addr=string_addr(bytes);
+                let ptr:int*=int_to_ptr(
+                    (uintptr_t)((long long)addr+idx*4));
+                px=*ptr;
+            }
+            out.push(px|(-16777216));
+        }
+    }
+    return move out;
+}

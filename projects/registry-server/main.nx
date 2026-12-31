@@ -1,0 +1,804 @@
+// SPDX-License-Identifier: MIT
+// Nox package registry server (0.92.0-dev): pure Nox on std/web.
+// Local proof only -- no public registry/domain exists yet (the
+// domain and security contact are owner-to-fill, see PACKAGES.md).
+//
+// State is plain files under --data: index.json (package
+// metadata), tokens.json (SHA-256 of each bearer token -> owner;
+// plaintext tokens are never stored or logged), and
+// packages/<name>/<version>.nxpkg (the exact signed envelope
+// bytes the publisher sent). One worker: state is loaded and
+// saved per request, so there is no in-memory copy to diverge
+// and no concurrent-writer race inside this process. Run one
+// instance per data directory.
+//
+// The server enforces namespace ownership (first publisher of a
+// name owns it), version immutability and yank policy metadata.
+// It does NOT verify Ed25519 signatures: installers do, against
+// the public key pinned in their format-2 lockfile, so a
+// compromised registry cannot forge a locked package.
+import "std:web/web";
+import "std:fs";
+import "std:nx/secrets";
+import "std:nx/hashlib";
+import "std:nx/json";
+
+function reg_cat(a:string,b:string):String {
+    let out=String.from(a);
+    out.append(b);
+    return move out;
+}
+function reg_path(base:String,leaf:string):String {
+    let out=base.clone();
+    out.append("/");
+    out.append(leaf);
+    return move out;
+}
+function reg_valid_name(text:string):bool {
+    let value=String.from(text);
+    if value.length()==0 || value.length()>64 {return false;}
+    let first=value.byte_at(0);
+    let alpha=(first>=65 && first<=90) || (first>=97 && first<=122)
+        || first==95;
+    if !alpha {return false;}
+    for i in range(1,value.length()) {
+        let b=value.byte_at(i);
+        let ok=(b>=65 && b<=90) || (b>=97 && b<=122)
+            || (b>=48 && b<=57) || b==95 || b==45;
+        if !ok {return false;}
+    }
+    return true;
+}
+function reg_valid_version(text:string):bool {
+    let value=String.from(text);
+    if value.length()<5 || value.length()>64 {return false;}
+    let dots:long long=0;
+    let dash:long long=-1;
+    for i in range(0,value.length()) {
+        let b=value.byte_at(i);
+        let ok=(b>=48 && b<=57) || (b>=65 && b<=90)
+            || (b>=97 && b<=122) || b==46 || b==45;
+        if !ok {return false;}
+        if b==46 && dash<0 {dots=dots+1;}
+        if b==45 && dash<0 {dash=i;}
+        if b==46 && i+1<value.length()
+            && value.byte_at(i+1)==46 {return false;}
+    }
+    let first=value.byte_at(0);
+    if first<48 || first>57 {return false;}
+    if dots!=2 {return false;}
+    if dash>=0 && dash+1>=value.length() {return false;}
+    return true;
+}
+function reg_is_hex(text:string,want:long long):bool {
+    let value=String.from(text);
+    if value.length()!=want {return false;}
+    for i in range(0,value.length()) {
+        let b=value.byte_at(i);
+        let ok=(b>=48 && b<=57) || (b>=97 && b<=102);
+        if !ok {return false;}
+    }
+    return true;
+}
+function reg_contains(haystack:string,needle:string):bool {
+    if len(needle)==0 {return true;}
+    return web_find(String.from(haystack),String.from(needle),0)>=0;
+}
+function reg_jstr(obj:PyJsonValue,key:string,fallback:string):String {
+    let found=obj.get(key);
+    if found.is_none() {return String.from(fallback);}
+    let value=found.take();
+    let text=value.as_string();
+    if text.is_err() {return String.from(fallback);}
+    return text.take();
+}
+function reg_jobj(obj:PyJsonValue,key:string):PyJsonValue {
+    let found=obj.get(key);
+    if found.is_none() {return json_object();}
+    let value=found.take();
+    if value.kind!=6 {return json_object();}
+    return move value;
+}
+function reg_jbool(obj:PyJsonValue,key:string):bool {
+    let found=obj.get(key);
+    if found.is_none() {return false;}
+    let value=found.take();
+    let flag=value.as_bool();
+    if flag.is_err() {return false;}
+    return flag.unwrap();
+}
+function reg_jint(obj:PyJsonValue,key:string):long long {
+    let found=obj.get(key);
+    if found.is_none() {return -1;}
+    let value=found.take();
+    let number=value.as_int();
+    if number.is_err() {return -1;}
+    return number.unwrap();
+}
+function reg_load(path:String):PyJsonValue {
+    if !path_exists(path.to_string()) {return json_object();}
+    let read=read_text(path.to_string(),16777216);
+    if read.is_err() {return json_object();}
+    let parsed=json_loads(read.unwrap());
+    if parsed.is_err() {return json_object();}
+    let value=parsed.take();
+    if value.kind!=6 {return json_object();}
+    return move value;
+}
+function reg_save(path:String,value:PyJsonValue):bool {
+    let text=json_dumps(move value);
+    let tmp=path.clone();
+    tmp.append(".tmp");
+    let written=write_text(tmp.to_string(),text.to_string());
+    if written.is_err() {return false;}
+    return rename_path(tmp.to_string(),path.to_string());
+}
+function reg_ensure_dir(path:String):void {
+    if !path_exists(path.to_string()) {
+        make_dir(path.to_string());
+    }
+}
+// Display-order version compare (core, then release > prerelease,
+// then prerelease text). The client resolver does exact semver
+// precedence; this only picks the "latest" label for search/docs.
+function reg_version_part(text:string,index:long long):long long {
+    let value=String.from(text);
+    let part:long long=0;
+    let start:long long=0;
+    let i:long long=0;
+    while i<=value.length() {
+        if i==value.length() || value.byte_at(i)==46
+            || value.byte_at(i)==45 {
+            if part==index {
+                let piece=value.substring(start,i);
+                let parsed=pyi_parse_i64(piece.to_string());
+                if parsed.is_err() {return 0;}
+                return parsed.unwrap();
+            }
+            if i<value.length() && value.byte_at(i)==45 {
+                return 0;
+            }
+            part=part+1;
+            start=i+1;
+        }
+        i=i+1;
+    }
+    return 0;
+}
+function reg_compare_versions(a:string,b:string):long long {
+    for part in range(0,3) {
+        let left=reg_version_part(a,part);
+        let right=reg_version_part(b,part);
+        if left!=right {
+            if left<right {return -1;}
+            return 1;
+        }
+    }
+    let a_pre=reg_contains(a,"-");
+    let b_pre=reg_contains(b,"-");
+    if a_pre && !b_pre {return -1;}
+    if !a_pre && b_pre {return 1;}
+    if a==b {return 0;}
+    let left=String.from(a);
+    let right=String.from(b);
+    let limit=left.length();
+    if right.length()<limit {limit=right.length();}
+    for i in range(0,limit) {
+        if left.byte_at(i)!=right.byte_at(i) {
+            if left.byte_at(i)<right.byte_at(i) {return -1;}
+            return 1;
+        }
+    }
+    if left.length()<right.length() {return -1;}
+    return 1;
+}
+function reg_latest(entry:PyJsonValue):String {
+    let versions=reg_jobj(entry.clone(),"versions");
+    let keys=versions.keys_clone();
+    let best=String();
+    let best_release=String();
+    while keys.length()>0 {
+        let key=keys.remove(0);
+        let version=key.to_string();
+        let meta=reg_jobj(versions.clone(),version);
+        if reg_jbool(meta.clone(),"yanked") {continue;}
+        if best.length()==0
+            || reg_compare_versions(version,best.to_string())>0 {
+            best.clear();
+            best.append(version);
+        }
+        if !reg_contains(version,"-")
+            && (best_release.length()==0
+                || reg_compare_versions(
+                       version,best_release.to_string())>0) {
+            best_release.clear();
+            best_release.append(version);
+        }
+    }
+    if best_release.length()>0 {return move best_release;}
+    return move best;
+}
+function reg_error(ctx:WebContext,status:long long,
+                   message:string):WebContext {
+    ctx.json_error(status,message);
+    return move ctx;
+}
+
+class RegistryApp extends WebApp {
+    public let data_dir:String;
+    public constructor(dir:String) {
+        super();
+        self.data_dir=move dir;
+    }
+    public function index_path():String {
+        return reg_path(self.data_dir.clone(),"index.json");
+    }
+    public function tokens_path():String {
+        return reg_path(self.data_dir.clone(),"tokens.json");
+    }
+    public function load_index():PyJsonValue {
+        let root=reg_load(self.index_path());
+        let packages=reg_jobj(root.clone(),"packages");
+        return move packages;
+    }
+    public function save_index(packages:PyJsonValue):bool {
+        let root=json_object();
+        root.put(String.from("format"),json_int(1));
+        root.put(String.from("packages"),move packages);
+        return reg_save(self.index_path(),move root);
+    }
+    // Bearer token -> owner, via the stored SHA-256 hash only.
+    public function auth_owner(header:Option<String>):String {
+        if header.is_none() {return String();}
+        let value=header.take();
+        let text=value.to_string();
+        if !pyi_starts_with(text,"Bearer ") {return String();}
+        let token=value.substring(7,value.length());
+        if token.length()==0 {return String();}
+        let digest=hashlib_sha256_hex(token.clone());
+        let tokens=reg_load(self.tokens_path());
+        return reg_jstr(move tokens,digest.to_string(),"");
+    }
+    public function handle_register(ctx:WebContext):WebContext {
+        let parsed=ctx.json_body();
+        if parsed.is_err() {
+            return reg_error(move ctx,400,"invalid JSON body");
+        }
+        let body=parsed.take();
+        let owner=reg_jstr(body.clone(),"owner","");
+        if !reg_valid_name(owner.to_string()) {
+            return reg_error(move ctx,400,"invalid owner name");
+        }
+        let tokens=reg_load(self.tokens_path());
+        let keys=tokens.keys_clone();
+        while keys.length()>0 {
+            let key=keys.remove(0);
+            let existing=reg_jstr(tokens.clone(),key.to_string(),"");
+            if existing.equals_owned(owner.clone()) {
+                return reg_error(move ctx,409,
+                                 "owner already registered");
+            }
+        }
+        let generated=secrets_token_hex(32);
+        if generated.is_err() {
+            return reg_error(move ctx,500,"token generation failed");
+        }
+        let token=generated.take();
+        let digest=hashlib_sha256_hex(token.clone());
+        tokens.put(digest.clone(),json_string(owner.clone()));
+        if !reg_save(self.tokens_path(),tokens.clone()) {
+            return reg_error(move ctx,500,"cannot save token store");
+        }
+        let reply=json_object();
+        reply.put(String.from("owner"),json_string(owner.clone()));
+        reply.put(String.from("token"),json_string(token.clone()));
+        ctx.json(201,move reply);
+        return move ctx;
+    }
+    public function handle_publish(ctx:WebContext):WebContext {
+        let owner=self.auth_owner(ctx.header("Authorization"));
+        if owner.length()==0 {
+            return reg_error(move ctx,401,
+                             "invalid or missing bearer token");
+        }
+        let parsed=ctx.json_body();
+        if parsed.is_err() {
+            return reg_error(move ctx,400,"invalid JSON envelope");
+        }
+        let envelope=parsed.take();
+        if reg_jint(envelope.clone(),"format")!=1 {
+            return reg_error(move ctx,400,
+                             "unsupported envelope format");
+        }
+        let name=reg_jstr(envelope.clone(),"name","");
+        let version=reg_jstr(envelope.clone(),"version","");
+        let kind=reg_jstr(envelope.clone(),"kind","");
+        let description=reg_jstr(envelope.clone(),"description","");
+        let signature=reg_jstr(envelope.clone(),"signature","");
+        let public_key=reg_jstr(envelope.clone(),"public_key","");
+        if !reg_valid_name(name.to_string()) {
+            return reg_error(move ctx,400,"invalid package name");
+        }
+        if !reg_valid_version(version.to_string()) {
+            return reg_error(move ctx,400,"invalid package version");
+        }
+        if !kind.equals_text("lib") {
+            return reg_error(move ctx,400,
+                             "only lib packages can be published");
+        }
+        if description.length()>512 {
+            return reg_error(move ctx,400,"description too long");
+        }
+        if !reg_is_hex(signature.to_string(),128)
+            || !reg_is_hex(public_key.to_string(),64) {
+            return reg_error(move ctx,400,
+                "signature/public_key must be Ed25519 hex");
+        }
+        let files=reg_jobj(envelope.clone(),"files");
+        let file_keys=files.keys_clone();
+        let has_main=false;
+        while file_keys.length()>0 {
+            let key=file_keys.remove(0);
+            let rel=key.to_string();
+            let safe=!pyi_starts_with(rel,"/")
+                && !reg_contains(rel,"..")
+                && !reg_contains(rel,"\\")
+                && (rel=="nix.toml"
+                    || reg_contains(rel,".nx"));
+            if !safe {
+                return reg_error(move ctx,400,
+                                 "unsafe file path in envelope");
+            }
+            if rel=="main.nx" {has_main=true;}
+            let content=reg_jstr(files.clone(),rel,"");
+            if content.length()==0 && rel=="main.nx" {
+                return reg_error(move ctx,400,"empty main.nx");
+            }
+        }
+        if !has_main {
+            return reg_error(move ctx,400,"envelope has no main.nx");
+        }
+        let packages=self.load_index();
+        let entry=reg_jobj(packages.clone(),name.to_string());
+        let existing_owner=reg_jstr(entry.clone(),"owner","");
+        if existing_owner.length()>0
+            && !existing_owner.equals_owned(owner.clone()) {
+            let message=String.from("namespace ");
+            message.append(name.to_string());
+            message.append(" is owned by ");
+            message.append(existing_owner.to_string());
+            return reg_error(move ctx,403,message.to_string());
+        }
+        let versions=reg_jobj(entry.clone(),"versions");
+        let prior=versions.get(version.to_string());
+        if prior.is_some() {
+            return reg_error(move ctx,409,
+                "version already published (versions are immutable)");
+        }
+        let body_text=ctx.body.clone();
+        let digest=hashlib_sha256_hex(body_text.clone());
+        let packages_dir=reg_path(self.data_dir.clone(),"packages");
+        reg_ensure_dir(packages_dir.clone());
+        let name_dir=reg_path(packages_dir.clone(),name.to_string());
+        reg_ensure_dir(name_dir.clone());
+        let file_leaf=String.from(version.to_string());
+        file_leaf.append(".nxpkg");
+        let file_path=reg_path(name_dir.clone(),file_leaf.to_string());
+        let written=write_text(file_path.to_string(),
+                               body_text.to_string());
+        if written.is_err() {
+            return reg_error(move ctx,500,"cannot store package");
+        }
+        let meta=json_object();
+        meta.put(String.from("description"),
+                 json_string(description.clone()));
+        meta.put(String.from("dependencies"),
+                 reg_jobj(envelope.clone(),"dependencies"));
+        let api_found=envelope.get("api");
+        if api_found.is_some() {
+            meta.put(String.from("api"),api_found.take());
+        }else {
+            meta.put(String.from("api"),json_array());
+        }
+        meta.put(String.from("sha256"),json_string(digest.clone()));
+        meta.put(String.from("signature"),
+                 json_string(signature.clone()));
+        meta.put(String.from("public_key"),
+                 json_string(public_key.clone()));
+        meta.put(String.from("yanked"),json_bool(false));
+        meta.put(String.from("yank_reason"),
+                 json_string(String()));
+        versions.put(version.clone(),move meta);
+        entry.put(String.from("owner"),json_string(owner.clone()));
+        entry.put(String.from("versions"),move versions);
+        packages.put(name.clone(),move entry);
+        if !self.save_index(packages.clone()) {
+            return reg_error(move ctx,500,"cannot save index");
+        }
+        let reply=json_object();
+        reply.put(String.from("name"),json_string(name.clone()));
+        reply.put(String.from("version"),
+                  json_string(version.clone()));
+        reply.put(String.from("sha256"),json_string(digest.clone()));
+        ctx.json(201,move reply);
+        return move ctx;
+    }
+    public function handle_search(ctx:WebContext):WebContext {
+        let query=ctx.query_or("q","");
+        let needle=pyi_ascii_lower(query.to_string());
+        let packages=self.load_index();
+        let keys=packages.keys_clone();
+        let results=json_array();
+        while keys.length()>0 {
+            let key=keys.remove(0);
+            let name=key.to_string();
+            let entry=reg_jobj(packages.clone(),name);
+            let latest=reg_latest(entry.clone());
+            let description=String();
+            if latest.length()>0 {
+                let versions=reg_jobj(entry.clone(),"versions");
+                let meta=reg_jobj(versions.clone(),
+                                  latest.to_string());
+                description.clear();
+                let found=reg_jstr(meta.clone(),"description","");
+                description.append_owned(found.clone());
+            }
+            let haystack=String.from(pyi_ascii_lower(name));
+            haystack.append(" ");
+            haystack.append(pyi_ascii_lower(
+                description.to_string()));
+            if len(needle)>0
+                && !reg_contains(haystack.to_string(),needle) {
+                continue;
+            }
+            let row=json_object();
+            row.put(String.from("name"),
+                    json_string(String.from(name)));
+            row.put(String.from("latest"),
+                    json_string(latest.clone()));
+            let owner=reg_jstr(entry.clone(),"owner","");
+            row.put(String.from("owner"),
+                    json_string(owner.clone()));
+            row.put(String.from("description"),
+                    json_string(description.clone()));
+            results.append(move row);
+        }
+        let reply=json_object();
+        reply.put(String.from("results"),move results);
+        ctx.json(200,move reply);
+        return move ctx;
+    }
+    public function handle_info(ctx:WebContext):WebContext {
+        let name=ctx.param_or("name","");
+        let packages=self.load_index();
+        let found=packages.get(name.to_string());
+        if found.is_none() {
+            return reg_error(move ctx,404,"package not found");
+        }
+        let entry=found.take();
+        let reply=json_object();
+        reply.put(String.from("name"),json_string(name.clone()));
+        reply.put(String.from("owner"),
+                  json_string(reg_jstr(entry.clone(),"owner","")));
+        reply.put(String.from("versions"),
+                  reg_jobj(entry.clone(),"versions"));
+        ctx.json(200,move reply);
+        return move ctx;
+    }
+    public function handle_version(ctx:WebContext):WebContext {
+        let name=ctx.param_or("name","");
+        let version=ctx.param_or("version","");
+        let packages=self.load_index();
+        let entry=reg_jobj(packages.clone(),name.to_string());
+        let versions=reg_jobj(entry.clone(),"versions");
+        let found=versions.get(version.to_string());
+        if found.is_none() {
+            return reg_error(move ctx,404,
+                             "package version not found");
+        }
+        let meta=found.take();
+        let reply=json_object();
+        reply.put(String.from("name"),json_string(name.clone()));
+        reply.put(String.from("version"),
+                  json_string(version.clone()));
+        reply.put(String.from("owner"),
+                  json_string(reg_jstr(entry.clone(),"owner","")));
+        reply.put(String.from("meta"),move meta);
+        ctx.json(200,move reply);
+        return move ctx;
+    }
+    public function handle_download(ctx:WebContext):WebContext {
+        let name=ctx.param_or("name","");
+        let version=ctx.param_or("version","");
+        if !reg_valid_name(name.to_string())
+            || !reg_valid_version(version.to_string()) {
+            return reg_error(move ctx,400,"invalid package identity");
+        }
+        let packages=self.load_index();
+        let entry=reg_jobj(packages.clone(),name.to_string());
+        let versions=reg_jobj(entry.clone(),"versions");
+        let found=versions.get(version.to_string());
+        if found.is_none() {
+            return reg_error(move ctx,404,
+                             "package version not found");
+        }
+        let meta=found.take();
+        let packages_dir=reg_path(self.data_dir.clone(),"packages");
+        let name_dir=reg_path(packages_dir.clone(),name.to_string());
+        let leaf=String.from(version.to_string());
+        leaf.append(".nxpkg");
+        let file_path=reg_path(name_dir.clone(),leaf.to_string());
+        let read=read_text(file_path.to_string(),16777216);
+        if read.is_err() {
+            return reg_error(move ctx,500,
+                             "stored package is missing");
+        }
+        // Yanked versions stay downloadable so existing lockfiles
+        // keep working; the header labels them and the client
+        // warns. New resolutions exclude them client-side.
+        let yanked=reg_jbool(meta.clone(),"yanked");
+        if yanked {
+            ctx.response_headers.add("X-Nox-Yanked","true");
+        }else {
+            ctx.response_headers.add("X-Nox-Yanked","false");
+        }
+        let digest=reg_jstr(meta.clone(),"sha256","");
+        ctx.response_headers.add("X-Nox-Sha256",
+                                 digest.to_string());
+        ctx.respond(200,"application/vnd.nix.package+json",
+                    String.from(read.unwrap()));
+        return move ctx;
+    }
+    public function handle_yank(ctx:WebContext,
+                                yanked:bool):WebContext {
+        let owner=self.auth_owner(ctx.header("Authorization"));
+        if owner.length()==0 {
+            return reg_error(move ctx,401,
+                             "invalid or missing bearer token");
+        }
+        let name=ctx.param_or("name","");
+        let version=ctx.param_or("version","");
+        let packages=self.load_index();
+        let entry=reg_jobj(packages.clone(),name.to_string());
+        let existing_owner=reg_jstr(entry.clone(),"owner","");
+        if existing_owner.length()==0 {
+            return reg_error(move ctx,404,"package not found");
+        }
+        if !existing_owner.equals_owned(owner.clone()) {
+            return reg_error(move ctx,403,
+                "only the namespace owner can yank this package");
+        }
+        let versions=reg_jobj(entry.clone(),"versions");
+        let found=versions.get(version.to_string());
+        if found.is_none() {
+            return reg_error(move ctx,404,
+                             "package version not found");
+        }
+        let meta=found.take();
+        let reason=String();
+        let parsed=ctx.json_body();
+        if parsed.is_ok() {
+            let body=parsed.take();
+            let given=reg_jstr(body.clone(),"reason","");
+            reason.append_owned(given.clone());
+        }
+        meta.put(String.from("yanked"),json_bool(yanked));
+        if yanked {
+            meta.put(String.from("yank_reason"),
+                     json_string(reason.clone()));
+        }else {
+            meta.put(String.from("yank_reason"),
+                     json_string(String()));
+        }
+        versions.put(version.clone(),move meta);
+        entry.put(String.from("versions"),move versions);
+        packages.put(name.clone(),move entry);
+        if !self.save_index(packages.clone()) {
+            return reg_error(move ctx,500,"cannot save index");
+        }
+        let reply=json_object();
+        reply.put(String.from("name"),json_string(name.clone()));
+        reply.put(String.from("version"),
+                  json_string(version.clone()));
+        reply.put(String.from("yanked"),json_bool(yanked));
+        ctx.json(200,move reply);
+        return move ctx;
+    }
+    public function handle_docs(ctx:WebContext):WebContext {
+        let name=ctx.param_or("name","");
+        let packages=self.load_index();
+        let found=packages.get(name.to_string());
+        if found.is_none() {
+            return reg_error(move ctx,404,"package not found");
+        }
+        let entry=found.take();
+        let latest=reg_latest(entry.clone());
+        let versions=reg_jobj(entry.clone(),"versions");
+        let meta=reg_jobj(versions.clone(),latest.to_string());
+        let page=String.from("<!doctype html><html><head><title>");
+        page.append_owned(web_html_escape(name.to_string()));
+        page.append("</title></head><body><h1>");
+        page.append_owned(web_html_escape(name.to_string()));
+        page.append("</h1><p>");
+        let description=reg_jstr(meta.clone(),"description","");
+        page.append_owned(web_html_escape(
+            description.to_string()));
+        page.append("</p><ul><li>Latest: ");
+        page.append_owned(web_html_escape(latest.to_string()));
+        page.append("</li><li>Owner: ");
+        let owner=reg_jstr(entry.clone(),"owner","");
+        page.append_owned(web_html_escape(owner.to_string()));
+        page.append("</li><li>SHA-256: <code>");
+        let digest=reg_jstr(meta.clone(),"sha256","");
+        page.append_owned(web_html_escape(digest.to_string()));
+        page.append("</code></li></ul><h2>Dependencies</h2><ul>");
+        let deps=reg_jobj(meta.clone(),"dependencies");
+        let dep_keys=deps.keys_clone();
+        while dep_keys.length()>0 {
+            let key=dep_keys.remove(0);
+            let constraint=reg_jstr(deps.clone(),
+                                    key.to_string(),"");
+            page.append("<li>");
+            page.append_owned(web_html_escape(key.to_string()));
+            page.append(" ");
+            page.append_owned(web_html_escape(
+                constraint.to_string()));
+            page.append("</li>");
+        }
+        page.append("</ul><h2>API surface</h2><ul>");
+        let api_found=meta.get("api");
+        if api_found.is_some() {
+            let api=api_found.take();
+            for i in range(0,api.length()) {
+                let item=api.at(i);
+                if item.is_some() {
+                    let value=item.take();
+                    let text=value.as_string();
+                    if text.is_ok() {
+                        let entry_text=text.take();
+                        page.append("<li><code>");
+                        page.append_owned(web_html_escape(
+                            entry_text.to_string()));
+                        page.append("</code></li>");
+                    }
+                }
+            }
+        }
+        page.append("</ul><h2>Versions</h2><ul>");
+        let version_keys=versions.keys_clone();
+        while version_keys.length()>0 {
+            let key=version_keys.remove(0);
+            let version_meta=reg_jobj(versions.clone(),
+                                      key.to_string());
+            page.append("<li>");
+            page.append_owned(web_html_escape(key.to_string()));
+            if reg_jbool(version_meta.clone(),"yanked") {
+                page.append(" (yanked)");
+            }
+            page.append("</li>");
+        }
+        page.append("</ul><p>Generated from registry metadata ");
+        page.append("(Nox registry 0.82).</p></body></html>");
+        ctx.html(200,move page);
+        return move ctx;
+    }
+    public override function handle_route(ctx:WebContext):WebContext {
+        if ctx.route_id==1 {
+            let reply=json_object();
+            reply.put(String.from("status"),
+                      json_string(String.from("ok")));
+            reply.put(String.from("registry"),
+                      json_string(String.from("nix-registry/0.82")));
+            ctx.json(200,move reply);
+            return move ctx;
+        }
+        if ctx.route_id==2 {return self.handle_register(move ctx);}
+        if ctx.route_id==3 {return self.handle_publish(move ctx);}
+        if ctx.route_id==4 {return self.handle_search(move ctx);}
+        if ctx.route_id==5 {return self.handle_info(move ctx);}
+        if ctx.route_id==6 {return self.handle_version(move ctx);}
+        if ctx.route_id==7 {return self.handle_download(move ctx);}
+        if ctx.route_id==8 {return self.handle_yank(move ctx,true);}
+        if ctx.route_id==9 {return self.handle_yank(move ctx,false);}
+        if ctx.route_id==10 {
+            let reply=json_object();
+            reply.put(String.from("format"),json_int(1));
+            reply.put(String.from("packages"),self.load_index());
+            ctx.json(200,move reply);
+            return move ctx;
+        }
+        if ctx.route_id==11 {return self.handle_docs(move ctx);}
+        return reg_error(move ctx,404,"not found");
+    }
+}
+
+function registry_main():void {
+    let host=String.from("127.0.0.1");
+    let port:long long=8734;
+    let data=String.from("registry-data");
+    let i:int=1;
+    while i<argc() {
+        let option=arg(i);
+        if option=="--help" {
+            print("nx-registry [--host H] [--port N] [--data DIR]");
+            print("pure-Nox package registry server (0.82, local proof; see PACKAGES.md)");
+            return;
+        }
+        if option=="--version" {
+            print("nx-registry 0.92.0-dev");
+            return;
+        }
+        if i+1>=argc() {
+            print("missing value for option");
+            set_exit_code(2);
+            return;
+        }
+        let value=arg(i+1);
+        if option=="--host" {
+            host.clear();
+            host.append(value);
+        }else {
+            if option=="--port" {
+                let parsed=pyi_parse_i64(value);
+                if parsed.is_err() {
+                    print("invalid --port");
+                    set_exit_code(2);
+                    return;
+                }
+                port=parsed.unwrap();
+            }else {
+                if option=="--data" {
+                    data.clear();
+                    data.append(value);
+                }else {
+                    print("unknown option (see --help)");
+                    set_exit_code(2);
+                    return;
+                }
+            }
+        }
+        i=i+2;
+    }
+    if port<1 || port>65535 {
+        print("invalid --port");
+        set_exit_code(2);
+        return;
+    }
+    reg_ensure_dir(data.clone());
+    let packages_dir=reg_path(data.clone(),"packages");
+    reg_ensure_dir(packages_dir.clone());
+    let app=RegistryApp(data.clone());
+    app.get("/health",1);
+    app.post("/api/v1/register",2);
+    app.post("/api/v1/packages",3);
+    app.get("/api/v1/search",4);
+    app.get("/api/v1/packages/:name",5);
+    app.get("/api/v1/packages/:name/:version",6);
+    app.get("/api/v1/packages/:name/:version/download",7);
+    app.post("/api/v1/packages/:name/:version/yank",8);
+    app.post("/api/v1/packages/:name/:version/unyank",9);
+    app.get("/api/v1/index",10);
+    app.get("/docs/:name",11);
+    app.log_requests=false;
+    let config=WebServerConfig();
+    config.host.clear();
+    config.host.append_owned(host.clone());
+    config.port=port;
+    config.workers=1;
+    config.max_body_bytes=8388608;
+    let banner=String.from("nx-registry listening on http://");
+    banner.append_owned(host.clone());
+    banner.append(":");
+    banner.append_owned(pyi_i64_text(port));
+    banner.append(" data=");
+    banner.append_owned(data.clone());
+    print(banner.to_string());
+    let code:long long=0;
+    if web_is_worker() {
+        code=web_serve_worker<RegistryApp>(move app,move config);
+    }else {
+        code=web_serve_supervised<RegistryApp>(move app,move config);
+    }
+    set_exit_code((int)code);
+}
+registry_main();

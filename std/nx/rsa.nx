@@ -1,0 +1,1006 @@
+// SPDX-License-Identifier: MIT
+// RSA (RFC 8017) pure Nox (0.112 crypto depth): key
+// generation (Miller-Rabin, e=65537), PKCS#1 v1.5 signatures,
+// RSA-PSS signatures, RSA-OAEP encryption, CRT private
+// operations with blinding, SPKI/PKCS#1/PKCS#8 DER+PEM key
+// encoding. PKCS#1 v1.5 *encryption* is deliberately not
+// offered (Bleichenbacher); OAEP is the encryption scheme.
+// SHA-1 signatures verify-only (legacy), never produced.
+// Errors: err 1 invalid key/input, err 2 decryption or
+// verification-format failure (single code, no oracle detail),
+// err 5 RNG unavailable.
+import "../string.nx";
+import "../vector.nx";
+import "../outcome.nx";
+import "bignum.nx";
+import "crypto_hash.nx";
+import "crypto_rng.nx";
+import "ct.nx";
+import "der.nx";
+
+class RsaPublicKey {
+    public let n:Vector<long long>;
+    public let e:Vector<long long>;
+    public let size:long long;
+    public constructor(n:Vector<long long>,
+            e:Vector<long long>,size:long long) {
+        self.n=move n;self.e=move e;self.size=size;
+    }
+    public const function modulus_bytes():String {
+        let r=bn_to_bytes(self.n.clone(),self.size);
+        if r.is_err() {return String();}
+        return r.take();
+    }
+}
+class RsaPrivateKey {
+    public let n:Vector<long long>;
+    public let e:Vector<long long>;
+    public let d:Vector<long long>;
+    public let p:Vector<long long>;
+    public let q:Vector<long long>;
+    public let dp:Vector<long long>;
+    public let dq:Vector<long long>;
+    public let qinv:Vector<long long>;
+    public let size:long long;
+    public constructor(n:Vector<long long>,
+            e:Vector<long long>,d:Vector<long long>,
+            p:Vector<long long>,q:Vector<long long>,
+            dp:Vector<long long>,dq:Vector<long long>,
+            qinv:Vector<long long>,size:long long) {
+        self.n=move n;self.e=move e;self.d=move d;
+        self.p=move p;self.q=move q;self.dp=move dp;
+        self.dq=move dq;self.qinv=move qinv;self.size=size;
+    }
+    public function wipe():void {
+        for i in range(0,self.d.length()) {self.d.set(i,0);}
+        for i in range(0,self.p.length()) {self.p.set(i,0);}
+        for i in range(0,self.q.length()) {self.q.set(i,0);}
+        self.d.clear();
+        self.p.clear();self.q.clear();
+        self.dp.clear();self.dq.clear();self.qinv.clear();
+    }
+    public const function public_key():RsaPublicKey {
+        return RsaPublicKey(self.n.clone(),self.e.clone(),
+            self.size);
+    }
+}
+function rsai_validate_public(n:Vector<long long>,
+        e:Vector<long long>):long long {
+    let nbits=bn_bit_length(n.clone());
+    if nbits<1024 || nbits>8192 {return 0-1;}
+    if !bn_is_odd(n.clone()) {return 0-1;}
+    if bn_cmp(e.clone(),bn_from_long(3))<0
+            || !bn_is_odd(e.clone()) {
+        return 0-1;
+    }
+    if bn_cmp(e.clone(),n.clone())>=0 {return 0-1;}
+    return (nbits+7)/8;
+}
+function rsa_public_from_components(n:Vector<long long>,
+        e:Vector<long long>):Result<RsaPublicKey,int> {
+    let size=rsai_validate_public(n.clone(),e.clone());
+    if size<0 {return Result<RsaPublicKey,int>.err(1);}
+    return Result<RsaPublicKey,int>.ok(
+        RsaPublicKey(move n,move e,size));
+}
+// ---- MGF1 / hash helpers ----
+function rsa_mgf1(hash_name:string,seed:String,
+        length:long long):Result<String,int> {
+    let hlen=crypto_hash_len(hash_name);
+    if hlen<0 || length<0 {return Result<String,int>.err(1);}
+    let out=String();
+    let counter:long long=0;
+    while out.length()<length {
+        let input=seed.clone();
+        input.append_byte((unsigned char)((counter>>24)&255));
+        input.append_byte((unsigned char)((counter>>16)&255));
+        input.append_byte((unsigned char)((counter>>8)&255));
+        input.append_byte((unsigned char)(counter&255));
+        let block_r=crypto_hash(hash_name,move input);
+        if block_r.is_err() {return move block_r;}
+        out.append_owned(block_r.take());
+        counter=counter+1;
+    }
+    out.truncate(length);
+    return Result<String,int>.ok(move out);
+}
+function rsai_digest_info_prefix(hash_name:string):String {
+    // DER DigestInfo prefix (without digest), RFC 8017.
+    let hex_text="";
+    if hash_name=="sha256" {
+        hex_text="3031300d060960864801650304020105000420";
+    }
+    if hash_name=="sha384" {
+        hex_text="3041300d060960864801650304020205000430";
+    }
+    if hash_name=="sha512" {
+        hex_text="3051300d060960864801650304020305000440";
+    }
+    if hash_name=="sha1" {
+        hex_text="3021300906052b0e03021a05000414";
+    }
+    if hex_text=="" {return String();}
+    let r=crypto_unhex(hex_text);
+    if r.is_err() {return String();}
+    return r.take();
+}
+function rsai_public_op(key:RsaPublicKey,input:String)
+        :Result<String,int> {
+    if input.length()!=key.size {
+        return Result<String,int>.err(1);
+    }
+    let m=bn_from_bytes(move input);
+    if bn_cmp(m.clone(),key.n.clone())>=0 {
+        return Result<String,int>.err(1);
+    }
+    let out_r=bn_modpow(move m,key.e.clone(),key.n.clone());
+    if out_r.is_err() {return Result<String,int>.err(1);}
+    return bn_to_bytes(out_r.take(),key.size);
+}
+// CRT private operation with blinding factor supplied by the
+// caller (random bytes, size of modulus). Fixed-length
+// exponents for both halves.
+function rsai_private_op(key:RsaPrivateKey,input:String,
+        blind_random:String):Result<String,int> {
+    if input.length()!=key.size {
+        return Result<String,int>.err(1);
+    }
+    let c=bn_from_bytes(input.clone());
+    if bn_cmp(c.clone(),key.n.clone())>=0 {
+        return Result<String,int>.err(2);
+    }
+    // Blinding: c' = c * r^e mod n, result *= r^-1 mod n.
+    let r=bn_from_bytes(blind_random.clone());
+    let r_mod_r=bn_mod(r.clone(),key.n.clone());
+    if r_mod_r.is_err() {return Result<String,int>.err(1);}
+    let r_mod=r_mod_r.take();
+    if bn_cmp(r_mod.clone(),bn_from_long(2))<0 {
+        return Result<String,int>.err(5);
+    }
+    let r_inv_r=bn_modinv(r_mod.clone(),key.n.clone());
+    if r_inv_r.is_err() {return Result<String,int>.err(5);}
+    let r_inv=r_inv_r.take();
+    let r_e_r=bn_modpow(r_mod.clone(),key.e.clone(),
+        key.n.clone());
+    if r_e_r.is_err() {return Result<String,int>.err(1);}
+    let blinded_r=bn_mod(bn_mul(c.clone(),r_e_r.take()),
+        key.n.clone());
+    if blinded_r.is_err() {return Result<String,int>.err(1);}
+    let blinded=blinded_r.take();
+    let pbits=bn_bit_length(key.p.clone());
+    let qbits=bn_bit_length(key.q.clone());
+    let m1_r=bn_modpow_fixed(blinded.clone(),key.dp.clone(),
+        key.p.clone(),pbits);
+    let m2_r=bn_modpow_fixed(blinded.clone(),key.dq.clone(),
+        key.q.clone(),qbits);
+    if m1_r.is_err() || m2_r.is_err() {
+        return Result<String,int>.err(1);
+    }
+    let m1=m1_r.take();
+    let m2=m2_r.take();
+    // h = qinv * (m1 - m2) mod p
+    let m2_mod_r=bn_mod(m2.clone(),key.p.clone());
+    if m2_mod_r.is_err() {return Result<String,int>.err(1);}
+    let diff_r=bn_mod(
+        bn_add(m1.clone(),
+            bn_sub(key.p.clone(),m2_mod_r.take())),
+        key.p.clone());
+    if diff_r.is_err() {return Result<String,int>.err(1);}
+    let h_r=bn_mod(bn_mul(key.qinv.clone(),diff_r.take()),
+        key.p.clone());
+    if h_r.is_err() {return Result<String,int>.err(1);}
+    let m=bn_add(m2.clone(),
+        bn_mul(h_r.take(),key.q.clone()));
+    let unblinded_r=bn_mod(bn_mul(m.clone(),r_inv.clone()),
+        key.n.clone());
+    if unblinded_r.is_err() {return Result<String,int>.err(1);}
+    return bn_to_bytes(unblinded_r.take(),key.size);
+}
+function rsai_blind_bytes(size:long long)
+        :Result<String,int> {
+    let rb=crypto_random_bytes(size);
+    if rb.is_err() {return Result<String,int>.err(5);}
+    return move rb;
+}
+// ---- PKCS#1 v1.5 signatures ----
+function rsai_emsa_pkcs1(hash_name:string,digest:String,
+        size:long long):Result<String,int> {
+    let prefix=rsai_digest_info_prefix(hash_name);
+    if prefix.length()==0
+            || digest.length()!=crypto_hash_len(hash_name) {
+        return Result<String,int>.err(1);
+    }
+    let t_len=prefix.length()+digest.length();
+    if size<t_len+11 {return Result<String,int>.err(1);}
+    let out=String();
+    out.append_byte(0);
+    out.append_byte(1);
+    for i in range(0,size-t_len-3) {out.append_byte(255);}
+    out.append_byte(0);
+    out.append_owned(move prefix);
+    out.append_owned(move digest);
+    return Result<String,int>.ok(move out);
+}
+function rsa_sign_pkcs1_with_random(key:RsaPrivateKey,
+        hash_name:string,message:String,blind_random:String)
+        :Result<String,int> {
+    if hash_name=="sha1" {return Result<String,int>.err(1);}
+    let digest_r=crypto_hash(hash_name,move message);
+    if digest_r.is_err() {return Result<String,int>.err(1);}
+    let em_r=rsai_emsa_pkcs1(hash_name,digest_r.take(),
+        key.size);
+    if em_r.is_err() {return move em_r;}
+    return rsai_private_op(move key,em_r.take(),
+        move blind_random);
+}
+function rsa_sign_pkcs1(key:RsaPrivateKey,hash_name:string,
+        message:String):Result<String,int> {
+    let blind_r=rsai_blind_bytes(key.size);
+    if blind_r.is_err() {return move blind_r;}
+    return rsa_sign_pkcs1_with_random(move key,hash_name,
+        move message,blind_r.take());
+}
+function rsa_verify_pkcs1(key:RsaPublicKey,hash_name:string,
+        message:String,signature:String):Result<bool,int> {
+    if signature.length()!=key.size {
+        return Result<bool,int>.ok(false);
+    }
+    let digest_r=crypto_hash(hash_name,move message);
+    if digest_r.is_err() {return Result<bool,int>.err(1);}
+    let em_r=rsai_emsa_pkcs1(hash_name,digest_r.take(),
+        key.size);
+    if em_r.is_err() {return Result<bool,int>.err(1);}
+    let recovered_r=rsai_public_op(move key,move signature);
+    if recovered_r.is_err() {return Result<bool,int>.ok(false);}
+    return Result<bool,int>.ok(
+        ct_equal(recovered_r.take(),em_r.take()));
+}
+// ---- RSA-PSS ----
+function rsai_emsa_pss_encode(hash_name:string,digest:String,
+        size:long long,salt:String):Result<String,int> {
+    let hlen=crypto_hash_len(hash_name);
+    if hlen<0 || digest.length()!=hlen {
+        return Result<String,int>.err(1);
+    }
+    let em_bits=size*8-1;
+    let em_len=(em_bits+7)/8;
+    if em_len<hlen+salt.length()+2 {
+        return Result<String,int>.err(1);
+    }
+    let m_prime=String();
+    for i in range(0,8) {m_prime.append_byte(0);}
+    m_prime.append_owned(digest.clone());
+    m_prime.append_owned(salt.clone());
+    let h_r=crypto_hash(hash_name,move m_prime);
+    if h_r.is_err() {return move h_r;}
+    let h=h_r.take();
+    let db=String();
+    for i in range(0,em_len-salt.length()-hlen-2) {
+        db.append_byte(0);
+    }
+    db.append_byte(1);
+    db.append_owned(salt.clone());
+    let mask_r=rsa_mgf1(hash_name,h.clone(),
+        em_len-hlen-1);
+    if mask_r.is_err() {return move mask_r;}
+    let mask=mask_r.take();
+    let masked=String();
+    for i in range(0,db.length()) {
+        masked.append_byte(db.byte_at(i)^mask.byte_at(i));
+    }
+    let excess=8*em_len-em_bits;
+    let top_mask=(255>>excess);
+    masked.set_byte(0,masked.byte_at(0)
+        &(unsigned char)top_mask);
+    let out=String();
+    // Left-pad to modulus size when em_len == size-? : EM is
+    // em_len bytes; private op needs size bytes with leading
+    // zero when size == em_len+? (modulus bit length not a
+    // multiple of 8 handled by em_bits; here size*8-1 bits).
+    for i in range(0,size-em_len) {out.append_byte(0);}
+    out.append_owned(move masked);
+    out.append_owned(move h);
+    out.append_byte(188);
+    return Result<String,int>.ok(move out);
+}
+function rsa_sign_pss_with_random(key:RsaPrivateKey,
+        hash_name:string,message:String,salt:String,
+        blind_random:String):Result<String,int> {
+    let digest_r=crypto_hash(hash_name,move message);
+    if digest_r.is_err() {return Result<String,int>.err(1);}
+    let em_r=rsai_emsa_pss_encode(hash_name,digest_r.take(),
+        key.size,move salt);
+    if em_r.is_err() {return move em_r;}
+    return rsai_private_op(move key,em_r.take(),
+        move blind_random);
+}
+function rsa_sign_pss(key:RsaPrivateKey,hash_name:string,
+        message:String):Result<String,int> {
+    let hlen=crypto_hash_len(hash_name);
+    if hlen<0 {return Result<String,int>.err(1);}
+    let salt_r=crypto_random_bytes(hlen);
+    if salt_r.is_err() {return Result<String,int>.err(5);}
+    let blind_r=rsai_blind_bytes(key.size);
+    if blind_r.is_err() {return move blind_r;}
+    return rsa_sign_pss_with_random(move key,hash_name,
+        move message,salt_r.take(),blind_r.take());
+}
+// salt_len >= 0 requires that exact salt length; -1 accepts
+// any (recovered) salt length.
+function rsa_verify_pss(key:RsaPublicKey,hash_name:string,
+        message:String,signature:String,salt_len:long long)
+        :Result<bool,int> {
+    let hlen=crypto_hash_len(hash_name);
+    if hlen<0 {return Result<bool,int>.err(1);}
+    if signature.length()!=key.size {
+        return Result<bool,int>.ok(false);
+    }
+    let digest_r=crypto_hash(hash_name,move message);
+    if digest_r.is_err() {return Result<bool,int>.err(1);}
+    let digest=digest_r.take();
+    let em_r=rsai_public_op(move key,move signature);
+    if em_r.is_err() {return Result<bool,int>.ok(false);}
+    let em_full=em_r.take();
+    let size=em_full.length();
+    let em_bits=size*8-1;
+    let em_len=(em_bits+7)/8;
+    if em_len<hlen+2 {return Result<bool,int>.ok(false);}
+    let em=em_full.substring(size-em_len,size);
+    if em.byte_at(em_len-1)!=188 {
+        return Result<bool,int>.ok(false);
+    }
+    let masked_db=em.substring(0,em_len-hlen-1);
+    let h=em.substring(em_len-hlen-1,em_len-1);
+    let excess=8*em_len-em_bits;
+    let top_mask=(255>>excess);
+    if ((long long)masked_db.byte_at(0)
+            &(255^top_mask))!=0 {
+        return Result<bool,int>.ok(false);
+    }
+    let mask_r=rsa_mgf1(hash_name,h.clone(),em_len-hlen-1);
+    if mask_r.is_err() {return Result<bool,int>.err(1);}
+    let mask=mask_r.take();
+    let db=String();
+    for i in range(0,masked_db.length()) {
+        db.append_byte(masked_db.byte_at(i)^mask.byte_at(i));
+    }
+    db.set_byte(0,db.byte_at(0)&(unsigned char)top_mask);
+    // DB = PS(0...) || 0x01 || salt
+    let pos:long long=0;
+    while pos<db.length() && db.byte_at(pos)==0 {
+        pos=pos+1;
+    }
+    if pos>=db.length() || db.byte_at(pos)!=1 {
+        return Result<bool,int>.ok(false);
+    }
+    let salt=db.substring(pos+1,db.length());
+    if salt_len>=0 && salt.length()!=salt_len {
+        return Result<bool,int>.ok(false);
+    }
+    let m_prime=String();
+    for i in range(0,8) {m_prime.append_byte(0);}
+    m_prime.append_owned(digest.clone());
+    m_prime.append_owned(move salt);
+    let h2_r=crypto_hash(hash_name,move m_prime);
+    if h2_r.is_err() {return Result<bool,int>.err(1);}
+    return Result<bool,int>.ok(ct_equal(h2_r.take(),move h));
+}
+// ---- RSA-OAEP ----
+function rsai_oaep_encode(hash_name:string,label:String,
+        message:String,size:long long,seed:String)
+        :Result<String,int> {
+    let hlen=crypto_hash_len(hash_name);
+    if hlen<0 || seed.length()!=hlen {
+        return Result<String,int>.err(1);
+    }
+    if message.length()>size-2*hlen-2 {
+        return Result<String,int>.err(1);
+    }
+    let lhash_r=crypto_hash(hash_name,label.clone());
+    if lhash_r.is_err() {return move lhash_r;}
+    let db=lhash_r.take();
+    for i in range(0,size-message.length()-2*hlen-2) {
+        db.append_byte(0);
+    }
+    db.append_byte(1);
+    db.append_owned(message.clone());
+    let db_mask_r=rsa_mgf1(hash_name,seed.clone(),
+        size-hlen-1);
+    if db_mask_r.is_err() {return move db_mask_r;}
+    let db_mask=db_mask_r.take();
+    let masked_db=String();
+    for i in range(0,db.length()) {
+        masked_db.append_byte(db.byte_at(i)
+            ^db_mask.byte_at(i));
+    }
+    let seed_mask_r=rsa_mgf1(hash_name,masked_db.clone(),
+        hlen);
+    if seed_mask_r.is_err() {return move seed_mask_r;}
+    let seed_mask=seed_mask_r.take();
+    let masked_seed=String();
+    for i in range(0,hlen) {
+        masked_seed.append_byte(seed.byte_at(i)
+            ^seed_mask.byte_at(i));
+    }
+    let out=String();
+    out.append_byte(0);
+    out.append_owned(move masked_seed);
+    out.append_owned(move masked_db);
+    return Result<String,int>.ok(move out);
+}
+function rsa_encrypt_oaep_with_random(key:RsaPublicKey,
+        hash_name:string,label:String,message:String,
+        seed:String):Result<String,int> {
+    let em_r=rsai_oaep_encode(hash_name,move label,
+        move message,key.size,move seed);
+    if em_r.is_err() {return move em_r;}
+    return rsai_public_op(move key,em_r.take());
+}
+function rsa_encrypt_oaep(key:RsaPublicKey,hash_name:string,
+        label:String,message:String):Result<String,int> {
+    let hlen=crypto_hash_len(hash_name);
+    if hlen<0 {return Result<String,int>.err(1);}
+    let seed_r=crypto_random_bytes(hlen);
+    if seed_r.is_err() {return Result<String,int>.err(5);}
+    return rsa_encrypt_oaep_with_random(move key,hash_name,
+        move label,move message,seed_r.take());
+}
+function rsa_decrypt_oaep_with_random(key:RsaPrivateKey,
+        hash_name:string,label:String,ciphertext:String,
+        blind_random:String):Result<String,int> {
+    let hlen=crypto_hash_len(hash_name);
+    if hlen<0 {return Result<String,int>.err(1);}
+    if ciphertext.length()!=key.size
+            || key.size<2*hlen+2 {
+        return Result<String,int>.err(2);
+    }
+    let size=key.size;
+    let em_r=rsai_private_op(move key,move ciphertext,
+        move blind_random);
+    if em_r.is_err() {return Result<String,int>.err(2);}
+    let em=em_r.take();
+    // Decode accumulating validity; one error code at the end.
+    let valid:long long=1;
+    if em.byte_at(0)!=0 {valid=0;}
+    let masked_seed=em.substring(1,hlen+1);
+    let masked_db=em.substring(hlen+1,size);
+    let seed_mask_r=rsa_mgf1(hash_name,masked_db.clone(),
+        hlen);
+    if seed_mask_r.is_err() {return Result<String,int>.err(2);}
+    let seed_mask=seed_mask_r.take();
+    let seed=String();
+    for i in range(0,hlen) {
+        seed.append_byte(masked_seed.byte_at(i)
+            ^seed_mask.byte_at(i));
+    }
+    let db_mask_r=rsa_mgf1(hash_name,seed.clone(),
+        size-hlen-1);
+    if db_mask_r.is_err() {return Result<String,int>.err(2);}
+    let db_mask=db_mask_r.take();
+    let db=String();
+    for i in range(0,masked_db.length()) {
+        db.append_byte(masked_db.byte_at(i)
+            ^db_mask.byte_at(i));
+    }
+    let lhash_r=crypto_hash(hash_name,label.clone());
+    if lhash_r.is_err() {return Result<String,int>.err(2);}
+    let lhash=lhash_r.take();
+    if ct_equal_bit(db.substring(0,hlen),lhash.clone())!=1 {
+        valid=0;
+    }
+    // Scan PS zeros then 0x01 separator without early exit:
+    // record first non-zero position over the whole DB.
+    let sep:long long=0-1;
+    for i in range(hlen,db.length()) {
+        let b=(long long)db.byte_at(i);
+        if sep<0 && b!=0 {sep=i;}
+    }
+    if sep<0 || db.byte_at(sep)!=1 {valid=0;}
+    if valid!=1 {return Result<String,int>.err(2);}
+    return Result<String,int>.ok(
+        db.substring(sep+1,db.length()));
+}
+function rsa_decrypt_oaep(key:RsaPrivateKey,hash_name:string,
+        label:String,ciphertext:String):Result<String,int> {
+    let blind_r=rsai_blind_bytes(key.size);
+    if blind_r.is_err() {return move blind_r;}
+    return rsa_decrypt_oaep_with_random(move key,hash_name,
+        move label,move ciphertext,blind_r.take());
+}
+// ---- Key generation ----
+class RsaiRng {
+    public let seed:String;
+    public let counter:long long;
+    public let buffer:String;
+    public let offset:long long;
+    public let use_os:bool;
+    public constructor(seed:String,use_os:bool) {
+        self.seed=move seed;self.counter=0;
+        self.buffer=String();self.offset=0;self.use_os=use_os;
+    }
+    public function next_bytes(count:long long)
+            :Result<String,int> {
+        if self.use_os {
+            let rb=crypto_random_bytes(count);
+            if rb.is_err() {return Result<String,int>.err(5);}
+            return move rb;
+        }
+        // Deterministic SHA-512 counter DRBG from the seed.
+        // Test vectors only; generate() uses the OS source.
+        let out=String();
+        while out.length()<count {
+            if self.offset>=self.buffer.length() {
+                let input=self.seed.clone();
+                input.append_byte((unsigned char)
+                    ((self.counter>>24)&255));
+                input.append_byte((unsigned char)
+                    ((self.counter>>16)&255));
+                input.append_byte((unsigned char)
+                    ((self.counter>>8)&255));
+                input.append_byte((unsigned char)
+                    (self.counter&255));
+                self.counter=self.counter+1;
+                let block=crypto_sha512(move input);
+                self.buffer.clear();
+                self.buffer.append_owned(move block);
+                self.offset=0;
+            }
+            let take=count-out.length();
+            let avail=self.buffer.length()-self.offset;
+            if take>avail {take=avail;}
+            out.append_owned(self.buffer.substring(
+                self.offset,self.offset+take));
+            self.offset=self.offset+take;
+        }
+        return Result<String,int>.ok(move out);
+    }
+}
+function rsai_small_prime(i:long long):long long {
+    // First primes for trial division / MR bases.
+    let primes=Vector<long long>();
+    primes.push(2);primes.push(3);primes.push(5);
+    primes.push(7);primes.push(11);primes.push(13);
+    primes.push(17);primes.push(19);primes.push(23);
+    primes.push(29);primes.push(31);primes.push(37);
+    primes.push(41);primes.push(43);primes.push(47);
+    primes.push(53);primes.push(59);primes.push(61);
+    primes.push(67);primes.push(71);primes.push(73);
+    primes.push(79);primes.push(83);primes.push(89);
+    primes.push(97);primes.push(101);primes.push(103);
+    primes.push(107);primes.push(109);primes.push(113);
+    primes.push(127);primes.push(131);primes.push(137);
+    primes.push(139);primes.push(149);primes.push(151);
+    primes.push(157);primes.push(163);primes.push(167);
+    primes.push(173);primes.push(179);primes.push(181);
+    primes.push(191);primes.push(193);primes.push(197);
+    primes.push(199);primes.push(211);primes.push(223);
+    primes.push(227);primes.push(229);primes.push(233);
+    primes.push(239);primes.push(241);primes.push(251);
+    if i<0 || i>=primes.length() {return 0;}
+    return primes.at(i);
+}
+function rsai_is_probable_prime(candidate:Vector<long long>,
+        rounds:long long):bool {
+    // Trial division by small primes first.
+    for i in range(0,54) {
+        let p=rsai_small_prime(i);
+        if bn_mod_small(candidate.clone(),p)==0 {
+            return bn_eq(candidate.clone(),bn_from_long(p));
+        }
+    }
+    // candidate-1 = 2^s * d, d odd.
+    let n_minus_1=bn_sub(candidate.clone(),bn_one());
+    let d=n_minus_1.clone();
+    let s:long long=0;
+    while !bn_is_odd(d.clone()) {
+        let half=bn_div_small(d.clone(),2);
+        d.clear();d.extend(move half);
+        s=s+1;
+    }
+    for round in range(0,rounds) {
+        let base=bn_from_long(rsai_small_prime(round));
+        let x_r=bn_modpow(base.clone(),d.clone(),
+            candidate.clone());
+        if x_r.is_err() {return false;}
+        let x=x_r.take();
+        if bn_is_one(x.clone())
+                || bn_eq(x.clone(),n_minus_1.clone()) {
+            // pass this round
+        }else {
+            let passed=false;
+            let r:long long=1;
+            while r<s {
+                let sq_r=bn_modpow(x.clone(),bn_from_long(2),
+                    candidate.clone());
+                if sq_r.is_err() {return false;}
+                x.clear();x.extend(sq_r.take());
+                if bn_eq(x.clone(),n_minus_1.clone()) {
+                    passed=true;
+                    r=s;
+                }else {
+                    r=r+1;
+                }
+            }
+            if !passed {return false;}
+        }
+    }
+    return true;
+}
+// Prime/key generation as methods so the RNG state threads
+// through without moving the class between calls. The class
+// is reopened here in source order after its helpers.
+class RsaiKeyGen {
+    public let rng:RsaiRng;
+    public constructor(rng:RsaiRng) {self.rng=move rng;}
+    public function generate_prime(nbits:long long)
+            :Result<Vector<long long>,int> {
+        let nbytes=(nbits+7)/8;
+        let attempts:long long=0;
+        while attempts<100000 {
+            let bytes_r=self.rng.next_bytes(nbytes);
+            if bytes_r.is_err() {
+                return Result<Vector<long long>,int>.err(5);
+            }
+            let bytes=bytes_r.take();
+            let excess=nbytes*8-nbits;
+            let top_mask=(255>>excess);
+            bytes.set_byte(0,(bytes.byte_at(0)
+                &(unsigned char)top_mask)
+                |(unsigned char)(192>>excess));
+            bytes.set_byte(nbytes-1,
+                bytes.byte_at(nbytes-1)|1);
+            let candidate=bn_from_bytes(move bytes);
+            if bn_mod_small(candidate.clone(),65537)!=1
+                    && rsai_is_probable_prime(
+                        candidate.clone(),16) {
+                return Result<Vector<long long>,int>.ok(
+                    move candidate);
+            }
+            attempts=attempts+1;
+        }
+        return Result<Vector<long long>,int>.err(5);
+    }
+    public function generate_key(nbits:long long)
+            :Result<RsaPrivateKey,int> {
+        let attempts:long long=0;
+        while attempts<100 {
+            let p_r=self.generate_prime(nbits/2);
+            if p_r.is_err() {
+                return Result<RsaPrivateKey,int>.err(5);
+            }
+            let p=p_r.take();
+            let q_r=self.generate_prime(nbits/2);
+            if q_r.is_err() {
+                return Result<RsaPrivateKey,int>.err(5);
+            }
+            let q=q_r.take();
+            if !bn_eq(p.clone(),q.clone()) {
+                let key_r=rsai_key_from_primes(p.clone(),
+                    q.clone(),nbits);
+                if key_r.is_ok() {return move key_r;}
+            }
+            attempts=attempts+1;
+        }
+        return Result<RsaPrivateKey,int>.err(5);
+    }
+}
+function rsai_key_from_primes(p:Vector<long long>,
+        q:Vector<long long>,nbits:long long)
+        :Result<RsaPrivateKey,int> {
+    let e=bn_from_long(65537);
+    let n=bn_mul(p.clone(),q.clone());
+    if bn_bit_length(n.clone())!=nbits {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    let p1=bn_sub(p.clone(),bn_one());
+    let q1=bn_sub(q.clone(),bn_one());
+    let g=bn_gcd(p1.clone(),q1.clone());
+    let lambda_r=bn_divmod(bn_mul(p1.clone(),q1.clone()),
+        g.clone());
+    if lambda_r.is_err() {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    let lambda_pair=lambda_r.take();
+    let lambda=lambda_pair.q.clone();
+    let d_r=bn_modinv(e.clone(),lambda.clone());
+    if d_r.is_err() {return Result<RsaPrivateKey,int>.err(1);}
+    let d=d_r.take();
+    let dp_r=bn_mod(d.clone(),p1.clone());
+    let dq_r=bn_mod(d.clone(),q1.clone());
+    let qinv_r=bn_modinv(q.clone(),p.clone());
+    if dp_r.is_err() || dq_r.is_err() || qinv_r.is_err() {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    return Result<RsaPrivateKey,int>.ok(RsaPrivateKey(
+        move n,move e,move d,p.clone(),q.clone(),
+        dp_r.take(),dq_r.take(),qinv_r.take(),nbits/8));
+}
+// Deterministic key generation from a seed (test vectors
+// only; the seed is the whole entropy of the key).
+function rsa_generate_with_seed(nbits:long long,seed:String)
+        :Result<RsaPrivateKey,int> {
+    if nbits<1024 || nbits>4096 || nbits%2!=0
+            || seed.length()<16 {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    let gen=RsaiKeyGen(RsaiRng(move seed,false));
+    return gen.generate_key(nbits);
+}
+function rsa_generate(nbits:long long)
+        :Result<RsaPrivateKey,int> {
+    if nbits<1024 || nbits>4096 || nbits%2!=0 {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    let gen=RsaiKeyGen(RsaiRng(String(),true));
+    return gen.generate_key(nbits);
+}
+// Build a private key from primes (import / test vectors).
+function rsa_private_from_primes(p:Vector<long long>,
+        q:Vector<long long>,e:Vector<long long>)
+        :Result<RsaPrivateKey,int> {
+    let n=bn_mul(p.clone(),q.clone());
+    let nbits=bn_bit_length(n.clone());
+    let size=rsai_validate_public(n.clone(),e.clone());
+    if size<0 {return Result<RsaPrivateKey,int>.err(1);}
+    let p1=bn_sub(p.clone(),bn_one());
+    let q1=bn_sub(q.clone(),bn_one());
+    let g=bn_gcd(p1.clone(),q1.clone());
+    let lambda_r=bn_divmod(bn_mul(p1.clone(),q1.clone()),
+        g.clone());
+    if lambda_r.is_err() {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    let lambda_pair=lambda_r.take();
+    let d_r=bn_modinv(e.clone(),lambda_pair.q.clone());
+    if d_r.is_err() {return Result<RsaPrivateKey,int>.err(1);}
+    let d=d_r.take();
+    let dp_r=bn_mod(d.clone(),p1.clone());
+    let dq_r=bn_mod(d.clone(),q1.clone());
+    let qinv_r=bn_modinv(q.clone(),p.clone());
+    if dp_r.is_err() || dq_r.is_err() || qinv_r.is_err() {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    return Result<RsaPrivateKey,int>.ok(RsaPrivateKey(
+        move n,move e,move d,p.clone(),q.clone(),
+        dp_r.take(),dq_r.take(),qinv_r.take(),size));
+}
+// ---- Key encoding ----
+function rsa_public_der(key:RsaPublicKey):String {
+    let body=String();
+    body.append_owned(der_integer_bn(key.n.clone()));
+    body.append_owned(der_integer_bn(key.e.clone()));
+    return der_sequence(move body);
+}
+function rsa_spki_der(key:RsaPublicKey):Result<String,int> {
+    let oid_r=der_oid("1.2.840.113549.1.1.1");
+    if oid_r.is_err() {return Result<String,int>.err(1);}
+    let alg_body=String();
+    alg_body.append_owned(oid_r.take());
+    alg_body.append_owned(der_null());
+    let body=String();
+    body.append_owned(der_sequence(move alg_body));
+    body.append_owned(der_bit_string(rsa_public_der(move key)));
+    return Result<String,int>.ok(der_sequence(move body));
+}
+function rsa_private_der(key:RsaPrivateKey):String {
+    let body=String();
+    body.append_owned(der_integer_long(0));
+    body.append_owned(der_integer_bn(key.n.clone()));
+    body.append_owned(der_integer_bn(key.e.clone()));
+    body.append_owned(der_integer_bn(key.d.clone()));
+    body.append_owned(der_integer_bn(key.p.clone()));
+    body.append_owned(der_integer_bn(key.q.clone()));
+    body.append_owned(der_integer_bn(key.dp.clone()));
+    body.append_owned(der_integer_bn(key.dq.clone()));
+    body.append_owned(der_integer_bn(key.qinv.clone()));
+    return der_sequence(move body);
+}
+function rsa_pkcs8_der(key:RsaPrivateKey):Result<String,int> {
+    let oid_r=der_oid("1.2.840.113549.1.1.1");
+    if oid_r.is_err() {return Result<String,int>.err(1);}
+    let alg_body=String();
+    alg_body.append_owned(oid_r.take());
+    alg_body.append_owned(der_null());
+    let body=String();
+    body.append_owned(der_integer_long(0));
+    body.append_owned(der_sequence(move alg_body));
+    body.append_owned(der_octet_string(
+        rsa_private_der(move key)));
+    return Result<String,int>.ok(der_sequence(move body));
+}
+function rsai_parse_ints(der:String,count:long long)
+        :Result<Vector<Vector<long long>>,int> {
+    let node_r=der_parse_exact(der.clone());
+    if node_r.is_err() {
+        return Result<Vector<Vector<long long>>,int>.err(1);
+    }
+    let node=node_r.take();
+    if node.tag!=16 {
+        return Result<Vector<Vector<long long>>,int>.err(1);
+    }
+    let children_r=der_children(node.content.clone());
+    if children_r.is_err() {
+        return Result<Vector<Vector<long long>>,int>.err(1);
+    }
+    let children=children_r.take();
+    if children.length()!=count {
+        return Result<Vector<Vector<long long>>,int>.err(1);
+    }
+    let out=Vector<Vector<long long>>();
+    for i in range(0,count) {
+        let child_r=der_parse_exact(children.remove(0));
+        if child_r.is_err() {
+            return Result<Vector<Vector<long long>>,int>.err(1);
+        }
+        let child=child_r.take();
+        if child.tag!=2 {
+            return Result<Vector<Vector<long long>>,int>.err(1);
+        }
+        let value_r=der_integer_value(child.content.clone());
+        if value_r.is_err() {
+            return Result<Vector<Vector<long long>>,int>.err(1);
+        }
+        out.push(value_r.take());
+    }
+    return Result<Vector<Vector<long long>>,int>.ok(move out);
+}
+function rsa_parse_public_der(der:String)
+        :Result<RsaPublicKey,int> {
+    let ints_r=rsai_parse_ints(move der,2);
+    if ints_r.is_err() {return Result<RsaPublicKey,int>.err(1);}
+    let ints=ints_r.take();
+    let n=ints.remove(0);
+    let e=ints.remove(0);
+    return rsa_public_from_components(move n,move e);
+}
+function rsa_parse_spki_der(der:String)
+        :Result<RsaPublicKey,int> {
+    let node_r=der_parse_exact(der.clone());
+    if node_r.is_err() {return Result<RsaPublicKey,int>.err(1);}
+    let node=node_r.take();
+    if node.tag!=16 {return Result<RsaPublicKey,int>.err(1);}
+    let children_r=der_children(node.content.clone());
+    if children_r.is_err() {
+        return Result<RsaPublicKey,int>.err(1);
+    }
+    let children=children_r.take();
+    if children.length()!=2 {
+        return Result<RsaPublicKey,int>.err(1);
+    }
+    let alg_r=der_parse_exact(children.remove(0));
+    if alg_r.is_err() {return Result<RsaPublicKey,int>.err(1);}
+    let alg=alg_r.take();
+    let alg_children_r=der_children(alg.content.clone());
+    if alg_children_r.is_err() {
+        return Result<RsaPublicKey,int>.err(1);
+    }
+    let alg_children=alg_children_r.take();
+    if alg_children.length()<1 {
+        return Result<RsaPublicKey,int>.err(1);
+    }
+    let oid_node_r=der_parse_exact(alg_children.remove(0));
+    if oid_node_r.is_err() {
+        return Result<RsaPublicKey,int>.err(1);
+    }
+    let oid_node=oid_node_r.take();
+    let oid_r=der_oid_value(oid_node.content.clone());
+    if oid_r.is_err() {return Result<RsaPublicKey,int>.err(1);}
+    let oid_text=oid_r.take();
+    if !oid_text.equals_text("1.2.840.113549.1.1.1") {
+        return Result<RsaPublicKey,int>.err(1);
+    }
+    let bits_r=der_parse_exact(children.remove(0));
+    if bits_r.is_err() {return Result<RsaPublicKey,int>.err(1);}
+    let bits_node=bits_r.take();
+    if bits_node.tag!=3 || bits_node.content.length()==0
+            || bits_node.content.byte_at(0)!=0 {
+        return Result<RsaPublicKey,int>.err(1);
+    }
+    return rsa_parse_public_der(
+        bits_node.content.substring(1,bits_node.content.length()));
+}
+function rsa_parse_private_der(der:String)
+        :Result<RsaPrivateKey,int> {
+    let ints_r=rsai_parse_ints(move der,9);
+    if ints_r.is_err() {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    let ints=ints_r.take();
+    let version=ints.remove(0);
+    if !bn_is_zero(version.clone()) {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    let n=ints.remove(0);
+    let e=ints.remove(0);
+    let d=ints.remove(0);
+    let p=ints.remove(0);
+    let q=ints.remove(0);
+    let dp=ints.remove(0);
+    let dq=ints.remove(0);
+    let qinv=ints.remove(0);
+    let size=rsai_validate_public(n.clone(),e.clone());
+    if size<0 {return Result<RsaPrivateKey,int>.err(1);}
+    // Consistency: n == p*q.
+    if !bn_eq(bn_mul(p.clone(),q.clone()),n.clone()) {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    return Result<RsaPrivateKey,int>.ok(RsaPrivateKey(
+        move n,move e,move d,move p,move q,move dp,move dq,
+        move qinv,size));
+}
+function rsa_parse_pkcs8_der(der:String)
+        :Result<RsaPrivateKey,int> {
+    let node_r=der_parse_exact(der.clone());
+    if node_r.is_err() {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    let node=node_r.take();
+    if node.tag!=16 {return Result<RsaPrivateKey,int>.err(1);}
+    let children_r=der_children(node.content.clone());
+    if children_r.is_err() {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    let children=children_r.take();
+    if children.length()<3 {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    let version_child=children.remove(0);
+    let alg_child=children.remove(0);
+    let octets_child=children.remove(0);
+    // Verify algorithm OID is rsaEncryption.
+    let alg_r=der_parse_exact(alg_child.clone());
+    if alg_r.is_err() {return Result<RsaPrivateKey,int>.err(1);}
+    let alg=alg_r.take();
+    let alg_children_r=der_children(alg.content.clone());
+    if alg_children_r.is_err() {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    let alg_children=alg_children_r.take();
+    let oid_node_r=der_parse_exact(alg_children.remove(0));
+    if oid_node_r.is_err() {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    let oid_node=oid_node_r.take();
+    let oid_r=der_oid_value(oid_node.content.clone());
+    if oid_r.is_err() {return Result<RsaPrivateKey,int>.err(1);}
+    let oid_text=oid_r.take();
+    if !oid_text.equals_text("1.2.840.113549.1.1.1") {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    let octets_r=der_parse_exact(octets_child.clone());
+    if octets_r.is_err() {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    let octets=octets_r.take();
+    if octets.tag!=4 {return Result<RsaPrivateKey,int>.err(1);}
+    return rsa_parse_private_der(octets.content.clone());
+}
+// PEM convenience: label-checked decode then DER parse.
+function rsa_parse_public_pem(pem:String)
+        :Result<RsaPublicKey,int> {
+    let block_r=pem_decode(move pem);
+    if block_r.is_err() {return Result<RsaPublicKey,int>.err(1);}
+    let block=block_r.take();
+    if block.label.equals_text("PUBLIC KEY") {
+        return rsa_parse_spki_der(block.der.clone());
+    }
+    if block.label.equals_text("RSA PUBLIC KEY") {
+        return rsa_parse_public_der(block.der.clone());
+    }
+    return Result<RsaPublicKey,int>.err(1);
+}
+function rsa_parse_private_pem(pem:String)
+        :Result<RsaPrivateKey,int> {
+    let block_r=pem_decode(move pem);
+    if block_r.is_err() {
+        return Result<RsaPrivateKey,int>.err(1);
+    }
+    let block=block_r.take();
+    if block.label.equals_text("PRIVATE KEY") {
+        return rsa_parse_pkcs8_der(block.der.clone());
+    }
+    if block.label.equals_text("RSA PRIVATE KEY") {
+        return rsa_parse_private_der(block.der.clone());
+    }
+    return Result<RsaPrivateKey,int>.err(1);
+}

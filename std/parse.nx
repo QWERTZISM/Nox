@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT
+// strconv surface (P6 tranche G, item 2.6 audit). Before this tranche this module had exactly one
+// function, parse_i64, and no importers: no format_i64/u64, no parse_u64/i32/u32, no f64/f32
+// parse/format in the strconv-shaped module. The only shortest-round-trip float formatting was the
+// private pyi_double_text in std/nx/common.nx (host %.*g precision search 1..17, parse-back
+// equality). Differential checking it against Python repr found one shape gap: values whose
+// shortest form needs 17 significant digits with decimal exponent 16 (1.2345678901234568e+16) came
+// out fixed (12345678901234568.0), because C %g stays fixed while exponent < precision whereas
+// Python repr switches to exponent form at 1e16 regardless of digit count. format_f64 fixes that
+// class here (the private helper is outside this tranche's file set); its digit sequence was
+// already shortest/correctly rounded in every probed case including subnormals, 5e-324, max f64
+// and random bit patterns, re-checked exactly in tests/p6_numeric.py. Hosted-only: float
+// parse/format delegate to the std/host.o seam via std/nx/common.nx, so importing this module
+// links the host runtime object, like the Python-named stdlib. Integer parse/format is pure Nox.
+// Errors: 1 invalid syntax, 2 overflow (integer parsers). Float parse follows Python float()
+// subset semantics (whitespace, sign, inf/infinity/nan, single underscores between digits; hex
+// rejected; overflow yields inf like float('1e999')).
+import "result.nx";import "string.nx";import "outcome.nx";import "nx/common.nx";
+// Strict signed decimal. Errors 1 and 2 mean invalid syntax and overflow. Accumulate negative
+// values so the most negative integer fits.
+function parse_i64(text:string):ResultInt {
+    let n=(long long)len(text);
+    let at=0;let negative=false;
+    if n>0 {
+        negative=text[0]=='-';
+        if negative || text[0]=='+' {at=1;}
+    }
+    if at==n {return ResultInt(false,0,1);}
+    let final_digit=7;
+    if negative {final_digit=8;}
+    let value=0;
+    while at<n {
+        let c=(long long)text[at];
+        if c<48 || c>57 {return ResultInt(false,0,1);}
+        let d=c-48;
+        if value < -922337203685477580 || (value == -922337203685477580 && d>final_digit) {
+            return ResultInt(false,0,2);
+        }
+        value=value*10-d;at=at+1;
+    }
+    if negative {return ResultInt(true,value,0);}
+    return ResultInt(true,-value,0);
+}
+// Strict unsigned decimal: optional '+', no '-', whitespace or underscores (mirrors parse_i64
+// strictness; Python int() leniency lives in pyi_parse_i64, not here).
+function parse_u64(text:string):Result<unsigned long long,int> {
+    let n=(long long)len(text);
+    let at:long long=0;
+    if n>0 && text[0]=='+' {at=1;}
+    if at==n {return Result<unsigned long long,int>.err(1);}
+    let value:unsigned long long=0;
+    while at<n {
+        let c=(long long)text[at];
+        if c<48 || c>57 { return Result<unsigned long long,int>.err(1); }
+        let d=(unsigned long long)(c-48);
+        if value>1844674407370955161
+                || (value==1844674407370955161 && d>5) { return Result<unsigned long long,int>.err(2); }
+        value=value*10+d;at=at+1;
+    }
+    return Result<unsigned long long,int>.ok(value);
+}
+function parse_i32(text:string):Result<int,int> {
+    let r=parse_i64(text);
+    if !r.ok {return Result<int,int>.err(r.error);}
+    if r.value<-2147483648 || r.value>2147483647 { return Result<int,int>.err(2); }
+    return Result<int,int>.ok((int)r.value);
+}
+function parse_u32(text:string):Result<unsigned int,int> {
+    let r=parse_u64(text);
+    if r.is_err() { return Result<unsigned int,int>.err(r.unwrap_err()); }
+    let v=r.unwrap();
+    if v>4294967295 {return Result<unsigned int,int>.err(2);}
+    return Result<unsigned int,int>.ok((unsigned int)v);
+}
+function format_i64(value:long long):String {
+    let out=String();out.append_i64(value);return move out;
+}
+function format_u64(value:unsigned long long):String {
+    let out=String();out.append_u64(value);return move out;
+}
+function format_i32(value:int):String { return format_i64((long long)value); }
+function format_u32(value:unsigned int):String { return format_u64((unsigned long long)value); }
+// Shortest round-trip f64, Python repr() shape exactly: inf/-inf/nan, -0.0 keeps its sign,
+// integral values keep '.0', exponent form outside [1e-4,1e16) with at least two exponent digits.
+// The post-process repairs the exponent-16 fixed-notation gap from the header: a fixed form with
+// more than 16 integer digits is rewritten d.dddde+XX, trailing mantissa zeros trimmed; digits
+// unchanged, so round-trip is preserved.
+function format_f64(value:double):String {
+    let text=pyi_double_text(value);
+    let dot=text.find_byte(46);
+    if dot<0 || text.find_byte(101)>=0 {return move text;}
+    let start:long long=0;
+    if text.byte_at(0)==45 {start=1;}
+    let int_digits=dot-start;
+    if int_digits<=16 {return move text;}
+    let digits=String();
+    for i in range(start,dot) {digits.append_byte(text.byte_at(i));}
+    for i in range(dot+1,text.length()) {
+        let b=text.byte_at(i);
+        if b!=48 {digits.append_byte(b);}
+    }
+    let last=digits.length();
+    while last>1 && digits.byte_at(last-1)==48 {last=last-1;}
+    let out=String();
+    if start==1 {out.append("-");}
+    out.append_byte(digits.byte_at(0));
+    if last>1 {
+        out.append(".");
+        out.append_owned(digits.substring(1,last));
+    }
+    out.append("e+");
+    if int_digits-1<10 {out.append("0");}
+    out.append_i64(int_digits-1);
+    return move out;
+}
+function parse_f64(text:string):Result<double,int> { return pyi_parse_double(text); }
+// Shortest round-trip f32: smallest precision 1..9 whose %g candidate parses back to the same
+// float. Shape is that candidate with '.0' appended to integral forms; it differs from numpy
+// float32 repr in notation choice (0.0001f formats as '0.0001' here, numpy prints '1e-04'; large
+// integral values stay fixed longer in numpy), labelled rather than silently numpy-shaped.
+// inf/nan/-0.0 as format_f64. (nx_py_format_shortest/pyi_host_text come from
+// std/nx/common.nx, imported above.)
+function format_f32(value:float):String {
+    let d=(double)value;
+    if d!=d {return String.from("nan");}
+    if d>3.4028234663852886e38 {return String.from("inf");}
+    if d<-3.4028234663852886e38 {return String.from("-inf");}
+    if d==0.0 {
+        if 1.0/d<0.0 {return String.from("-0.0");}
+        return String.from("0.0");
+    }
+    let text=String();
+    let n:int=0;
+    unsafe {n=nx_py_format_shortest(d,9,1);}
+    text.append_owned(pyi_host_text(n));
+    if text.find_byte(46)<0 && text.find_byte(101)<0 { text.append(".0"); }
+    return move text;
+}
+// Decimal -> f64 -> f32 is a second rounding: a decimal halfway between two f32 values at f64
+// precision can land on the wrong neighbour in rare cases (labelled remainder). format_f32 output
+// always parses back exactly: its candidates are short decimals.
+function parse_f32(text:string):Result<float,int> {
+    let r=pyi_parse_double(text);
+    if r.is_err() { return Result<float,int>.err(r.unwrap_err()); }
+    return Result<float,int>.ok((float)r.unwrap());
+}

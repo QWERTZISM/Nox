@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: MIT
+#ifndef _NIX_LIMITS_H
+#define _NIX_LIMITS_H
+#include "_nix_libc.h"
+#define CHAR_BIT 8
+#define SCHAR_MIN (-128)
+#define SCHAR_MAX 127
+#define UCHAR_MAX 255
+#if defined(_NIX_ARCH_X86_64) || defined(_NIX_WINDOWS)
+#define CHAR_MIN (-128)
+#define CHAR_MAX 127
+#else
+#define CHAR_MIN 0
+#define CHAR_MAX 255
+#endif
+#define SHRT_MIN (-32768)
+#define SHRT_MAX 32767
+#define USHRT_MAX 65535
+#define INT_MIN (-2147483647 - 1)
+#define INT_MAX 2147483647
+#define UINT_MAX 4294967295U
+#if defined(_WIN32)
+#define LONG_MIN (-2147483647L - 1L)
+#define LONG_MAX 2147483647L
+#define ULONG_MAX 4294967295UL
+#else
+#if defined(_NIX_ARCH_ARM32)
+#define LONG_MIN (-2147483647L - 1L)
+#define LONG_MAX 2147483647L
+#define ULONG_MAX 4294967295UL
+#else
+#define LONG_MIN (-9223372036854775807L - 1L)
+#define LONG_MAX 9223372036854775807L
+#define ULONG_MAX 18446744073709551615UL
+#endif
+#endif
+#define LLONG_MIN (-9223372036854775807LL - 1LL)
+#define LLONG_MAX 9223372036854775807LL
+#define ULLONG_MAX 18446744073709551615ULL
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+#define NAME_MAX 255
+#define PIPE_BUF 4096
+#define IOV_MAX 1024
+#define OPEN_MAX 1024
+#define NGROUPS_MAX 65536
+#define ARG_MAX 2097152
+#define SSIZE_MAX LONG_MAX
+#define WORD_BIT 32
+#define MB_LEN_MAX 16
+#endif

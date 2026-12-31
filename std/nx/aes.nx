@@ -1,0 +1,539 @@
+// SPDX-License-Identifier: MIT
+// AES (FIPS 197) block cipher + ECB/CBC/CTR/GCM modes, pure Nox
+// (0.69 tier 3 crypto). No externs in this module; byte strings
+// are owned String values as in the rest of std/nx.
+// Errors: Result err 1 = invalid key/IV/nonce/data length,
+// 2 = GCM authentication failure, 3 = invalid PKCS#7 padding.
+// ECB/CBC are raw (data must be a multiple of 16 bytes); pad with
+// aes_pkcs7_pad first if needed. CTR takes a full 16-byte initial
+// counter block and increments it big-endian modulo 2^128.
+// GCM appends the 16-byte tag to the ciphertext (encrypt returns
+// ciphertext||tag, decrypt takes ciphertext||tag). 12-byte GCM
+// nonces are recommended; other lengths use the GHASH-derived J0
+// of SP 800-38D.
+// Not externally audited; no FIPS claim (see CRYPTO.md).
+// 0.122 P1/P4 bulk path: the block cipher is bitsliced. The 16
+// state bytes live as 8 bit-planes (plane b, bit col*4+row, is
+// bit b of state byte col*4+row), so SubBytes runs on all 16
+// bytes at once with AND/XOR plane operations. The S-box is the
+// FIPS-197 GF(2^8) inverse plus affine map, computed through a
+// composite-field isomorphism GF(2^8) ~= GF((2^4)^2) (GF(2^4)
+// modulo x^4+x+1, extension y^2+y+nu, nu=1011b; the linear maps
+// below were derived from the FIPS-197 polynomial, not copied
+// from a table). There are no secret-indexed table lookups and
+// no secret-dependent branches at source level, as in the 0.112
+// computed-S-box form; that is a source-level property, not a
+// machine-level constant-time guarantee (see CRYPTO.md). GHASH
+// is word-level (two u64 halves, no tables): the 128 shifted
+// multiples of H are precomputed once per key (indexed only by
+// public bit position) and each block selects them branchlessly
+// by mask from the secret accumulator bits, so there is no
+// secret-indexed lookup and no per-bit shift/reduction chain.
+// Bulk ECB/CBC-decrypt/CTR/GCM run four blocks paired in
+// 64-bit planes (P4, replacing the P1 two-block 32-bit
+// pairing); CBC-encrypt is serial and stays single-block,
+// with the same SWAR transpose/ShiftRows. Transpose in/out
+// is an 8x8 SWAR bit-matrix transpose per 8 bytes, and
+// ShiftRows/InvShiftRows are lane-uniform masked shifts;
+// every mask is a public constant and no step indexes by
+// secret data. Key expansion still uses the
+// scalar computed S-box (once per key, not per block).
+// 0.112: imports only the pure core modules, not common.nx,
+// so AES programs no longer link the host seam/libcrypto
+// transitively. The bitsliced core (S-box, planes,
+// Pyi3aSched, schedule) lives in aes_core.nx (structure-
+// cap split, behavior-identical); this file keeps the
+// public modes.
+import "../vector.nx";
+import "../string.nx";
+import "../outcome.nx";
+import "aes_core.nx";
+
+// ---- Single block ----
+function aes_encrypt_block(key:String,data:String):Result<String,int> {
+    if data.length()!=16 {return Result<String,int>.err(1);}
+    let sched=pyi3a_schedule(move key);
+    if sched.is_err() {
+        return Result<String,int>.err(sched.unwrap_err());
+    }
+    let schedule=sched.take();
+    let out=pyi3a_append_planes(String(),
+        schedule.crypt(pyi3a_block_planes(move data,0),true));
+    return Result<String,int>.ok(move out);
+}
+function aes_decrypt_block(key:String,data:String):Result<String,int> {
+    if data.length()!=16 {return Result<String,int>.err(1);}
+    let sched=pyi3a_schedule(move key);
+    if sched.is_err() {
+        return Result<String,int>.err(sched.unwrap_err());
+    }
+    let schedule=sched.take();
+    let out=pyi3a_append_planes(String(),
+        schedule.crypt(pyi3a_block_planes(move data,0),false));
+    return Result<String,int>.ok(move out);
+}
+
+// ---- PKCS#7 padding ----
+function aes_pkcs7_pad_to(data:String,block_size:long long)
+        :Result<String,int> {
+    if block_size<1 || block_size>255 {
+        return Result<String,int>.err(1);
+    }
+    let pad=block_size-data.length()%block_size;
+    let out=data.clone();
+    for i in range(0,pad) {out.append_byte((unsigned char)pad);}
+    return Result<String,int>.ok(move out);
+}
+function aes_pkcs7_pad(data:String):String {
+    let r=aes_pkcs7_pad_to(move data,16);
+    return r.take();
+}
+function aes_pkcs7_unpad_from(data:String,block_size:long long)
+        :Result<String,int> {
+    let n=data.length();
+    if block_size<1 || block_size>255 || n==0 || n%block_size!=0 {
+        return Result<String,int>.err(3);
+    }
+    let pad=(long long)data.byte_at(n-1);
+    if pad<1 || pad>block_size || pad>n {
+        return Result<String,int>.err(3);
+    }
+    // Check every padding byte (accumulate, no early exit).
+    let diff:long long=0;
+    for i in range(0,pad) {
+        diff=diff|(long long)(data.byte_at(n-1-i)^(unsigned char)pad);
+    }
+    if diff!=0 {return Result<String,int>.err(3);}
+    return Result<String,int>.ok(data.substring(0,n-pad));
+}
+function aes_pkcs7_unpad(data:String):Result<String,int> {
+    return aes_pkcs7_unpad_from(move data,16);
+}
+
+// ---- ECB (raw, multiple of 16; prefer CBC/CTR/GCM) ----
+function pyi3a_ecb(key:String,data:String,encrypt:bool)
+        :Result<String,int> {
+    if data.length()%16!=0 {return Result<String,int>.err(1);}
+    let sched_r=pyi3a_schedule(move key);
+    if sched_r.is_err() {
+        return Result<String,int>.err(sched_r.unwrap_err());
+    }
+    let sched=sched_r.take();
+    let out=String();
+    out.reserve(data.length());
+    let off:long long=0;
+    // Four-block bulk path: transpose straight from data
+    // (borrowed receiver loads, no per-group substring).
+    while off+64<=data.length() {
+        let p0:long long=0;let p1:long long=0;
+        let p2:long long=0;let p3:long long=0;
+        let p4:long long=0;let p5:long long=0;
+        let p6:long long=0;let p7:long long=0;
+        for g in range(0,8) {
+            let chunk=pyi3a_chunk_planes(pyi3a_word64be(
+                data.load_u32be(off+g*8),
+                data.load_u32be(off+g*8+4)));
+            let shift=g*8;
+            p0=p0|(chunk.p0<<shift);
+            p1=p1|(chunk.p1<<shift);
+            p2=p2|(chunk.p2<<shift);
+            p3=p3|(chunk.p3<<shift);
+            p4=p4|(chunk.p4<<shift);
+            p5=p5|(chunk.p5<<shift);
+            p6=p6|(chunk.p6<<shift);
+            p7=p7|(chunk.p7<<shift);
+        }
+        let enc=sched.crypt4(
+            Pyi3aPlanes(p0,p1,p2,p3,p4,p5,p6,p7),encrypt);
+        for g in range(0,8) {
+            let word=pyi3a_group_word(enc,g*8);
+            for i in range(0,8) {
+                out.append_byte(
+                    (unsigned char)((word>>(i*8))&255));
+            }
+        }
+        off=off+64;
+    }
+    while off<data.length() {
+        let enc=sched.crypt(pyi3a_block_planes(data.substring(off,off+16),0),encrypt);
+        for j in range(0,16) {
+            out.append_byte(
+                (unsigned char)pyi3a_plane_byte(enc,j));
+        }
+        off=off+16;
+    }
+    return Result<String,int>.ok(move out);
+}
+function aes_ecb_encrypt(key:String,data:String):Result<String,int> {
+    return pyi3a_ecb(move key,move data,true);
+}
+function aes_ecb_decrypt(key:String,data:String):Result<String,int> {
+    return pyi3a_ecb(move key,move data,false);
+}
+
+// ---- CBC (raw, multiple of 16; pad with aes_pkcs7_pad) ----
+function aes_cbc_encrypt(key:String,iv:String,data:String)
+        :Result<String,int> {
+    if iv.length()!=16 || data.length()%16!=0 {
+        return Result<String,int>.err(1);
+    }
+    let sched_r=pyi3a_schedule(move key);
+    if sched_r.is_err() {
+        return Result<String,int>.err(sched_r.unwrap_err());
+    }
+    let sched=sched_r.take();
+    let prev=pyi3a_block_planes(move iv,0);
+    let out=String();
+    out.reserve(data.length());
+    let off:long long=0;
+    // Serial by construction; transpose in/out by SWAR
+    // groups straight from data (no substring per block).
+    while off<data.length() {
+        let chunk_a=pyi3a_chunk_planes(pyi3a_word64be(
+            data.load_u32be(off),data.load_u32be(off+4)));
+        let chunk_b=pyi3a_chunk_planes(pyi3a_word64be(
+            data.load_u32be(off+8),data.load_u32be(off+12)));
+        let block=Pyi3aPlanes(
+            chunk_a.p0|(chunk_b.p0<<8),
+            chunk_a.p1|(chunk_b.p1<<8),
+            chunk_a.p2|(chunk_b.p2<<8),
+            chunk_a.p3|(chunk_b.p3<<8),
+            chunk_a.p4|(chunk_b.p4<<8),
+            chunk_a.p5|(chunk_b.p5<<8),
+            chunk_a.p6|(chunk_b.p6<<8),
+            chunk_a.p7|(chunk_b.p7<<8));
+        let enc=sched.crypt(
+            pyi3a_xor_planes(block,prev),true);
+        prev=enc;
+        for g in range(0,2) {
+            let word=pyi3a_group_word(enc,g*8);
+            for i in range(0,8) {
+                out.append_byte(
+                    (unsigned char)((word>>(i*8))&255));
+            }
+        }
+        off=off+16;
+    }
+    return Result<String,int>.ok(move out);
+}
+function aes_cbc_decrypt(key:String,iv:String,data:String)
+        :Result<String,int> {
+    if iv.length()!=16 || data.length()%16!=0 {
+        return Result<String,int>.err(1);
+    }
+    let sched_r=pyi3a_schedule(move key);
+    if sched_r.is_err() {
+        return Result<String,int>.err(sched_r.unwrap_err());
+    }
+    let sched=sched_r.take();
+    let prev=pyi3a_block_planes(move iv,0);
+    let out=String();
+    out.reserve(data.length());
+    let off:long long=0;
+    while off+64<=data.length() {
+        let p0:long long=0;let p1:long long=0;
+        let p2:long long=0;let p3:long long=0;
+        let p4:long long=0;let p5:long long=0;
+        let p6:long long=0;let p7:long long=0;
+        for g in range(0,8) {
+            let chunk=pyi3a_chunk_planes(pyi3a_word64be(
+                data.load_u32be(off+g*8),
+                data.load_u32be(off+g*8+4)));
+            let shift=g*8;
+            p0=p0|(chunk.p0<<shift);
+            p1=p1|(chunk.p1<<shift);
+            p2=p2|(chunk.p2<<shift);
+            p3=p3|(chunk.p3<<shift);
+            p4=p4|(chunk.p4<<shift);
+            p5=p5|(chunk.p5<<shift);
+            p6=p6|(chunk.p6<<shift);
+            p7=p7|(chunk.p7<<shift);
+        }
+        let quad=Pyi3aPlanes(p0,p1,p2,p3,p4,p5,p6,p7);
+        let dec=sched.crypt4(quad,false);
+        // XOR with prev (lane 0) and cipher blocks 0..2
+        // shifted into lanes 1..3 (lane 3 shifts out).
+        let xored=Pyi3aPlanes(
+            dec.p0^prev.p0^(quad.p0<<16),
+            dec.p1^prev.p1^(quad.p1<<16),
+            dec.p2^prev.p2^(quad.p2<<16),
+            dec.p3^prev.p3^(quad.p3<<16),
+            dec.p4^prev.p4^(quad.p4<<16),
+            dec.p5^prev.p5^(quad.p5<<16),
+            dec.p6^prev.p6^(quad.p6<<16),
+            dec.p7^prev.p7^(quad.p7<<16));
+        prev=Pyi3aPlanes((quad.p0>>48)&65535,
+            (quad.p1>>48)&65535,(quad.p2>>48)&65535,
+            (quad.p3>>48)&65535,(quad.p4>>48)&65535,
+            (quad.p5>>48)&65535,(quad.p6>>48)&65535,
+            (quad.p7>>48)&65535);
+        for g in range(0,8) {
+            let word=pyi3a_group_word(xored,g*8);
+            for i in range(0,8) {
+                out.append_byte(
+                    (unsigned char)((word>>(i*8))&255));
+            }
+        }
+        off=off+64;
+    }
+    while off<data.length() {
+        let block=pyi3a_block_planes(data.substring(off,off+16),0);
+        let dec=pyi3a_xor_planes(
+            sched.crypt(block,false),prev);
+        prev=block;
+        for j in range(0,16) {
+            out.append_byte(
+                (unsigned char)pyi3a_plane_byte(dec,j));
+        }
+        off=off+16;
+    }
+    return Result<String,int>.ok(move out);
+}
+
+// ---- CTR (16-byte initial counter, big-endian increment) ----
+function aes_ctr_crypt(key:String,counter_block:String,data:String)
+        :Result<String,int> {
+    if counter_block.length()!=16 {
+        return Result<String,int>.err(1);
+    }
+    let sched=pyi3a_schedule(move key);
+    if sched.is_err() {
+        return Result<String,int>.err(sched.unwrap_err());
+    }
+    let schedule=sched.take();
+    return Result<String,int>.ok(schedule.ctr(
+        move counter_block,move data,false));
+}
+
+// ---- GCM (SP 800-38D), tag appended ----
+// GHASH field element as two u64 halves, byte 0 most
+// significant. Multiplication uses a precomputed basis: entry
+// i is H shifted right by i positions in the GHASH polynomial
+// (with reduction), for i in 0..127. The basis is indexed only
+// by the public bit position i; the secret accumulator bit at
+// that position becomes an all-ones/all-zero mask selecting
+// the entry. No secret-indexed table, no secret-dependent
+// branch, and no shift/reduce chain per block (that chain runs
+// once per key, building the basis). The basis is 2 KiB.
+struct Pyi3aU128 {
+    hi:unsigned long long; lo:unsigned long long;
+}
+function pyi3a_load128(data:String):Pyi3aU128 {
+    // Big-endian load of a full 16-byte block, word loads only.
+    let hi=(data.load_u32be(0)<<(unsigned long long)32)
+        |data.load_u32be(4);
+    let lo=(data.load_u32be(8)<<(unsigned long long)32)
+        |data.load_u32be(12);
+    return Pyi3aU128(hi,lo);
+}
+class Pyi3aGhashKey {
+    private let basis_hi:Vector<unsigned long long>;
+    private let basis_lo:Vector<unsigned long long>;
+    public constructor(basis_hi:Vector<unsigned long long>,
+            basis_lo:Vector<unsigned long long>) {
+        self.basis_hi=move basis_hi;
+        self.basis_lo=move basis_lo;
+    }
+    // x * H in GF(2^128), mask-selected basis, branchless.
+    public const function mul(x:Pyi3aU128):Pyi3aU128 {
+        let z_hi:unsigned long long=0;
+        let z_lo:unsigned long long=0;
+        let zero:unsigned long long=0;
+        let x_hi=x.hi;
+        for i in range(0,64) {
+            let mask=wrapping_sub(zero,
+                x_hi>>(unsigned long long)63);
+            x_hi=x_hi<<(unsigned long long)1;
+            z_hi=z_hi^(self.basis_hi.at(i)&mask);
+            z_lo=z_lo^(self.basis_lo.at(i)&mask);
+        }
+        let x_lo=x.lo;
+        for i in range(0,64) {
+            let mask=wrapping_sub(zero,
+                x_lo>>(unsigned long long)63);
+            x_lo=x_lo<<(unsigned long long)1;
+            z_hi=z_hi^(self.basis_hi.at(64+i)&mask);
+            z_lo=z_lo^(self.basis_lo.at(64+i)&mask);
+        }
+        return Pyi3aU128(z_hi,z_lo);
+    }
+    // Absorb data in 16-byte blocks, zero-padding the last one.
+    public const function absorb(acc:Pyi3aU128,
+            data:String):Pyi3aU128 {
+        let y=acc;
+        let off:long long=0;
+        while off<data.length() {
+            let avail=data.length()-off;
+            if avail>16 {avail=16;}
+            // Inline big-endian load (word loads for a full
+            // block); data is only borrowed here, never cloned
+            // or substring-copied per block.
+            let b_hi:unsigned long long=0;
+            let b_lo:unsigned long long=0;
+            if avail==16 {
+                b_hi=(data.load_u32be(off)
+                    <<(unsigned long long)32)
+                    |data.load_u32be(off+4);
+                b_lo=(data.load_u32be(off+8)
+                    <<(unsigned long long)32)
+                    |data.load_u32be(off+12);
+            }else {
+                for j in range(0,avail) {
+                    let b=(unsigned long long)
+                        data.byte_at(off+j);
+                    if j<8 {
+                        b_hi=b_hi|(b<<(unsigned long long)
+                            ((7-j)*8));
+                    }else {
+                        b_lo=b_lo|(b<<(unsigned long long)
+                            ((15-j)*8));
+                    }
+                }
+            }
+            y=self.mul(Pyi3aU128(y.hi^b_hi,y.lo^b_lo));
+            off=off+16;
+        }
+        return y;
+    }
+    public const function hash(aad:String,
+            ciphertext:String):Pyi3aU128 {
+        let aad_len=aad.length();
+        let ct_len=ciphertext.length();
+        let y=self.absorb(Pyi3aU128(0,0),move aad);
+        y=self.absorb(y,move ciphertext);
+        let lens=Pyi3aU128(
+            (unsigned long long)(aad_len*8),
+            (unsigned long long)(ct_len*8));
+        return self.mul(Pyi3aU128(y.hi^lens.hi,y.lo^lens.lo));
+    }
+    public const function j0(nonce:String):String {
+        if nonce.length()==12 {
+            let out=nonce.clone();
+            out.append_byte(0);out.append_byte(0);
+            out.append_byte(0);out.append_byte(1);
+            return move out;
+        }
+        // J0 = GHASH_H(nonce || pad || 0^64 || [len(nonce)*8]_64)
+        let nlen=nonce.length();
+        let y=self.absorb(Pyi3aU128(0,0),nonce.clone());
+        let lens=Pyi3aU128(0,(unsigned long long)(nlen*8));
+        let j=self.mul(Pyi3aU128(y.hi^lens.hi,y.lo^lens.lo));
+        let out=String();
+        for k in range(0,8) {
+            out.append_byte((unsigned char)
+                ((j.hi>>(unsigned long long)((7-k)*8))%256));
+        }
+        for k in range(0,8) {
+            out.append_byte((unsigned char)
+                ((j.lo>>(unsigned long long)((7-k)*8))%256));
+        }
+        return move out;
+    }
+}
+function pyi3a_ghash_key(h:Pyi3aU128):Pyi3aGhashKey {
+    let hi=Vector<unsigned long long>();
+    let lo=Vector<unsigned long long>();
+    let v_hi=h.hi;
+    let v_lo=h.lo;
+    let zero:unsigned long long=0;
+    let red=(unsigned long long)225<<(unsigned long long)56;
+    for i in range(0,128) {
+        hi.push(v_hi);
+        lo.push(v_lo);
+        let lsb=v_lo&(unsigned long long)1;
+        v_lo=(v_lo>>(unsigned long long)1)
+            |(v_hi<<(unsigned long long)63);
+        v_hi=(v_hi>>(unsigned long long)1)
+            ^(red&wrapping_sub(zero,lsb));
+    }
+    return Pyi3aGhashKey(move hi,move lo);
+}
+class Pyi3aGcm {
+    public let sched:Pyi3aSched;
+    public let j0:String;
+    public let ghash:Pyi3aGhashKey;
+    public constructor(sched:Pyi3aSched,j0:String,
+            ghash:Pyi3aGhashKey) {
+        self.sched=move sched;
+        self.j0=move j0;
+        self.ghash=move ghash;
+    }
+    public const function tag(aad:String,
+            ciphertext:String):String {
+    let s=self.ghash.hash(move aad,move ciphertext);
+    let mask=self.sched.crypt(
+        pyi3a_block_planes(self.j0.clone(),0),true);
+    let s_str=String();
+    for k in range(0,8) {
+        s_str.append_byte((unsigned char)
+            ((s.hi>>(unsigned long long)((7-k)*8))%256));
+    }
+    for k in range(0,8) {
+        s_str.append_byte((unsigned char)
+            ((s.lo>>(unsigned long long)((7-k)*8))%256));
+    }
+    let mask_str=pyi3a_append_planes(String(),mask);
+    return pyi3a_xor(move s_str,move mask_str);
+    }
+}
+function pyi3a_gcm_setup(key:String,nonce:String)
+        :Result<Pyi3aGcm,int> {
+    if nonce.length()==0 {return Result<Pyi3aGcm,int>.err(1);}
+    let sched_r=pyi3a_schedule(move key);
+    if sched_r.is_err() {
+        return Result<Pyi3aGcm,int>.err(sched_r.unwrap_err());
+    }
+    let sched=sched_r.take();
+    let zero=String();
+    for i in range(0,16) {zero.append_byte(0);}
+    let h_planes=sched.crypt(pyi3a_block_planes(move zero,0),true);
+    let h_str=pyi3a_append_planes(String(),h_planes);
+    let h=pyi3a_load128(move h_str);
+    let ghash=pyi3a_ghash_key(h);
+    let j0=ghash.j0(move nonce);
+    return Result<Pyi3aGcm,int>.ok(
+        Pyi3aGcm(move sched,move j0,move ghash));
+}
+function pyi3a_inc32(block:String):String {
+    let ctr=block.clone();
+    let i:long long=15;
+    while i>=12 {
+        let b=(long long)ctr.byte_at(i)+1;
+        ctr.set_byte(i,(unsigned char)(b%256));
+        if b<256 {break;}
+        i=i-1;
+    }
+    return move ctr;
+}
+function aes_gcm_encrypt(key:String,nonce:String,plaintext:String,
+        aad:String):Result<String,int> {
+    let setup_r=pyi3a_gcm_setup(move key,move nonce);
+    if setup_r.is_err() {
+        return Result<String,int>.err(setup_r.unwrap_err());
+    }
+    let setup=setup_r.take();
+    let ciphertext=setup.sched.ctr(
+        pyi3a_inc32(setup.j0.clone()),move plaintext,true);
+    let tag=setup.tag(move aad,ciphertext.clone());
+    let out=ciphertext.clone();
+    out.append_owned(move tag);
+    return Result<String,int>.ok(move out);
+}
+function aes_gcm_decrypt(key:String,nonce:String,
+        ciphertext_and_tag:String,aad:String):Result<String,int> {
+    let total=ciphertext_and_tag.length();
+    if total<16 {return Result<String,int>.err(1);}
+    let setup_r=pyi3a_gcm_setup(move key,move nonce);
+    if setup_r.is_err() {
+        return Result<String,int>.err(setup_r.unwrap_err());
+    }
+    let setup=setup_r.take();
+    let ciphertext=ciphertext_and_tag.substring(0,total-16);
+    let given_tag=ciphertext_and_tag.substring(total-16,total);
+    let tag=setup.tag(move aad,ciphertext.clone());
+    if !pyi3a_ct_equal(move tag,move given_tag) {
+        return Result<String,int>.err(2);
+    }
+    return Result<String,int>.ok(setup.sched.ctr(
+        pyi3a_inc32(setup.j0.clone()),move ciphertext,true));
+}

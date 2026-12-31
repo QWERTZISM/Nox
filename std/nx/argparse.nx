@@ -1,0 +1,571 @@
+// SPDX-License-Identifier: MIT
+// Python argparse module (0.67 tier 2) subset: positional and
+// optional arguments, --opt value / --opt=value / -o value /
+// -ovalue / combined short flags, store/store_true/store_false/
+// count/append actions, string/int/double types, choices,
+// required options, defaults, -- terminator, -h/--help.
+// Errors: Result err 2 (argparse exit code) with the message in
+// parser.last_error(); help is err 1007 with format_help() text
+// (Python prints and exits 0). Remainder in this module:
+// mutually exclusive groups, type callables. Subparsers,
+// nargs */+/? and shell completions live in std/cli.nx,
+// layered on this module.
+import "common2.nx";
+
+class PyNamespace {
+    private let names:Vector<string>;
+    private let values:Vector<string>;
+    public constructor() {
+        self.names=Vector<string>();
+        self.values=Vector<string>();
+    }
+    public function set_value(name:string,value:string):void {
+        for i in range(0,self.names.length()) {
+            if self.names.at(i)==name {
+                self.values.set(i,value);
+                return;
+            }
+        }
+        self.names.push(name);
+        self.values.push(value);
+    }
+    public function append_value(name:string,value:string):void {
+        self.names.push(name);
+        self.values.push(value);
+    }
+    public const function get_string(name:string):Option<String> {
+        for i in range(0,self.names.length()) {
+            if self.names.at(i)==name {
+                return some<String>(String.from(self.values.at(i)));
+            }
+        }
+        return none<String>();
+    }
+    public const function get_string_or(name:string,
+                                        fallback:string):String {
+        let value=self.get_string(name);
+        if value.is_none() {return String.from(fallback);}
+        return value.take();
+    }
+    public const function get_all(name:string):Vector<String> {
+        let out=Vector<String>();
+        for i in range(0,self.names.length()) {
+            if self.names.at(i)==name {
+                out.push(String.from(self.values.at(i)));
+            }
+        }
+        return move out;
+    }
+    public const function get_int(name:string):Result<long long,int> {
+        let value=self.get_string(name);
+        if value.is_none() {return Result<long long,int>.err(1);}
+        let text=value.take();
+        return pyi_parse_i64(text.to_string());
+    }
+    public const function get_double(name:string):Result<double,int> {
+        let value=self.get_string(name);
+        if value.is_none() {return Result<double,int>.err(1);}
+        let text=value.take();
+        return pyi_parse_double(text.to_string());
+    }
+    public const function get_bool(name:string):bool {
+        let value=self.get_string_or(name,"false");
+        return value.equals_text("true") || value.equals_text("1");
+    }
+    public const function has(name:string):bool {
+        let value=self.get_string(name);
+        return value.is_some();
+    }
+    // Remove every value stored under name; returns how
+    // many were removed. Used by std/cli.nx variadic
+    // overwrite semantics.
+    public function remove_value(name:string):long long {
+        let removed:long long=0;
+        let total=self.names.length();
+        for i in range(0,total) {
+            let entry_name=self.names.remove(0);
+            let entry_value=self.values.remove(0);
+            if entry_name==name {
+                removed=removed+1;
+            }else {
+                self.names.push(entry_name);
+                self.values.push(entry_value);
+            }
+        }
+        return removed;
+    }
+    public function clear():void {
+        self.names.clear();
+        self.values.clear();
+    }
+    public const function clone():PyNamespace {
+        let out=PyNamespace();
+        for i in range(0,self.names.length()) {
+            out.append_value(self.names.at(i),self.values.at(i));
+        }
+        return move out;
+    }
+}
+class PyArgSpec {
+    public let name:String;
+    public let short_name:String;
+    public let dest:String;
+    public let action:String;
+    public let type_name:String;
+    public let required:bool;
+    public let default_value:String;
+    public let has_default:bool;
+    public let help_text:String;
+    public let choices:Vector<string>;
+    public constructor(name:string,short_name:string,dest:string,
+                       action:string,type_name:string,required:bool,
+                       default_value:string,has_default:bool,
+                       help_text:string) {
+        self.name=String.from(name);
+        self.short_name=String.from(short_name);
+        self.dest=String.from(dest);
+        self.action=String.from(action);
+        self.type_name=String.from(type_name);
+        self.required=required;
+        self.default_value=String.from(default_value);
+        self.has_default=has_default;
+        self.help_text=String.from(help_text);
+        self.choices=Vector<string>();
+    }
+    public const function is_positional():bool {
+        return !pyi_starts_with(self.name.to_string(),"-");
+    }
+    public const function clone():PyArgSpec {
+        let out=PyArgSpec(self.name.to_string(),
+            self.short_name.to_string(),self.dest.to_string(),
+            self.action.to_string(),self.type_name.to_string(),
+            self.required,self.default_value.to_string(),
+            self.has_default,self.help_text.to_string());
+        for i in range(0,self.choices.length()) {
+            out.choices.push(self.choices.at(i));
+        }
+        return move out;
+    }
+}
+function pyi2_arg_dest(name:string):string {
+    let body=name;
+    while len(body)>0 && body[0]==45 {
+        body=substr(body,1,(long long)len(body));
+    }
+    let out=String();
+    for i in range(0,(long long)len(body)) {
+        if body[i]==45 {out.append_byte(95);}
+        else {out.append_byte(body[i]);}
+    }
+    return out.to_string();
+}
+class PyParsedArgs {
+    public let namespace:PyNamespace;
+    public let extras:Vector<String>;
+    public constructor(namespace:PyNamespace,extras:Vector<String>) {
+        self.namespace=move namespace;
+        self.extras=move extras;
+    }
+}
+class PyArgumentParser {
+    private let prog:String;
+    private let description:String;
+    private let specs:Vector<PyArgSpec>;
+    private let error_text:String;
+    public constructor(prog:string,description:string) {
+        self.prog=String.from(prog);
+        self.description=String.from(description);
+        self.specs=Vector<PyArgSpec>();
+        self.error_text=String();
+    }
+    public const function last_error():String {
+        return self.error_text.clone();
+    }
+    public function add_argument(name:string,help_text:string):void {
+        self.specs.push(PyArgSpec(name,"",pyi2_arg_dest(name),
+            "store","string",false,"",false,help_text));
+    }
+    public function add_argument_typed(name:string,type_name:string,
+                                       required:bool,
+                                       default_value:string,
+                                       help_text:string):void {
+        self.specs.push(PyArgSpec(name,"",pyi2_arg_dest(name),
+            "store",type_name,required,default_value,
+            len(default_value)>0,help_text));
+    }
+    public function add_argument_short(name:string,short_name:string,
+                                       type_name:string,
+                                       default_value:string,
+                                       help_text:string):void {
+        self.specs.push(PyArgSpec(name,short_name,pyi2_arg_dest(name),
+            "store",type_name,false,default_value,
+            len(default_value)>0,help_text));
+    }
+    public function add_flag(name:string,short_name:string,
+                             help_text:string):void {
+        self.specs.push(PyArgSpec(name,short_name,pyi2_arg_dest(name),
+            "store_true","bool",false,"false",true,help_text));
+    }
+    public function add_flag_false(name:string,help_text:string):void {
+        self.specs.push(PyArgSpec(name,"",pyi2_arg_dest(name),
+            "store_false","bool",false,"true",true,help_text));
+    }
+    public function add_count(name:string,help_text:string):void {
+        self.specs.push(PyArgSpec(name,"",pyi2_arg_dest(name),
+            "count","int",false,"0",true,help_text));
+    }
+    public function add_append(name:string,help_text:string):void {
+        self.specs.push(PyArgSpec(name,"",pyi2_arg_dest(name),
+            "append","string",false,"",false,help_text));
+    }
+    public function add_choice(name:string,choices:Vector<string>,
+                               default_value:string,
+                               help_text:string):void {
+        let spec=PyArgSpec(name,"",pyi2_arg_dest(name),"store",
+            "string",false,default_value,len(default_value)>0,
+            help_text);
+        for i in range(0,choices.length()) {
+            spec.choices.push(choices.at(i));
+        }
+        self.specs.push(move spec);
+    }
+    public function add_positional(name:string,type_name:string,
+                                   help_text:string):void {
+        self.specs.push(PyArgSpec(name,"",name,"store",type_name,
+            true,"",false,help_text));
+    }
+    private function find_spec(token:string):long long {
+        let found:long long=-1;
+        for i in range(0,self.specs.length()) {
+            let spec=self.specs.remove(0);
+            let matches=spec.name.equals_text(token)
+                || (spec.short_name.length()>0
+                    && spec.short_name.equals_text(token));
+            self.specs.push(move spec);
+            if matches && found<0 {found=i;}
+        }
+        return found;
+    }
+    private function spec_at(index:long long):PyArgSpec {
+        // Rotate to index, clone, rotate back.
+        for i in range(0,index) {
+            let spec=self.specs.remove(0);
+            self.specs.push(move spec);
+        }
+        let head=self.specs.remove(0);
+        let copy=head.clone();
+        self.specs.push(move head);
+        for i in range(0,self.specs.length()-index-1) {
+            let spec=self.specs.remove(0);
+            self.specs.push(move spec);
+        }
+        return move copy;
+    }
+    private function validate(spec:PyArgSpec,
+                              value:string):Result<long long,int> {
+        if spec.type_name.equals_text("int") {
+            let parsed=pyi_parse_i64(value);
+            if parsed.is_err() {
+                self.error_text.clear();
+                self.error_text.append("argument ");
+                self.error_text.append(spec.name.to_string());
+                self.error_text.append(": invalid int value: '");
+                self.error_text.append(value);
+                self.error_text.append("'");
+                return Result<long long,int>.err(2);
+            }
+        }
+        if spec.type_name.equals_text("double")
+            || spec.type_name.equals_text("float") {
+            let parsed=pyi_parse_double(value);
+            if parsed.is_err() {
+                self.error_text.clear();
+                self.error_text.append("argument ");
+                self.error_text.append(spec.name.to_string());
+                self.error_text.append(": invalid float value: '");
+                self.error_text.append(value);
+                self.error_text.append("'");
+                return Result<long long,int>.err(2);
+            }
+        }
+        if spec.choices.length()>0 {
+            let found=false;
+            for i in range(0,spec.choices.length()) {
+                if spec.choices.at(i)==value {found=true;}
+            }
+            if !found {
+                self.error_text.clear();
+                self.error_text.append("argument ");
+                self.error_text.append(spec.name.to_string());
+                self.error_text.append(": invalid choice: '");
+                self.error_text.append(value);
+                self.error_text.append("'");
+                return Result<long long,int>.err(2);
+            }
+        }
+        return Result<long long,int>.ok(0);
+    }
+    public function format_help():String {
+        let out=String.from("usage: ");
+        out.append(self.prog.to_string());
+        out.append(" [-h]");
+        for i in range(0,self.specs.length()) {
+            let spec=self.spec_at(i);
+            if spec.is_positional() {
+                out.append(" ");
+                out.append(spec.name.to_string());
+            }else {
+                out.append(" [");
+                out.append(spec.name.to_string());
+                if spec.action.equals_text("store")
+                    || spec.action.equals_text("append") {
+                    out.append(" ");
+                    out.append(pyi_ascii_upper(
+                        spec.dest.to_string()));
+                }
+                out.append("]");
+            }
+        }
+        out.append("\n");
+        if self.description.length()>0 {
+            out.append("\n");
+            out.append(self.description.to_string());
+            out.append("\n");
+        }
+        out.append("\noptions:\n  -h, --help  show this help message and exit\n");
+        for i in range(0,self.specs.length()) {
+            let spec=self.spec_at(i);
+            out.append("  ");
+            if spec.short_name.length()>0 {
+                out.append(spec.short_name.to_string());
+                out.append(", ");
+            }
+            out.append(spec.name.to_string());
+            if spec.help_text.length()>0 {
+                out.append("  ");
+                out.append(spec.help_text.to_string());
+            }
+            out.append("\n");
+        }
+        return move out;
+    }
+    public function parse_args(argv:Vector<String>):Result<PyNamespace,int> {
+        let result=self.parse_known_args(move argv);
+        if result.is_err() {
+            return Result<PyNamespace,int>.err(result.unwrap_err());
+        }
+        let parsed=result.take();
+        if parsed.extras.length()>0 {
+            self.error_text.clear();
+            self.error_text.append("unrecognized arguments:");
+            for i in range(0,parsed.extras.length()) {
+                self.error_text.append(" ");
+                let extra=parsed.extras.remove(0);
+                self.error_text.append(extra.to_string());
+                parsed.extras.push(move extra);
+            }
+            return Result<PyNamespace,int>.err(2);
+        }
+        return Result<PyNamespace,int>.ok(parsed.namespace.clone());
+    }
+    public function parse_known_args(argv:Vector<String>):Result<PyParsedArgs,int> {
+        let namespace=PyNamespace();
+        // Defaults first.
+        for i in range(0,self.specs.length()) {
+            let spec=self.spec_at(i);
+            if spec.has_default {
+                namespace.set_value(spec.dest.to_string(),
+                    spec.default_value.to_string());
+            }
+        }
+        let extras=Vector<String>();
+        let seen=Vector<string>();
+        let positional_index:long long=0;
+        let only_positional=false;
+        let i:long long=0;
+        while i<argv.length() {
+            let token_owned=argv.remove(0);
+            argv.push(token_owned.clone());
+            let token=token_owned.to_string();
+            i=i+1;
+            if !only_positional && token=="--" {
+                only_positional=true;
+                continue;
+            }
+            if !only_positional
+                && (token=="-h" || token=="--help") {
+                self.error_text.clear();
+                self.error_text.append_owned(self.format_help());
+                return Result<PyParsedArgs,int>.err(1007);
+            }
+            if !only_positional && len(token)>1 && token[0]==45
+                && token!="--" {
+                // Optional argument, possibly --opt=value.
+                let name_part=token;
+                let inline_value="";
+                let has_inline=false;
+                let eq=pyi_find(token,"=",0);
+                if eq>0 {
+                    name_part=substr(token,0,eq);
+                    inline_value=substr(token,eq+1,
+                        (long long)len(token));
+                    has_inline=true;
+                }
+                let spec_index=self.find_spec(name_part);
+                if spec_index<0 && len(name_part)==2 {
+                    // Combined short flags handled below.
+                }
+                if spec_index<0 {
+                    if len(token)>2 && token[1]!=45 {
+                        // Combined shorts: -abc flags or -ovalue.
+                        let combined_ok=true;
+                        let pos:long long=1;
+                        while pos<(long long)len(token) {
+                            let short_token=String.from("-");
+                            short_token.append_byte(token[pos]);
+                            let short_index=self.find_spec(
+                                short_token.to_string());
+                            if short_index<0 {
+                                combined_ok=false;
+                                break;
+                            }
+                            let short_spec=self.spec_at(short_index);
+                            if short_spec.action.equals_text(
+                                "store_true") {
+                                namespace.set_value(
+                                    short_spec.dest.to_string(),"true");
+                                seen.push(short_spec.dest.to_string());
+                                pos=pos+1;
+                                continue;
+                            }
+                            if short_spec.action.equals_text("store")
+                                || short_spec.action.equals_text(
+                                    "append") {
+                                let value=substr(token,pos+1,
+                                    (long long)len(token));
+                                if len(value)==0 {
+                                    combined_ok=false;
+                                    break;
+                                }
+                                let valid=self.validate(
+                                    short_spec.clone(),value);
+                                if valid.is_err() {
+                                    return Result<PyParsedArgs,int>.err(2);
+                                }
+                                if short_spec.action.equals_text(
+                                    "append") {
+                                    namespace.append_value(
+                                        short_spec.dest.to_string(),
+                                        value);
+                                }else {
+                                    namespace.set_value(
+                                        short_spec.dest.to_string(),
+                                        value);
+                                }
+                                seen.push(short_spec.dest.to_string());
+                                pos=(long long)len(token);
+                                continue;
+                            }
+                            combined_ok=false;
+                            break;
+                        }
+                        if combined_ok {continue;}
+                    }
+                    extras.push(String.from(token));
+                    continue;
+                }
+                let spec=self.spec_at(spec_index);
+                seen.push(spec.dest.to_string());
+                if spec.action.equals_text("store_true") {
+                    namespace.set_value(spec.dest.to_string(),"true");
+                    continue;
+                }
+                if spec.action.equals_text("store_false") {
+                    namespace.set_value(spec.dest.to_string(),"false");
+                    continue;
+                }
+                if spec.action.equals_text("count") {
+                    let current=namespace.get_int(
+                        spec.dest.to_string());
+                    let count:long long=0;
+                    if current.is_ok() {count=current.unwrap();}
+                    let text=pyi_i64_text(count+1);
+                    namespace.set_value(spec.dest.to_string(),
+                        text.to_string());
+                    continue;
+                }
+                let value=inline_value;
+                if !has_inline {
+                    if i>=argv.length() {
+                        self.error_text.clear();
+                        self.error_text.append("argument ");
+                        self.error_text.append(spec.name.to_string());
+                        self.error_text.append(
+                            ": expected one argument");
+                        return Result<PyParsedArgs,int>.err(2);
+                    }
+                    let next_owned=argv.remove(0);
+                    argv.push(next_owned.clone());
+                    value=next_owned.to_string();
+                    i=i+1;
+                }
+                let valid=self.validate(spec.clone(),value);
+                if valid.is_err() {
+                    return Result<PyParsedArgs,int>.err(2);
+                }
+                if spec.action.equals_text("append") {
+                    namespace.append_value(spec.dest.to_string(),value);
+                }else {
+                    namespace.set_value(spec.dest.to_string(),value);
+                }
+                continue;
+            }
+            // Positional.
+            let assigned=false;
+            let seen_positionals:long long=0;
+            for s in range(0,self.specs.length()) {
+                let spec=self.spec_at(s);
+                if spec.is_positional() {
+                    if seen_positionals==positional_index {
+                        let valid=self.validate(spec.clone(),token);
+                        if valid.is_err() {
+                            return Result<PyParsedArgs,int>.err(2);
+                        }
+                        namespace.set_value(spec.dest.to_string(),
+                            token);
+                        seen.push(spec.dest.to_string());
+                        assigned=true;
+                    }
+                    seen_positionals=seen_positionals+1;
+                }
+            }
+            if assigned {
+                positional_index=positional_index+1;
+            }else {
+                extras.push(String.from(token));
+            }
+        }
+        // Required checks.
+        for s in range(0,self.specs.length()) {
+            let spec=self.spec_at(s);
+            if spec.required {
+                let found=false;
+                for k in range(0,seen.length()) {
+                    if seen.at(k)==spec.dest.to_string() {found=true;}
+                }
+                if !found {
+                    self.error_text.clear();
+                    self.error_text.append(
+                        "the following arguments are required: ");
+                    self.error_text.append(spec.name.to_string());
+                    return Result<PyParsedArgs,int>.err(2);
+                }
+            }
+        }
+        return Result<PyParsedArgs,int>.ok(
+            PyParsedArgs(move namespace,move extras));
+    }
+}
+function argparse_parser(prog:string,description:string):PyArgumentParser {
+    return PyArgumentParser(prog,description);
+}

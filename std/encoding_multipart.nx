@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: MIT
+// Go mime/multipart parity depth (0.94): Writer (boundary
+// validation, sorted part headers, CreateFormFile /
+// WriteField) and Reader (ReadPart over a fed buffer,
+// preamble/epilogue ignored, form parsing). Divergences,
+// labelled: parts are buffered whole (no per-part
+// streaming reader) and boundary randomness is
+// caller-supplied (deterministic by design; set_boundary
+// validates like Go).
+import "nx/common.nx";
+
+// ---- multipart ----
+function multipart_valid_boundary(boundary:string):bool {
+    let n=(long long)len(boundary);
+    if n==0 || n>70 {return false;}
+    for i in range(0,n) {
+        let b=boundary[i];
+        let ok=pyi_is_alnum(b) || b==39 || b==40 || b==41
+            || b==43 || b==95 || b==44 || b==45 || b==46
+            || b==47 || b==58 || b==61 || b==63 || b==32;
+        if !ok {return false;}
+        if b==32 && i==n-1 {return false;}
+    }
+    return true;
+}
+class MultipartWriter {
+    private let buf:String;
+    private let boundary:String;
+    private let closed:bool;
+    private let wrote_part:bool;
+    public constructor(boundary:string) {
+        self.buf=String();
+        self.boundary=String.from(boundary);
+        self.closed=false;
+        self.wrote_part=false;
+    }
+    public const function boundary_text():String {
+        return self.boundary.clone();
+    }
+    public const function form_data_content_type():String {
+        let out=String.from("multipart/form-data; boundary=");
+        out.append_owned(self.boundary.clone());
+        return move out;
+    }
+    // headers are "Name: value" lines; Go sorts header keys.
+    public function create_part(headers:Vector<String>,
+                                body:String):Result<long long,int> {
+        if self.closed {
+            return Result<long long,int>.err(3501);
+        }
+        if !multipart_valid_boundary(
+                self.boundary.to_string()) {
+            return Result<long long,int>.err(3502);
+        }
+        let sorted=enc_multipart_sorted_headers(move headers);
+        self.buf.append("--");
+        self.buf.append_owned(self.boundary.clone());
+        self.buf.append("\r\n");
+        while sorted.length()>0 {
+            let header=sorted.remove(0);
+            self.buf.append_owned(header.clone());
+            self.buf.append("\r\n");
+        }
+        self.buf.append("\r\n");
+        self.buf.append_owned(body.clone());
+        self.buf.append("\r\n");
+        self.wrote_part=true;
+        return Result<long long,int>.ok(body.length());
+    }
+    public function write_field(name:string,value:string)
+            :Result<long long,int> {
+        let headers=Vector<String>();
+        let disposition=String.from(
+            "Content-Disposition: form-data; name=\"");
+        disposition.append_owned(enc_multipart_escape(name));
+        disposition.append("\"");
+        headers.push(move disposition);
+        return self.create_part(move headers,String.from(value));
+    }
+    public function create_form_file(name:string,
+                                     filename:string,
+                                     content_type:string,
+                                     data:String)
+            :Result<long long,int> {
+        let headers=Vector<String>();
+        let disposition=String.from(
+            "Content-Disposition: form-data; name=\"");
+        disposition.append_owned(enc_multipart_escape(name));
+        disposition.append("\"; filename=\"");
+        disposition.append_owned(enc_multipart_escape(filename));
+        disposition.append("\"");
+        headers.push(move disposition);
+        let type_header=String.from("Content-Type: ");
+        type_header.append(content_type);
+        headers.push(move type_header);
+        return self.create_part(move headers,move data);
+    }
+    public function close():void {
+        if self.closed {return;}
+        self.buf.append("--");
+        self.buf.append_owned(self.boundary.clone());
+        self.buf.append("--\r\n");
+        self.closed=true;
+    }
+    public function take_output():String {
+        let out=self.buf.clone();
+        self.buf.clear();
+        return move out;
+    }
+}
+function enc_multipart_escape(text:string):String {
+    // Go escapes quotes and backslashes in disposition
+    // parameters (quoteEscaper).
+    let out=String();
+    let n=(long long)len(text);
+    for i in range(0,n) {
+        let b=text[i];
+        if b==34 || b==92 {out.append_byte(92);}
+        out.append_byte(b);
+    }
+    return move out;
+}
+function enc_multipart_sorted_headers(headers:Vector<String>)
+        :Vector<String> {
+    let out=Vector<String>();
+    while headers.length()>0 {
+        let item=headers.remove(0);
+        let placed=false;
+        let rebuilt=Vector<String>();
+        while out.length()>0 {
+            let existing=out.remove(0);
+            if !placed
+                && pyi_str_cmp(item.to_string(),
+                               existing.to_string())<0 {
+                rebuilt.push(item.clone());
+                placed=true;
+            }
+            rebuilt.push(move existing);
+        }
+        if !placed {rebuilt.push(item.clone());}
+        while rebuilt.length()>0 {out.push(rebuilt.remove(0));}
+    }
+    return move out;
+}
+class MultipartPart {
+    private let headers:Vector<String>;
+    private let body:String;
+    public constructor() {
+        self.headers=Vector<String>();
+        self.body=String();
+    }
+    public function add_header(line:String):void {
+        self.headers.push(move line);
+    }
+    public function set_body(value:String):void {
+        self.body.clear();
+        self.body.append_owned(move value);
+    }
+    public const function body_clone():String {
+        return self.body.clone();
+    }
+    public function header(name:string):String {
+        let drained=Vector<String>();
+        while self.headers.length()>0 {
+            drained.push(self.headers.remove(0));
+        }
+        let found=String();
+        while drained.length()>0 {
+            let line=drained.remove(0);
+            let colon=line.find_byte(58);
+            if colon>0 {
+                let key=line.substring(0,colon);
+                if pyi_ascii_lower(key.to_string())
+                    ==pyi_ascii_lower(name) {
+                    let value=line.substring(
+                        colon+1,line.length());
+                    found.clear();
+                    found.append(pyi_trim(value.to_string()));
+                }
+            }
+            self.headers.push(move line);
+        }
+        return move found;
+    }
+    public function form_name():String {
+        let disposition=self.header("Content-Disposition");
+        return enc_disposition_param(disposition.clone(),"name");
+    }
+    public function file_name():String {
+        let disposition=self.header("Content-Disposition");
+        return enc_disposition_param(disposition.clone(),
+                                     "filename");
+    }
+    public function content_type():String {
+        return self.header("Content-Type");
+    }
+}
+function enc_disposition_param(disposition:String,
+                               param:string):String {
+    let needle=String.from(param);
+    needle.append("=\"");
+    let at=disposition.find(needle.to_string());
+    if at<0 {return String();}
+    let start=at+needle.length();
+    let out=String();
+    let i=start;
+    while i<disposition.length() {
+        let b=disposition.byte_at(i);
+        if b==92 && i+1<disposition.length() {
+            out.append_byte(disposition.byte_at(i+1));
+            i=i+2;
+            continue;
+        }
+        if b==34 {break;}
+        out.append_byte(b);
+        i=i+1;
+    }
+    return move out;
+}
+function multipart_parse_boundary(content_type:string):String {
+    let text=String.from(content_type);
+    let marker=text.find("boundary=");
+    if marker<0 {return String();}
+    let rest=text.substring(marker+9,text.length());
+    let end=rest.find_byte(59);
+    let value=rest.clone();
+    if end>=0 {value.clear();value.append_owned(
+        rest.substring(0,end));}
+    let trimmed=String.from(pyi_trim(value.to_string()));
+    if trimmed.length()>=2 && trimmed.byte_at(0)==34
+        && trimmed.byte_at(trimmed.length()-1)==34 {
+        return trimmed.substring(1,trimmed.length()-1);
+    }
+    return move trimmed;
+}
+class MultipartReader {
+    private let buf:String;
+    private let boundary:String;
+    private let pos:long long;
+    private let eof:bool;
+    private let done:bool;
+    public constructor(boundary:string) {
+        self.buf=String();
+        self.boundary=String.from(boundary);
+        self.pos=0;
+        self.eof=false;
+        self.done=false;
+    }
+    public function feed(chunk:String):void {
+        self.buf.append_owned(move chunk);
+    }
+    public function finish():void {self.eof=true;}
+    private function delimiter():String {
+        let out=String.from("--");
+        out.append_owned(self.boundary.clone());
+        return move out;
+    }
+    private function find_delimiter(from:long long):long long {
+        // A delimiter is at buffer start or after \r\n / \n,
+        // followed by \r\n, \n, --, or transport padding.
+        let delim=self.delimiter();
+        let i=from;
+        while i+delim.length()<=self.buf.length() {
+            let at_line_start=i==0
+                || self.buf.byte_at(i-1)==10;
+            if at_line_start {
+                let matched=true;
+                for j in range(0,delim.length()) {
+                    if self.buf.byte_at(i+j)!=delim.byte_at(j) {
+                        matched=false;
+                        break;
+                    }
+                }
+                if matched {
+                    let after=i+delim.length();
+                    if after>=self.buf.length() {
+                        if self.eof {return i;}
+                        return -2;
+                    }
+                    let b=self.buf.byte_at(after);
+                    if b==13 || b==10 || b==45 || b==32
+                        || b==9 {
+                        return i;
+                    }
+                }
+            }
+            i=i+1;
+        }
+        return -1;
+    }
+    public function read_part()
+            :Result<Option<MultipartPart>,int> {
+        if self.done {
+            return Result<Option<MultipartPart>,int>.ok(
+                none<MultipartPart>());
+        }
+        let first=self.find_delimiter(self.pos);
+        if first<0 {
+            if self.eof {
+                return Result<Option<MultipartPart>,int>.err(
+                    3503);
+            }
+            return Result<Option<MultipartPart>,int>.ok(
+                none<MultipartPart>());
+        }
+        let delim=self.delimiter();
+        let cursor=first+delim.length();
+        // Transport padding.
+        while cursor<self.buf.length()
+            && (self.buf.byte_at(cursor)==32
+                || self.buf.byte_at(cursor)==9) {
+            cursor=cursor+1;
+        }
+        if cursor+1<self.buf.length()
+            && self.buf.byte_at(cursor)==45
+            && self.buf.byte_at(cursor+1)==45 {
+            self.done=true;
+            self.pos=cursor+2;
+            return Result<Option<MultipartPart>,int>.ok(
+                none<MultipartPart>());
+        }
+        // End of delimiter line.
+        if cursor<self.buf.length()
+            && self.buf.byte_at(cursor)==13 {cursor=cursor+1;}
+        if cursor<self.buf.length()
+            && self.buf.byte_at(cursor)==10 {cursor=cursor+1;}
+        // Headers until a blank line.
+        let part=MultipartPart();
+        while true {
+            let line_end=self.buf.find("\n",cursor);
+            if line_end<0 {
+                if self.eof {
+                    return Result<Option<MultipartPart>,
+                                  int>.err(3503);
+                }
+                return Result<Option<MultipartPart>,int>.ok(
+                    none<MultipartPart>());
+            }
+            let line=self.buf.substring(cursor,line_end);
+            if line.length()>0
+                && line.byte_at(line.length()-1)==13 {
+                line.truncate(line.length()-1);
+            }
+            cursor=line_end+1;
+            if line.length()==0 {break;}
+            // Item 28-D: Go textproto rejects a header line
+            // with no colon (or space before it); a leading
+            // space/tab is a folded continuation.
+            if line.byte_at(0)!=32 && line.byte_at(0)!=9 {
+                let colon=line.find_byte(58);
+                if colon<=0 {
+                    return Result<Option<MultipartPart>,
+                                  int>.err(3503);
+                }
+                for k in range(0,colon) {
+                    let hb=line.byte_at(k);
+                    if hb==32 || hb==9 {
+                        return Result<Option<MultipartPart>,
+                                      int>.err(3503);
+                    }
+                }
+            }
+            part.add_header(line.clone());
+        }
+        // Body until the next delimiter; the CRLF before it
+        // belongs to the delimiter, not the body.
+        let next=self.find_delimiter(cursor);
+        if next<0 {
+            if self.eof {
+                return Result<Option<MultipartPart>,int>.err(
+                    3503);
+            }
+            return Result<Option<MultipartPart>,int>.ok(
+                none<MultipartPart>());
+        }
+        let body_end=next;
+        if body_end>=2 && self.buf.byte_at(body_end-2)==13
+            && self.buf.byte_at(body_end-1)==10 {
+            body_end=body_end-2;
+        }else {
+            if body_end>=1
+                && self.buf.byte_at(body_end-1)==10 {
+                body_end=body_end-1;
+            }
+        }
+        part.set_body(self.buf.substring(cursor,body_end));
+        self.pos=next;
+        return Result<Option<MultipartPart>,int>.ok(
+            some<MultipartPart>(move part));
+    }
+    public function read_form()
+            :Result<Vector<MultipartPart>,int> {
+        let parts=Vector<MultipartPart>();
+        while true {
+            let next=self.read_part();
+            if next.is_err() {
+                return Result<Vector<MultipartPart>,int>.err(
+                    next.unwrap_err());
+            }
+            let value=next.take();
+            if value.is_none() {break;}
+            parts.push(value.take());
+        }
+        return Result<Vector<MultipartPart>,int>.ok(move parts);
+    }
+}

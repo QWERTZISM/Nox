@@ -1,0 +1,921 @@
+// SPDX-License-Identifier: MIT
+// ECDSA over NIST P-256 and P-384 (0.112 crypto depth), pure
+// Nox on bignum.nx Montgomery arithmetic. Deterministic
+// RFC 6979 nonces (HMAC-DRBG), fixed-length scalar
+// multiplication (double-and-add-always with mask selection,
+// started-mask for leading zero bits; see CRYPTO.md for the
+// side-channel scope). Signatures are DER by default, raw
+// r||s available. No low-s normalization: output matches the
+// RFC 6979 vectors byte-for-byte; verification accepts both
+// s and n-s as OpenSSL does.
+// Errors: Result err 1 = invalid curve/key/signature/input,
+// err 5 = RNG unavailable.
+import "../string.nx";
+import "../vector.nx";
+import "../outcome.nx";
+import "bignum.nx";
+import "crypto_hash.nx";
+import "crypto_rng.nx";
+import "ct.nx";
+import "der.nx";
+
+class EcCurve {
+    public let name:String;
+    public let size:long long;
+    public let hash_name:String;
+    public let p:Vector<long long>;
+    public let b:Vector<long long>;
+    public let gx:Vector<long long>;
+    public let gy:Vector<long long>;
+    public let n:Vector<long long>;
+    public constructor(name:String,size:long long,
+            hash_name:String,p:Vector<long long>,
+            b:Vector<long long>,gx:Vector<long long>,
+            gy:Vector<long long>,n:Vector<long long>) {
+        self.name=move name;self.size=size;
+        self.hash_name=move hash_name;
+        self.p=move p;self.b=move b;
+        self.gx=move gx;self.gy=move gy;self.n=move n;
+    }
+}
+function eci_bn_hex(text:string):Vector<long long> {
+    let r=bn_from_hex(text);
+    if r.is_err() {return bn_zero();}
+    return r.take();
+}
+function ecdsa_curve(name:string):Result<EcCurve,int> {
+    if name=="P-256" || name=="prime256v1"
+            || name=="secp256r1" {
+        return Result<EcCurve,int>.ok(EcCurve(
+            String.from("P-256"),32,String.from("sha256"),
+            eci_bn_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"),
+            eci_bn_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"),
+            eci_bn_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
+            eci_bn_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+            eci_bn_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")));
+    }
+    if name=="P-384" || name=="secp384r1" {
+        return Result<EcCurve,int>.ok(EcCurve(
+            String.from("P-384"),48,String.from("sha384"),
+            eci_bn_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"),
+            eci_bn_hex("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"),
+            eci_bn_hex("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"),
+            eci_bn_hex("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"),
+            eci_bn_hex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973")));
+    }
+    return Result<EcCurve,int>.err(1);
+}
+function ecdsa_curve_oid(name:string):string {
+    if name=="P-256" {return "1.2.840.10045.3.1.7";}
+    if name=="P-384" {return "1.3.132.0.34";}
+    return "";
+}
+class EcPoint {
+    public let x:Vector<long long>;
+    public let y:Vector<long long>;
+    public let z:Vector<long long>;
+    public constructor(x:Vector<long long>,
+            y:Vector<long long>,z:Vector<long long>) {
+        self.x=move x;self.y=move y;self.z=move z;
+    }
+}
+class EcAffine {
+    public let x:Vector<long long>;
+    public let y:Vector<long long>;
+    public let infinity:bool;
+    public constructor(x:Vector<long long>,
+            y:Vector<long long>,infinity:bool) {
+        self.x=move x;self.y=move y;self.infinity=infinity;
+    }
+}
+// Field context: Montgomery form coordinates throughout.
+class EcContext {
+    public let curve:EcCurve;
+    public let mont:BnMont;
+    public let gx_m:Vector<long long>;
+    public let gy_m:Vector<long long>;
+    public let b_m:Vector<long long>;
+    public let a_m:Vector<long long>;
+    public constructor(curve:EcCurve,mont:BnMont,
+            gx_m:Vector<long long>,gy_m:Vector<long long>,
+            b_m:Vector<long long>,a_m:Vector<long long>) {
+        self.curve=move curve;self.mont=move mont;
+        self.gx_m=move gx_m;self.gy_m=move gy_m;
+        self.b_m=move b_m;self.a_m=move a_m;
+    }
+    public const function dbl(pt:EcPoint):EcPoint {
+        // dbl-2001-b (a=-3), Jacobian.
+        let delta=self.mont.sqr(pt.z.clone());
+        let gamma=self.mont.sqr(pt.y.clone());
+        let beta=self.mont.mul(pt.x.clone(),gamma.clone());
+        let alpha=self.mont.mul(
+            self.mont.sub(pt.x.clone(),delta.clone()),
+            self.mont.add(pt.x.clone(),delta.clone()));
+        let alpha3=self.mont.add(
+            self.mont.add(alpha.clone(),alpha.clone()),
+            alpha.clone());
+        let beta4=self.mont.add(
+            self.mont.add(beta.clone(),beta.clone()),
+            self.mont.add(beta.clone(),beta.clone()));
+        let beta8=self.mont.add(beta4.clone(),beta4.clone());
+        let x3=self.mont.sub(self.mont.sqr(alpha3.clone()),
+            beta8.clone());
+        let yz=self.mont.add(pt.y.clone(),pt.z.clone());
+        let z3=self.mont.sub(
+            self.mont.sub(self.mont.sqr(move yz),gamma.clone()),
+            delta.clone());
+        let gamma2=self.mont.sqr(gamma.clone());
+        let gamma4=self.mont.add(
+            self.mont.add(gamma2.clone(),gamma2.clone()),
+            self.mont.add(gamma2.clone(),gamma2.clone()));
+        let gamma8=self.mont.add(gamma4.clone(),gamma4.clone());
+        let y3=self.mont.sub(
+            self.mont.mul(alpha3.clone(),
+                self.mont.sub(beta4.clone(),x3.clone())),
+            gamma8.clone());
+        return EcPoint(move x3,move y3,move z3);
+    }
+    // Mixed addition: pt Jacobian + q affine (Montgomery form).
+    // Exceptional when pt == q or pt == -q (caller selects).
+    public const function madd(pt:EcPoint,
+            qx:Vector<long long>,qy:Vector<long long>)
+            :EcPoint {
+        let z1z1=self.mont.sqr(pt.z.clone());
+        let u2=self.mont.mul(move qx,z1z1.clone());
+        let s2=self.mont.mul(
+            self.mont.mul(move qy,pt.z.clone()),z1z1.clone());
+        let h=self.mont.sub(u2.clone(),pt.x.clone());
+        let hh=self.mont.sqr(h.clone());
+        let i4=self.mont.add(
+            self.mont.add(hh.clone(),hh.clone()),
+            self.mont.add(hh.clone(),hh.clone()));
+        let j=self.mont.mul(h.clone(),i4.clone());
+        let r0=self.mont.sub(s2.clone(),pt.y.clone());
+        let r=self.mont.add(r0.clone(),r0.clone());
+        let v=self.mont.mul(pt.x.clone(),i4.clone());
+        let v2=self.mont.add(v.clone(),v.clone());
+        let x3=self.mont.sub(
+            self.mont.sub(self.mont.sqr(r.clone()),j.clone()),
+            v2.clone());
+        let yj=self.mont.mul(pt.y.clone(),j.clone());
+        let yj2=self.mont.add(yj.clone(),yj.clone());
+        let y3=self.mont.sub(
+            self.mont.mul(r.clone(),
+                self.mont.sub(v.clone(),x3.clone())),
+            yj2.clone());
+        let zh=self.mont.mul(pt.z.clone(),h.clone());
+        let z3=self.mont.add(zh.clone(),zh.clone());
+        return EcPoint(move x3,move y3,move z3);
+    }
+    // Mask-select points coordinate-wise.
+    public const function select_pt(mask:long long,
+            a:EcPoint,b:EcPoint):EcPoint {
+        return EcPoint(
+            self.mont.select(mask,a.x.clone(),b.x.clone()),
+            self.mont.select(mask,a.y.clone(),b.y.clone()),
+            self.mont.select(mask,a.z.clone(),b.z.clone()));
+    }
+    // Fixed-length scalar multiplication k*q (q affine plain).
+    // Exactly size*8 iterations; every iteration doubles, adds,
+    // and mask-selects. Leading zero bits keep a placeholder
+    // point via the started mask.
+    public const function scalar_mul(k:Vector<long long>,
+            qx:Vector<long long>,qy:Vector<long long>)
+            :EcPoint {
+        let qx_m=self.mont.to_mont(move qx);
+        let qy_m=self.mont.to_mont(move qy);
+        let result=EcPoint(qx_m.clone(),qy_m.clone(),
+            self.mont.one.clone());
+        let started:long long=0;
+        let nbits=self.curve.size*8;
+        let i=nbits-1;
+        while i>=0 {
+            let doubled=self.dbl(EcPoint(result.x.clone(),
+                result.y.clone(),result.z.clone()));
+            let cand=self.madd(EcPoint(doubled.x.clone(),
+                doubled.y.clone(),doubled.z.clone()),
+                qx_m.clone(),qy_m.clone());
+            // If doubled == q, madd is exceptional; the
+            // correct candidate is dbl(doubled). Detect with
+            // a limb-OR over coordinate differences (mask).
+            let zsq=self.mont.sqr(doubled.z.clone());
+            let xdiff=self.mont.sub(doubled.x.clone(),
+                self.mont.mul(qx_m.clone(),zsq.clone()));
+            let zcube=self.mont.mul(zsq.clone(),
+                doubled.z.clone());
+            let ydiff=self.mont.sub(doubled.y.clone(),
+                self.mont.mul(qy_m.clone(),zcube.clone()));
+            let diff_or:long long=0;
+            for j in range(0,self.mont.n) {
+                diff_or=diff_or|xdiff.at(j)|ydiff.at(j);
+            }
+            let eq_mask:long long=0;
+            if diff_or==0 {eq_mask=67108863;}
+            let cand_dbl=self.dbl(EcPoint(doubled.x.clone(),
+                doubled.y.clone(),doubled.z.clone()));
+            let cand2=self.select_pt(eq_mask,
+                EcPoint(cand_dbl.x.clone(),cand_dbl.y.clone(),
+                    cand_dbl.z.clone()),
+                EcPoint(cand.x.clone(),cand.y.clone(),
+                    cand.z.clone()));
+            let bit:long long=0;
+            if bn_test_bit(k.clone(),i) {bit=1;}
+            let bit_mask:long long=0;
+            if bit==1 {bit_mask=67108863;}
+            let next=self.select_pt(bit_mask,
+                EcPoint(cand2.x.clone(),cand2.y.clone(),
+                    cand2.z.clone()),
+                EcPoint(doubled.x.clone(),doubled.y.clone(),
+                    doubled.z.clone()));
+            // Not started yet: stay at placeholder q.
+            let started_mask:long long=0;
+            if started==1 {started_mask=67108863;}
+            let kept=self.select_pt(started_mask,
+                EcPoint(next.x.clone(),next.y.clone(),
+                    next.z.clone()),
+                EcPoint(qx_m.clone(),qy_m.clone(),
+                    self.mont.one.clone()));
+            result.x.clear();result.x.extend(kept.x.clone());
+            result.y.clear();result.y.extend(kept.y.clone());
+            result.z.clear();result.z.extend(kept.z.clone());
+            started=started|bit;
+            i=i-1;
+        }
+        return move result;
+    }
+    public const function to_affine(pt:EcPoint):EcAffine {
+        let z_plain=self.mont.from_mont(pt.z.clone());
+        if bn_is_zero(z_plain.clone()) {
+            return EcAffine(bn_zero(),bn_zero(),true);
+        }
+        let zinv=self.mont.inv(pt.z.clone());
+        let zinv2=self.mont.sqr(zinv.clone());
+        let zinv3=self.mont.mul(zinv2.clone(),zinv.clone());
+        let x=self.mont.from_mont(
+            self.mont.mul(pt.x.clone(),zinv2.clone()));
+        let y=self.mont.from_mont(
+            self.mont.mul(pt.y.clone(),zinv3.clone()));
+        return EcAffine(move x,move y,false);
+    }
+    public const function is_on_curve(x:Vector<long long>,
+            y:Vector<long long>):bool {
+        if bn_cmp(x.clone(),self.curve.p.clone())>=0
+                || bn_cmp(y.clone(),self.curve.p.clone())>=0 {
+            return false;
+        }
+        let x_m=self.mont.to_mont(move x);
+        let y_m=self.mont.to_mont(move y);
+        let lhs=self.mont.sqr(y_m.clone());
+        let x3=self.mont.mul(self.mont.sqr(x_m.clone()),
+            x_m.clone());
+        let rhs=self.mont.add(
+            self.mont.add(x3.clone(),
+                self.mont.mul(self.a_m.clone(),x_m.clone())),
+            self.b_m.clone());
+        let diff=self.mont.sub(lhs.clone(),rhs.clone());
+        let diff_or:long long=0;
+        for j in range(0,self.mont.n) {
+            diff_or=diff_or|diff.at(j);
+        }
+        return diff_or==0;
+    }
+}
+function ecdsa_context(name:string):Result<EcContext,int> {
+    let curve_r=ecdsa_curve(name);
+    if curve_r.is_err() {return Result<EcContext,int>.err(1);}
+    let curve=curve_r.take();
+    let mont_r=bn_mont_new(curve.p.clone());
+    if mont_r.is_err() {return Result<EcContext,int>.err(1);}
+    let mont=mont_r.take();
+    let gx_m=mont.to_mont(curve.gx.clone());
+    let gy_m=mont.to_mont(curve.gy.clone());
+    let b_m=mont.to_mont(curve.b.clone());
+    let a_plain=bn_sub(curve.p.clone(),bn_from_long(3));
+    let a_m=mont.to_mont(move a_plain);
+    return Result<EcContext,int>.ok(EcContext(move curve,
+        move mont,move gx_m,move gy_m,move b_m,move a_m));
+}
+function eci_point_bytes(ctx:EcContext,aff:EcAffine)
+        :Result<String,int> {
+    if aff.infinity {return Result<String,int>.err(1);}
+    let xb_r=bn_to_bytes(aff.x.clone(),ctx.curve.size);
+    let yb_r=bn_to_bytes(aff.y.clone(),ctx.curve.size);
+    if xb_r.is_err() || yb_r.is_err() {
+        return Result<String,int>.err(1);
+    }
+    let out=String();
+    out.append_byte(4);
+    out.append_owned(xb_r.take());
+    out.append_owned(yb_r.take());
+    return Result<String,int>.ok(move out);
+}
+function ecdsa_public_from_private(name:string,
+        private_key:String):Result<String,int> {
+    let ctx_r=ecdsa_context(name);
+    if ctx_r.is_err() {return Result<String,int>.err(1);}
+    let ctx=ctx_r.take();
+    if private_key.length()!=ctx.curve.size {
+        return Result<String,int>.err(1);
+    }
+    let d=bn_from_bytes(move private_key);
+    if bn_is_zero(d.clone())
+            || bn_cmp(d.clone(),ctx.curve.n.clone())>=0 {
+        return Result<String,int>.err(1);
+    }
+    let pt=ctx.scalar_mul(move d,ctx.curve.gx.clone(),
+        ctx.curve.gy.clone());
+    let aff=ctx.to_affine(move pt);
+    return eci_point_bytes(move ctx,move aff);
+}
+// Decode uncompressed (0x04) or compressed (0x02/0x03) point,
+// validating range and curve equation.
+function ecdsa_decode_point(name:string,point:String)
+        :Result<EcAffine,int> {
+    let ctx_r=ecdsa_context(name);
+    if ctx_r.is_err() {return Result<EcAffine,int>.err(1);}
+    let ctx=ctx_r.take();
+    let size=ctx.curve.size;
+    if point.length()==2*size+1 && point.byte_at(0)==4 {
+        let x=bn_from_bytes(point.substring(1,size+1));
+        let y=bn_from_bytes(point.substring(size+1,2*size+1));
+        if !ctx.is_on_curve(x.clone(),y.clone()) {
+            return Result<EcAffine,int>.err(1);
+        }
+        return Result<EcAffine,int>.ok(
+            EcAffine(move x,move y,false));
+    }
+    if point.length()==size+1
+            && (point.byte_at(0)==2 || point.byte_at(0)==3) {
+        let want_odd=point.byte_at(0)==3;
+        let x=bn_from_bytes(point.substring(1,size+1));
+        if bn_cmp(x.clone(),ctx.curve.p.clone())>=0 {
+            return Result<EcAffine,int>.err(1);
+        }
+        // y^2 = x^3 - 3x + b; p % 4 == 3 on both curves.
+        let x_m=ctx.mont.to_mont(x.clone());
+        let rhs=ctx.mont.add(
+            ctx.mont.add(
+                ctx.mont.mul(ctx.mont.sqr(x_m.clone()),
+                    x_m.clone()),
+                ctx.mont.mul(ctx.a_m.clone(),x_m.clone())),
+            ctx.b_m.clone());
+        let exp=bn_div_small(
+            bn_add_small(ctx.curve.p.clone(),1),4);
+        let y_m=ctx.mont.pow(rhs.clone(),move exp);
+        let check=ctx.mont.sqr(y_m.clone());
+        let diff=ctx.mont.sub(check.clone(),rhs.clone());
+        let diff_or:long long=0;
+        for j in range(0,ctx.mont.n) {
+            diff_or=diff_or|diff.at(j);
+        }
+        if diff_or!=0 {return Result<EcAffine,int>.err(1);}
+        let y=ctx.mont.from_mont(move y_m);
+        let is_odd=bn_is_odd(y.clone());
+        if is_odd!=want_odd {
+            let y2=bn_sub(ctx.curve.p.clone(),y.clone());
+            return Result<EcAffine,int>.ok(
+                EcAffine(move x,move y2,false));
+        }
+        return Result<EcAffine,int>.ok(
+            EcAffine(move x,move y,false));
+    }
+    return Result<EcAffine,int>.err(1);
+}
+class EcKeyPair {
+    public let curve_name:String;
+    public let private_key:String;
+    public let public_key:String;
+    public constructor(curve_name:String,private_key:String,
+            public_key:String) {
+        self.curve_name=move curve_name;
+        self.private_key=move private_key;
+        self.public_key=move public_key;
+    }
+    public function wipe():void {
+        for i in range(0,self.private_key.length()) {
+            self.private_key.set_byte(i,0);
+        }
+        self.private_key.clear();
+    }
+}
+function ecdsa_generate_with_random(name:string,
+        random:String):Result<EcKeyPair,int> {
+    let ctx_r=ecdsa_context(name);
+    if ctx_r.is_err() {return Result<EcKeyPair,int>.err(1);}
+    let ctx=ctx_r.take();
+    if random.length()!=ctx.curve.size {
+        return Result<EcKeyPair,int>.err(1);
+    }
+    let d=bn_from_bytes(random.clone());
+    if bn_is_zero(d.clone())
+            || bn_cmp(d.clone(),ctx.curve.n.clone())>=0 {
+        return Result<EcKeyPair,int>.err(1);
+    }
+    let pub_r=ecdsa_public_from_private(name,random.clone());
+    if pub_r.is_err() {return Result<EcKeyPair,int>.err(1);}
+    return Result<EcKeyPair,int>.ok(EcKeyPair(
+        ctx.curve.name.clone(),move random,pub_r.take()));
+}
+function ecdsa_generate(name:string):Result<EcKeyPair,int> {
+    let ctx_r=ecdsa_context(name);
+    if ctx_r.is_err() {return Result<EcKeyPair,int>.err(1);}
+    let ctx=ctx_r.take();
+    let attempts:long long=0;
+    while attempts<100 {
+        let rb=crypto_random_bytes(ctx.curve.size);
+        if rb.is_err() {return Result<EcKeyPair,int>.err(5);}
+        let candidate=rb.take();
+        let kp=ecdsa_generate_with_random(name,
+            candidate.clone());
+        if kp.is_ok() {return move kp;}
+        attempts=attempts+1;
+    }
+    return Result<EcKeyPair,int>.err(5);
+}
+// RFC 6979 HMAC-DRBG nonce generation. hash_name is the
+// message hash; digest is H(message) already truncated input
+// handling per RFC 6979 section 2.3 (bits2octets).
+function eci_rfc6979_k(ctx:EcContext,private_key:String,
+        hash_name:string,digest:String)
+        :Result<Vector<long long>,int> {
+    let size=ctx.curve.size;
+    let hlen=crypto_hash_len(hash_name);
+    if hlen<0 {return Result<Vector<long long>,int>.err(1);}
+    // bits2octets(h1)
+    let z=bn_from_bytes(digest.clone());
+    let excess=digest.length()*8-size*8;
+    if excess>0 {
+        let shifted=bn_shr_bits(z.clone(),excess);
+        z.clear();z.extend(move shifted);
+    }
+    if bn_cmp(z.clone(),ctx.curve.n.clone())>=0 {
+        let reduced=bn_sub(z.clone(),ctx.curve.n.clone());
+        z.clear();z.extend(move reduced);
+    }
+    let z_bytes_r=bn_to_bytes(z.clone(),size);
+    if z_bytes_r.is_err() {
+        return Result<Vector<long long>,int>.err(1);
+    }
+    let z_bytes=z_bytes_r.take();
+    let v=String();
+    let k=String();
+    for i in range(0,hlen) {v.append_byte(1);k.append_byte(0);}
+    // K = HMAC(K, V || 0x00 || x || h1); V = HMAC(K, V)
+    // K = HMAC(K, V || 0x01 || x || h1); V = HMAC(K, V)
+    for round in range(0,2) {
+        let seed=v.clone();
+        seed.append_byte((unsigned char)round);
+        seed.append_owned(private_key.clone());
+        seed.append_owned(z_bytes.clone());
+        let new_k=crypto_hmac(hash_name,k.clone(),move seed);
+        if new_k.is_err() {
+            return Result<Vector<long long>,int>.err(1);
+        }
+        k.clear();k.append_owned(new_k.take());
+        let new_v=crypto_hmac(hash_name,k.clone(),v.clone());
+        if new_v.is_err() {
+            return Result<Vector<long long>,int>.err(1);
+        }
+        v.clear();v.append_owned(new_v.take());
+    }
+    let attempts:long long=0;
+    while attempts<1000 {
+        let t=String();
+        while t.length()<size {
+            let new_v=crypto_hmac(hash_name,k.clone(),
+                v.clone());
+            if new_v.is_err() {
+                return Result<Vector<long long>,int>.err(1);
+            }
+            v.clear();v.append_owned(new_v.take());
+            t.append_owned(v.clone());
+        }
+        let candidate_bytes=t.substring(0,size);
+        let candidate=bn_from_bytes(move candidate_bytes);
+        if !bn_is_zero(candidate.clone())
+                && bn_cmp(candidate.clone(),
+                    ctx.curve.n.clone())<0 {
+            return Result<Vector<long long>,int>.ok(
+                move candidate);
+        }
+        let seed=v.clone();
+        seed.append_byte(0);
+        let new_k=crypto_hmac(hash_name,k.clone(),move seed);
+        if new_k.is_err() {
+            return Result<Vector<long long>,int>.err(1);
+        }
+        k.clear();k.append_owned(new_k.take());
+        let new_v=crypto_hmac(hash_name,k.clone(),v.clone());
+        if new_v.is_err() {
+            return Result<Vector<long long>,int>.err(1);
+        }
+        v.clear();v.append_owned(new_v.take());
+        attempts=attempts+1;
+    }
+    return Result<Vector<long long>,int>.err(1);
+}
+class EcSignature {
+    public let r:Vector<long long>;
+    public let s:Vector<long long>;
+    public constructor(r:Vector<long long>,
+            s:Vector<long long>) {
+        self.r=move r;self.s=move s;
+    }
+}
+function ecdsa_sign_digest(name:string,private_key:String,
+        hash_name:string,digest:String)
+        :Result<EcSignature,int> {
+    let ctx_r=ecdsa_context(name);
+    if ctx_r.is_err() {return Result<EcSignature,int>.err(1);}
+    let ctx=ctx_r.take();
+    if private_key.length()!=ctx.curve.size
+            || crypto_hash_len(hash_name)<0
+            || digest.length()!=crypto_hash_len(hash_name) {
+        return Result<EcSignature,int>.err(1);
+    }
+    let d=bn_from_bytes(private_key.clone());
+    if bn_is_zero(d.clone())
+            || bn_cmp(d.clone(),ctx.curve.n.clone())>=0 {
+        return Result<EcSignature,int>.err(1);
+    }
+    let k_r=eci_rfc6979_k(move ctx,private_key.clone(),
+        hash_name,digest.clone());
+    if k_r.is_err() {return Result<EcSignature,int>.err(1);}
+    let k=k_r.take();
+    // Rebuild context (moved above).
+    let ctx2_r=ecdsa_context(name);
+    let ctx2=ctx2_r.take();
+    let pt=ctx2.scalar_mul(k.clone(),ctx2.curve.gx.clone(),
+        ctx2.curve.gy.clone());
+    let aff=ctx2.to_affine(move pt);
+    if aff.infinity {return Result<EcSignature,int>.err(1);}
+    let r_r=bn_mod(aff.x.clone(),ctx2.curve.n.clone());
+    if r_r.is_err() {return Result<EcSignature,int>.err(1);}
+    let r=r_r.take();
+    if bn_is_zero(r.clone()) {
+        return Result<EcSignature,int>.err(1);
+    }
+    // z = leftmost bits of digest
+    let z=bn_from_bytes(digest.clone());
+    let excess=digest.length()*8-ctx2.curve.size*8;
+    if excess>0 {
+        let shifted=bn_shr_bits(z.clone(),excess);
+        z.clear();z.extend(move shifted);
+    }
+    let kinv_r=bn_modinv(k.clone(),ctx2.curve.n.clone());
+    if kinv_r.is_err() {return Result<EcSignature,int>.err(1);}
+    let kinv=kinv_r.take();
+    let rd=bn_mul(r.clone(),d.clone());
+    let sum=bn_add(z.clone(),move rd);
+    let prod=bn_mul(kinv.clone(),move sum);
+    let s_r=bn_mod(move prod,ctx2.curve.n.clone());
+    if s_r.is_err() {return Result<EcSignature,int>.err(1);}
+    let s=s_r.take();
+    if bn_is_zero(s.clone()) {
+        return Result<EcSignature,int>.err(1);
+    }
+    return Result<EcSignature,int>.ok(
+        EcSignature(move r,move s));
+}
+function ecdsa_sign(name:string,private_key:String,
+        hash_name:string,message:String)
+        :Result<EcSignature,int> {
+    let digest_r=crypto_hash(hash_name,move message);
+    if digest_r.is_err() {return Result<EcSignature,int>.err(1);}
+    return ecdsa_sign_digest(name,move private_key,hash_name,
+        digest_r.take());
+}
+function ecdsa_signature_der(sig:EcSignature):String {
+    let body=String();
+    body.append_owned(der_integer_bn(sig.r.clone()));
+    body.append_owned(der_integer_bn(sig.s.clone()));
+    return der_sequence(move body);
+}
+function ecdsa_signature_parse_der(der:String)
+        :Result<EcSignature,int> {
+    let node_r=der_parse_exact(der.clone());
+    if node_r.is_err() {return Result<EcSignature,int>.err(1);}
+    let node=node_r.take();
+    if node.tag!=16 || !node.constructed {
+        return Result<EcSignature,int>.err(1);
+    }
+    let children_r=der_children(node.content.clone());
+    if children_r.is_err() {
+        return Result<EcSignature,int>.err(1);
+    }
+    let children=children_r.take();
+    if children.length()!=2 {
+        return Result<EcSignature,int>.err(1);
+    }
+    let r_node_r=der_parse_exact(children.remove(0));
+    let s_node_r=der_parse_exact(children.remove(0));
+    if r_node_r.is_err() || s_node_r.is_err() {
+        return Result<EcSignature,int>.err(1);
+    }
+    let r_node=r_node_r.take();
+    let s_node=s_node_r.take();
+    if r_node.tag!=2 || s_node.tag!=2 {
+        return Result<EcSignature,int>.err(1);
+    }
+    let r_r=der_integer_value(r_node.content.clone());
+    let s_r=der_integer_value(s_node.content.clone());
+    if r_r.is_err() || s_r.is_err() {
+        return Result<EcSignature,int>.err(1);
+    }
+    return Result<EcSignature,int>.ok(
+        EcSignature(r_r.take(),s_r.take()));
+}
+function ecdsa_verify_digest(name:string,public_key:String,
+        hash_name:string,digest:String,sig:EcSignature)
+        :Result<bool,int> {
+    let ctx_r=ecdsa_context(name);
+    if ctx_r.is_err() {return Result<bool,int>.err(1);}
+    let ctx=ctx_r.take();
+    if crypto_hash_len(hash_name)<0
+            || digest.length()!=crypto_hash_len(hash_name) {
+        return Result<bool,int>.err(1);
+    }
+    if bn_is_zero(sig.r.clone()) || bn_is_zero(sig.s.clone())
+            || bn_cmp(sig.r.clone(),ctx.curve.n.clone())>=0
+            || bn_cmp(sig.s.clone(),ctx.curve.n.clone())>=0 {
+        return Result<bool,int>.ok(false);
+    }
+    let q_r=ecdsa_decode_point(name,public_key.clone());
+    if q_r.is_err() {return Result<bool,int>.err(1);}
+    let q=q_r.take();
+    let z=bn_from_bytes(digest.clone());
+    let excess=digest.length()*8-ctx.curve.size*8;
+    if excess>0 {
+        let shifted=bn_shr_bits(z.clone(),excess);
+        z.clear();z.extend(move shifted);
+    }
+    let w_r=bn_modinv(sig.s.clone(),ctx.curve.n.clone());
+    if w_r.is_err() {return Result<bool,int>.ok(false);}
+    let w=w_r.take();
+    let u1_r=bn_mod(bn_mul(z.clone(),w.clone()),
+        ctx.curve.n.clone());
+    let u2_r=bn_mod(bn_mul(sig.r.clone(),w.clone()),
+        ctx.curve.n.clone());
+    if u1_r.is_err() || u2_r.is_err() {
+        return Result<bool,int>.err(1);
+    }
+    let u1=u1_r.take();
+    let u2=u2_r.take();
+    let pt1=ctx.scalar_mul(u1.clone(),ctx.curve.gx.clone(),
+        ctx.curve.gy.clone());
+    // Keep the Jacobian form (field-bench phase 12): the
+    // sum below used to recompute u1*G with a third full
+    // scalar multiplication after to_affine consumed pt1.
+    let pt1_keep=EcPoint(pt1.x.clone(),pt1.y.clone(),
+        pt1.z.clone());
+    let aff1=ctx.to_affine(move pt1);
+    let pt2=ctx.scalar_mul(u2.clone(),q.x.clone(),q.y.clone());
+    let aff2=ctx.to_affine(move pt2);
+    // Add affine points (public values; exceptional cases by
+    // explicit check).
+    if aff1.infinity && aff2.infinity {
+        return Result<bool,int>.ok(false);
+    }
+    let sum_x=bn_zero();
+    if aff1.infinity {
+        sum_x.clear();sum_x.extend(aff2.x.clone());
+    }else {
+        if aff2.infinity {
+            sum_x.clear();sum_x.extend(aff1.x.clone());
+        }else {
+            if bn_eq(aff1.x.clone(),aff2.x.clone())
+                    && !bn_eq(aff1.y.clone(),aff2.y.clone()) {
+                return Result<bool,int>.ok(false);
+            }
+            // P = u1*G + u2*Q via Jacobian madd from the
+            // kept pt1 form, or double when aff1 == aff2.
+            let pt1b=EcPoint(pt1_keep.x.clone(),
+                pt1_keep.y.clone(),pt1_keep.z.clone());
+            let aff_sum=EcAffine(bn_zero(),bn_zero(),true);
+            if bn_eq(aff1.x.clone(),aff2.x.clone()) {
+                let doubled=ctx.dbl(move pt1b);
+                let da=ctx.to_affine(move doubled);
+                aff_sum.x.clear();aff_sum.x.extend(da.x.clone());
+                aff_sum.y.clear();aff_sum.y.extend(da.y.clone());
+                aff_sum.infinity=da.infinity;
+            }else {
+                let qx_m=ctx.mont.to_mont(aff2.x.clone());
+                let qy_m=ctx.mont.to_mont(aff2.y.clone());
+                let added=ctx.madd(move pt1b,move qx_m,
+                    move qy_m);
+                let aa=ctx.to_affine(move added);
+                aff_sum.x.clear();aff_sum.x.extend(aa.x.clone());
+                aff_sum.y.clear();aff_sum.y.extend(aa.y.clone());
+                aff_sum.infinity=aa.infinity;
+            }
+            if aff_sum.infinity {
+                return Result<bool,int>.ok(false);
+            }
+            sum_x.clear();sum_x.extend(aff_sum.x.clone());
+        }
+    }
+    let v_r=bn_mod(sum_x.clone(),ctx.curve.n.clone());
+    if v_r.is_err() {return Result<bool,int>.err(1);}
+    let v=v_r.take();
+    // Constant-time compare of fixed-width encodings.
+    let v_bytes_r=bn_to_bytes(v.clone(),ctx.curve.size);
+    let r_bytes_r=bn_to_bytes(sig.r.clone(),ctx.curve.size);
+    if v_bytes_r.is_err() || r_bytes_r.is_err() {
+        return Result<bool,int>.err(1);
+    }
+    return Result<bool,int>.ok(
+        ct_equal(v_bytes_r.take(),r_bytes_r.take()));
+}
+function ecdsa_verify(name:string,public_key:String,
+        hash_name:string,message:String,der_sig:String)
+        :Result<bool,int> {
+    let sig_r=ecdsa_signature_parse_der(move der_sig);
+    if sig_r.is_err() {return Result<bool,int>.err(1);}
+    let digest_r=crypto_hash(hash_name,move message);
+    if digest_r.is_err() {return Result<bool,int>.err(1);}
+    return ecdsa_verify_digest(name,move public_key,hash_name,
+        digest_r.take(),sig_r.take());
+}
+function ecdsa_sign_der(name:string,private_key:String,
+        hash_name:string,message:String)
+        :Result<String,int> {
+    let sig_r=ecdsa_sign(name,move private_key,hash_name,
+        move message);
+    if sig_r.is_err() {return Result<String,int>.err(1);}
+    return Result<String,int>.ok(
+        ecdsa_signature_der(sig_r.take()));
+}
+// ---- Key encoding: SPKI / PKCS#8 / SEC1 ----
+function ecdsa_spki_der(name:string,public_key:String)
+        :Result<String,int> {
+    let alg_body=String();
+    let oid1=der_oid("1.2.840.10045.2.1");
+    let oid2=der_oid(ecdsa_curve_oid(name));
+    if oid1.is_err() || oid2.is_err() {
+        return Result<String,int>.err(1);
+    }
+    alg_body.append_owned(oid1.take());
+    alg_body.append_owned(oid2.take());
+    let body=String();
+    body.append_owned(der_sequence(move alg_body));
+    body.append_owned(der_bit_string(move public_key));
+    return Result<String,int>.ok(der_sequence(move body));
+}
+function ecdsa_pkcs8_der(name:string,private_key:String,
+        public_key:String):Result<String,int> {
+    // SEC1 ECPrivateKey inside PKCS#8 PrivateKeyInfo.
+    let sec1_body=String();
+    sec1_body.append_owned(der_integer_long(1));
+    sec1_body.append_owned(der_octet_string(
+        private_key.clone()));
+    let pub_body=String();
+    pub_body.append_owned(der_bit_string(public_key.clone()));
+    sec1_body.append_owned(der_explicit(1,move pub_body));
+    let sec1=der_sequence(move sec1_body);
+    let alg_body=String();
+    let oid1=der_oid("1.2.840.10045.2.1");
+    let oid2=der_oid(ecdsa_curve_oid(name));
+    if oid1.is_err() || oid2.is_err() {
+        return Result<String,int>.err(1);
+    }
+    alg_body.append_owned(oid1.take());
+    alg_body.append_owned(oid2.take());
+    let body=String();
+    body.append_owned(der_integer_long(0));
+    body.append_owned(der_sequence(move alg_body));
+    body.append_owned(der_octet_string(move sec1));
+    return Result<String,int>.ok(der_sequence(move body));
+}
+class EcParsedKey {
+    public let curve_name:String;
+    public let private_key:String;
+    public let public_key:String;
+    public constructor(curve_name:String,private_key:String,
+            public_key:String) {
+        self.curve_name=move curve_name;
+        self.private_key=move private_key;
+        self.public_key=move public_key;
+    }
+}
+function eci_curve_name_from_oid(oid:String):String {
+    if oid.equals_text("1.2.840.10045.3.1.7") {
+        return String.from("P-256");
+    }
+    if oid.equals_text("1.3.132.0.34") {
+        return String.from("P-384");
+    }
+    return String();
+}
+function eci_parse_alg_ec(alg_der:String)
+        :Result<String,int> {
+    let node_r=der_parse_exact(alg_der.clone());
+    if node_r.is_err() {return Result<String,int>.err(1);}
+    let node=node_r.take();
+    if node.tag!=16 {return Result<String,int>.err(1);}
+    let children_r=der_children(node.content.clone());
+    if children_r.is_err() {return Result<String,int>.err(1);}
+    let children=children_r.take();
+    if children.length()!=2 {return Result<String,int>.err(1);}
+    let oid_node_r=der_parse_exact(children.remove(0));
+    let curve_node_r=der_parse_exact(children.remove(0));
+    if oid_node_r.is_err() || curve_node_r.is_err() {
+        return Result<String,int>.err(1);
+    }
+    let oid_node=oid_node_r.take();
+    let curve_node=curve_node_r.take();
+    if oid_node.tag!=6 || curve_node.tag!=6 {
+        return Result<String,int>.err(1);
+    }
+    let oid_r=der_oid_value(oid_node.content.clone());
+    let curve_oid_r=der_oid_value(curve_node.content.clone());
+    if oid_r.is_err() || curve_oid_r.is_err() {
+        return Result<String,int>.err(1);
+    }
+    let oid_text=oid_r.take();
+    if !oid_text.equals_text("1.2.840.10045.2.1") {
+        return Result<String,int>.err(1);
+    }
+    let name=eci_curve_name_from_oid(curve_oid_r.take());
+    if name.length()==0 {return Result<String,int>.err(1);}
+    return Result<String,int>.ok(move name);
+}
+function ecdsa_parse_spki(der:String):Result<EcParsedKey,int> {
+    let node_r=der_parse_exact(der.clone());
+    if node_r.is_err() {return Result<EcParsedKey,int>.err(1);}
+    let node=node_r.take();
+    if node.tag!=16 {return Result<EcParsedKey,int>.err(1);}
+    let children_r=der_children(node.content.clone());
+    if children_r.is_err() {
+        return Result<EcParsedKey,int>.err(1);
+    }
+    let children=children_r.take();
+    if children.length()!=2 {
+        return Result<EcParsedKey,int>.err(1);
+    }
+    let name_r=eci_parse_alg_ec(children.remove(0));
+    if name_r.is_err() {return Result<EcParsedKey,int>.err(1);}
+    let name=name_r.take();
+    let bits_r=der_parse_exact(children.remove(0));
+    if bits_r.is_err() {return Result<EcParsedKey,int>.err(1);}
+    let bits_node=bits_r.take();
+    if bits_node.tag!=3 || bits_node.content.length()==0
+            || bits_node.content.byte_at(0)!=0 {
+        return Result<EcParsedKey,int>.err(1);
+    }
+    let point=bits_node.content.substring(1,bits_node.content.length());
+    let name_text=name.clone();
+    let check=ecdsa_decode_point(
+        name_text.to_string(),point.clone());
+    if check.is_err() {return Result<EcParsedKey,int>.err(1);}
+    return Result<EcParsedKey,int>.ok(EcParsedKey(move name,
+        String(),move point));
+}
+function ecdsa_parse_pkcs8(der:String)
+        :Result<EcParsedKey,int> {
+    let node_r=der_parse_exact(der.clone());
+    if node_r.is_err() {return Result<EcParsedKey,int>.err(1);}
+    let node=node_r.take();
+    if node.tag!=16 {return Result<EcParsedKey,int>.err(1);}
+    let children_r=der_children(node.content.clone());
+    if children_r.is_err() {
+        return Result<EcParsedKey,int>.err(1);
+    }
+    let children=children_r.take();
+    if children.length()<3 {
+        return Result<EcParsedKey,int>.err(1);
+    }
+    let name_r=eci_parse_alg_ec(children.remove(1));
+    if name_r.is_err() {return Result<EcParsedKey,int>.err(1);}
+    let name=name_r.take();
+    let octets_r=der_parse_exact(children.remove(1));
+    if octets_r.is_err() {
+        return Result<EcParsedKey,int>.err(1);
+    }
+    let octets=octets_r.take();
+    if octets.tag!=4 {return Result<EcParsedKey,int>.err(1);}
+    // SEC1 ECPrivateKey ::= SEQUENCE { 1, OCTET STRING, [0]
+    // params optional, [1] public optional }
+    let sec1_r=der_parse_exact(octets.content.clone());
+    if sec1_r.is_err() {return Result<EcParsedKey,int>.err(1);}
+    let sec1=sec1_r.take();
+    if sec1.tag!=16 {return Result<EcParsedKey,int>.err(1);}
+    let parts_r=der_children(sec1.content.clone());
+    if parts_r.is_err() {return Result<EcParsedKey,int>.err(1);}
+    let parts=parts_r.take();
+    if parts.length()<2 {return Result<EcParsedKey,int>.err(1);}
+    let priv_node_r=der_parse_exact(parts.remove(1));
+    if priv_node_r.is_err() {
+        return Result<EcParsedKey,int>.err(1);
+    }
+    let priv_node=priv_node_r.take();
+    if priv_node.tag!=4 {
+        return Result<EcParsedKey,int>.err(1);
+    }
+    let private_key=priv_node.content.clone();
+    let name_text=name.clone();
+    let pub_r=ecdsa_public_from_private(name_text.to_string(),
+        private_key.clone());
+    if pub_r.is_err() {return Result<EcParsedKey,int>.err(1);}
+    return Result<EcParsedKey,int>.ok(EcParsedKey(move name,
+        move private_key,pub_r.take()));
+}

@@ -1,0 +1,1021 @@
+// SPDX-License-Identifier: MIT
+// gRPC depth layer (item 13 tranche D) on
+// std/web/grpc.nx + std/proto_wkt.nx: strict metadata
+// validation, status/trailer resolution, content-type
+// and method-path validation, strict timeouts,
+// strict framing (flag must be 0 or 1), deadline and
+// retry-policy arithmetic, grpc.health.v1 messages and
+// google.rpc.Status details (grpc-status-details-bin).
+//
+// Compression remains identity-only (inherited): a
+// compressed frame or non-identity encoding is a
+// labelled UNIMPLEMENTED, never silently mishandled.
+// No real gRPC interop was available in the build VM
+// (no grpc/protoc; checked, labelled): proof is
+// loopback Nox client/server plus a Python spec oracle.
+// Interceptors/load-balancing/channelz/reflection
+// service are remainders; retry is policy arithmetic
+// only (no transparent retry execution is claimed).
+//
+// Error codes: 4101 invalid metadata key, 4102 invalid
+// metadata value, 4103 reserved grpc- metadata,
+// 4104 invalid status text/code, 4105 duplicate
+// grpc-status, 4106 invalid content-type, 4107 invalid
+// method path, 4108 invalid timeout, 4109 invalid
+// frame flag, 4110 frame truncated, 4111 message too
+// large / too many messages, 4112 invalid percent
+// encoding, 4113 invalid base64, 4114 invalid retry
+// policy, 4115 unsupported encoding.
+import "web/grpc.nx";
+import "proto_wkt.nx";
+
+function gd_err_name(code:long long):string {
+    if code==4101 {return "invalid-metadata-key";}
+    if code==4102 {return "invalid-metadata-value";}
+    if code==4103 {return "reserved-metadata";}
+    if code==4104 {return "invalid-status";}
+    if code==4105 {return "duplicate-status";}
+    if code==4106 {return "invalid-content-type";}
+    if code==4107 {return "invalid-method-path";}
+    if code==4108 {return "invalid-timeout";}
+    if code==4109 {return "invalid-frame-flag";}
+    if code==4110 {return "frame-truncated";}
+    if code==4111 {return "message-too-large";}
+    if code==4112 {return "invalid-percent-encoding";}
+    if code==4113 {return "invalid-base64";}
+    if code==4114 {return "invalid-retry-policy";}
+    if code==4115 {return "unsupported-encoding";}
+    return "unknown";
+}
+function gdi_lower_byte(b:long long):long long {
+    if b>=65 && b<=90 {return b+32;}
+    return b;
+}
+function gdi_ieq(a:String,b:string):bool {
+    if a.length()!=(long long)len(b) {return false;}
+    for i in range(0,a.length()) {
+        if gdi_lower_byte((long long)a.byte_at(i))
+                !=gdi_lower_byte((long long)b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+function gdi_starts_with(a:String,prefix:string):bool {
+    if a.length()<(long long)len(prefix) {return false;}
+    for i in range(0,(long long)len(prefix)) {
+        if a.byte_at(i)!=prefix[i] {return false;}
+    }
+    return true;
+}
+function gdi_ends_with(a:String,suffix:string):bool {
+    let n=(long long)len(suffix);
+    if a.length()<n {return false;}
+    for i in range(0,n) {
+        if a.byte_at(a.length()-n+i)!=suffix[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---- metadata ----
+// Keys: lowercase letters, digits, '-', '_', '.';
+// must not start with ':' (pseudo-headers are not
+// metadata) and user keys must not use the reserved
+// "grpc-" prefix (known protocol keys such as
+// grpc-timeout are exempt). "-bin" keys carry binary
+// values.
+function gd_metadata_key_valid(key:String):bool {
+    if key.length()==0 {return false;}
+    for i in range(0,key.length()) {
+        let b=(long long)key.byte_at(i);
+        let ok=(b>=97 && b<=122) || (b>=48 && b<=57)
+            || b==45 || b==95 || b==46;
+        if !ok {return false;}
+    }
+    return true;
+}
+function gd_metadata_is_bin(key:String):bool {
+    return gdi_ends_with(key.clone(),"-bin");
+}
+function gd_metadata_value_valid(key:String,
+                                 value:String):bool {
+    if gd_metadata_is_bin(key.clone()) {
+        return true;
+    }
+    for i in range(0,value.length()) {
+        let b=(long long)value.byte_at(i);
+        if b<32 || b>126 {return false;}
+    }
+    return true;
+}
+function gdi_protocol_metadata_key(key:String):bool {
+    return key.equals_text("grpc-timeout")
+        || key.equals_text("grpc-encoding")
+        || key.equals_text("grpc-accept-encoding")
+        || key.equals_text("grpc-status")
+        || key.equals_text("grpc-message")
+        || key.equals_text("grpc-status-details-bin")
+        || key.equals_text("grpc-previous-rpc-attempts")
+        || key.equals_text("grpc-retry-pushback-ms");
+}
+function gd_validate_metadata(headers:H2HeaderList,
+        allow_grpc_prefix:bool)
+        :Result<long long,int> {
+    for i in range(0,headers.length()) {
+        let name=headers.name_at(i);
+        if name.length()>0 && name.byte_at(0)==58 {
+            continue;
+        }
+        if !gd_metadata_key_valid(name.clone()) {
+            return Result<long long,int>.err(4101);
+        }
+        if !allow_grpc_prefix
+                && gdi_starts_with(name.clone(),
+                                   "grpc-")
+                && !gdi_protocol_metadata_key(
+                    name.clone()) {
+            return Result<long long,int>.err(4103);
+        }
+        let value=headers.value_at(i);
+        if !gd_metadata_value_valid(name.clone(),
+                                    value.clone()) {
+            return Result<long long,int>.err(4102);
+        }
+    }
+    return Result<long long,int>.ok(headers.length());
+}
+function gd_metadata_get_all(headers:H2HeaderList,
+        key:string):Vector<String> {
+    let out=Vector<String>();
+    for i in range(0,headers.length()) {
+        let name=headers.name_at(i);
+        if name.equals_text(key) {
+            out.push(headers.value_at(i));
+        }
+    }
+    return move out;
+}
+// Non-bin values join with ',' when a single header is
+// required (gRPC metadata joining rule).
+function gd_metadata_joined(headers:H2HeaderList,
+                            key:string):String {
+    let values=gd_metadata_get_all(headers.clone(),key);
+    let out=String();
+    let first=true;
+    while values.length()>0 {
+        let value=values.remove(0);
+        if !first {out.append(",");}
+        first=false;
+        out.append_owned(move value);
+    }
+    return move out;
+}
+function gd_bin_encode(value:String):String {
+    return grpc_base64_encode(value.clone());
+}
+// Strict -bin decode: standard alphabet, padding
+// optional but if present must complete a 4-group,
+// no whitespace, trailing bits zero.
+function gd_bin_decode(text:String)
+        :Result<String,int> {
+    let padding:long long=0;
+    let core=text.length();
+    while core>0 && text.byte_at(core-1)==61 {
+        padding=padding+1;
+        core=core-1;
+    }
+    if padding>2 {
+        return Result<String,int>.err(4113);
+    }
+    if padding>0 && text.length()%4!=0 {
+        return Result<String,int>.err(4113);
+    }
+    if core%4==1 {
+        return Result<String,int>.err(4113);
+    }
+    let out=String();
+    let acc:long long=0;
+    let acc_len:long long=0;
+    for i in range(0,core) {
+        let value=grpc_base64_value(
+            (long long)text.byte_at(i));
+        if value<0 {
+            return Result<String,int>.err(4113);
+        }
+        acc=acc*64+value;
+        acc_len=acc_len+6;
+        if acc_len>=8 {
+            acc_len=acc_len-8;
+            out.append_byte((unsigned char)(
+                (acc>>acc_len)%256));
+            if acc_len>0 {
+                acc=acc%((1<<acc_len));
+            }else {
+                acc=0;
+            }
+        }
+    }
+    if acc!=0 {
+        return Result<String,int>.err(4113);
+    }
+    return Result<String,int>.ok(move out);
+}
+
+// ---- status ----
+// Strict percent-decode for grpc-message: a '%' not
+// followed by two hex digits is err 4112 (the base
+// module's decoder is lenient and passes it through).
+function gd_percent_decode_strict(text:String)
+        :Result<String,int> {
+    let out=String();
+    let i:long long=0;
+    while i<text.length() {
+        let b=(long long)text.byte_at(i);
+        if b==37 {
+            if i+2>=text.length() {
+                return Result<String,int>.err(4112);
+            }
+            let hi=h2_hex_digit(text.byte_at(i+1));
+            let lo=h2_hex_digit(text.byte_at(i+2));
+            if hi<0 || lo<0 {
+                return Result<String,int>.err(4112);
+            }
+            out.append_byte((unsigned char)(hi*16+lo));
+            i=i+3;
+            continue;
+        }
+        out.append_byte((unsigned char)b);
+        i=i+1;
+    }
+    return Result<String,int>.ok(move out);
+}
+function gd_parse_status_text(text:String)
+        :Result<long long,int> {
+    if text.length()==0 || text.length()>2 {
+        return Result<long long,int>.err(4104);
+    }
+    let value:long long=0;
+    for i in range(0,text.length()) {
+        let b=(long long)text.byte_at(i);
+        if b<48 || b>57 {
+            return Result<long long,int>.err(4104);
+        }
+        value=value*10+(b-48);
+    }
+    if value>16 {
+        return Result<long long,int>.err(4104);
+    }
+    return Result<long long,int>.ok(value);
+}
+class GdStatus {
+    public let code:long long;
+    public let message:String;
+    public let trailers_only:bool;
+    public constructor(code:long long,message:String,
+                       trailers_only:bool) {
+        self.code=code;
+        self.message=move message;
+        self.trailers_only=trailers_only;
+    }
+    public function clone():GdStatus {
+        return GdStatus(self.code,self.message.clone(),
+                        self.trailers_only);
+    }
+}
+function gdi_count_header(headers:H2HeaderList,
+                          key:string):long long {
+    let count:long long=0;
+    for i in range(0,headers.length()) {
+        let name=headers.name_at(i);
+        if name.equals_text(key) {count=count+1;}
+    }
+    return count;
+}
+// Resolve grpc-status/grpc-message from trailers, or
+// from initial headers for a Trailers-Only response.
+// Missing status maps to UNAVAILABLE (14) per spec;
+// duplicate grpc-status in the chosen block is 4105.
+function gd_resolve_status(headers:H2HeaderList,
+        trailers:H2HeaderList)
+        :Result<GdStatus,int> {
+    let trailer_count=gdi_count_header(
+        trailers.clone(),"grpc-status");
+    let header_count=gdi_count_header(
+        headers.clone(),"grpc-status");
+    if trailer_count==0 && header_count==0 {
+        return Result<GdStatus,int>.ok(GdStatus(
+            14,String.from("missing grpc-status"),
+            false));
+    }
+    let source=trailers.clone();
+    let trailers_only=false;
+    if trailer_count==0 {
+        source.assign(headers.clone());
+        trailers_only=true;
+    }
+    if gdi_count_header(source.clone(),
+                        "grpc-status")>1 {
+        return Result<GdStatus,int>.err(4105);
+    }
+    let status_text=source.get("grpc-status");
+    let code_r=gd_parse_status_text(status_text.clone());
+    if code_r.is_err() {
+        return Result<GdStatus,int>.err(
+            code_r.unwrap_err());
+    }
+    let message_text=source.get("grpc-message");
+    let message=String();
+    if message_text.length()>0 {
+        let decoded=gd_percent_decode_strict(
+            message_text.clone());
+        if decoded.is_err() {
+            return Result<GdStatus,int>.err(
+                decoded.unwrap_err());
+        }
+        message.append_owned(decoded.take());
+    }
+    return Result<GdStatus,int>.ok(GdStatus(
+        code_r.unwrap(),move message,trailers_only));
+}
+// HTTP status -> gRPC status (gRPC HTTP/2 spec table,
+// used when a non-gRPC HTTP response is received).
+function gd_status_from_http(http_status:long long)
+        :long long {
+    if http_status==400 {return 13;}
+    if http_status==401 {return 16;}
+    if http_status==403 {return 7;}
+    if http_status==404 {return 12;}
+    if http_status==429 {return 14;}
+    if http_status==502 {return 14;}
+    if http_status==503 {return 14;}
+    if http_status==504 {return 14;}
+    return 2;
+}
+// Reverse direction is not specified by gRPC; this is
+// the common gateway mapping, labelled approximate.
+function gd_http_from_status(code:long long):long long {
+    if code==0 {return 200;}
+    if code==3 {return 400;}
+    if code==16 {return 401;}
+    if code==7 {return 403;}
+    if code==5 {return 404;}
+    if code==6 {return 409;}
+    if code==8 {return 429;}
+    if code==12 {return 501;}
+    if code==14 {return 503;}
+    if code==4 {return 504;}
+    return 500;
+}
+
+// ---- content-type / method path ----
+function gd_content_type_valid(value:String):bool {
+    // application/grpc[+proto|+json][; params]
+    let semi=value.find_byte(59);
+    let main=value.clone();
+    if semi>=0 {
+        main.clear();
+        main.append_owned(value.substring(0,semi));
+    }
+    // Trim trailing spaces before ';'.
+    while main.length()>0
+            && main.byte_at(main.length()-1)==32 {
+        main.truncate(main.length()-1);
+    }
+    if gdi_ieq(main.clone(),"application/grpc") {
+        return true;
+    }
+    if gdi_ieq(main.clone(),"application/grpc+proto") {
+        return true;
+    }
+    if gdi_ieq(main.clone(),"application/grpc+json") {
+        return true;
+    }
+    return false;
+}
+class GdMethodPath {
+    public let package_name:String;
+    public let service:String;
+    public let method:String;
+    public constructor(package_name:String,
+            service:String,method:String) {
+        self.package_name=move package_name;
+        self.service=move service;
+        self.method=move method;
+    }
+    public function clone():GdMethodPath {
+        return GdMethodPath(self.package_name.clone(),
+            self.service.clone(),self.method.clone());
+    }
+    public const function full_service():String {
+        if self.package_name.length()==0 {
+            return self.service.clone();
+        }
+        let out=self.package_name.clone();
+        out.append(".");
+        out.append_owned(self.service.clone());
+        return move out;
+    }
+}
+function gdi_ident_valid(text:String,
+                         allow_dots:bool):bool {
+    if text.length()==0 {return false;}
+    let segment_start:long long=0;
+    for i in range(0,text.length()+1) {
+        if i==text.length()
+                || (allow_dots && text.byte_at(i)==46) {
+            if i==segment_start {return false;}
+            let first=(long long)text.byte_at(
+                segment_start);
+            let first_ok=(first>=97 && first<=122)
+                || (first>=65 && first<=90) || first==95;
+            if !first_ok {return false;}
+            segment_start=i+1;
+        }else {
+            let b=(long long)text.byte_at(i);
+            let ok=(b>=97 && b<=122)
+                || (b>=65 && b<=90)
+                || (b>=48 && b<=57) || b==95;
+            if !ok {return false;}
+        }
+    }
+    return true;
+}
+// /[package.]Service/Method
+function gd_parse_method_path(path:String)
+        :Result<GdMethodPath,int> {
+    if path.length()<4 || path.byte_at(0)!=47 {
+        return Result<GdMethodPath,int>.err(4107);
+    }
+    let second_slash:long long=-1;
+    for i in range(1,path.length()) {
+        if path.byte_at(i)==47 {
+            if second_slash>=0 {
+                return Result<GdMethodPath,int>.err(4107);
+            }
+            second_slash=i;
+        }
+    }
+    if second_slash<=1
+            || second_slash>=path.length()-1 {
+        return Result<GdMethodPath,int>.err(4107);
+    }
+    let service_part=path.substring(1,second_slash);
+    let method=path.substring(second_slash+1,
+                              path.length());
+    if !gdi_ident_valid(method.clone(),false) {
+        return Result<GdMethodPath,int>.err(4107);
+    }
+    let last_dot=service_part.rfind(".");
+    if last_dot<0 {
+        if !gdi_ident_valid(service_part.clone(),
+                            false) {
+            return Result<GdMethodPath,int>.err(4107);
+        }
+        return Result<GdMethodPath,int>.ok(GdMethodPath(
+            String(),service_part.clone(),
+            method.clone()));
+    }
+    let package_name=service_part.substring(0,last_dot);
+    let service=service_part.substring(
+        last_dot+1,service_part.length());
+    if !gdi_ident_valid(package_name.clone(),true)
+            || !gdi_ident_valid(service.clone(),false) {
+        return Result<GdMethodPath,int>.err(4107);
+    }
+    return Result<GdMethodPath,int>.ok(GdMethodPath(
+        package_name.clone(),service.clone(),
+        method.clone()));
+}
+
+// ---- timeout: <=8 digits + unit H/M/S/m/u/n ----
+// Returns nanoseconds, saturating at i64 max.
+function gd_parse_timeout_ns(text:String)
+        :Result<long long,int> {
+    if text.length()<2 || text.length()>9 {
+        return Result<long long,int>.err(4108);
+    }
+    let unit=(long long)text.byte_at(text.length()-1);
+    let multiplier:long long=0;
+    if unit==72 {multiplier=3600000000000;}
+    if unit==77 {multiplier=60000000000;}
+    if unit==83 {multiplier=1000000000;}
+    if unit==109 {multiplier=1000000;}
+    if unit==117 {multiplier=1000;}
+    if unit==110 {multiplier=1;}
+    if multiplier==0 {
+        return Result<long long,int>.err(4108);
+    }
+    let digits=text.length()-1;
+    if digits>1 && text.byte_at(0)==48 {
+        // Leading zeros are tolerated by parsers; the
+        // digit cap is what the spec bounds. Accept.
+    }
+    let value:long long=0;
+    for i in range(0,digits) {
+        let b=(long long)text.byte_at(i);
+        if b<48 || b>57 {
+            return Result<long long,int>.err(4108);
+        }
+        value=value*10+(b-48);
+    }
+    let max_value:long long=9223372036854775807;
+    if value>max_value/multiplier {
+        return Result<long long,int>.ok(max_value);
+    }
+    return Result<long long,int>.ok(value*multiplier);
+}
+function gdi_digit_count(value:long long):long long {
+    let n:long long=1;
+    let v=value;
+    while v>=10 {v=v/10;n=n+1;}
+    return n;
+}
+// Largest exact unit whose digit count fits in 8;
+// otherwise round up in the smallest fitting unit so
+// the deadline never shrinks.
+function gd_timeout_header_ns(nanos:long long):String {
+    if nanos<=0 {return String.from("0n");}
+    let units=Vector<long long>();
+    units.push(3600000000000);
+    units.push(60000000000);
+    units.push(1000000000);
+    units.push(1000000);
+    units.push(1000);
+    units.push(1);
+    let names="HMSmun";
+    for i in range(0,6) {
+        let unit=units.at(i);
+        if nanos%unit==0
+                && gdi_digit_count(nanos/unit)<=8 {
+            let out=String();
+            out.append_i64(nanos/unit);
+            out.append_byte(names[i]);
+            return move out;
+        }
+    }
+    for i in range(0,6) {
+        let unit=units.at(5-i);
+        let rounded=(nanos+unit-1)/unit;
+        if gdi_digit_count(rounded)<=8 {
+            let out=String();
+            out.append_i64(rounded);
+            out.append_byte(names[5-i]);
+            return move out;
+        }
+    }
+    return String.from("99999999H");
+}
+class GdDeadline {
+    public let deadline_ns:long long;
+    public constructor(deadline_ns:long long) {
+        self.deadline_ns=deadline_ns;
+    }
+    public static function after(now_ns:long long,
+            timeout_ns:long long):GdDeadline {
+        let max_value:long long=9223372036854775807;
+        if timeout_ns>0
+                && now_ns>max_value-timeout_ns {
+            return GdDeadline(max_value);
+        }
+        return GdDeadline(now_ns+timeout_ns);
+    }
+    public const function remaining_ns(
+            now_ns:long long):long long {
+        if now_ns>=self.deadline_ns {return 0;}
+        return self.deadline_ns-now_ns;
+    }
+    public const function expired(
+            now_ns:long long):bool {
+        return now_ns>=self.deadline_ns;
+    }
+    // Earlier of this deadline and a propagated one.
+    public const function min_with(
+            other:GdDeadline):GdDeadline {
+        if other.deadline_ns<self.deadline_ns {
+            return GdDeadline(other.deadline_ns);
+        }
+        return GdDeadline(self.deadline_ns);
+    }
+}
+
+// ---- strict framing ----
+// Flag byte must be 0 (uncompressed) or 1 (compressed);
+// anything else is 4109. Compressed frames parse at
+// this layer but gd_require_identity rejects them with
+// 4115 unless the encoding is identity.
+class GdFrame {
+    public let compressed:bool;
+    public let payload:String;
+    public constructor(compressed:bool,payload:String) {
+        self.compressed=compressed;
+        self.payload=move payload;
+    }
+    public function clone():GdFrame {
+        return GdFrame(self.compressed,
+                       self.payload.clone());
+    }
+}
+function gd_frame_encode(payload:String,
+                         compressed:bool):String {
+    let out=String();
+    if compressed {
+        out.append_byte(1);
+    }else {
+        out.append_byte(0);
+    }
+    let size=payload.length();
+    for i in range(0,4) {
+        out.append_byte((unsigned char)(
+            (size>>(24-i*8))%256));
+    }
+    out.append_owned(payload.clone());
+    return move out;
+}
+function gd_parse_frames(data:String,
+        max_message:long long,max_count:long long)
+        :Result<Vector<GdFrame>,int> {
+    let out=Vector<GdFrame>();
+    let pos:long long=0;
+    while pos<data.length() {
+        if data.length()-pos<5 {
+            return Result<Vector<GdFrame>,int>.err(4110);
+        }
+        let flag=(long long)data.byte_at(pos);
+        if flag!=0 && flag!=1 {
+            return Result<Vector<GdFrame>,int>.err(4109);
+        }
+        let size=h2_u32be(data.clone(),pos+1);
+        if max_message>0 && size>max_message {
+            return Result<Vector<GdFrame>,int>.err(4111);
+        }
+        if pos+5+size>data.length() {
+            return Result<Vector<GdFrame>,int>.err(4110);
+        }
+        out.push(GdFrame(flag==1,
+            data.substring(pos+5,pos+5+size)));
+        if max_count>0 && out.length()>max_count {
+            return Result<Vector<GdFrame>,int>.err(4111);
+        }
+        pos=pos+5+size;
+    }
+    return Result<Vector<GdFrame>,int>.ok(move out);
+}
+function gd_require_identity(frames:Vector<GdFrame>,
+        encoding:String):Result<long long,int> {
+    if encoding.length()>0
+            && !gdi_ieq(encoding.clone(),"identity") {
+        return Result<long long,int>.err(4115);
+    }
+    let n=frames.length();
+    for i in range(0,n) {
+        let frame=frames.remove(0);
+        let compressed=frame.compressed;
+        frames.push(move frame);
+        if compressed {
+            return Result<long long,int>.err(4115);
+        }
+    }
+    return Result<long long,int>.ok(n);
+}
+function gd_encoding_supported(name:String):bool {
+    return gdi_ieq(name.clone(),"identity");
+}
+// Incremental strict parser: feed arbitrary chunks,
+// take complete frames, finish() rejects a partial
+// trailing frame. Errors are sticky.
+class GdFrameParser {
+    public let buffer:String;
+    public let max_message:long long;
+    public let error:long long;
+    public constructor(max_message:long long) {
+        self.buffer=String();
+        self.max_message=max_message;
+        self.error=0;
+    }
+    public function feed(data:String):void {
+        self.buffer.append_owned(data.clone());
+    }
+    public function next():Option<GdFrame> {
+        if self.error!=0 {return none<GdFrame>();}
+        if self.buffer.length()<5 {
+            return none<GdFrame>();
+        }
+        let flag=(long long)self.buffer.byte_at(0);
+        if flag!=0 && flag!=1 {
+            self.error=4109;
+            return none<GdFrame>();
+        }
+        let size=h2_u32be(self.buffer.clone(),1);
+        if self.max_message>0 && size>self.max_message {
+            self.error=4111;
+            return none<GdFrame>();
+        }
+        if self.buffer.length()<5+size {
+            return none<GdFrame>();
+        }
+        let payload=self.buffer.substring(5,5+size);
+        let rest=self.buffer.substring(
+            5+size,self.buffer.length());
+        self.buffer.clear();
+        self.buffer.append_owned(move rest);
+        return some<GdFrame>(GdFrame(flag==1,
+                                     move payload));
+    }
+    public function finish():Result<long long,int> {
+        if self.error!=0 {
+            return Result<long long,int>.err(
+                (int)self.error);
+        }
+        if self.buffer.length()>0 {
+            return Result<long long,int>.err(4110);
+        }
+        return Result<long long,int>.ok(0);
+    }
+}
+
+// ---- retry policy arithmetic (service-config shape)
+// max_attempts includes the first attempt; backoff for
+// retry k is min(max_backoff, initial*multiplier^k)
+// with deterministic jitter in [0.8,1.2) from a seeded
+// LCG so schedules are reproducible in tests. ----
+class GdRetryPolicy {
+    public let max_attempts:long long;
+    public let initial_backoff_ms:long long;
+    public let max_backoff_ms:long long;
+    public let multiplier_milli:long long;
+    public let retryable:Vector<long long>;
+    public constructor() {
+        self.max_attempts=1;
+        self.initial_backoff_ms=100;
+        self.max_backoff_ms=1000;
+        self.multiplier_milli=2000;
+        self.retryable=Vector<long long>();
+    }
+    public function clone():GdRetryPolicy {
+        let out=GdRetryPolicy();
+        out.max_attempts=self.max_attempts;
+        out.initial_backoff_ms=self.initial_backoff_ms;
+        out.max_backoff_ms=self.max_backoff_ms;
+        out.multiplier_milli=self.multiplier_milli;
+        out.retryable.clear();
+        for i in range(0,self.retryable.length()) {
+            out.retryable.push(self.retryable.at(i));
+        }
+        return move out;
+    }
+    public const function valid():bool {
+        if self.max_attempts<1
+                || self.max_attempts>5 {
+            return false;
+        }
+        if self.initial_backoff_ms<=0
+                || self.max_backoff_ms
+                    <self.initial_backoff_ms {
+            return false;
+        }
+        if self.multiplier_milli<1000 {
+            return false;
+        }
+        for i in range(0,self.retryable.length()) {
+            let code=self.retryable.at(i);
+            if code<=0 || code>16 {return false;}
+        }
+        return true;
+    }
+    public const function is_retryable(
+            code:long long):bool {
+        for i in range(0,self.retryable.length()) {
+            if self.retryable.at(i)==code {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Backoff before retry attempt (1-based retry index
+    // 1 = first retry). seed drives jitter; same seed
+    // and index always give the same delay.
+    public const function backoff_ms(
+            retry_index:long long,
+            seed:long long):long long {
+        let base=self.initial_backoff_ms;
+        for i in range(1,retry_index) {
+            base=base*self.multiplier_milli/1000;
+            if base>self.max_backoff_ms {
+                base=self.max_backoff_ms;
+            }
+        }
+        if base>self.max_backoff_ms {
+            base=self.max_backoff_ms;
+        }
+        let state=seed^(retry_index*2654435761);
+        if state==0 {state=88172645463325252;}
+        state=state^(state<<13);
+        state=state^(state>>7);
+        state=state^(state<<17);
+        let fraction=(state&1048575)%400;
+        // factor 800..1199 milli
+        return base*(800+fraction)/1000;
+    }
+    public const function schedule_ms(seed:long long)
+            :Vector<long long> {
+        let out=Vector<long long>();
+        for i in range(1,self.max_attempts) {
+            out.push(self.backoff_ms(i,seed));
+        }
+        return move out;
+    }
+}
+
+// ---- grpc.health.v1 ----
+function gd_health_unknown():long long {return 0;}
+function gd_health_serving():long long {return 1;}
+function gd_health_not_serving():long long {return 2;}
+function gd_health_service_unknown():long long {
+    return 3;
+}
+function gd_health_status_name(code:long long):string {
+    if code==0 {return "UNKNOWN";}
+    if code==1 {return "SERVING";}
+    if code==2 {return "NOT_SERVING";}
+    if code==3 {return "SERVICE_UNKNOWN";}
+    return "UNKNOWN";
+}
+function gd_health_check_request(service:String)
+        :String {
+    let writer=PbWriter();
+    if service.length()>0 {
+        writer.string_field(1,service.clone());
+    }
+    return writer.finish();
+}
+function gd_health_parse_request(data:String)
+        :Result<String,int> {
+    let decoded=pb_decode_all(data.clone());
+    if decoded.is_err() {
+        return Result<String,int>.err(
+            decoded.unwrap_err());
+    }
+    let fields=decoded.take();
+    let service=String();
+    while fields.length()>0 {
+        let f=fields.remove(0);
+        if f.field==1 {
+            if f.wire!=2 {
+                return Result<String,int>.err(17);
+            }
+            if !pd_utf8_valid(f.bytes.clone()) {
+                return Result<String,int>.err(9);
+            }
+            service.clear();
+            service.append_owned(f.bytes.clone());
+        }
+        drop(f);
+    }
+    return Result<String,int>.ok(move service);
+}
+function gd_health_check_response(status:long long)
+        :String {
+    let writer=PbWriter();
+    if status!=0 {
+        writer.int32_field(1,status);
+    }
+    return writer.finish();
+}
+function gd_health_parse_response(data:String)
+        :Result<long long,int> {
+    let decoded=pb_decode_all(data.clone());
+    if decoded.is_err() {
+        return Result<long long,int>.err(
+            decoded.unwrap_err());
+    }
+    let fields=decoded.take();
+    let status:long long=0;
+    while fields.length()>0 {
+        let f=fields.remove(0);
+        if f.field==1 {
+            if f.wire!=0 {
+                return Result<long long,int>.err(17);
+            }
+            status=pb_bits_i32(f.varint);
+        }
+        drop(f);
+    }
+    return Result<long long,int>.ok(status);
+}
+
+// ---- google.rpc.Status + grpc-status-details-bin ----
+class GdStatusDetails {
+    public let code:long long;
+    public let message:String;
+    public let details:Vector<PdAny>;
+    public constructor(code:long long,message:String) {
+        self.code=code;
+        self.message=move message;
+        self.details=Vector<PdAny>();
+    }
+    public function clone():GdStatusDetails {
+        let out=GdStatusDetails(self.code,
+                                self.message.clone());
+        let n=self.details.length();
+        for i in range(0,n) {
+            let detail=self.details.remove(0);
+            out.details.push(detail.clone());
+            self.details.push(move detail);
+        }
+        return move out;
+    }
+    public function encode():Result<String,int> {
+        if self.code<0 || self.code>16 {
+            return Result<String,int>.err(4104);
+        }
+        let writer=PbWriter();
+        if self.code!=0 {
+            writer.int32_field(1,self.code);
+        }
+        if self.message.length()>0 {
+            writer.string_field(2,self.message.clone());
+        }
+        let n=self.details.length();
+        for i in range(0,n) {
+            let detail=self.details.remove(0);
+            let detail_copy=detail.clone();
+            let encoded=detail_copy.encode();
+            self.details.push(move detail);
+            if encoded.is_err() {
+                return Result<String,int>.err(
+                    encoded.unwrap_err());
+            }
+            writer.message_field(3,encoded.take());
+        }
+        return Result<String,int>.ok(writer.finish());
+    }
+    public static function decode(data:String)
+            :Result<GdStatusDetails,int> {
+        let decoded=pb_decode_all(data.clone());
+        if decoded.is_err() {
+            return Result<GdStatusDetails,int>.err(
+                decoded.unwrap_err());
+        }
+        let out=GdStatusDetails(0,String());
+        let fields=decoded.take();
+        while fields.length()>0 {
+            let f=fields.remove(0);
+            if f.field==1 && f.wire==0 {
+                out.code=pb_bits_i32(f.varint);
+                drop(f);
+            }else {
+                if f.field==2 && f.wire==2 {
+                    if !pd_utf8_valid(f.bytes.clone()) {
+                        return Result<GdStatusDetails,
+                            int>.err(9);
+                    }
+                    out.message.clear();
+                    out.message.append_owned(
+                        f.bytes.clone());
+                    drop(f);
+                }else {
+                    if f.field==3 && f.wire==2 {
+                        let any_r=PdAny.decode(
+                            f.bytes.clone());
+                        drop(f);
+                        if any_r.is_err() {
+                            return Result<
+                                GdStatusDetails,int>.err(
+                                any_r.unwrap_err());
+                        }
+                        out.details.push(any_r.take());
+                    }else {
+                        drop(f);
+                    }
+                }
+            }
+        }
+        if out.code<0 || out.code>16 {
+            return Result<GdStatusDetails,int>.err(4104);
+        }
+        return Result<GdStatusDetails,int>.ok(move out);
+    }
+    // Value for the grpc-status-details-bin trailer.
+    public function trailer_value()
+            :Result<String,int> {
+        let copy=self.clone();
+        let encoded=copy.encode();
+        if encoded.is_err() {
+            return Result<String,int>.err(
+                encoded.unwrap_err());
+        }
+        return Result<String,int>.ok(
+            gd_bin_encode(encoded.take()));
+    }
+    public static function from_trailer_value(
+            text:String):Result<GdStatusDetails,int> {
+        let decoded=gd_bin_decode(text.clone());
+        if decoded.is_err() {
+            return Result<GdStatusDetails,int>.err(
+                decoded.unwrap_err());
+        }
+        return GdStatusDetails.decode(decoded.take());
+    }
+}

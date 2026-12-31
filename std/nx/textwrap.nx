@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: MIT
+// Python textwrap module (stdlib tier 3) subset: wrap/fill/
+// dedent/indent/shorten and a PyTextWrapper with the Python
+// TextWrapper options. Text is processed as bytes; width counts
+// bytes (exact for ASCII, the documented limit -- Python counts
+// code points). Chunking follows CPython: whitespace runs and
+// words, with breaks after a hyphen between alphanumerics when
+// break_on_hyphens is set. Errors: Result err 1 = ValueError
+// (width < 1, indent at least as wide as width, shorten width
+// smaller than the placeholder).
+import "common.nx";
+import "common2.nx";
+
+class PyTextWrapper {
+    public let width:long long;
+    public let initial_indent:String;
+    public let subsequent_indent:String;
+    public let expand_tabs:bool;
+    public let replace_whitespace:bool;
+    public let drop_whitespace:bool;
+    public let break_long_words:bool;
+    public let break_on_hyphens:bool;
+    public let max_lines:long long;
+    public let placeholder:String;
+    public constructor(width:long long) {
+        self.width=width;
+        self.initial_indent=String.from("");
+        self.subsequent_indent=String.from("");
+        self.expand_tabs=true;
+        self.replace_whitespace=true;
+        self.drop_whitespace=true;
+        self.break_long_words=true;
+        self.break_on_hyphens=true;
+        self.max_lines=0;
+        self.placeholder=String.from(" [...]");
+    }
+    public const function clone():PyTextWrapper {
+        let out=PyTextWrapper(self.width);
+        out.initial_indent.append_owned(self.initial_indent.clone());
+        out.subsequent_indent.append_owned(
+            self.subsequent_indent.clone());
+        out.expand_tabs=self.expand_tabs;
+        out.replace_whitespace=self.replace_whitespace;
+        out.drop_whitespace=self.drop_whitespace;
+        out.break_long_words=self.break_long_words;
+        out.break_on_hyphens=self.break_on_hyphens;
+        out.max_lines=self.max_lines;
+        out.placeholder.clear();
+        out.placeholder.append_owned(self.placeholder.clone());
+        return move out;
+    }
+    public const function wrap(text:string):Result<Vector<String>,int> {
+        return pyi_textwrap_wrap(self.clone(),text);
+    }
+    public const function fill(text:string):Result<String,int> {
+        let lines=self.wrap(text);
+        if lines.is_err() {return Result<String,int>.err(1);}
+        let wrapped=lines.take();
+        let out=String();
+        while wrapped.length()>0 {
+            if out.length()>0 {out.append("\n");}
+            out.append_owned(wrapped.remove(0));
+        }
+        return Result<String,int>.ok(move out);
+    }
+}
+
+// Expand tabs to the next multiple-of-8 column (Python default
+// tabsize=8), tracking column across newlines.
+function pyi_textwrap_expand_tabs(text:string):String {
+    let out=String();
+    let column:long long=0;
+    for i in range(0,(long long)len(text)) {
+        let b=text[i];
+        if b==9 {
+            let spaces=8-(column%8);
+            out.append_repeat(" ",spaces);
+            column=column+spaces;
+        }else {
+            out.append_byte(b);
+            if b==10 {column=0;}
+            else {column=column+1;}
+        }
+    }
+    return move out;
+}
+function pyi_textwrap_is_space_byte(b:unsigned char):bool {
+    return b==32 || b==9 || b==10 || b==11 || b==12 || b==13;
+}
+// Split into chunks: whitespace runs and word pieces. With
+// break_on_hyphens, a word piece also ends after a hyphen that
+// sits between two alphanumerics (CPython's chunk regex subset;
+// em-dash and other Unicode breaks are remainder).
+function pyi_textwrap_chunks(text:string,break_on_hyphens:bool):Vector<string> {
+    let chunks=Vector<string>();
+    let n=(long long)len(text);
+    let i:long long=0;
+    while i<n {
+        let begin=i;
+        if pyi_textwrap_is_space_byte(text[i]) {
+            while i<n && pyi_textwrap_is_space_byte(text[i]) {
+                i=i+1;
+            }
+        }else {
+            while i<n && !pyi_textwrap_is_space_byte(text[i]) {
+                let b=text[i];
+                i=i+1;
+                if break_on_hyphens && b==45 && i<n
+                    && pyi_is_alnum(text[i]) && i-2>=begin
+                    && pyi_is_alnum(text[i-2]) {
+                    break;
+                }
+            }
+        }
+        chunks.push(substr(text,begin,i));
+    }
+    return move chunks;
+}
+function pyi_textwrap_all_space(text:string):bool {
+    for i in range(0,(long long)len(text)) {
+        if !pyi_textwrap_is_space_byte(text[i]) {return false;}
+    }
+    return len(text)>0;
+}
+
+function pyi_textwrap_wrap(wrapper:PyTextWrapper,text:string):Result<Vector<String>,int> {
+    if wrapper.width<1 {return Result<Vector<String>,int>.err(1);}
+    if wrapper.initial_indent.length()>=wrapper.width
+        || wrapper.subsequent_indent.length()>=wrapper.width {
+        return Result<Vector<String>,int>.err(1);
+    }
+    let prepared=String.from(text);
+    if wrapper.expand_tabs {
+        let expanded=pyi_textwrap_expand_tabs(prepared.to_string());
+        prepared.clear();
+        prepared.append_owned(move expanded);
+    }
+    if wrapper.replace_whitespace {
+        let replaced=String();
+        for i in range(0,prepared.length()) {
+            let b=prepared.byte_at(i);
+            if b==9 || b==10 || b==11 || b==12 || b==13 {
+                replaced.append_byte(32);
+            }else {
+                replaced.append_byte(b);
+            }
+        }
+        prepared.clear();
+        prepared.append_owned(move replaced);
+    }
+    let chunks=pyi_textwrap_chunks(prepared.to_string(),
+        wrapper.break_on_hyphens);
+    // Greedy fill, CPython _wrap_chunks shape: chunks are taken
+    // from the front here (CPython pops from the end of a
+    // reversed list, equivalent order).
+    let lines=Vector<String>();
+    let cur=Vector<string>();
+    let cur_len:long long=0;
+    let indent_len=wrapper.initial_indent.length();
+    let index:long long=0;
+    while index<chunks.length() {
+        let chunk=chunks.at(index);
+        // Whitespace starting a continuation line is dropped
+        // (leading whitespace on the first line is kept, like
+        // Python).
+        if wrapper.drop_whitespace && cur.length()==0
+            && lines.length()>0
+            && pyi_textwrap_all_space(chunk) {
+            index=index+1;
+            continue;
+        }
+        let chunk_len=(long long)len(chunk);
+        let avail=wrapper.width-indent_len;
+        if cur_len+chunk_len<=avail {
+            cur.push(chunk);
+            cur_len=cur_len+chunk_len;
+            index=index+1;
+            continue;
+        }
+        if wrapper.break_long_words && chunk_len>avail {
+            // Fill the current line with a piece of the chunk
+            // (CPython _handle_long_word), unless nothing fits.
+            let space_left=avail-cur_len;
+            if space_left>0 {
+                cur.push(substr(chunk,0,space_left));
+                chunks.set(index,substr(chunk,space_left,chunk_len));
+            }
+            // Flush the line. CPython _handle_long_word does
+            // not strip a trailing whitespace chunk here.
+            let line=pyi_textwrap_join(cur.clone());
+            if line.length()>0 || !wrapper.drop_whitespace {
+                lines.push(move line);
+            }else {drop(line);}
+            cur.clear();
+            cur_len=0;
+            indent_len=wrapper.subsequent_indent.length();
+            continue;
+        }
+        if cur.length()>0 {
+            let line=pyi_textwrap_flush(cur.clone(),
+                wrapper.drop_whitespace);
+            if line.length()>0 || !wrapper.drop_whitespace {
+                lines.push(move line);
+            }else {drop(line);}
+            cur.clear();
+            cur_len=0;
+            indent_len=wrapper.subsequent_indent.length();
+            continue;
+        }
+        // Single chunk wider than the line and breaking is off:
+        // it goes on its own line, overflowing (Python).
+        cur.push(chunk);
+        cur_len=chunk_len;
+        index=index+1;
+    }
+    if cur.length()>0 {
+        let line=pyi_textwrap_flush(cur.clone(),
+            wrapper.drop_whitespace);
+        if line.length()>0 || lines.length()==0 {
+            lines.push(move line);
+        }else {drop(line);}
+    }
+    // Drop a trailing empty line produced by trailing whitespace
+    // (Python wrap("hello ") == ["hello"], wrap("   ") == []).
+    while lines.length()>0 {
+        let last=lines.pop();
+        if last.length()>0 {
+            lines.push(move last);
+            break;
+        }
+    }
+    // Apply indents.
+    let out=Vector<String>();
+    for i in range(0,lines.length()) {
+        let line=String();
+        if i==0 {line.append_owned(wrapper.initial_indent.clone());}
+        else {line.append_owned(wrapper.subsequent_indent.clone());}
+        line.append_owned(lines.remove(0));
+        out.push(move line);
+    }
+    // max_lines truncation with placeholder (Python raises
+    // ValueError if the placeholder itself does not fit).
+    if wrapper.max_lines>0 && out.length()>wrapper.max_lines {
+        if wrapper.placeholder.length()>wrapper.width {
+            return Result<Vector<String>,int>.err(1);
+        }
+        let kept=Vector<String>();
+        for i in range(0,wrapper.max_lines-1) {
+            kept.push(out.remove(0));
+        }
+        // The final line is the placeholder, preceded by as much
+        // of the next line as fits (CPython behaviour for the
+        // common case where the placeholder replaces the rest).
+        let indent=wrapper.subsequent_indent.clone();
+        if wrapper.max_lines==1 {
+            indent.clear();
+            indent.append_owned(wrapper.initial_indent.clone());
+        }
+        let room=wrapper.width-indent.length()
+            -wrapper.placeholder.length();
+        let last=indent.clone();
+        if room>0 && out.length()>0 {
+            let next_line=out.remove(0);
+            let next_text=next_line.to_string();
+            let skip=indent.length();
+            if (long long)len(next_text)>skip {
+                let body=substr(next_text,skip,(long long)len(next_text));
+                // Keep whole words that fit in the room.
+                let body_chunks=pyi_textwrap_chunks(body,false);
+                let used:long long=0;
+                for k in range(0,body_chunks.length()) {
+                    let piece=body_chunks.at(k);
+                    if used+(long long)len(piece)>room {break;}
+                    last.append(piece);
+                    used=used+(long long)len(piece);
+                }
+                // Trim trailing space before the placeholder.
+                let end=last.length();
+                while end>indent.length()
+                    && last.byte_at(end-1)==32 {
+                    end=end-1;
+                }
+                let trimmed_last=last.substring(0,end);
+                last.clear();
+                last.append_owned(move trimmed_last);
+            }
+        }
+        last.append_owned(wrapper.placeholder.clone());
+        // A placeholder-only line drops its leading space, like
+        // Python wrap(..., max_lines=2) ending in "[...]".
+        if last.length()==indent.length()
+            +wrapper.placeholder.length() {
+            kept.push(last.substring(indent.length()+1,last.length()));
+            drop(last);
+        }else {
+            kept.push(move last);
+        }
+        return Result<Vector<String>,int>.ok(move kept);
+    }
+    return Result<Vector<String>,int>.ok(move out);
+}
+// Join a line's chunks, dropping trailing whitespace chunks and
+// (with drop_whitespace) a leading whitespace chunk on
+// continuation lines is handled by the caller order: CPython
+// drops whitespace at the start of a line after wrapping, which
+// here means a whitespace chunk that begins a non-first line.
+function pyi_textwrap_join(cur:Vector<string>):String {
+    let out=String();
+    for i in range(0,cur.length()) {out.append(cur.at(i));}
+    return move out;
+}
+function pyi_textwrap_flush(cur:Vector<string>,drop_whitespace:bool):String {
+    let end=cur.length();
+    if drop_whitespace {
+        while end>0 && pyi_textwrap_all_space(cur.at(end-1)) {
+            end=end-1;
+        }
+    }
+    let out=String();
+    for i in range(0,end) {out.append(cur.at(i));}
+    return move out;
+}
+
+function textwrap_wrap(text:string,width:long long):Result<Vector<String>,int> {
+    let wrapper=PyTextWrapper(width);
+    return wrapper.wrap(text);
+}
+function textwrap_wrap_indent(text:string,width:long long,initial_indent:string,subsequent_indent:string):Result<Vector<String>,int> {
+    let wrapper=PyTextWrapper(width);
+    wrapper.initial_indent.append(initial_indent);
+    wrapper.subsequent_indent.append(subsequent_indent);
+    return wrapper.wrap(text);
+}
+function textwrap_fill(text:string,width:long long):Result<String,int> {
+    let wrapper=PyTextWrapper(width);
+    return wrapper.fill(text);
+}
+
+// Remove common leading whitespace from every line; lines that
+// are only whitespace become empty (Python dedent).
+function textwrap_dedent(text:string):String {
+    let lines=pyi2_lines(text);
+    let trailing_newline=len(text)>0 && text[len(text)-1]==10;
+    // Find the common prefix among non-blank lines.
+    let prefix="";
+    let have_prefix=false;
+    for i in range(0,lines.length()) {
+        let line=lines.at(i);
+        let j:long long=0;
+        while j<(long long)len(line)
+            && (line[j]==32 || line[j]==9) {
+            j=j+1;
+        }
+        if j==(long long)len(line) {continue;}
+        let indent=substr(line,0,j);
+        if !have_prefix {
+            prefix=indent;
+            have_prefix=true;
+        }else {
+            let k:long long=0;
+            while k<(long long)len(prefix)
+                && k<(long long)len(indent)
+                && prefix[k]==indent[k] {
+                k=k+1;
+            }
+            prefix=substr(prefix,0,k);
+        }
+    }
+    let out=String();
+    for i in range(0,lines.length()) {
+        if i>0 {out.append("\n");}
+        let line=lines.at(i);
+        let j:long long=0;
+        while j<(long long)len(line)
+            && (line[j]==32 || line[j]==9) {
+            j=j+1;
+        }
+        if j==(long long)len(line) {
+            continue;
+        }
+        if have_prefix && pyi_starts_with(line,prefix) {
+            out.append(substr(line,(long long)len(prefix),
+                (long long)len(line)));
+        }else {
+            out.append(line);
+        }
+    }
+    if trailing_newline {out.append("\n");}
+    return move out;
+}
+// Prefix lines that contain non-whitespace (Python indent
+// default predicate); textwrap_indent_all prefixes every line
+// except a trailing empty fragment after a final newline.
+function pyi_textwrap_indent(text:string,prefix:string,all_lines:bool):String {
+    let lines=pyi2_lines(text);
+    let trailing_newline=len(text)>0 && text[len(text)-1]==10;
+    let out=String();
+    for i in range(0,lines.length()) {
+        if i>0 {out.append("\n");}
+        let line=lines.at(i);
+        let has_text=false;
+        for j in range(0,(long long)len(line)) {
+            if !pyi_textwrap_is_space_byte(line[j]) {has_text=true;}
+        }
+        if all_lines || has_text {out.append(prefix);}
+        out.append(line);
+    }
+    if trailing_newline {out.append("\n");}
+    return move out;
+}
+function textwrap_indent(text:string,prefix:string):String {
+    return pyi_textwrap_indent(text,prefix,false);
+}
+function textwrap_indent_all(text:string,prefix:string):String {
+    return pyi_textwrap_indent(text,prefix,true);
+}
+// Collapse whitespace, then truncate to width at a word boundary
+// with the placeholder (Python shorten; default " [...]").
+function textwrap_shorten(text:string,width:long long,placeholder:string):Result<String,int> {
+    if width<(long long)len(placeholder) {
+        return Result<String,int>.err(1);
+    }
+    // Collapse all whitespace runs to single spaces, trimmed.
+    let collapsed=String();
+    let pending_space=false;
+    for i in range(0,(long long)len(text)) {
+        let b=text[i];
+        if pyi_textwrap_is_space_byte(b) {
+            if collapsed.length()>0 {pending_space=true;}
+        }else {
+            if pending_space {
+                collapsed.append(" ");
+                pending_space=false;
+            }
+            collapsed.append_byte(b);
+        }
+    }
+    if collapsed.length()<=width {
+        return Result<String,int>.ok(move collapsed);
+    }
+    let room=width-(long long)len(placeholder);
+    // Keep whole words fitting in room; a single over-long first
+    // word is cut to room (Python behaviour via wrap).
+    let chunks=pyi_textwrap_chunks(collapsed.to_string(),false);
+    let out=String();
+    for i in range(0,chunks.length()) {
+        let chunk=chunks.at(i);
+        if out.length()+(long long)len(chunk)>room {
+            break;
+        }
+        out.append(chunk);
+    }
+    let end=out.length();
+    while end>0 && out.byte_at(end-1)==32 {end=end-1;}
+    let result=out.substring(0,end);
+    if result.length()==0 {
+        // Placeholder alone: its leading space is dropped.
+        let start:long long=0;
+        while start<(long long)len(placeholder)
+            && placeholder[start]==32 {
+            start=start+1;
+        }
+        return Result<String,int>.ok(String.from(
+            substr(placeholder,start,(long long)len(placeholder))));
+    }
+    result.append(placeholder);
+    return Result<String,int>.ok(move result);
+}
+function textwrap_shorten_default(text:string,width:long long):Result<String,int> {
+    return textwrap_shorten(text,width," [...]");
+}

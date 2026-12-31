@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: MIT
+// PEG parser combinators (item 13 tranche B, Blood
+// grammar row; clean-room Nox design, Blood not
+// executed or copied).
+//
+// A grammar is data: builder methods on PegGrammar
+// append expression nodes and return their node ids
+// (long long), and define_rule binds a name to a node.
+// Combinators compose already-built nodes (a child id
+// must be smaller than its parent's, which validate()
+// enforces, so the node graph is a DAG; recursion goes
+// through named rules via rule_ref). There are no
+// semantic actions and no closure-typed combinators:
+// the result of a parse is a capture tree (PegTree),
+// which the caller walks. That is the labelled shape
+// difference from a host-language combinator library.
+//
+// Builders: lit(text) literal bytes (empty matches
+// empty; lit_owned/char_class_owned take an owned
+// String for text containing NUL bytes), char_class(spec), any_char() one byte,
+// eof(), empty(), seq/choice (binary, plus seq3/seq4/
+// choice3/choice4 sugar), star/plus/opt, and_pred /
+// not_pred (lookahead; captures inside a predicate are
+// discarded), repeat_of(node,min,max) with max -1 for
+// unbounded, capture(name,node), rule_ref(name), and
+// the conveniences digit/alpha/alnum/space_char/ws.
+// Choice is ordered: the first alternative that matches
+// wins, even if a later one would match more (so
+// choice(lit("a"),lit("ab")) on "ab" consumes "a").
+// Repetition is possessive: star/plus/repeat consume as
+// many iterations as possible and never give any back.
+// An iteration that matches empty is kept once
+// (including its captures) and ends the repetition, so
+// star(empty()) terminates. Failure is atomic: a failed
+// seq/choice branch leaves no captures behind.
+//
+// Character classes are byte classes. Spec: optional
+// leading '^' negates; items are single bytes, ranges
+// "a-z", and escapes \d \w \s \D \W \S (ASCII only),
+// \n \t \r, and \<any other byte> for that byte
+// literally (\\ \] \- \^). Input is bytes: any_char and
+// classes match one byte, lit matches a byte sequence,
+// so UTF-8 text works through lit and through classes
+// that admit its bytes, but there are no Unicode
+// classes or codepoint semantics (labelled remainder).
+//
+// parse(rule,input) parses a prefix and returns the
+// capture tree with end_position(); parse_all also
+// requires the whole input to be consumed. The
+// parse_owned/parse_all_owned/parse_node_owned/
+// parse_node_all_owned variants take an owned String
+// input, which is how input containing NUL bytes is
+// passed (a string view cannot carry them). Errors are
+// must-use Result err PegError: code 1 parse failure
+// with pos = furthest position reached and expected =
+// the deduplicated set of terminals expected there
+// (literals quoted, classes in brackets), code 2
+// invalid grammar or unknown rule, code 3 left
+// recursion, code 4 a cap below exceeded. Failures
+// inside and_pred/not_pred do not contribute to the
+// expected set. validate() runs the grammar checks on
+// their own and is also run by every parse.
+//
+// Left recursion is rejected, not supported: validate()
+// computes nullable rules and left-corner rule edges
+// (through nullable prefixes and predicates) and
+// rejects any left-recursive cycle, direct or indirect,
+// with code 3. A runtime in-progress check is the
+// backstop. Rewrite left-recursive rules in the usual
+// PEG way (the arithmetic example does: expr is term
+// followed by a star of operator/term pairs).
+//
+// Memoization is packrat at rule granularity: each
+// (rule, position) pair is evaluated at most once per
+// parse, including its capture subtree, which is copied
+// out of the memo on a hit. Node-level expressions
+// outside rules are not memoized, and copying a large
+// captured subtree on many hits costs in proportion to
+// the subtree, so the worst case is bounded by the caps
+// below rather than being strictly linear in all cases
+// (labelled). Caps: input 65536 bytes, 4096 nodes, 256
+// rules, literal 1024 bytes, capture/rule name 128
+// bytes, evaluation depth 4096, 4000000 evaluation
+// steps, 262144 capture-tree nodes; exceeding any is
+// code 4, never a trap or an unbounded loop. Builder
+// methods return -1 when the node cap is exceeded, and
+// a grammar containing -1 child ids fails validate().
+// A PegGrammar carries its parse state, so one grammar
+// is not reentrant and not thread-safe; clone the
+// construction per thread (labelled).
+//
+// Example grammars: peg_arithmetic_grammar() (start
+// rule "arith": + - * / % with precedence, parentheses,
+// unary minus, integer/decimal numbers, whitespace
+// between tokens; captures expr/term/op/num/neg) and
+// peg_json_grammar() (start rule "json": objects,
+// arrays, strings with escapes including \uXXXX,
+// numbers, true/false/null; captures object/pair/
+// array/string/number/true/false/null). Both are
+// subsets, labelled: arithmetic has no exponent
+// notation, no unary plus and no functions; JSON
+// strings reject raw control bytes and lone surrogates
+// are not checked (the capture is the raw source text,
+// escapes are not decoded).
+// Split for the 1,200-line file cap (facade pattern
+// of std/http_depth2.nx): this file keeps the
+// example grammars, re-exporting (by transitive
+// import) std/grammar_core.nx (caps, kinds,
+// PegError, PegTree, class decoding, PegiValidator)
+// and std/grammar_peg.nx (PegGrammar). Import
+// "std/grammar.nx".
+import "grammar_core.nx";
+import "grammar_peg.nx";
+// ---- example grammars ----
+// Arithmetic with precedence. Start rule "arith".
+//   arith  := expr ws
+//   expr   := capture expr (term (ws op term)*)
+//   term   := capture term (factor (ws op factor)*)
+//   factor := ws (capture neg ("-" factor) | num |
+//             "(" expr ws ")")
+//   num    := capture num (digit+ ("." digit+)?)
+function peg_arithmetic_grammar():PegGrammar {
+    let g=PegGrammar();
+    let ws=g.ws();
+    let digit=g.digit();
+    let fraction=g.opt(g.seq(g.lit("."),g.plus(digit)));
+    let num=g.capture("num",
+        g.seq(g.plus(digit),fraction));
+    let expr_ref=g.rule_ref("expr");
+    let term_ref=g.rule_ref("term");
+    let factor_ref=g.rule_ref("factor");
+    let neg=g.capture("neg",g.seq(g.lit("-"),
+        factor_ref));
+    let paren=g.seq4(g.lit("("),expr_ref,ws,g.lit(")"));
+    let factor_body=g.seq(ws,g.choice3(neg,num,paren));
+    let defined_factor=g.define_rule("factor",
+        factor_body);
+    assert(defined_factor.is_ok(),"arith factor rule");
+    let term_op=g.capture("op",g.char_class("*/%"));
+    let term_tail=g.star(g.seq3(ws,term_op,factor_ref));
+    let term_body=g.capture("term",
+        g.seq(factor_ref,term_tail));
+    let defined_term=g.define_rule("term",term_body);
+    assert(defined_term.is_ok(),"arith term rule");
+    let expr_op=g.capture("op",g.char_class("+-"));
+    let expr_tail=g.star(g.seq3(ws,expr_op,term_ref));
+    let expr_body=g.capture("expr",
+        g.seq(term_ref,expr_tail));
+    let defined_expr=g.define_rule("expr",expr_body);
+    assert(defined_expr.is_ok(),"arith expr rule");
+    let arith_body=g.seq(expr_ref,ws);
+    let defined_arith=g.define_rule("arith",arith_body);
+    assert(defined_arith.is_ok(),"arith rule");
+    return move g;
+}
+
+// JSON subset. Start rule "json".
+//   json   := value ws
+//   value  := ws (object | array | string | number |
+//             true | false | null)
+//   object := capture object ("{" ws (pair
+//             (ws "," pair)*)? ws "}")
+//   pair   := capture pair (ws string ws ":" value)
+//   array  := capture array ("[" ws (value
+//             (ws "," value)*)? ws "]")
+//   string := capture string (quote (escape |
+//             plain)* quote), plain excludes quote,
+//             backslash and control bytes below 32
+//   number := capture number ("-"? ("0" |
+//             [1-9] digit*) ("." digit+)?
+//             ([eE] [+-]? digit+)?)
+function peg_json_grammar():PegGrammar {
+    let g=PegGrammar();
+    let ws=g.ws();
+    let digit=g.digit();
+    let hex=g.char_class("0-9A-Fa-f");
+    let unicode_escape=g.seq(g.lit("\\u"),
+        g.seq4(hex,hex,hex,hex));
+    let simple_escape=g.seq(g.lit("\\"),
+        g.char_class("\"\\\\/bfnrt"));
+    let escape=g.choice(unicode_escape,simple_escape);
+    let control_spec=String();
+    control_spec.append_byte((unsigned char)0);
+    control_spec.append("-");
+    control_spec.append_byte((unsigned char)31);
+    let control=g.char_class_owned(move control_spec);
+    let plain=g.seq3(
+        g.not_pred(g.char_class("\"\\\\")),
+        g.not_pred(control),g.any_char());
+    let string_body=g.capture("string",g.seq3(
+        g.lit("\""),g.star(g.choice(escape,plain)),
+        g.lit("\"")));
+    let defined_string=g.define_rule("string",
+        string_body);
+    assert(defined_string.is_ok(),"json string rule");
+    let int_part=g.choice(g.lit("0"),
+        g.seq(g.char_class("1-9"),g.star(digit)));
+    let frac_part=g.opt(g.seq(g.lit("."),
+        g.plus(digit)));
+    let exp_part=g.opt(g.seq3(g.char_class("eE"),
+        g.opt(g.char_class("+-")),g.plus(digit)));
+    let number_body=g.capture("number",g.seq4(
+        g.opt(g.lit("-")),int_part,frac_part,exp_part));
+    let true_body=g.capture("true",g.lit("true"));
+    let false_body=g.capture("false",g.lit("false"));
+    let null_body=g.capture("null",g.lit("null"));
+    let value_ref=g.rule_ref("value");
+    let pair_ref=g.rule_ref("pair");
+    let object_ref=g.rule_ref("object");
+    let array_ref=g.rule_ref("array");
+    let string_ref=g.rule_ref("string");
+    let pair_body=g.capture("pair",g.seq(
+        g.seq4(ws,string_ref,ws,g.lit(":")),value_ref));
+    let defined_pair=g.define_rule("pair",pair_body);
+    assert(defined_pair.is_ok(),"json pair rule");
+    let object_tail=g.star(g.seq3(ws,g.lit(","),
+        pair_ref));
+    let object_body=g.capture("object",g.seq4(
+        g.lit("{"),ws,
+        g.opt(g.seq(pair_ref,object_tail)),
+        g.seq(ws,g.lit("}"))));
+    let defined_object=g.define_rule("object",
+        object_body);
+    assert(defined_object.is_ok(),"json object rule");
+    let array_tail=g.star(g.seq3(ws,g.lit(","),
+        value_ref));
+    let array_body=g.capture("array",g.seq4(
+        g.lit("["),ws,
+        g.opt(g.seq(value_ref,array_tail)),
+        g.seq(ws,g.lit("]"))));
+    let defined_array=g.define_rule("array",
+        array_body);
+    assert(defined_array.is_ok(),"json array rule");
+    let containers=g.choice4(object_ref,array_ref,
+        string_ref,number_body);
+    let literals=g.choice3(true_body,false_body,
+        null_body);
+    let value_body=g.seq(ws,g.choice(containers,
+        literals));
+    let defined_value=g.define_rule("value",
+        value_body);
+    assert(defined_value.is_ok(),"json value rule");
+    let json_body=g.seq(value_ref,ws);
+    let defined_json=g.define_rule("json",json_body);
+    assert(defined_json.is_ok(),"json rule");
+    return move g;
+}

@@ -1,0 +1,798 @@
+// SPDX-License-Identifier: MIT
+import "string.nx";
+import "outcome.nx";
+import "regex_unicode_tables.nx";
+
+// Unicode regex core: flags, generated-table lookup,
+// strict UTF-8 decoding, property query helpers and
+// the character-class builder. Split from
+// std/regex_unicode.nx for the 1,200-line file cap;
+// import "std/regex_unicode.nx" for the full surface
+// (the design contract is documented there). This
+// file is not a standalone entry point, though
+// importing it directly also works.
+
+function ure_flag_ignorecase():long long {return 2;}
+function ure_flag_multiline():long long {return 8;}
+function ure_flag_dotall():long long {return 16;}
+function ure_flag_ascii():long long {return 256;}
+function ure_unicode_version():string {return "15.0.0";}
+
+// ---- generated-table lookup ----
+// Blobs are held in fields and indexed in place with
+// text_byte; passing a legacy string blob by value copies
+// it (see the warning in std/unicode.nx), so no method
+// here takes a blob argument.
+class UreTables {
+    private let cat_blob:string;
+    private let cat_len:long long;
+    private let script_blob:string;
+    private let script_len:long long;
+    private let ranges_blob:string;
+    private let ranges_len:long long;
+    private let fold_fwd:string;
+    private let fold_fwd_len:long long;
+    private let fold_rev:string;
+    private let fold_rev_len:long long;
+    private let range_start:Vector<long long>;
+    private let range_count:Vector<long long>;
+    public constructor(cat_blob:string,cat_len:long long,
+            script_blob:string,script_len:long long,
+            ranges_blob:string,ranges_len:long long,
+            fold_fwd:string,fold_fwd_len:long long,
+            fold_rev:string,fold_rev_len:long long,
+            range_start:Vector<long long>,
+            range_count:Vector<long long>) {
+        self.cat_blob=cat_blob;
+        self.cat_len=cat_len;
+        self.script_blob=script_blob;
+        self.script_len=script_len;
+        self.ranges_blob=ranges_blob;
+        self.ranges_len=ranges_len;
+        self.fold_fwd=fold_fwd;
+        self.fold_fwd_len=fold_fwd_len;
+        self.fold_rev=fold_rev;
+        self.fold_rev_len=fold_rev_len;
+        self.range_start=move range_start;
+        self.range_count=move range_count;
+    }
+    public static function create():UreTables {
+        let cat=ure_table_category();
+        let script=ure_table_script();
+        let ranges=ure_table_ranges();
+        let fwd=ure_table_fold_fwd();
+        let rev=ure_table_fold_rev();
+        let starts=Vector<long long>();
+        let counts=Vector<long long>();
+        // Offsets blob: "start,count;start,count;..." for
+        // prop ids 0 digit 1 word 2 space 3 Alphabetic
+        // 4 Uppercase 5 Lowercase 6 White_Space 7 ID_Start
+        // 8 ID_Continue 9 XID_Start 10 XID_Continue.
+        let offsets=ure_ranges_offsets();
+        let n=(long long)len(offsets);
+        let value:long long=0;
+        let which:long long=0;
+        for i in range(0,n+1) {
+            let b:long long=59;
+            if i<n {b=(long long)text_byte(offsets,i,n);}
+            if b==44 || b==59 {
+                if which==0 {
+                    starts.push(value);
+                    which=1;
+                }else {
+                    counts.push(value);
+                    which=0;
+                }
+                value=0;
+            }else {
+                value=value*10+(b-48);
+            }
+        }
+        return UreTables(cat,ure_table_category_len(),
+            script,ure_table_script_len(),
+            ranges,ure_table_ranges_len(),
+            fwd,ure_table_fold_fwd_len(),
+            rev,ure_table_fold_rev_len(),
+            move starts,move counts);
+    }
+    private const function hex6(blob:string,blob_len:long long,
+            at:long long):long long {
+        let value:long long=0;
+        for i in range(0,6) {
+            let digit=(long long)text_byte(blob,at+i,blob_len)-48;
+            if digit>9 {digit=digit-39;}
+            value=value*16+digit;
+        }
+        return value;
+    }
+    private const function hex2(blob:string,blob_len:long long,
+            at:long long):long long {
+        let value:long long=0;
+        for i in range(0,2) {
+            let digit=(long long)text_byte(blob,at+i,blob_len)-48;
+            if digit>9 {digit=digit-39;}
+            value=value*16+digit;
+        }
+        return value;
+    }
+    // 14-char records (lo,hi,value): value for cp, or -1
+    // when cp is outside every record (script gaps are
+    // Unknown; category records cover the whole range).
+    private const function range_value(blob:string,
+            blob_len:long long,cp:long long):long long {
+        let count=blob_len/14;
+        let lo:long long=0;
+        let hi=count;
+        let found:long long=-1;
+        while lo<hi {
+            let mid=(lo+hi)/2;
+            if self.hex6(blob,blob_len,mid*14)<=cp {
+                found=mid;
+                lo=mid+1;
+            }else {hi=mid;}
+        }
+        if found<0 {return -1;}
+        if cp>self.hex6(blob,blob_len,found*14+6) {
+            return -1;
+        }
+        return self.hex2(blob,blob_len,found*14+12);
+    }
+    public const function category_id(cp:long long):long long {
+        if cp<0 || cp>1114111 {return -1;}
+        return self.range_value(self.cat_blob,self.cat_len,cp);
+    }
+    public const function script_id(cp:long long):long long {
+        if cp<0 || cp>1114111 {return -1;}
+        return self.range_value(self.script_blob,
+            self.script_len,cp);
+    }
+    // Membership in combined-ranges prop `prop` (ids above).
+    public const function in_prop(prop:long long,
+            cp:long long):bool {
+        if cp<0 || cp>1114111 {return false;}
+        let start=self.range_start.at(prop);
+        let count=self.range_count.at(prop);
+        let lo=start;
+        let hi=start+count;
+        let found:long long=-1;
+        while lo<hi {
+            let mid=(lo+hi)/2;
+            if self.hex6(self.ranges_blob,self.ranges_len,
+                    mid*14)<=cp {
+                found=mid;
+                lo=mid+1;
+            }else {hi=mid;}
+        }
+        if found<0 {return false;}
+        return cp<=self.hex6(self.ranges_blob,self.ranges_len,
+            found*14+6);
+    }
+    // Simple case folding of cp (identity when unmapped).
+    public const function fold(cp:long long):long long {
+        let count=self.fold_fwd_len/12;
+        let lo:long long=0;
+        let hi=count;
+        while lo<hi {
+            let mid=(lo+hi)/2;
+            let key=self.hex6(self.fold_fwd,self.fold_fwd_len,
+                mid*12);
+            if key<cp {lo=mid+1;}
+            else {if key>cp {hi=mid;}
+            else {
+                return self.hex6(self.fold_fwd,
+                    self.fold_fwd_len,mid*12+6);
+            }}
+        }
+        return cp;
+    }
+    // Append every cp whose simple fold is `folded`
+    // (excluding the folded codepoint itself unless it
+    // also folds to itself through a mapping, which the
+    // table does not contain).
+    public const function fold_members(folded:long long)
+            :Vector<long long> {
+        let out=Vector<long long>();
+        let count=self.fold_rev_len/12;
+        let lo:long long=0;
+        let hi=count;
+        while lo<hi {
+            let mid=(lo+hi)/2;
+            let key=self.hex6(self.fold_rev,self.fold_rev_len,
+                mid*12);
+            if key<folded {lo=mid+1;}
+            else {hi=mid;}
+        }
+        let i=lo;
+        while i<count {
+            let key=self.hex6(self.fold_rev,self.fold_rev_len,
+                i*12);
+            if key!=folded {break;}
+            out.push(self.hex6(self.fold_rev,self.fold_rev_len,
+                i*12+6));
+            i=i+1;
+        }
+        return move out;
+    }
+}
+
+// The i-th '|'-separated segment of a names blob, as an
+// owned String. Compile-time / helper use only.
+function ure_name_segment(blob:string,index:long long):String {
+    let out=String();
+    let n=(long long)len(blob);
+    let segment:long long=0;
+    for i in range(0,n) {
+        let b=text_byte(blob,i,n);
+        if b==124 {
+            segment=segment+1;
+            continue;
+        }
+        if segment==index {out.append_byte(b);}
+    }
+    return move out;
+}
+function ure_name_count(blob:string):long long {
+    let n=(long long)len(blob);
+    if n==0 {return 0;}
+    let count:long long=1;
+    for i in range(0,n) {
+        if text_byte(blob,i,n)==124 {count=count+1;}
+    }
+    return count;
+}
+// Loose property-name equality (UTS #18): ASCII case
+// folded, spaces/underscores/hyphens ignored.
+function ure_loose_equal(a:String,b:String):bool {
+    let i:long long=0;
+    let j:long long=0;
+    while true {
+        while i<a.length() {
+            let c=a.byte_at(i);
+            if c==32 || c==95 || c==45 {i=i+1;}
+            else {break;}
+        }
+        while j<b.length() {
+            let c=b.byte_at(j);
+            if c==32 || c==95 || c==45 {j=j+1;}
+            else {break;}
+        }
+        if i>=a.length() || j>=b.length() {
+            return i>=a.length() && j>=b.length();
+        }
+        let ca=(long long)a.byte_at(i);
+        let cb=(long long)b.byte_at(j);
+        if ca>=65 && ca<=90 {ca=ca+32;}
+        if cb>=65 && cb<=90 {cb=cb+32;}
+        if ca!=cb {return false;}
+        i=i+1;
+        j=j+1;
+    }
+    return true;
+}
+// Index of `name` in a names blob under loose matching,
+// or -1. Single pass over the blob (segment extraction
+// per candidate was quadratic in blob size). Empty
+// segments never match.
+function ure_name_index(blob:string,name:String):long long {
+    let n=(long long)len(blob);
+    let segment:long long=0;
+    let seg_start:long long=0;
+    let i:long long=0;
+    while i<=n {
+        if i==n || text_byte(blob,i,n)==124 {
+            if i>seg_start {
+                let candidate=String();
+                for k in range(seg_start,i) {
+                    candidate.append_byte(
+                        text_byte(blob,k,n));
+                }
+                if ure_loose_equal(move candidate,
+                        name.clone()) {
+                    return segment;
+                }
+            }
+            segment=segment+1;
+            seg_start=i+1;
+        }
+        i=i+1;
+    }
+    return -1;
+}
+// Segment helpers for an owned '|'-joined names blob
+// (group names; segment 0 is group 0, always empty).
+// The blob is consumed; callers clone() first. Returns an
+// empty String when index is past the last segment.
+function ure_blob_segment(blob:String,index:long long):String {
+    let out=String();
+    let segment:long long=0;
+    for i in range(0,blob.length()) {
+        let b=blob.byte_at(i);
+        if b==124 {
+            segment=segment+1;
+            continue;
+        }
+        if segment==index {out.append_byte(b);}
+    }
+    return move out;
+}
+function ure_blob_name_index(blob:String,name:string)
+        :long long {
+    let segments:long long=1;
+    for i in range(0,blob.length()) {
+        if blob.byte_at(i)==124 {segments=segments+1;}
+    }
+    for i in range(0,segments) {
+        let segment=ure_blob_segment(blob.clone(),i);
+        if segment.length()>0 && segment.equals_text(name) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Strict UTF-8 decode into codepoints plus byte offsets
+// (offsets has one extra entry: the total byte length).
+// Returns false on any invalid sequence (overlong,
+// surrogate, above U+10FFFF, stray continuation,
+// truncated), matching Python bytes.decode("utf-8").
+class UreDecoded {
+    public let ok:bool;
+    public let cps:Vector<long long>;
+    public let offsets:Vector<long long>;
+    public constructor(ok:bool,cps:Vector<long long>,
+            offsets:Vector<long long>) {
+        self.ok=ok;
+        self.cps=move cps;
+        self.offsets=move offsets;
+    }
+}
+function ure_decode(text:String):UreDecoded {
+    let cps=Vector<long long>();
+    let offsets=Vector<long long>();
+    let n=text.length();
+    let pos:long long=0;
+    while pos<n {
+        offsets.push(pos);
+        let b0=(long long)text.byte_at(pos);
+        if b0<128 {
+            cps.push(b0);
+            pos=pos+1;
+            continue;
+        }
+        let width:long long=0;
+        let cp:long long=0;
+        let lo2:long long=128;
+        let hi2:long long=191;
+        if b0>=194 && b0<=223 {
+            width=2;cp=b0-192;
+        }
+        if b0>=224 && b0<=239 {
+            width=3;cp=b0-224;
+            if b0==224 {lo2=160;}
+            if b0==237 {hi2=159;}
+        }
+        if b0>=240 && b0<=244 {
+            width=4;cp=b0-240;
+            if b0==240 {lo2=144;}
+            if b0==244 {hi2=143;}
+        }
+        if width==0 {return UreDecoded(false,move cps,move offsets);}
+        if pos+width>n {return UreDecoded(false,move cps,move offsets);}
+        let b1=(long long)text.byte_at(pos+1);
+        if b1<lo2 || b1>hi2 {return UreDecoded(false,move cps,move offsets);}
+        cp=cp*64+(b1-128);
+        for i in range(2,width) {
+            let b=(long long)text.byte_at(pos+i);
+            if b<128 || b>191 {return UreDecoded(false,move cps,move offsets);}
+            cp=cp*64+(b-128);
+        }
+        cps.push(cp);
+        pos=pos+width;
+    }
+    offsets.push(n);
+    return UreDecoded(true,move cps,move offsets);
+}
+function ure_is_scalar(cp:long long):bool {
+    return cp>=0 && cp<=1114111
+        && !(cp>=55296 && cp<=57343);
+}
+
+// Property query helpers (each builds a table view; the
+// blobs are literals, so this is length scans, not table
+// copies -- still, prefer the compiled regex for hot
+// paths). Empty String for a non-scalar codepoint.
+function ure_category(cp:long long):String {
+    if !ure_is_scalar(cp) {return String();}
+    let tables=UreTables.create();
+    let id=tables.category_id(cp);
+    if id<0 {return String();}
+    return ure_name_segment(ure_category_names(),id);
+}
+function ure_script(cp:long long):String {
+    if !ure_is_scalar(cp) {return String();}
+    let tables=UreTables.create();
+    let id=tables.script_id(cp);
+    if id<0 {
+        // Gaps in the Script table are Unknown.
+        return String.from("Unknown");
+    }
+    return ure_name_segment(ure_script_names(),id);
+}
+function ure_simple_fold(cp:long long):long long {
+    if !ure_is_scalar(cp) {return cp;}
+    let tables=UreTables.create();
+    return tables.fold(cp);
+}
+function ure_is_digit_cp(cp:long long):bool {
+    let tables=UreTables.create();
+    return tables.in_prop(0,cp);
+}
+function ure_is_word_cp(cp:long long):bool {
+    let tables=UreTables.create();
+    return tables.in_prop(1,cp);
+}
+function ure_is_space_cp(cp:long long):bool {
+    let tables=UreTables.create();
+    return tables.in_prop(2,cp);
+}
+
+// Major category index for a category id, in the order
+// L M N P S Z C. Id order is the generator's CATS_FULL:
+// Lu Ll Lt Lm Lo | Mn Mc Me | Nd Nl No |
+// Pc Pd Ps Pe Pi Pf Po | Sm Sc Sk So | Zs Zl Zp |
+// Cc Cf Cs Co Cn.
+function ure_category_major(cat_id:long long):long long {
+    if cat_id<0 {return 6;}
+    if cat_id<=4 {return 0;}
+    if cat_id<=7 {return 1;}
+    if cat_id<=10 {return 2;}
+    if cat_id<=17 {return 3;}
+    if cat_id<=21 {return 4;}
+    if cat_id<=24 {return 5;}
+    return 6;
+}
+
+// Append one scalar to a String as UTF-8 (caller has
+// validated it).
+function ure_append_cp(out:String,cp:long long):String {
+    if cp<128 {
+        out.append_byte((unsigned char)cp);
+        return move out;
+    }
+    if cp<2048 {
+        out.append_byte((unsigned char)(192+cp/64));
+        out.append_byte((unsigned char)(128+cp%64));
+        return move out;
+    }
+    if cp<65536 {
+        out.append_byte((unsigned char)(224+cp/4096));
+        out.append_byte((unsigned char)(128+(cp/64)%64));
+        out.append_byte((unsigned char)(128+cp%64));
+        return move out;
+    }
+    out.append_byte((unsigned char)(240+cp/262144));
+    out.append_byte((unsigned char)(128+(cp/4096)%64));
+    out.append_byte((unsigned char)(128+(cp/64)%64));
+    out.append_byte((unsigned char)(128+cp%64));
+    return move out;
+}
+// Compact form for property-name matching: ASCII
+// lowercased, spaces/underscores/hyphens dropped.
+function ure_normalize_name(name:String):String {
+    let out=String();
+    for i in range(0,name.length()) {
+        let b=(long long)name.byte_at(i);
+        if b==32 || b==95 || b==45 {continue;}
+        if b>=65 && b<=90 {b=b+32;}
+        out.append_byte((unsigned char)b);
+    }
+    return move out;
+}
+
+// Flat (lo,hi) ASCII ranges for a POSIX class name
+// (normalized: lowercase, no separators), empty when
+// unknown. Same definitions as regex_linear.
+function ure_posix_ranges(name:string):Vector<long long> {
+    let out=Vector<long long>();
+    if name=="alpha" {
+        out.push(65);out.push(90);out.push(97);out.push(122);
+        return move out;
+    }
+    if name=="digit" {out.push(48);out.push(57);return move out;}
+    if name=="alnum" {
+        out.push(48);out.push(57);out.push(65);out.push(90);
+        out.push(97);out.push(122);
+        return move out;
+    }
+    if name=="upper" {out.push(65);out.push(90);return move out;}
+    if name=="lower" {out.push(97);out.push(122);return move out;}
+    if name=="space" {
+        out.push(9);out.push(13);out.push(32);out.push(32);
+        return move out;
+    }
+    if name=="blank" {
+        out.push(9);out.push(9);out.push(32);out.push(32);
+        return move out;
+    }
+    if name=="xdigit" {
+        out.push(48);out.push(57);out.push(65);out.push(70);
+        out.push(97);out.push(102);
+        return move out;
+    }
+    if name=="word" {
+        out.push(48);out.push(57);out.push(65);out.push(90);
+        out.push(95);out.push(95);out.push(97);out.push(122);
+        return move out;
+    }
+    if name=="ascii" {out.push(0);out.push(127);return move out;}
+    if name=="cntrl" {
+        out.push(0);out.push(31);out.push(127);out.push(127);
+        return move out;
+    }
+    if name=="print" {out.push(32);out.push(126);return move out;}
+    if name=="graph" {out.push(33);out.push(126);return move out;}
+    if name=="punct" {
+        out.push(33);out.push(47);out.push(58);out.push(64);
+        out.push(91);out.push(96);out.push(123);out.push(126);
+        return move out;
+    }
+    return move out;
+}
+
+// Character-class builder: owns the class/range
+// vectors a compiled program carries (class_off/
+// class_len/class_neg index range_lo/range_hi;
+// negative range_lo encodes a property item, see
+// add_property) and resolves \p{...} property specs
+// into them. Split out of UreCompiler
+// (std/regex_unicode_parse.nx) for the 1,200-line
+// file cap; error carries the resolve_property
+// failure code (1 malformed, 2 unsupported) for the
+// parser to adopt. Internal: import
+// "std/regex_unicode.nx".
+class UreClassBuilder {
+    public let class_off:Vector<long long>;
+    public let class_len:Vector<long long>;
+    public let class_neg:Vector<long long>;
+    public let range_lo:Vector<long long>;
+    public let range_hi:Vector<long long>;
+    public let error:long long;
+    public constructor() {
+        self.class_off=Vector<long long>();
+        self.class_len=Vector<long long>();
+        self.class_neg=Vector<long long>();
+        self.range_lo=Vector<long long>();
+        self.range_hi=Vector<long long>();
+        self.error=0;
+    }
+    public function new_class(negate:bool):long long {
+        self.class_off.push(self.range_lo.length());
+        self.class_len.push(0);
+        let neg:long long=0;
+        if negate {neg=1;}
+        self.class_neg.push(neg);
+        return self.class_off.length()-1;
+    }
+    public function add_range(id:long long,lo:long long,
+            hi:long long):void {
+        self.range_lo.push(lo);
+        self.range_hi.push(hi);
+        self.class_len.set(id,self.class_len.at(id)+1);
+    }
+    // Property item: kind 1 category (id 0..29 or
+    // 30+major), 2 script id, 3 derived id 0..7,
+    // 4 perl class id 0..5 (see UnicodeRegex.item_matches).
+    public function add_property(id:long long,kind:long long,
+            prop_id:long long,negate:bool):void {
+        let neg:long long=0;
+        if negate {neg=1;}
+        let code=kind*10000+prop_id*2+neg;
+        self.add_range(id,-code,0);
+    }
+    // Add flat (lo,hi) ranges, or their complement within
+    // 0..U+10FFFF when negate (for \p{^ASCII} and friends,
+    // where a single item cannot carry the negation).
+    public function add_ranges(id:long long,
+            ranges:Vector<long long>,negate:bool):void {
+        if !negate {
+            let k:long long=0;
+            while k+1<ranges.length() {
+                self.add_range(id,ranges.at(k),
+                    ranges.at(k+1));
+                k=k+2;
+            }
+            return;
+        }
+        let next_lo:long long=0;
+        let k:long long=0;
+        while k+1<ranges.length() {
+            let lo=ranges.at(k);
+            let hi=ranges.at(k+1);
+            if lo>next_lo {
+                self.add_range(id,next_lo,lo-1);
+            }
+            if hi+1>next_lo {next_lo=hi+1;}
+            k=k+2;
+        }
+        if next_lo<=1114111 {
+            self.add_range(id,next_lo,1114111);
+        }
+    }
+    public function resolve_property(id:long long,
+            spec:String,negate_outer:bool):void {
+        let negate=negate_outer;
+        let body_start:long long=0;
+        if spec.length()>0 && spec.byte_at(0)==94 {
+            negate=!negate;
+            body_start=1;
+        }
+        // Split key=value at the first '='.
+        let eq:long long=-1;
+        for i in range(body_start,spec.length()) {
+            if spec.byte_at(i)==61 {eq=i;break;}
+        }
+        let key_end=body_start;
+        let value_start=body_start;
+        if eq>=0 {
+            key_end=eq;
+            value_start=eq+1;
+        }
+        let key=spec.substring(body_start,key_end);
+        let value=spec.substring(value_start,spec.length());
+        let nkey=ure_normalize_name(move key);
+        let nvalue=ure_normalize_name(move value);
+        if nvalue.length()==0 {self.error=1;return;}
+        if nkey.length()==0 {
+            if self.resolve_bare(id,nvalue.clone(),negate) {return;}
+            // \p{IsGreek} form, then \p{In...} blocks.
+            if nvalue.length()>2
+                    && nvalue.byte_at(0)==105
+                    && nvalue.byte_at(1)==115 {
+                let rest=nvalue.substring(2,nvalue.length());
+                if self.resolve_bare(id,move rest,negate) {
+                    return;
+                }
+            }
+            if nvalue.length()>2
+                    && nvalue.byte_at(0)==105
+                    && nvalue.byte_at(1)==110 {
+                self.error=2;
+                return;
+            }
+            self.error=1;
+            return;
+        }
+        if nkey.equals_text("gc")
+                || nkey.equals_text("generalcategory") {
+            if self.resolve_category(id,move nvalue,negate) {
+                return;
+            }
+            self.error=1;
+            return;
+        }
+        if nkey.equals_text("sc")
+                || nkey.equals_text("script") {
+            if self.resolve_script(id,move nvalue,negate) {
+                return;
+            }
+            self.error=1;
+            return;
+        }
+        if nkey.equals_text("scx")
+                || nkey.equals_text("scriptextension")
+                || nkey.equals_text("scriptextensions") {
+            self.error=2;
+            return;
+        }
+        self.error=1;
+    }
+    // Bare \p{value}: category, derived, special, script.
+    public function resolve_bare(id:long long,
+            nvalue:String,negate:bool):bool {
+        if self.resolve_category(id,nvalue.clone(),negate) {
+            return true;
+        }
+        let derived:long long=-1;
+        if nvalue.equals_text("alpha")
+                || nvalue.equals_text("alphabetic") {
+            derived=0;
+        }
+        if nvalue.equals_text("uppercase") {derived=1;}
+        if nvalue.equals_text("lowercase") {derived=2;}
+        if nvalue.equals_text("whitespace") {derived=3;}
+        if nvalue.equals_text("idstart") {derived=4;}
+        if nvalue.equals_text("idcontinue") {derived=5;}
+        if nvalue.equals_text("xidstart") {derived=6;}
+        if nvalue.equals_text("xidcontinue") {derived=7;}
+        if derived>=0 {
+            self.add_property(id,3,derived,negate);
+            return true;
+        }
+        if nvalue.equals_text("ascii") {
+            let ranges=Vector<long long>();
+            ranges.push(0);ranges.push(127);
+            self.add_ranges(id,move ranges,negate);
+            return true;
+        }
+        if nvalue.equals_text("any") {
+            let ranges=Vector<long long>();
+            ranges.push(0);ranges.push(1114111);
+            self.add_ranges(id,move ranges,negate);
+            return true;
+        }
+        if nvalue.equals_text("assigned") {
+            let cn=ure_name_index(ure_category_names(),
+                String.from("Cn"));
+            self.add_property(id,1,cn,!negate);
+            return true;
+        }
+        if nvalue.equals_text("digit") {
+            self.add_property(id,4,0,negate);
+            return true;
+        }
+        if nvalue.equals_text("word") {
+            self.add_property(id,4,1,negate);
+            return true;
+        }
+        if nvalue.equals_text("space") {
+            self.add_property(id,4,2,negate);
+            return true;
+        }
+        // Remaining POSIX names as ASCII ranges (labelled;
+        // alpha/upper/lower/digit/word/space above are the
+        // Unicode forms).
+        let posix=ure_posix_ranges(nvalue.to_string());
+        if posix.length()>0 {
+            self.add_ranges(id,move posix,negate);
+            return true;
+        }
+        return self.resolve_script(id,move nvalue,negate);
+    }
+    public function resolve_category(id:long long,
+            nvalue:String,negate:bool):bool {
+        let major:long long=-1;
+        if nvalue.equals_text("l")
+                || nvalue.equals_text("letter") {major=0;}
+        if nvalue.equals_text("m")
+                || nvalue.equals_text("mark") {major=1;}
+        if nvalue.equals_text("n")
+                || nvalue.equals_text("number") {major=2;}
+        if nvalue.equals_text("p")
+                || nvalue.equals_text("punctuation") {
+            major=3;
+        }
+        if nvalue.equals_text("s")
+                || nvalue.equals_text("symbol") {major=4;}
+        if nvalue.equals_text("z")
+                || nvalue.equals_text("separator") {
+            major=5;
+        }
+        if nvalue.equals_text("c")
+                || nvalue.equals_text("other") {major=6;}
+        if major>=0 {
+            self.add_property(id,1,30+major,negate);
+            return true;
+        }
+        let cat=ure_name_index(ure_category_names(),
+            nvalue.clone());
+        if cat<0 {
+            cat=ure_name_index(ure_category_long_names(),
+                nvalue.clone());
+        }
+        if cat<0 {return false;}
+        self.add_property(id,1,cat,negate);
+        return true;
+    }
+    public function resolve_script(id:long long,
+            nvalue:String,negate:bool):bool {
+        let script=ure_name_index(ure_script_names(),
+            nvalue.clone());
+        if script<0 {
+            script=ure_name_index(ure_script_aliases(),
+                nvalue.clone());
+        }
+        if script<0 {return false;}
+        self.add_property(id,2,script,negate);
+        return true;
+    }
+}

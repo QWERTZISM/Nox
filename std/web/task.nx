@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+// Go-style concurrency API (0.68): spawn tasks on OS threads,
+// typed channels, select over channels with timeout, and
+// context cancellation/deadlines. Nox has no closures: a task
+// target is a plain function receiving one long long index
+// (into caller statics), same documented shape as threading.
+// The HTTP server itself uses the reactor+supervisor model
+// (WEB.md spike); tasks are for background work in handlers.
+import "../nx/threading.nx";
+import "../nx/queue.nx";
+import "../nx/time.nx";
+
+class WebTask {
+    public let thread:PyThread;
+    public constructor(target:PyThreadTarget,index:long long) {
+        self.thread=threading_thread(target,index,"web-task");
+    }
+    public function start():Result<long long,int> {
+        return self.thread.start();
+    }
+    public function join(timeout_ms:long long):Result<long long,int> {
+        return self.thread.join(timeout_ms);
+    }
+    public function is_alive():bool {return self.thread.is_alive();}
+}
+function web_spawn(target:PyThreadTarget,
+                   index:long long):Result<WebTask,int> {
+    let task=WebTask(target,index);
+    let started=task.start();
+    if started.is_err() {
+        return Result<WebTask,int>.err(started.unwrap_err());
+    }
+    return Result<WebTask,int>.ok(move task);
+}
+
+// Channel<T>: bounded (cap>0) or unbounded (cap=0), Go-like
+// send/recv with timeout variants and close. Send/Sync (0.79):
+// the queue lock makes WebChannel<T> Send+Sync exactly when T
+// is Send (derived through PyQueue's Sync impl); send/recv are
+// checked channel boundaries, so a !Send payload is rejected.
+class WebChannel<T> {
+    public let queue:PyQueue<T>;
+    public let closed_flag:PyEvent;
+    public constructor(capacity:long long) {
+        self.queue=PyQueue<T>(capacity);
+        self.closed_flag=PyEvent();
+    }
+    public function send(value:T):Result<long long,int> {
+        if self.closed_flag.is_set() {
+            return Result<long long,int>.err(32);
+        }
+        return self.queue.put(move value,-1);
+    }
+    public function send_timeout(value:T,
+                                 timeout_ms:long long):Result<long long,int> {
+        if self.closed_flag.is_set() {
+            return Result<long long,int>.err(32);
+        }
+        return self.queue.put(move value,timeout_ms);
+    }
+    public function try_send(value:T):Result<long long,int> {
+        if self.closed_flag.is_set() {
+            return Result<long long,int>.err(32);
+        }
+        return self.queue.put_nowait(move value);
+    }
+    public function recv():Result<T,int> {
+        return self.queue.get(-1);
+    }
+    public function recv_timeout(timeout_ms:long long):Result<T,int> {
+        return self.queue.get(timeout_ms);
+    }
+    public function try_recv():Result<T,int> {
+        return self.queue.get_nowait();
+    }
+    public function close():void {self.closed_flag.set();}
+    public function is_closed():bool {
+        return self.closed_flag.is_set();
+    }
+    public function length():long long {return self.queue.qsize();}
+}
+// Select over two long long channels: returns 0/1 for the
+// channel that delivered, -1 timeout; value via out vector.
+// Returns channel index in high bits: result = index*2^32 +
+// (value mod 2^32); -1 timeout. Values must fit in 32 bits.
+function web_select2(a:WebChannel<long long>,
+                     b:WebChannel<long long>,
+                     timeout_ms:long long):long long {
+    let deadline=web_task_now_ms()+timeout_ms;
+    while true {
+        let first=a.try_recv();
+        if first.is_ok() {
+            return first.unwrap()%4294967296;
+        }
+        let second=b.try_recv();
+        if second.is_ok() {
+            return 4294967296+second.unwrap()%4294967296;
+        }
+        if timeout_ms>=0 && web_task_now_ms()>=deadline {return -1;}
+        let _slept=time_sleep(0.001);
+    }
+    return -1;
+}
+function web_task_now_ms():long long {
+    return time_monotonic_ns()/1000000;
+}
+
+// Context: cancellation + deadline (Go context.Context subset).
+class WebContextToken {
+    public let cancelled:PyEvent;
+    public let deadline_ms:long long;
+    public constructor(deadline_ms:long long) {
+        self.cancelled=PyEvent();
+        self.deadline_ms=deadline_ms;
+    }
+    public function cancel():void {self.cancelled.set();}
+    public function is_cancelled():bool {
+        if self.cancelled.is_set() {return true;}
+        return self.deadline_ms>0
+            && web_task_now_ms()>=self.deadline_ms;
+    }
+    public function remaining_ms():long long {
+        if self.deadline_ms<=0 {return -1;}
+        let remaining=self.deadline_ms-web_task_now_ms();
+        if remaining<0 {return 0;}
+        return remaining;
+    }
+    public function wait(timeout_ms:long long):bool {
+        let wait_ms=timeout_ms;
+        let remaining=self.remaining_ms();
+        if remaining>=0 && (wait_ms<0 || remaining<wait_ms) {
+            wait_ms=remaining;
+        }
+        return self.cancelled.wait(wait_ms)
+            || self.is_cancelled();
+    }
+}
+function web_context_background():WebContextToken {
+    return WebContextToken(0);
+}
+function web_context_with_timeout(
+        timeout_ms:long long):WebContextToken {
+    return WebContextToken(web_task_now_ms()+timeout_ms);
+}
+function web_context_with_deadline(
+        deadline_ms:long long):WebContextToken {
+    return WebContextToken(deadline_ms);
+}

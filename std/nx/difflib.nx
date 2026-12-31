@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: MIT
+// Python difflib module (stdlib tier 3) subset: SequenceMatcher
+// over string elements (lines) and over bytes (chars, exact for
+// ASCII), get_close_matches, unified_diff and context_diff.
+// Matching blocks are computed by exact longest-contiguous-match
+// recursion; CPython's autojunk popular-element heuristic is not
+// applied, so ratios can differ from CPython on inputs with very
+// popular elements in long sequences (documented). ndiff and
+// HtmlDiff are remainder. Errors: Result err 1 = ValueError
+// (get_close_matches n < 1 or cutoff outside [0, 1]).
+import "common.nx";
+
+struct PyDiffMatch { a:long long; b:long long; size:long long; }
+struct PyOpcode {
+    tag:string;
+    a_start:long long; a_end:long long;
+    b_start:long long; b_end:long long;
+}
+
+// Longest contiguous match of a[a_lo..a_hi] in b[b_lo..b_hi] via
+// a flat DP table; ties break to earliest a, then earliest b.
+function pyi_diff_longest(a:Vector<string>,a_lo:long long,a_hi:long long,b:Vector<string>,b_lo:long long,b_hi:long long):PyDiffMatch {
+    let a_len=a_hi-a_lo;
+    let b_len=b_hi-b_lo;
+    let best_a=a_lo;
+    let best_b=b_lo;
+    let best_size:long long=0;
+    if a_len<=0 || b_len<=0 {return PyDiffMatch(a_lo,b_lo,0);}
+    // dp[(i+1)*(b_len+1)+(j+1)] = match length ending at a[i],b[j]
+    // counted forward from (i,j): computed back to front.
+    let stride=b_len+1;
+    let dp=Vector<long long>();
+    for i in range(0,(a_len+1)*stride) {dp.push(0);}
+    let i=a_len-1;
+    while i>=0 {
+        let j=b_len-1;
+        while j>=0 {
+            if a.at(a_lo+i)==b.at(b_lo+j) {
+                let value=dp.at((i+1)*stride+j+1)+1;
+                dp.set(i*stride+j,value);
+                if value>best_size
+                    || (value==best_size && value>0
+                        && (a_lo+i<best_a
+                            || (a_lo+i==best_a && b_lo+j<best_b))) {
+                    best_size=value;
+                    best_a=a_lo+i;
+                    best_b=b_lo+j;
+                }
+            }
+            j=j-1;
+        }
+        i=i-1;
+    }
+    return PyDiffMatch(best_a,best_b,best_size);
+}
+function pyi_diff_blocks(a:Vector<string>,a_lo:long long,a_hi:long long,b:Vector<string>,b_lo:long long,b_hi:long long):Vector<PyDiffMatch> {
+    let out=Vector<PyDiffMatch>();
+    let longest=pyi_diff_longest(a.clone(),a_lo,a_hi,b.clone(),b_lo,b_hi);
+    if longest.size==0 {return move out;}
+    let left=pyi_diff_blocks(a.clone(),a_lo,longest.a,b.clone(),
+        b_lo,longest.b);
+    for i in range(0,left.length()) {out.push(left.at(i));}
+    out.push(longest);
+    let right=pyi_diff_blocks(a.clone(),longest.a+longest.size,a_hi,
+        b.clone(),longest.b+longest.size,b_hi);
+    for i in range(0,right.length()) {out.push(right.at(i));}
+    return move out;
+}
+
+class PySequenceMatcher {
+    private let seq_a:Vector<string>;
+    private let seq_b:Vector<string>;
+    public constructor(a:Vector<string>,b:Vector<string>) {
+        self.seq_a=move a;
+        self.seq_b=move b;
+    }
+    public const function clone():PySequenceMatcher {
+        return PySequenceMatcher(self.seq_a.clone(),
+            self.seq_b.clone());
+    }
+    public const function set_seqs(a:Vector<string>,b:Vector<string>):PySequenceMatcher {
+        return PySequenceMatcher(move a,move b);
+    }
+    public const function length_a():long long {
+        return self.seq_a.length();
+    }
+    public const function length_b():long long {
+        return self.seq_b.length();
+    }
+    // Matching blocks, ending with the (len_a, len_b, 0) sentinel
+    // like Python get_matching_blocks().
+    public const function get_matching_blocks():Vector<PyDiffMatch> {
+        let blocks=pyi_diff_blocks(self.seq_a.clone(),0,
+            self.seq_a.length(),self.seq_b.clone(),0,
+            self.seq_b.length());
+        blocks.push(PyDiffMatch(self.seq_a.length(),
+            self.seq_b.length(),0));
+        return move blocks;
+    }
+    public const function find_longest_match():PyDiffMatch {
+        return pyi_diff_longest(self.seq_a.clone(),0,
+            self.seq_a.length(),self.seq_b.clone(),0,
+            self.seq_b.length());
+    }
+    public const function ratio():double {
+        let total=self.seq_a.length()+self.seq_b.length();
+        if total==0 {return 1.0;}
+        let blocks=self.get_matching_blocks();
+        let matches:long long=0;
+        for i in range(0,blocks.length()) {
+            let block=blocks.at(i);
+            matches=matches+block.size;
+        }
+        return 2.0*(double)matches/(double)total;
+    }
+    public const function real_quick_ratio():double {
+        let total=self.seq_a.length()+self.seq_b.length();
+        if total==0 {return 1.0;}
+        let smaller=self.seq_a.length();
+        if self.seq_b.length()<smaller {
+            smaller=self.seq_b.length();
+        }
+        return 2.0*(double)smaller/(double)total;
+    }
+    // Multiset-intersection upper bound, like Python quick_ratio.
+    public const function quick_ratio():double {
+        let total=self.seq_a.length()+self.seq_b.length();
+        if total==0 {return 1.0;}
+        let used=Vector<bool>();
+        for i in range(0,self.seq_b.length()) {used.push(false);}
+        let matches:long long=0;
+        for i in range(0,self.seq_a.length()) {
+            for j in range(0,self.seq_b.length()) {
+                if !used.at(j)
+                    && self.seq_a.at(i)==self.seq_b.at(j) {
+                    used.set(j,true);
+                    matches=matches+1;
+                    break;
+                }
+            }
+        }
+        return 2.0*(double)matches/(double)total;
+    }
+    public const function get_opcodes():Vector<PyOpcode> {
+        let blocks=self.get_matching_blocks();
+        let out=Vector<PyOpcode>();
+        let a_pos:long long=0;
+        let b_pos:long long=0;
+        for i in range(0,blocks.length()) {
+            let block=blocks.at(i);
+            let tag="";
+            if a_pos<block.a && b_pos<block.b {tag="replace";}
+            if a_pos<block.a && b_pos==block.b {tag="delete";}
+            if a_pos==block.a && b_pos<block.b {tag="insert";}
+            if len(tag)>0 {
+                out.push(PyOpcode(tag,a_pos,block.a,b_pos,block.b));
+            }
+            a_pos=block.a+block.size;
+            b_pos=block.b+block.size;
+            if block.size>0 {
+                out.push(PyOpcode("equal",block.a,a_pos,
+                    block.b,b_pos));
+            }
+        }
+        return move out;
+    }
+}
+function difflib_sequence_matcher(a:Vector<string>,b:Vector<string>):PySequenceMatcher {
+    return PySequenceMatcher(move a,move b);
+}
+function pyi_diff_chars(text:string):Vector<string> {
+    let out=Vector<string>();
+    for i in range(0,(long long)len(text)) {
+        out.push(substr(text,i,i+1));
+    }
+    return move out;
+}
+function difflib_matcher_chars(a:string,b:string):PySequenceMatcher {
+    return PySequenceMatcher(pyi_diff_chars(a),pyi_diff_chars(b));
+}
+function difflib_ratio_lines(a:Vector<string>,b:Vector<string>):double {
+    let matcher=PySequenceMatcher(move a,move b);
+    return matcher.ratio();
+}
+function difflib_ratio_chars(a:string,b:string):double {
+    let matcher=difflib_matcher_chars(a,b);
+    return matcher.ratio();
+}
+
+// difflib.get_close_matches(word, possibilities, n=3, cutoff=0.6)
+function difflib_get_close_matches(word:string,possibilities:Vector<string>,n:long long,cutoff:double):Result<Vector<String>,int> {
+    if n<1 || cutoff<0.0 || cutoff>1.0 {
+        return Result<Vector<String>,int>.err(1);
+    }
+    let scored_words=Vector<string>();
+    let scored_values=Vector<double>();
+    for i in range(0,possibilities.length()) {
+        let candidate=possibilities.at(i);
+        let matcher=difflib_matcher_chars(word,candidate);
+        if matcher.real_quick_ratio()<cutoff {continue;}
+        if matcher.quick_ratio()<cutoff {continue;}
+        let ratio=matcher.ratio();
+        if ratio>=cutoff {
+            scored_words.push(candidate);
+            scored_values.push(ratio);
+        }
+    }
+    // Sort by (ratio, word) descending, like heapq.nlargest on
+    // (score, word) tuples in CPython.
+    for i in range(1,scored_words.length()) {
+        let key_word=scored_words.at(i);
+        let key_value=scored_values.at(i);
+        let j=i-1;
+        while j>=0 && (scored_values.at(j)<key_value
+            || (scored_values.at(j)==key_value
+                && pyi_str_cmp(scored_words.at(j),key_word)<0)) {
+            scored_words.set(j+1,scored_words.at(j));
+            scored_values.set(j+1,scored_values.at(j));
+            j=j-1;
+        }
+        scored_words.set(j+1,key_word);
+        scored_values.set(j+1,key_value);
+    }
+    let out=Vector<String>();
+    let limit=n;
+    if scored_words.length()<limit {limit=scored_words.length();}
+    for i in range(0,limit) {
+        out.push(String.from(scored_words.at(i)));
+    }
+    return Result<Vector<String>,int>.ok(move out);
+}
+function difflib_get_close_matches_default(word:string,possibilities:Vector<string>):Result<Vector<String>,int> {
+    return difflib_get_close_matches(word,move possibilities,3,0.6);
+}
+
+// Group opcodes into hunks with n lines of context, CPython
+// get_grouped_opcodes: returns groups as (first,last) opcode
+// index pairs plus trimmed bounds encoded in parallel vectors
+// through the PyOpcode list itself (trimmed copies).
+function pyi_diff_grouped_opcodes(opcodes:Vector<PyOpcode>,n:long long):Vector<Vector<PyOpcode>> {
+    let groups=Vector<Vector<PyOpcode>>();
+    if opcodes.length()==0 {return move groups;}
+    // Trim leading/trailing equal blocks to n context lines.
+    let codes=opcodes.clone();
+    let first=codes.at(0);
+    if first.tag=="equal" {
+        let start=first.a_end-n;
+        if start<first.a_start {start=first.a_start;}
+        let b_start=first.b_end-n;
+        if b_start<first.b_start {b_start=first.b_start;}
+        codes.set(0,PyOpcode("equal",start,first.a_end,
+            b_start,first.b_end));
+    }
+    let last_index=codes.length()-1;
+    let last=codes.at(last_index);
+    if last.tag=="equal" {
+        let end=last.a_start+n;
+        if end>last.a_end {end=last.a_end;}
+        let b_end=last.b_start+n;
+        if b_end>last.b_end {b_end=last.b_end;}
+        codes.set(last_index,PyOpcode("equal",last.a_start,end,
+            last.b_start,b_end));
+    }
+    let group=Vector<PyOpcode>();
+    for i in range(0,codes.length()) {
+        let code=codes.at(i);
+        if code.tag=="equal" && code.a_end-code.a_start>2*n {
+            // Close the current group with n trailing context.
+            group.push(PyOpcode("equal",code.a_start,
+                code.a_start+n,code.b_start,code.b_start+n));
+            groups.push(group.clone());
+            group.clear();
+            group.push(PyOpcode("equal",code.a_end-n,code.a_end,
+                code.b_end-n,code.b_end));
+            continue;
+        }
+        group.push(code);
+    }
+    if group.length()>0 {
+        let only_equal=false;
+        if group.length()==1 {
+            let only=group.at(0);
+            only_equal=only.tag=="equal";
+        }
+        if !only_equal {groups.push(move group);}
+        else {drop(group);}
+    }else {drop(group);}
+    return move groups;
+}
+function pyi_diff_format_range_unified(start:long long,stop:long long):String {
+    let beginning=start+1;
+    let length=stop-start;
+    if length==1 {return pyi_i64_text(beginning);}
+    if length==0 {beginning=beginning-1;}
+    let out=pyi_i64_text(beginning);
+    out.append(",");
+    out.append_owned(pyi_i64_text(length));
+    return move out;
+}
+// difflib.unified_diff(a, b, fromfile, tofile, n=3), lines
+// returned without trailing newlines (lineterm="").
+function difflib_unified_diff(a:Vector<string>,b:Vector<string>,fromfile:string,tofile:string,n:long long):Vector<String> {
+    let matcher=PySequenceMatcher(a.clone(),b.clone());
+    let groups=pyi_diff_grouped_opcodes(matcher.get_opcodes(),n);
+    let out=Vector<String>();
+    if groups.length()==0 {return move out;}
+    let header_a=String.from("--- ");
+    header_a.append(fromfile);
+    out.push(move header_a);
+    let header_b=String.from("+++ ");
+    header_b.append(tofile);
+    out.push(move header_b);
+    while groups.length()>0 {
+        let group=groups.remove(0);
+        let first=group.at(0);
+        let last=group.at(group.length()-1);
+        let hunk=String.from("@@ -");
+        hunk.append_owned(pyi_diff_format_range_unified(
+            first.a_start,last.a_end));
+        hunk.append(" +");
+        hunk.append_owned(pyi_diff_format_range_unified(
+            first.b_start,last.b_end));
+        hunk.append(" @@");
+        out.push(move hunk);
+        for i in range(0,group.length()) {
+            let code=group.at(i);
+            if code.tag=="equal" {
+                for j in range(code.a_start,code.a_end) {
+                    let line=String.from(" ");
+                    line.append(a.at(j));
+                    out.push(move line);
+                }
+            }
+            if code.tag=="delete" || code.tag=="replace" {
+                for j in range(code.a_start,code.a_end) {
+                    let line=String.from("-");
+                    line.append(a.at(j));
+                    out.push(move line);
+                }
+            }
+            if code.tag=="insert" || code.tag=="replace" {
+                for j in range(code.b_start,code.b_end) {
+                    let line=String.from("+");
+                    line.append(b.at(j));
+                    out.push(move line);
+                }
+            }
+        }
+    }
+    return move out;
+}
+function difflib_unified_diff_default(a:Vector<string>,b:Vector<string>):Vector<String> {
+    return difflib_unified_diff(move a,move b,"","",3);
+}
+function pyi_diff_format_range_context(start:long long,stop:long long):String {
+    let beginning=start+1;
+    let length=stop-start;
+    if length==1 {return pyi_i64_text(beginning);}
+    if length==0 {beginning=beginning-1;}
+    let out=pyi_i64_text(beginning);
+    out.append(",");
+    out.append_owned(pyi_i64_text(stop));
+    return move out;
+}
+// difflib.context_diff(a, b, fromfile, tofile, n=3).
+function difflib_context_diff(a:Vector<string>,b:Vector<string>,fromfile:string,tofile:string,n:long long):Vector<String> {
+    let matcher=PySequenceMatcher(a.clone(),b.clone());
+    let groups=pyi_diff_grouped_opcodes(matcher.get_opcodes(),n);
+    let out=Vector<String>();
+    if groups.length()==0 {return move out;}
+    let header_a=String.from("*** ");
+    header_a.append(fromfile);
+    out.push(move header_a);
+    let header_b=String.from("--- ");
+    header_b.append(tofile);
+    out.push(move header_b);
+    while groups.length()>0 {
+        let group=groups.remove(0);
+        out.push(String.from("***************"));
+        let first=group.at(0);
+        let last=group.at(group.length()-1);
+        let range_a=String.from("*** ");
+        range_a.append_owned(pyi_diff_format_range_context(
+            first.a_start,last.a_end));
+        range_a.append(" ****");
+        out.push(move range_a);
+        let has_a_change=false;
+        for i in range(0,group.length()) {
+            let code=group.at(i);
+            if code.tag!="insert" {has_a_change=true;}
+        }
+        if has_a_change {
+            for i in range(0,group.length()) {
+                let code=group.at(i);
+                if code.tag=="equal" {
+                    for j in range(code.a_start,code.a_end) {
+                        let line=String.from("  ");
+                        line.append(a.at(j));
+                        out.push(move line);
+                    }
+                }
+                if code.tag=="delete" {
+                    for j in range(code.a_start,code.a_end) {
+                        let line=String.from("- ");
+                        line.append(a.at(j));
+                        out.push(move line);
+                    }
+                }
+                if code.tag=="replace" {
+                    for j in range(code.a_start,code.a_end) {
+                        let line=String.from("! ");
+                        line.append(a.at(j));
+                        out.push(move line);
+                    }
+                }
+            }
+        }
+        let range_b=String.from("--- ");
+        range_b.append_owned(pyi_diff_format_range_context(
+            first.b_start,last.b_end));
+        range_b.append(" ----");
+        out.push(move range_b);
+        let has_b_change=false;
+        for i in range(0,group.length()) {
+            let code=group.at(i);
+            if code.tag!="delete" {has_b_change=true;}
+        }
+        if has_b_change {
+            for i in range(0,group.length()) {
+                let code=group.at(i);
+                if code.tag=="equal" {
+                    for j in range(code.b_start,code.b_end) {
+                        let line=String.from("  ");
+                        line.append(b.at(j));
+                        out.push(move line);
+                    }
+                }
+                if code.tag=="insert" {
+                    for j in range(code.b_start,code.b_end) {
+                        let line=String.from("+ ");
+                        line.append(b.at(j));
+                        out.push(move line);
+                    }
+                }
+                if code.tag=="replace" {
+                    for j in range(code.b_start,code.b_end) {
+                        let line=String.from("! ");
+                        line.append(b.at(j));
+                        out.push(move line);
+                    }
+                }
+            }
+        }
+    }
+    return move out;
+}

@@ -1,0 +1,1125 @@
+// SPDX-License-Identifier: MIT
+// bootstrap/frontend_stmt.nx -- frontend layer: statement/block lowering, switch/loop ownership joins, storage declarations, function definitions.
+// Split from frontend.nx in 0.73.0-dev (clean-code tranche); contiguous original lines 4279-5191, order preserved, no semantics change. Interface:
+// syntax_block, lower_statements, lower_switch, loop_body/range_loop, storage, statement, scoped_block, definition. Uses earlier layers. Imports:
+// none directly; frontend.nx imports layers in order after runtime/text/result/diag/tables. Combined-source globals are shared across layers (same
+// model as diag.nx). Acyclic: a layer may use earlier layers only (checked in tests/modules.py).
+function closure_syntax_skip():bool {
+    if token!="closure" {return false;}
+    let site=start;let saved_cursor=cursor;advance();
+    if token!="mut" && token!="once" && token!="[" && token!="(" {
+        cursor=saved_cursor;start=site;token="closure";return false;
+    }
+    while !bad && token!="{" {
+        if token=="" || token==";" || token=="}" {
+            reject("closure literal requires a body");return true;
+        }
+        advance();
+    }
+    if bad {return true;}
+    let body_offset=start;
+    let tree=syntax_block(false);
+    closure_store_body(site,body_offset,tree);
+    return true;
+}
+function syntax_block(root:bool):string {
+    if syntax_depth>=96 {reject("nesting limit");return "";}
+    syntax_depth=syntax_depth+1;
+    if !root {need("{");}
+    let tree="{ ";let chunks="";let big="";
+    while !bad && token!="" && token!="}" {
+        if len(tree)>2048 {if len(chunks)>65536 {big=concat(big,chunks);chunks="";}chunks=concat(chunks,tree);tree="";}
+        let kind=token;let at=start;
+        let flow=kind=="borrow" || kind=="borrow_mut" || kind=="for" || kind=="switch" || kind=="if" || kind=="while" || kind=="unsafe";
+        if flow {
+            advance();
+            let prev=kind;
+            while !bad {
+                // "{" in expression position is a dict literal (0.89), not the block.
+                if token=="{" && kind!="borrow" && kind!="borrow_mut" && kind!="unsafe" && listed("if|while|for|switch|in|(|[|{|,|=|==|!=|<|>|<=|>=|+|-|*|/|%|&&|||!|return|",prev) {
+                    literal_skip_balanced();prev="}";continue;
+                }
+                if token=="{" {break;}
+                if closure_syntax_skip() {prev="}";continue;}
+                if token=="" || token=="}" || token==";" {reject("expected block");return "";}
+                prev=token;advance();
+            }
+            if kind=="switch" {
+                tree=join(tree,"switch@",field(at));need("{");
+                while !bad && token!="}" {
+                    if token!="case" && token!="default" {reject("expected case or default");return "";}
+                    let depth=0;
+                    while !bad && !(token==":" && depth==0) {
+                        if token=="" || token=="}" && depth==0 {reject("expected case colon");return "";}
+                        if token=="(" || token=="[" || token=="{" {depth=depth+1;}
+                        if token==")" || token=="]" || token=="}" {depth=depth-1;}
+                        advance();
+                    }
+                    need(":");tree=concat(tree,syntax_block(false));
+                }
+                need("}");continue;
+            }
+            tree=join(tree,join(kind,"@",field(at)),syntax_block(false));
+            if kind=="if" && take("else") {tree=join(tree,"else ",syntax_block(false));}
+        } else {
+            if kind!="continue" && kind!="break" && kind!="defer" && kind!="let" && kind!="const" && kind!="return" && kind!="print" && kind!="push" && kind!="panic" && kind!="assert" && kind!="unreachable" {kind="assign";}
+            while !bad && token!=";" {
+                if closure_syntax_skip() {continue;}
+                if token=="{" {literal_skip_balanced();continue;}
+                if token=="" || token=="}" {reject("expected ;");return "";}
+                advance();
+            }
+            need(";");tree=join(tree,kind,concat("@",field(at)));
+        }
+    }
+    if !root {need("}");}else {if token!="" {reject("unmatched }");}}
+    syntax_depth=syntax_depth-1;return join(join(big,chunks,tree),"} ","");
+}
+function consume_node(expected:string):void {
+    if bad {return;}
+    let end=node_pos+(long long)len(expected);
+    if end>statements_len || !matches_n(statements,node_pos,end,expected,statements_len) {reject("unexpected statement boundary");return;}
+    node_pos=end;
+}
+function lower_statements():bool {
+    consume_node("{ ");let done=false;
+    while !bad && node_pos<statements_len && text_byte(statements,node_pos,statements_len)!='}' {
+        if done {reject("unreachable statement");return false;}
+        while node_pos<statements_len && text_byte(statements,node_pos,statements_len)!='@' {node_pos=node_pos+1;}
+        mark=node_pos+1;let at=read_number_n(statements,statements_len);node_pos=mark;
+        if at!=start {reject("statement span mismatch");return false;}
+        let prior=statement_at;let prior_in=in_statement;
+        statement_at=at;in_statement=true;
+        if method_mode=="k" {ctor_assignment();}else {done=statement();}
+        closure_borrow_clear_pending();closure_rec_pending="";
+        statement_at=prior;in_statement=prior_in;
+    }
+    consume_node("} ");return done;
+}
+function print_operand(v:string):void {
+        if freestanding {reject("print requires hosted mode");return;}
+        if boolean(v) {
+            let p=fresh("%p");
+            if !ir_off() {line(join(p," = select i1 ",concat(v,", ptr @yes, ptr @no")));
+            line(join("call i32 @puts(ptr ",p,")"));}
+        } else {
+            if kind_of(v)=="s" {if !ir_off() {line(join("call i32 @puts(ptr ",v,")"));}}
+            else {
+                if real(kind_of(v)) {let d=cast_number(v,"d");if !ir_off() {line(join("call i32 (ptr, ...) @printf(ptr @dfmt, double ",d,")"));}}
+                else {
+                    let fmt="@fmt";if uns(kind_of(v)) {fmt="@ufmt";}
+                    let w=widen(v);if !ir_off() {line(join("call i32 (ptr, ...) @printf(ptr ",fmt,join(", i64 ",w,")")));}
+                }
+            }
+        }
+}
+// Structured CFG. A loop header has an implicit zero-trip exit. Every back edge and break must preserve the header's outer bindings. Return edges
+// leave the function and have their own cleanup.
+static let restart_label:string="";
+static let exit_label:string="";
+static let loop_initial:string="";
+static let loop_exposures:string="";
+function loop_edge(state:BindingCapture,edge:string):void {
+    if bad {return;}
+    if !edge_equal(loop_capture(),state) {
+        let changed=cap_changed(loop_capture(),state);
+        let key="unknown binding";
+        if changed!="" {key=binding_field(changed,0);}
+        ownership_error(join("loop cannot consume ",key,join(" on ",edge," outside its declaring block. Keep the owner live or return from the same block")));
+        if changed!="" {
+            note_at(concat("binding declared here: ",key),decl_span(changed));
+            diag_notes(concat("b",binding_id(changed)));
+        }
+        return;
+    }
+    let gained=substr(exposed_slots,len(loop_initial),len(exposed_slots));
+    loop_exposures=concat(loop_exposures,gained);
+    if edge!="break" {loop_back=concat(loop_back,gained);}
+}
+// Join entry and back-edge exposure facts at the header: an outer owner borrowed, moved or dropped in the body cannot also be exposed on a continue
+// or fallthrough path, or a later iteration would repeat the operation after the exposure. Loop-local owners are fresh each iteration and shadowed
+// names resolve to a different binding id, so only entries still present in the header table count.
+function check_loop_header():void {
+    if bad || cfg_back==0 {return;}
+    let rest=loop_sensitive;
+    while rest!="" {
+        let sep=split_at(rest,'|');
+        let entry=substr(rest,0,sep);rest=substr(rest,sep+1,len(rest));
+        let colon=split_at(entry,':');
+        let id=substr(entry,0,colon);
+        let tail=substr(entry,colon+1,len(entry));
+        let colon2=split_at(tail,':');
+        let owner=substr(tail,0,colon2);
+        let tail2=substr(tail,colon2+1,len(tail));
+        let at_sign=split_at(tail2,'@');
+        let data=substr(tail2,0,at_sign);
+        let present=cap_has_id(loop_capture(),id);
+        if present && listed(loop_back,data) {
+            mark=at_sign+1;let site=read_number(tail2);
+            if !bad {error(join("raw address exposure reaches the loop header before ",owner," can be borrowed, moved or dropped on a later iteration; use unsafe scoped, break or return"),site);}
+            bad=true;return;
+        }
+    }
+}
+function loop_body(restart:string,finish:string,ranged:bool):bool {
+    let previous_test=restart_label;let previous_exit=exit_label;let previous_entry=loop_capture();
+    let previous_initial=loop_initial;let previous_exposures=loop_exposures;
+    let previous_sensitive=loop_sensitive;let previous_back=loop_back;
+    let previous_cfg_header=cfg_loop_header;let previous_cfg_exit=cfg_loop_exit;
+    let previous_cfg_back=cfg_back;
+    let header=cfg_block("loop-header");let exit_block=cfg_block("loop-exit");
+    cfg_edge(cfg_current,header,"entry");cfg_edge(header,exit_block,"zero-trip");
+    cfg_loop_header=header;cfg_loop_exit=exit_block;cfg_back=0;cfg_current=header;
+    restart_label=restart;exit_label=finish;loop_capture_set(binding_capture());
+    loop_initial=exposed_slots;loop_exposures=loop_initial;
+    loop_sensitive="";loop_back="";loop_depth=loop_depth+1;
+    // range adds a synthetic scope for its induction variable.
+    let depth=arm_depth;if ranged {arm_depth=arm_depth+1;}
+    let terminal=scoped_block(true);
+    arm_depth=depth;
+    if !terminal {
+        cfg_edge(cfg_current,header,"back");cfg_back=cfg_back+1;
+        loop_edge(edge_capture(),"fallthrough");
+    }
+    check_loop_header();
+    exposed_slots=loop_exposures;cfg_current=exit_block;
+    cfg_loop_header=previous_cfg_header;cfg_loop_exit=previous_cfg_exit;cfg_back=previous_cfg_back;
+    restart_label=previous_test;exit_label=previous_exit;loop_capture_set(previous_entry);
+    loop_initial=previous_initial;loop_exposures=previous_exposures;
+    // Sensitive operations in a nested loop also run on outer iterations.
+    loop_sensitive=concat(previous_sensitive,loop_sensitive);
+    loop_back=previous_back;loop_depth=loop_depth-1;
+    return terminal;
+}
+function range_bound():string {
+    let value=expression("");let k=kind_of(value);
+    if is_cb(k) || is_record(k) || k=="s" || k=="b" || real(k) || is_enum(k) {reject("range requires integer bounds");return "0";}
+    if k=="n" {typed(value,"v");return value;}
+    return cast_number(value,"v");
+}
+function range_loop():void {
+    let key=identifier();need("in");need("range");need("(");
+    let lo_zero=token=="0";
+    let lo=range_bound();need(",");
+    bounds_range_fact(key,lo_zero);
+    let hi=range_bound();need(")");
+    if bad {return;}
+    let outer=binding_capture();let outer_scope=current_scope;
+    scope_serial=scope_serial+1;current_scope=scope_serial;scope_stack_push(current_scope);
+    binding_push_bar();
+    let ptr=allocate("i64");store_value(ptr,Operand("v",lo));declare_slot(key,"V",ptr);
+    let test=fresh("range");let body=fresh("body");let step=fresh("step");let end=fresh("end");
+    if show_tir {trace_ir(join("range ",key,join(" : i64 from ",lo,concat(" until ",hi))));}
+    jump(test);label(test);
+    let current=load_slot("v",ptr);let more=fresh("%b");
+    if !ir_off() {line(join(more," = icmp slt i64 ",join(current,", ",hi)));}
+    branch(more,body,end);label(body);
+    let fact=bounds_fact_activate(key);
+    let terminal=loop_body(step,end,true);
+    if fact {bounds_fact_pop();}
+    if !terminal {jump(step);}
+    label(step);
+    // A successful signed comparison guarantees current < INT64_MAX.
+    let next=fresh("%v");if !ir_off() {line(join(next," = add i64 ",concat(current,", 1")));}
+    store_value(ptr,Operand("v",next));jump(test);label(end);
+    binding_restore(outer);current_scope=outer_scope;scope_stack_pop();
+}
+// Initializers are literals. Each static declaration has a stable module offset and each generic specialization has separate persistent storage.
+static let storage_ir:string="";
+static let storage_ir_big:string="";
+static let storage_ir_chunks:string="";
+static let storage_ir_tail:string="";
+static let float_init:string="";
+static let float_init_big:string="";
+static let float_init_chunks:string="";
+static let float_init_tail:string="";
+function append_storage_ir(text:string):void {
+    if len(storage_ir_tail)>2048 {if len(storage_ir_chunks)>65536 {storage_ir_big=concat(storage_ir_big,storage_ir_chunks);storage_ir_chunks="";}storage_ir_chunks=concat(storage_ir_chunks,storage_ir_tail);storage_ir_tail="";}
+    storage_ir_tail=concat(storage_ir_tail,text);
+}
+function append_float_init(text:string):void {
+    if len(float_init_tail)>2048 {if len(float_init_chunks)>65536 {float_init_big=concat(float_init_big,float_init_chunks);float_init_chunks="";}float_init_chunks=concat(float_init_chunks,float_init_tail);float_init_tail="";}
+    float_init_tail=concat(float_init_tail,text);
+}
+function flatten_storage():void {
+    if storage_ir_big!="" || storage_ir_chunks!="" || storage_ir_tail!="" {
+        storage_ir=join(join(storage_ir,storage_ir_big,storage_ir_chunks),storage_ir_tail,"");
+        storage_ir_big="";storage_ir_chunks="";storage_ir_tail="";
+    }
+    if float_init_big!="" || float_init_chunks!="" || float_init_tail!="" {
+        float_init=join(join(float_init,float_init_big,float_init_chunks),float_init_tail,"");
+        float_init_big="";float_init_chunks="";float_init_tail="";
+    }
+}
+// A decimal float may not have an exact LLVM literal. Round once before main, also for library objects. LLVM 19 removed fptrunc constant expressions.
+function emit_storage():void {
+    dbg_current=-1;
+    flatten_storage();
+    if storage_ir!="" {line(storage_ir);}
+    if float_init!="" {
+        line("@llvm.global_ctors = appending global [1 x {i32,ptr,ptr}] [{i32,ptr,ptr} {i32 100,ptr @static.init,ptr null}]");
+        line("define internal void @static.init() {");
+        line(float_init);line("ret void\n}");
+    }
+}
+function storage(top:bool):void {
+    let per_thread=token=="thread_local";
+    if per_thread && freestanding {reject("thread_local requires hosted mode");return;}
+    if !top || token!="const" {advance();}
+    let fixed=take("const");if !fixed {need("let");}
+    if top {resolve_value();}
+    let slot=join("@store",number(start),join("_",actuals,record_context));
+    let key=identifier();need(":");let k=annotation();need("=");
+    if per_thread && k=="f" {reject("use double for thread-local floating point");return;}
+    let neg=take("-");let value=token;
+    if closure_meta_of(k)!="" {reject("closure values cannot be stored in a global or static");return;}
+    if bad || value=="" || is_cb(k) || is_record(k) || is_enum(k) {reject("expected scalar initializer");return;}
+    if k=="b" || k=="s" {
+        if neg || (k=="b" && value!="true" && value!="false") || (k=="s" && !starts_with(value,"\"")) {
+            reject("invalid static initializer");return;
+        }
+        if k=="s" {value=concat("@str",number(start));}
+    } else {
+        if !digit(value[0]) && !(len(value)>1 && value[0]=='.') {reject("expected numeric initializer");return;}
+        if real(k) {
+            if contains_byte("fF",value[len(value)-1]) {value=substr(value,0,len(value)-1);}
+            if starts_with(value,".") {value=concat("0",value);}
+            if !finite_decimal(value,k=="f") {reject("floating literal out of range");return;}
+            if !contains_byte(value,'.') {
+                let i=0;while i<(long long)len(value) && digit(value[i]) {i=i+1;}
+                value=join(substr(value,0,i),".0",substr(value,i,len(value)));
+            }
+            if neg {value=concat("-",value);}
+        } else {
+            for i in range(0,len(value)) {if !digit(value[i]) {reject("expected integer initializer");return;}}
+            let first=0;while first+1<(long long)len(value) && value[first]=='0' {first=first+1;}
+            value=substr(value,first,len(value));
+            if neg {value=concat("-",value);}
+            typed(value,k);
+        }
+    }
+    advance();need(";");
+    if top && !indexing {return;}
+    let tag=k;let mode=" = internal global ";
+    if fixed {tag=upper_tag(k);mode=" = internal constant ";}
+    if per_thread {
+        mode=" = internal thread_local global ";
+        if fixed {mode=" = internal thread_local constant ";}
+    }
+    if strict_threads && !fixed && !per_thread && !writing {ss_bucket(slot,join("x",slot,":."));}
+    if top && indexing {indexing_globals=true;}
+    declare_slot(key,tag,slot);
+    indexing_globals=false;
+    if freestanding && k=="f" {reject("static float requires a hosted startup constructor");return;}
+    if !writing && k=="f" {
+        let reg=concat("%",substr(slot,1,len(slot)));
+        if !ir_off() {append_float_init(join(reg," = fptrunc double ",join(value," to float\n","")));}
+        if !ir_off() {append_float_init(join(join("store float ",reg,", ptr "),slot,"\n"));}
+        value="0.0";mode=" = internal global ";
+    }
+    if !writing && !ir_off() {append_storage_ir(join(join(slot,mode,llvm(k)),join(" ",value,"\n"),"")) ;}else {if !writing {llvm(k);}}
+}
+// if/while lowering for statement (0.75 refactor): ownership join across arms exactly as before. Returns true when the statement cannot fall through.
+function statement_branch():bool {
+    let loop=token=="while";let cold=!loop && float_adjust_if();advance();
+    let test=fresh("test");let body=fresh("body");let other=fresh("other");let end=fresh("end");
+if loop && bounds_reduction_try() {return false;} if loop && bounds_version_plan() {
+// Loop versioning (frontend_bounds.nx): fast copy/copies, then the original loop as slow copy; compile-time state restored between copies.
+let fast_test=fresh("vtest");let fast_body=fresh("vbody"); let slow_test=fresh("stest");let slow_body=fresh("sbody"); let chunk=fresh("vchunk");
+let narrow_test=fresh("vntest");let narrow_body=fresh("vnbody"); let wide_test=fresh("vwtest");let wide_body=fresh("vwbody");
+let saved_mu=mu_tracked;let saved_exposed=exposed_slots; let saved_sensitive=loop_sensitive;let saved_back=loop_back;
+let saved_cfg=cfg_current;let saved_views=views; let saved_live=live_slots;let saved_node=node_pos; let saved_pending=bounds_pending;let saved_pending_ind=bounds_pending_ind;
+let saved_step_at=step_no_overflow_at;let saved_width=bounds_push_width; bounds_version_guard(fast_test,slow_test,chunk,end,narrow_test,wide_test);
+let copies=1;if ver_width {copies=2;} let copy=0; while copy<copies {
+let test_label=fast_test;let body_label=fast_body;bounds_push_width="";
+if ver_width && copy==0 {test_label=narrow_test;body_label=narrow_body;bounds_push_width="narrow";} if ver_width && copy==1 {test_label=wide_test;body_label=wide_body;bounds_push_width="wide";}
+if copy>0 {mu_tracked=saved_mu;exposed_slots=saved_exposed;loop_sensitive=saved_sensitive;loop_back=saved_back;
+cfg_current=saved_cfg;views=saved_views;live_slots=saved_live;cursor=ver_cond_at;node_pos=saved_node;advance();}
+label(test_label); let fv=expression("");require_type(fv,true); if ver_kind=="B" { let iat=find_binding(ver_ind,false);
+let indv=load_slot("v",binding_payload(iat)); let lim=load_slot("v",ver_limit_slot); let within=fresh("%t"); line(join(within," = icmp slt i64 ",
+join(indv,", ",lim))); let both=fresh("%t"); line(join(both," = and i1 ",join(fv,", ",within))); branch(both,body_label,chunk); }else {branch(fv,body_label,end);}
+let body_start=start;let body_node=node_pos;let reps=1;if ver_unroll {reps=2;} let rep=0;let fterminal=false; while rep<reps {
+if rep==0 {label(body_label);}else {mu_tracked=saved_mu;exposed_slots=saved_exposed;loop_sensitive=saved_sensitive;loop_back=saved_back;
+cfg_current=saved_cfg;views=saved_views;live_slots=saved_live;cursor=body_start;node_pos=body_node;advance();
+let more=fresh("%t");line(join(more," = icmp slt i64 ",join(ver_load(ver_ind),", ",ver_load(ver_bound))));
+let next_body=fresh("vubody");branch(more,next_body,end);label(next_body);}
+let fact=false; bounds_pending=saved_pending;bounds_pending_ind=saved_pending_ind; if ver_kind=="A" && bounds_pending!="" { fact=bounds_fact_activate(bounds_pending_ind); } if ver_kind=="B" {
+bounds_push_exit=slow_test;bounds_push_chunk=true; let cat=find_binding(ver_cont,false); bounds_push_exit_cont=binding_id_at(cat); }
+if ver_assign_at>=0 && (ver_kind=="A" || ver_step_const==1) {step_no_overflow_at=ver_assign_at;}
+fterminal=loop_body(test_label,end,false); step_no_overflow_at=saved_step_at;
+if fact {bounds_fact_pop();} bounds_push_exit="";bounds_push_exit_cont="";bounds_push_chunk=false;
+if bad { bounds_push_width=saved_width;cursor=ver_body_end;advance();label(end);return false; }
+rep=rep+1; }
+if !fterminal {jump(test_label);} copy=copy+1; }
+bounds_push_width=saved_width; mu_tracked=saved_mu;exposed_slots=saved_exposed;
+loop_sensitive=saved_sensitive;loop_back=saved_back; cfg_current=saved_cfg;views=saved_views; live_slots=saved_live;
+cursor=ver_cond_at;node_pos=saved_node;advance(); label(slow_test); let sv=expression("");require_type(sv,true); branch(sv,slow_body,end);label(slow_body);
+let sterminal=loop_body(slow_test,end,false); if !sterminal { if ver_kind=="B" {jump(chunk);}else {jump(slow_test);} } label(end);return false; }
+    bounds_while_fact();
+    jump(test);label(test);
+    let v=expression("");require_type(v,true);
+    if cold {branch_cold(v,body,other);}else {branch(v,body,other);}label(body);
+    if loop {
+        let fact=false;
+        if bounds_pending!="" {
+            fact=bounds_fact_activate(bounds_pending_ind);
+        }
+        let terminal=loop_body(test,end,false);
+        if fact {bounds_fact_pop();}
+        if !terminal {jump(test);}
+        label(other);jump(end);label(end);return false;
+    }
+    let before=binding_capture();
+    let cfg_dispatch=cfg_current;let cfg_join=cfg_block("join");
+    let previous_exposure=exposed_slots;
+    let fact=false;
+    if bounds_pending!="" {fact=bounds_fact_activate(bounds_pending_ind);}
+    let yes=scoped_block(true);if fact {bounds_fact_pop();}
+    let yes_state=edge_capture();let yes_ends=edge_ends;
+    let yes_exposure=exposed_slots;exposed_slots=previous_exposure;
+    if !yes {cfg_edge(cfg_current,cfg_join,"fallthrough");jump(end);}
+    label(other);
+    let no=false;let has_else=false;
+    let no_state=before;let no_ends="";
+    if take("else") {
+        has_else=true;
+        consume_node("else ");no=scoped_block(true);
+        no_state=edge_capture();no_ends=edge_ends;
+        if !no {cfg_edge(cfg_current,cfg_join,"fallthrough");}
+    }else {cfg_edge(cfg_dispatch,cfg_join,"else");}
+    cfg_current=cfg_join;
+    if !bad {
+        if !yes && !no && !edge_equal(yes_state,no_state) {
+            let else_edge="else";if !has_else {else_edge="missing-else";}
+            join_error("inconsistent ownership across if branches for ",yes_state,no_state,
+                "arm",else_edge,
+                "consume it on both continuing branches or on neither");return false;
+        }
+        if yes {binding_restore(no_state);if !no {apply_ends(no_ends);}}
+        else {binding_restore(yes_state);apply_ends(yes_ends);}
+        if !yes {
+            if no {exposed_slots=yes_exposure;}
+            else {exposed_slots=concat(yes_exposure,substr(exposed_slots,len(previous_exposure),len(exposed_slots)));}
+        }
+    }
+    if yes && no { return true; }
+    if !no { jump(end); }
+    label(end);return false;
+}
+// return lowering for statement (0.75 refactor): void/move/ accumulator-tail/exact-tail/value forms, in original order.
+function statement_return():bool {
+    let return_at=start;advance();
+    if !inside { reject("return outside function");return false; }
+    if returning=="o" {cfg_edge(cfg_current,cfg_exit,"return");need(";");release(true);line("ret void");return true;}
+    if take("move") {cfg_edge(cfg_current,cfg_exit,"return");transfer_return();return true;}
+    if acc_active && acc_lookup(return_at) && acc_jump_allowed() {
+        cfg_edge(cfg_current,acc_entry_block,"back");
+        let param_count=(long long)len(acc_param_kinds);
+        let e_value="";let arg_values="";
+        for step in range(0,2) {
+            if step==acc_rec_order {
+                cursor=acc_rec_e_start;advance();
+                expr_limit=acc_rec_e_end;owner_site=return_at;
+                let e_operand=typed(expression(returning),returning);e_value=e_operand.value;
+                if token!="" && start<acc_rec_e_end {reject("expected ;");}
+                owner_site=-1;expr_limit=0;
+            } else {
+                cursor=acc_rec_args;advance();
+                owner_site=return_at;
+                for j in range(0,param_count) {
+                    let kind=substr(acc_param_kinds,j,j+1);
+                    let arg_operand=typed(expression(kind),kind);
+                    if j>0 {arg_values=concat(arg_values,",");}
+                    arg_values=concat(arg_values,arg_operand.value);
+                    if j+1<param_count {need(",");}
+                }
+                need(")");
+                owner_site=-1;
+            }
+        }
+        let accumulated=binary(acc_op,load_slot(returning,acc_slot),e_value);
+        store_value(acc_slot,Operand(returning,accumulated));
+        let slot_at=0;let value_at=0;
+        for j in range(0,param_count) {
+            let kind=substr(acc_param_kinds,j,j+1);
+            let slot_end=slot_at;while slot_end<(long long)len(acc_param_slots) && acc_param_slots[slot_end]!=',' {slot_end=slot_end+1;}
+            let value_end=value_at;while value_end<(long long)len(arg_values) && arg_values[value_end]!=',' {value_end=value_end+1;}
+            store_value(substr(acc_param_slots,slot_at,slot_end),Operand(kind,substr(arg_values,value_at,value_end)));
+            slot_at=slot_end+1;value_at=value_end+1;
+        }
+        cursor=acc_rec_semi;advance();need(";");
+        jump(acc_label);return true;
+    }
+    cfg_edge(cfg_current,cfg_exit,"return");
+    if !acc_active && acc_jump_allowed() && tail_exact_call(return_at) {tail_expect=invoke_serial+1;}
+    owner_site=start;
+    let direct_return=token=="closure" || (token!="" && alpha(token[0]));
+    let saved_escape=closure_escape;
+    if direct_return {closure_escape=true;}
+    let v=Operand(returning,"0");
+    if direct_return {v=transfer_expression(returning);}else {v=typed(expression(returning),returning);}
+    closure_escape=saved_escape;owner_site=-1;need(";");
+    tail_expect=0;
+    release(true);
+    let result=v.value;
+    if acc_active {result=binary(acc_op,load_slot(returning,acc_slot),v.value);}
+    if show_tir {trace_ir(join("return ",type_name(returning),concat(" ",result)));}
+    abi_emit_return(returning,result);return true;
+}
+// Inferred declaration from a single closure binding: copyable environments copy, named/resource closures move (borrow claim rebound). True = handled
+// (original return false); false = cursor restored, caller continues with the general form.
+function statement_declare_closure_source(key:string,fixed:bool,k:string):bool {
+    if !closure_seen {return false;}
+    if k=="" && token!="" && alpha(token[0]) {
+        let saved_cursor=cursor;let saved_start=start;let saved_token=token;
+        let source=token;advance();
+        let at=find_binding(source,false);
+        if token==";" && at>=0 && contains_byte("rR&^",binding_tag_byte(at)) {
+            let data=binding_payload(at);let sep=split_at(data,',');
+            let source_tag=substr(data,sep+1,len(data));
+            if closure_meta_of(source_tag)!="" && closure_env_copyable(closure_meta_of(source_tag)) {
+                cursor=saved_cursor;start=saved_start;token=saved_token;
+                advance();need(";");
+                closure_place_ok=true;
+                let place=location(source,false);
+                closure_place_ok=false;
+                bind(key,Operand(source_tag,load_slot(source_tag,place.value)),fixed);
+                return true;
+            }
+            if closure_meta_of(source_tag)!="" && resource_kind(source_tag) {
+                cursor=saved_cursor;start=saved_start;token=saved_token;
+                let old_bid=binding_id_at(at);
+                move_binding(key);
+                closure_borrow_rebind(old_bid,substr(data,0,sep),last_binding_id);
+                return true;
+            }
+        }
+        cursor=saved_cursor;start=saved_start;token=saved_token;
+    }
+    return false;
+}
+// Declaration form of statement_declare_or_assign (let/const): annotation, array/pointer/resized/slice/hashmap/move special forms, then the general
+// initializer bind. Always false, as the original branch fell through to return false.
+function statement_declare(key:string,fixed:bool):bool {
+    let k="";
+    if take(":") {k=annotation();}
+    let pointer=k!="" && take("*");
+    if !pointer && take("[") {
+        if take("]") {heap_decl(key,k,fixed);} else {array_decl(key,k,fixed);}
+        return false;
+    }
+    need("=");
+    if take("ptr_offset") {pointer_shift(key,k);return false;}
+    if take("ptr_byte_offset") {ptr_byte_offset_decl(key,k);return false;}
+    if take("int_to_ptr") {int_to_ptr_decl(key,k);return false;}
+    if pointer || token=="&" {need("&");pointer_decl(key,k);return false;}
+    if take("resized") {
+        if k!="" {reject("resized infers element type");return false;}
+        resize_decl(key,fixed);return false;
+    }
+    if take("slice") {
+        if k!="" {reject("slice infers element type");return false;}
+        slice_decl(key,fixed);return false;
+    }
+    if take("hashmap") {
+        if fixed || k!="" {reject("use let name = hashmap(capacity)");return false;}
+        map_decl(key);return false;
+    }
+    if token=="move" && scan_space_n(source,cursor,source_size)<source_size && alpha(text_byte(source,scan_space_n(source,cursor,source_size),source_size)) {
+        if fixed || k!="" {reject("move requires inferred let");return false;}
+        advance();move_binding(key);return false;
+    }
+    if statement_declare_closure_source(key,fixed,k) {return false;}
+    let source_bid="";
+    if token!="" && alpha(token[0]) {
+        let at=find_binding(token,false);
+        if at>=0 {source_bid=binding_id_at(at);}
+    }
+    owner_site=start;let v="";
+    if k!="" && (token=="[" || token=="{") {v=expression(k);}
+    else {if k!="" {let moved=transfer_expression(k);v=moved.value;}else {v=expression(k);}}
+    owner_site=-1;need(";");
+    if closure_rec_pending!="" {reject("recursive closure must be assigned to its named closure type");return false;}
+    if k=="" {k=kind_of(v);if k=="n" {k="v";}}
+    if literal_pending_value!="" && v==literal_pending_value &&
+        starts_with(v,join("%",literal_pending_tag,"pending")) && k==literal_pending_tag {
+        bind(key,Operand(k,v),fixed);
+    }else {bind(key,typed(v,k),fixed);}
+    if closure_meta_of(k)!="" {
+        let at=find_binding(key,false);
+        if at>=0 {
+            let data=binding_payload(at);
+            let slot=substr(data,0,split_at(data,','));
+            closure_borrow_claim(slot,last_binding_id);
+            if source_bid!="" {closure_borrow_rebind(source_bid,slot,last_binding_id);}
+        }
+    }
+    return false;
+}
+// Assignment to a resolved place (field or binding): resource destroy-then-store and closure borrow claim/rebind, in original order. Always false, as
+// before.
+function statement_assign_place(key:string):bool {
+    let is_field=token==".";
+    let mu_id="";let mu_was=-1;let mu_plain=token=="=";
+    if mu_plain && mu_tracked!="" {
+        let at=find_binding_scan(key,false);
+        if at>=0 {
+            mu_id=binding_id_at(at);mu_was=must_use_state(mu_id);
+            if mu_was<0 {mu_id="";}
+        }
+    }
+    closure_place_ok=true;
+    let place=location(key,true);
+    closure_place_ok=false;
+    if mu_id!="" {must_use_set(mu_id,mu_was);}
+    if bad {return false;}
+    let mu_result=mu_plain && must_use_result(place.kind) &&
+        (mu_id!="" || (key!="" && key[0]=='_'));
+    if resource_kind(place.kind) && closure_meta_of(place.kind)=="" &&
+        !mu_result {
+        reject("resource is move-only");return false;
+    }
+    need("=");
+    if token==key && resource_kind(place.kind) {reject("closure self-assignment is not supported");return false;}
+    let source_bid="";
+    if token!="" && alpha(token[0]) {
+        let at=find_binding(token,false);
+        if at>=0 {source_bid=binding_id_at(at);}
+    }
+    let saved_escape=closure_escape;
+    if is_field && (token=="closure" || (token!="" && alpha(token[0]))) {closure_escape=true;}
+    if mu_id!="" {must_use_assign_begin(mu_id);}
+    owner_site=start;
+    let v=Operand(place.kind,"0");
+    if closure_meta_of(place.kind)!="" {v=transfer_expression(place.kind);}
+    else {v=typed(expression(place.kind),place.kind);}
+    owner_site=-1;
+    closure_escape=saved_escape;need(";");
+    if mu_id!="" {must_use_assign_end(key,true);}
+    if closure_rec_pending!="" {reject("recursive closure must be assigned to its named closure type");return false;}
+    if (closure_borrow_has_pending() || closure_borrow_slot_active(place.value)) && (conditional || loop_depth>0) {
+        reject("assigning a borrowed closure in a conditional or loop is not supported; drop it first");return false;
+    }
+    if resource_kind(place.kind) {
+        // If the RHS transferred the old value out, the slot holds a moved-from husk: do not destroy it again, and revive the binding for the new
+        // value.
+        let skip_destroy=false;
+        if mu_result {
+            let at=find_binding_scan(key,false);
+            if at>=0 && binding_state(at)!="" {
+                skip_destroy=true;set_binding_state(at,"");
+            }
+        }
+        if !skip_destroy {
+            destroy_object(join(place.value,",",place.kind));
+        }
+        closure_borrow_clear_slot(place.value);
+    }
+    store_value(place.value,v);
+    if closure_meta_of(place.kind)!="" && !is_field {
+        let at=find_binding(key,false);
+        if at>=0 {
+            closure_borrow_claim(place.value,binding_id_at(at));
+            if source_bid!="" {closure_borrow_rebind(source_bid,place.value,binding_id_at(at));}
+        }
+    }
+    return false;
+}
+// Non-declaration form: closure invoke/direct/field calls, unit and generic calls, member calls and computed access, else an assignment to a place.
+// Always false, as before.
+function statement_assign_or_call(key:string,call_site:long long):bool {
+    if literal_index_statement(key) {return false;}
+    if key=="invoke" && token=="(" {
+        need("(");closure_invoke("discard",call_site);need(";");return false;
+    }
+    if token=="(" && closure_callable_binding(key) {
+        closure_direct_call(key,"discard",call_site,false);need(";");return false;
+    }
+    if token=="." {
+        let saved_cursor=cursor;let saved_start=start;let saved_token=token;
+        advance();let field_name=token;advance();
+        let info=closure_field_info(key,field_name);
+        if token=="(" && info.found {
+            closure_field_call(key,field_name,"discard",call_site,false);need(";");return false;
+        }
+        cursor=saved_cursor;start=saved_start;token=saved_token;
+    }
+    if token=="(" || token=="<" {key=unit_call(key,call_site);}
+    if token=="<" && find(rec_bucket(key,""),key,false)>=0 {key=record_use(key);}
+    if method_follows() {call_member(key,"discard",-1);need(";");return false;}
+    if token=="(" || (token=="<" && find(tpl_bucket(key,""),key,false)>=0) {
+        let at=start;let fn=generic_call(key);need("(");
+        invoke_direct(fn,at,"discard");need(";");return false;
+    }
+    if computed_access(key,true)!="" {return false;}
+    return statement_assign_place(key);
+}
+// Declaration/assignment/call tail of statement (0.75 refactor): reached only when no keyword form matched.
+function statement_declare_or_assign():bool {
+let fixed=take("const");let declare=fixed || take("let");
+if !declare {resolve_value();}else {if starts_with(token,"nxu$") {reject("cannot declare a qualified name");return false;}}
+let call_site=start;let key=identifier();
+if declare && closure_capture_of(key)!="" {reject(join("declaration shadows a closure capture: ",key,""));return false;}
+if declare && closure_param_shadow(key) {reject(join("declaration shadows a closure parameter: ",key,""));return false;}
+if declare {return statement_declare(key,fixed);}
+return statement_assign_or_call(key,call_site);
+}
+
+function statement():bool {
+    if token=="storage_set" || token=="storage_push" || token=="storage_clear" || token=="storage_reserve" || token=="storage_swap" {
+        let name=token;advance();storage_op(name);need(";");return false;
+    }
+    if take("drop") {end_lifetime(false);return false;}
+    if take("end_view") {end_lifetime(true);return false;}
+    if token=="simd_add4" || token=="simd_mul4" || token=="simd_sub4" || token=="simd_xor4" {
+        let name=token;advance();simd_op(name);return false;
+    }
+    if take("asm") {assembly_expr(false);return false;}
+    if take("asm_void_x86") {asm_full("o",true);return false;}
+    if take("asm_void") {asm_full("o",false);return false;}
+    if take("asm_v4i32_x86") {asm_vector("c",true);return false;}
+    if take("asm_v4f32_x86") {asm_vector("f",true);return false;}
+    if take("asm_v4i32") {asm_vector("c",false);return false;}
+    if take("asm_v4f32") {asm_vector("f",false);return false;}
+    if token=="label" && label_peek() {return false;}
+    if take("goto") {return goto_statement();}
+    if token=="atomic_store" || token=="atomic_fence" {let op=token;advance();atomic_operation(op);return false;}
+    if take("mmio_write8") {mmio_access(true,8);return false;}
+    if take("mmio_write32") {mmio_access(true,32);return false;}
+    if take("mmio_write64") {mmio_access(true,64);return false;}
+    if take("volatile_store") {volatile_access(true);return false;}
+    if token=="static" || token=="thread_local" {storage(false);return false;}
+    if token=="read_file" || token=="write_file" {
+        let op=token;advance();file_expr(op);need(";");return false;
+    }
+    if take("set_exit_code") {
+        if library_mode {reject("exit code requires executable mode");return false;}
+        need("(");let code=typed(expression("c"),"c");need(")");need(";");
+        if threads_used {line(join("store atomic i32 ",code.value,", ptr @args.exit monotonic, align 4"));}
+        else {store_value("@args.exit",code);}
+        return false;
+    }
+    if take("for") {range_loop();return false;}
+    if token=="continue" || token=="break" {
+        if restart_label=="" {reject("loop control outside loop");return false;}
+        let dest=restart_label;if token=="break" {dest=exit_label;}
+        advance();need(";");
+        let saved=binding_capture();
+        let entry=loop_capture();
+        // Prepend-only growth: the loop-entry table is the suffix of the current table, so the boundary is a length difference, not a copied slice.
+        let boundary=(saved.hi-saved.lo)-(entry.hi-entry.lo);
+        let edge="continue";if dest==exit_label {edge="break";}
+        if edge=="break" {cfg_edge(cfg_current,cfg_loop_exit,edge);}else {cfg_edge(cfg_current,cfg_loop_header,edge);}
+        if edge=="continue" {cfg_back=cfg_back+1;}
+        let suffix=saved;suffix.lo=boundary;
+        loop_edge(suffix,edge);
+        if bad {return true;}
+        let prefix=saved;prefix.hi=boundary;prefix.local_hi=boundary;
+        binding_restore(prefix);
+        release(true);binding_restore(saved);
+        jump(dest);return true;
+    }
+    if take("switch") {return lower_switch();}
+    if take("defer") {
+        if token=="panic" || token=="assert" || token=="unreachable" {
+            reject("defer of panic/assert/unreachable is not supported");return false;
+        }
+        if take("print") {
+            print_statement(true);
+        }else {
+            if token=="invoke" || closure_callable_binding(token) {
+                reject("defer of a closure call is not supported");return false;
+            }
+            let at=start;let fn=generic_call(unit_call(identifier(),at));need("(");
+            invoke_direct(fn,at,"defer");need(";");
+        }
+        return false;
+    }
+    if take("map_put") {map_op("map_put");need(";");return false;}
+    if take("push") {vector_op(true);need(";");return false;}
+    if take("reserve") {reserve_op();need(";");return false;}
+    if token=="borrow" || token=="borrow_mut" {return borrow_block(token=="borrow_mut");}
+    if token=="unsafe" && loans>0 {reject("unsafe inside borrow");return false;}
+    if take("unsafe") {return unsafe_block();}
+    if take("*") {
+        let p=pointer_ref();need("=");let v=typed(expression(p.kind),p.kind);
+        need(";");store_value(p.value,v);return false;
+    }
+    if token=="if" || token=="while" {return statement_branch();}
+    if token=="return" {return statement_return();}
+    if take("print") {
+        print_statement(false);
+        return false;
+    }
+    if token=="panic" || token=="assert" || token=="unreachable" {
+        return statement_panic(token);
+    }
+    if token=="[" {return literal_discard_statement();}
+    return statement_declare_or_assign();
+}
+function block():bool {return scoped_block(false);}
+function scoped_block(arm:bool):bool {
+    if nesting>=96 { reject("nesting limit");return false; }
+    nesting=nesting+1;
+    let prior=conditional;let prior_at=conditional_at;
+    let old_ends=ended_here;ended_here="";
+    let saved_depth=arm_depth;let saved_parent=parent_views;parent_views=views;
+    if arm {arm_depth=arm_depth+1;}else {arm_depth=0;}
+    if !prior || !arm {conditional_at=statement_at;}
+    conditional=arm;
+    let saved=binding_capture();let saved_scope=current_scope;
+    scope_serial=scope_serial+1;current_scope=scope_serial;scope_stack_push(current_scope);
+    if arm {cfg_enter("arm","arm");}else {cfg_enter("block","fallthrough");}
+    binding_push_bar();
+    if pat_pending_binder!="" {
+        pat_bind(pat_pending_binder,pat_pending_kind,pat_pending_subject);
+        pat_pending_binder="";
+    }
+    let old_views=views;let old_live=live_slots;
+    need("{");let done=lower_statements();
+    need("}");if !done && !bad {release(false);}
+    must_use_check(current_scope,false);
+    // Edge is a capture window over the shared segments: no table copy, whatever changed inside the block.
+    let state_same=bt_state_serial==saved.state_serial;
+    if arm && !bad {edge_capture_set(binding_edge_capture());}
+    let outer=saved;let merge=false;
+    if !arm && !bad && !state_same {outer=binding_edge_capture();merge=true;}
+    edge_ends=ended_here;ended_here=old_ends;
+    arm_depth=saved_depth;parent_views=saved_parent;
+    conditional=prior;conditional_at=prior_at;
+    binding_restore(saved);current_scope=saved_scope;scope_stack_pop();
+    if merge {merge_consumed(outer,saved.mat_serial);}
+    views=old_views;live_slots=old_live;nesting=nesting-1;return done;
+}
+// Allocate all locals in a single dominating block, including loop locals.
+function finish_body():void {
+    must_use_check(0,true);bounds_facts="";
+    label("alloc");
+    if alloc_big!="" {line(alloc_big);alloc_big="";}
+    if alloc_chunks!="" {line(alloc_chunks);alloc_chunks="";}
+    line(allocations);allocations="";
+    jump("entry");
+    let panic_blocks=panic_take_blocks();
+    if panic_blocks!="" {line(panic_blocks);}
+    line("}");
+    dbg_current=-1;
+    if show_cfg && !indexing && !writing {
+        cfg_dump=concat(cfg_dump,join("function ",cfg_name,"\n"));
+        cfg_dump=concat(cfg_dump,join("bindings ",cfg_bindings,"\n"));
+        cfg_dump=concat(cfg_dump,join("blocks ",cfg_blocks,"\n"));
+        cfg_dump=concat(cfg_dump,join("edges ",cfg_edges,"\n"));
+        cfg_dump=concat(cfg_dump,join("join-checks ",number(join_checks),"\n"));
+    }
+    in_body=false;
+    slots=0;set_binding_table("");goto_reset();pointer_bounds="";exposed_slots="";views="";live_slots="";diag_sites="";
+    loop_sensitive="";loop_back="";loop_depth=0;current_scope=0;cfg_current=0;
+    closure_borrows="";closure_rec_pending="";closure_escape=false;closure_place_ok=false;
+}
+// definition helpers (0.75 refactor): definition is reentrant (generic instantiation), so helpers take explicit values and return structs instead of
+// sharing new global state.
+struct DefinitionHeader { key:string; arity:long long; skip:bool; }
+struct DefinitionParams { params:string; signature:string; names:string; ct_names:string; count:long long; ct_ok:bool; skip:bool; }
+// Type-parameter header: skip=true means definition must return now (rejected, or a template use already repositioned).
+function definition_type_params(key:string,handler:bool):DefinitionHeader {
+    let arity=0;
+    if handler && token=="<" {reject("interrupt cannot be generic");return DefinitionHeader(key,arity,true);}
+    if take("<") {
+        if !indexing && actuals=="" {
+            let slot=find(tpl_bucket(key,""),key,false);
+            if slot<0 {reject("unknown template");return DefinitionHeader(key,arity,true);}
+            let meta=payload(tpl_bucket(key,""),slot);mark=0;
+            read_number(meta);read_number(meta);read_number(meta);
+            cursor=read_number(meta);node_pos=read_number(meta);advance();return DefinitionHeader(key,arity,true);
+        }
+        while !bad {
+            let param=identifier();
+            if arity>=8 || find(record_env,param,false)>=0 || find(type_names,param,false)>=0 {reject("invalid type parameters");return DefinitionHeader(key,arity,true);}
+            if take(":") {
+                let rule=read_bounds();
+                if indexing {
+                    let id=join(key,"$",number(arity));
+                    co_bucket(id,join(join("c",id,":"),rule,"."));
+                }
+            }
+            type_names=join(join("t",param,":"),number(arity),concat(".",type_names));arity=arity+1;
+            if !take(",") {break;}
+        }
+        need(">");
+        if !indexing {key=join(key,"$",actuals);}
+    }
+    return DefinitionHeader(key,arity,false);
+}
+// Parameter list: LLVM params text, kind signature, names and comptime eligibility, in original parse order.
+function definition_params(boundary:bool):DefinitionParams {
+    need("(");let params="";let count=0;let signature="";let names="";let ct_names="";let ct_ok=true;
+    if token!=")" {
+        while !bad {
+            let name=identifier();need(":");let k=annotation();
+            signature=concat(signature,k);names=join(names,name,".");
+            if k!="c" {ct_ok=false;}
+            ct_names=join(ct_names,name,",");
+            if boundary && is_record(k) {if !ir_off() {params=concat(params,abi_param_decl(k,join(k,"arg",number(count))));}}
+            else {let ty=llvm(k);if !ir_off() {params=join(params,ty,join(" %",k,concat("arg",number(count))));}}
+            count=count+1;
+            if count>32 {reject("parameter limit");return DefinitionParams(params,signature,names,ct_names,count,ct_ok,true);}
+            if !take(",") {break;}
+            if !ir_off() {params=concat(params,", ");}
+        }
+    }
+    need(")");
+    return DefinitionParams(params,signature,names,ct_names,count,ct_ok,false);
+}
+// Accessor/operator signature validation; false = rejected.
+function definition_validate_member(accessor:bool,property_name:string,op:string,signature:string,count:long long):bool {
+    if accessor {
+        let getter=member_id(enclosing_type,concat("$get$",property_name));
+        if method_mode=="c" {
+            if count!=0 || returning=="o" || resource_kind(returning) {reject("getter requires no arguments and a copyable result");return false;}
+            if field_owner(enclosing_type,property_name)!=enclosing_type {reject("property hides inherited field");return false;}
+        }else {
+            if count!=1 || returning!="o" || lookup_text(fn_bucket(getter,""),getter)!=signature {
+                reject("setter requires a preceding matching getter and a void result");return false;
+            }
+        }
+    }
+    if op!="" {
+        let k=record_id(enclosing_type);
+        let expected=k;if listed("==|!=|>|<|>=|<=|",op) {expected="b";}
+        if signature!=k || returning!=expected {reject("wrong operator signature");return false;}
+    }
+    return true;
+}
+// Indexing pass registration: function/template/comptime tables and the stored body, exactly as before.
+function definition_index(key:string,handler:bool,count:long long,signature:string,begin:long long,arity:long long,modifier:string,ct_ok:bool,ct_names:string):void {
+        let marker="f";
+        if handler {
+            if count!=0 || returning!="o" {reject("interrupt requires () and void");return;}
+            marker="i";
+        }
+        fn_bucket(key,join(join(marker,key,":"),concat(returning,signature),"."));
+        if separate_units && begin<root_begin && enclosing_type=="" && arity==0 && starts_with(key,"nxu$") {
+            need(";");return;
+        }
+        if enclosing_type=="" && arity==0 && ct_ok && returning=="c" {
+            ct_bucket(key,join(join("c",key,":"),concat(field(start),ct_names),"."));
+        }
+        if modifier=="abstract" {need(";");return;}
+        let first=statements_len;
+        append_statements(join(join("function ",key," "),syntax_block(false),""));
+        if arity>0 {
+            if enclosing_type!="" {
+                let offset=field(template_frames_len);
+                to_bucket(key,join(join("t",key,":"),offset,"."));
+                flatten_statements();let tree=substr(statements,first,statements_len);
+                append_template_frame(join(record_part(enclosing_type),record_part(record_env),record_part(tree)));
+            }
+            let from=join(field(arity),field(begin),field(first));
+            let to=concat(field(start),field(statements_len));
+            tpl_bucket(key,join(join("g",key,":"),concat(from,to),"."));
+        }
+        type_names="";
+        return;
+}
+// Define-header emission (interrupt or ordinary); returns the parameter text with the instance receiver prepended.
+function definition_emit_header(handler:bool,instance:bool,params:string,key:string,raw_name:string,begin:long long,arity:long long,boundary:bool,hint:bool):string {if ir_off() {if key=="nix_panic_handler" && enclosing_type=="" {panic_hook_defined=true;}return params;}
+    if instance {
+        if params!="" {params=concat(", ",params);}
+        params=concat("ptr %this",params);
+    }
+    if handler {
+        // x86 interrupt gates without an error-code slot. LLVM owns the stack frame, register saves, stack cleanup and interrupt return.
+        panic_register_symbol(join("nx_",key,""),key);
+        let dbg_suffix=dbg_begin(join("nx_",key,""),raw_name,begin);
+        line(join("define x86_intrcc void @nx_",key,join("(ptr byval([5 x i64]) align 8 %frame) noredzone nounwind ", "\"no-builtins\"=\"true\" ", join("\"target-features\"=\"-sse,-sse2,-mmx,-avx,-x87\"",dbg_suffix," {"))));
+    }else {
+        let linkage="define ";if starts_with(key,"nxp$") || (separate_units && (arity>0 || enclosing_type!="")) {linkage="define internal ";}
+        let symbol=join(substr(function_prefix,2,len(function_prefix)),key,"");
+        let dbg_suffix=dbg_begin(symbol,raw_name,begin);
+        let end=function_end;
+        if debug_info {end=join(substr(function_end,0,(long long)len(function_end)-2),dbg_suffix," {");}
+        if hint && debug_info {end=join(substr(function_end,0,(long long)len(function_end)-2)," inlinehint",concat(dbg_suffix," {"));}
+        else {if hint {end=join(substr(end,0,(long long)len(end)-2)," inlinehint {","");}}
+        if key=="nix_panic_handler" && enclosing_type=="" {
+            // Panic hook (0.80): unmangled so the panic runtime and other units can resolve it at link time.
+            panic_hook_defined=true;
+            panic_register_symbol("nix_panic_handler","nix_panic_handler");
+            line(join("define void @nix_panic_handler(",params,") nounwind {"));
+        }else {
+            panic_register_symbol(symbol,panic_display(key));
+            let result_type=llvm(returning);let decl_params=params;
+            if boundary && is_record(returning) {
+                result_type=abi_return_type(returning);
+                if abi_is_sret(returning) {
+                    decl_params=abi_sret_decl(returning,"%abi.sret");
+                    if params!="" {decl_params=join(decl_params,", ",params);}
+                }
+            }
+            line(join(join(linkage,result_type,function_prefix),key,join("(",decl_params,end)));
+        }
+    }
+    return params;
+}
+// Bind parameters (and seed the accumulator) in the new body.
+function definition_bind_params(count:long long,names:string,signature:string,boundary:bool):void {
+    let i=0;
+    for j in range(0,count) {
+        let begin=i;while names[i]!='.' {i=i+1;}
+        let k=nth_tag(signature,j);
+        if boundary && is_record(k) {bind(substr(names,begin,i),Operand(k,abi_param_value(k,j)),false);}
+        else {bind(substr(names,begin,i),Operand(k,join("%",k,concat("arg",number(j)))),false);}
+        if acc_active {
+            if j>0 {acc_param_slots=concat(acc_param_slots,",");}
+            acc_param_slots=concat(acc_param_slots,binding_payload(find_binding(substr(names,begin,i),false)));
+        }
+        i=i+1;
+    }
+    if acc_active {
+        let identity="0";if acc_op=="*" {identity="1";}
+        store_value(acc_slot,Operand(returning,identity));
+        jump(acc_label);label(acc_label);
+    }
+}
+
+static let in_interrupt:bool=false;
+function definition_returning(ctor:bool,dtor:bool,count:long long):bool {
+    if ctor {returning=record_id(enclosing_type);return true;}
+    if dtor {
+        if count!=0 {reject("destructor takes no arguments");return false;}
+        returning="o";return true;
+    }
+    need(":");if take("void") {returning="o";}else {returning=annotation();}
+    return true;
+}
+function definition_reserved(key:string):bool {
+    if key=="interrupt" || key=="union" || listed("wrapping_add|wrapping_sub|wrapping_mul|wrapping_neg|wrapping_div|wrapping_rem|wrapping_shl|wrapping_shr|key_hash|storage_set|storage_get|storage_push|storage_count|storage_capacity|storage_pop|storage_clear|storage_reserve|storage_remove|storage_shift_remove|storage_swap|match|dispatch|try_value|comptime|thread_local|drop|end_view|simd_add4|simd_sub4|simd_mul4|simd_xor4|simd_dot4|asm_u32|asm|asm_i64|asm_i32|asm_f64|asm_f32|asm_void|asm_void_x86|asm_i64_x86|asm_i32_x86|asm_f64_x86|asm_f32_x86|asm_v4i32|asm_v4f32|asm_v4i32_x86|asm_v4f32_x86|target_is_x86_64|ptr_offset|ptr_diff|ptr_byte_offset|ptr_to_int|ptr_is_null|int_to_ptr|select_type|goto|atomic_fetch_and|atomic_fetch_or|atomic_fetch_xor|atomic_load|atomic_store|atomic_fence|atomic_fetch_add|atomic_fetch_sub|atomic_exchange|atomic_compare_exchange|bits|with_bits|sizeof|alignof|offsetof|string_addr|addr_of|mmio_read8|mmio_write8|mmio_read32|mmio_write32|mmio_read64|mmio_write64|volatile_load|volatile_store|",key) || key=="invoke" || find(cy_bucket(key,""),key,false)>=0 || key=="argc" || key=="arg" || key=="set_exit_code" || key=="read_file" || key=="write_file" ||
+       key=="substr" || key=="concat" || key=="bytes_text" || key=="slice" || key=="text_part" || key=="text_byte" || key=="text_join" {return true;}
+    if key=="map_put" || key=="map_get" || key=="map_has" || key=="hashmap" || key=="pop" || key=="push" || key=="reserve" {
+        return true;
+    }
+    return false;
+}
+function definition(handler:bool):void {
+    if handler && (!freestanding || !starts_with(target_triple,"x86_64")) {
+        reject("interrupt requires freestanding x86_64");return;
+    }
+    let begin=start;let key="";let op="";
+    if enclosing_type!="" && take("operator") {
+        op=token;key=operator_name(op);advance();
+        if key=="" || method_mode!="c" {reject("expected a supported const operator");return;}
+    }else {key=identifier();}
+    if enclosing_type=="" && unit_names!="" {
+        let id=unit_at(begin);let target=unit_call(key,begin);
+        if lookup_text(unit_names,id)!="" {key=target;}
+        else {if target!=key {reject(concat("duplicate module binding ",key));return;}}
+    }
+    let raw_name=key;let modifier="";let restricted=false;
+    if enclosing_type!="" {modifier=method_modifier;restricted=protected_member;}
+    let accessor=modifier=="get" || modifier=="set";
+    let property_name=key;
+    if accessor {
+        key=join("$",modifier,concat("$",key));raw_name=key;modifier="";
+    }
+    let dtor=method_mode=="d";
+    let instance=method_mode=="c" || method_mode=="m" || dtor;
+    let ctor=method_mode=="k";
+    if enclosing_type!="" {
+        if token=="<" && (ctor || dtor || modifier!="" || op!="") {
+            reject("generic methods require ordinary nonvirtual methods");return;
+        }
+        key=member_id(enclosing_type,key);
+    }
+    let original=key;type_names="";
+    active_generic=key;
+    let header=definition_type_params(key,handler);key=header.key;let arity=header.arity;
+    if header.skip {return;}
+    if definition_reserved(key) {reject("reserved builtin name");return;}
+    let boundary=library_mode && !separate_units && enclosing_type=="" && arity==0 && !handler;
+    let parsed=definition_params(boundary);
+    let params=parsed.params;let count=parsed.count;let signature=parsed.signature;
+    let names=parsed.names;let ct_names=parsed.ct_names;let ct_ok=parsed.ct_ok;
+    if parsed.skip {return;}
+    if !definition_returning(ctor,dtor,count) {return;}
+    if bad {return;}
+    if !definition_validate_member(accessor,property_name,op,signature,count) {return;}
+    if key=="nix_panic_handler" && enclosing_type=="" {
+        if arity>0 || handler || count!=6 || signature!="ssvvss" || returning!="o" {
+            reject("nix_panic_handler must be function nix_panic_handler(reason:string,file:string,line:long long,col:long long,func:string,msg:string):void");
+            return;
+        }
+    }
+    if enclosing_type!="" {
+        let base=key;
+        if indexing && find(mm_bucket(base,""),base,false)>=0 && (arity>0 || find(tpl_bucket(base,""),base,false)>=0) {
+            reject("generic methods cannot be overloaded");return;
+        }
+        if arity==0 {key=arity_key(base,count);original=key;}
+        if indexing {
+            if key!=base {ov_bucket(base,join("x",base,":."));}
+            if restricted {pi_bucket(key,join("x",key,":."));}
+            if !ctor && !dtor {check_override(enclosing_type,raw_name,key,concat(returning,signature),modifier);}
+            if hidden_method {pm_bucket(key,join("x",key,":."));}
+            mm_bucket(key,join(join(method_mode,key,":"),".",""));
+        }
+    }
+    if !indexing && enclosing_type=="" && arity==0 {abi_boundary_check(signature,returning);if bad {return;}}
+    if indexing && find(rec_bucket(key,""),key,false)>=0 {reject("function conflicts with record template");return;}
+    if indexing && find(fn_bucket(key,""),key,false)>=0 {reject("duplicate function");return;}
+    if indexing {definition_index(key,handler,count,signature,begin,arity,modifier,ct_ok,ct_names);return;}
+    if modifier=="abstract" {need(";");return;}
+    if separate_units && begin<root_begin && enclosing_type=="" && arity==0 && starts_with(key,"nxu$") {
+        need(";");
+        let result_type=llvm(returning);let decl_params=params;
+        if boundary && is_record(returning) {
+            result_type=abi_return_type(returning);
+            if abi_is_sret(returning) {
+                decl_params=abi_sret_decl(returning,"");
+                if params!="" {decl_params=join(decl_params,", ",params);}
+            }
+        }
+        if !ir_off() {line(join(join("declare ",result_type,function_prefix),key,join("(",decl_params,")")));}
+        return;
+    }
+    acc_active=false;
+    if enclosing_type=="" && arity==0 && !handler && !instance && !ctor && !dtor && count>=1 && len(returning)==1 && contains_byte("hlcvjwuq",returning[0]) && acc_scalar_signature(signature) {
+        let shadowed=false;let name_at=0;
+        for j in range(0,count) {
+            let name_end=name_at;while names[name_end]!='.' {name_end=name_end+1;}
+            if substr(names,name_at,name_end)==raw_name {shadowed=true;}
+            name_at=name_end+1;
+        }
+        if !shadowed && token=="{" && acc_scan(raw_name,start,count) {
+            acc_active=true;acc_param_kinds=signature;
+        }
+    }
+    if show_tir {trace_ir(join("function ",key,concat(" -> ",type_name(returning))));}
+    in_interrupt=handler;
+    let saved_abi_ret=abi_ret;let saved_abi_sret=abi_sret;
+    if boundary {abi_ret=returning;abi_sret="%abi.sret";}else {abi_ret="";abi_sret="";}
+    let cloning=acc_active && writing && !debug_info && tiny_body(2048) && capture_begin(join(function_prefix,key,"("));
+    params=definition_emit_header(handler,instance,params,key,raw_name,begin,arity,boundary,!handler && !ctor && !dtor && arity==0 && ((accessor && tiny_body(192)) || (!accessor && tiny_body(96))));
+    line("br label %alloc\nentry:");
+    statement_at=begin;cfg_begin(key);acc_entry_block=cfg_current;
+    binding_reset_modules();
+    if acc_active {acc_slot=allocate(llvm(returning));acc_label=fresh("acc");acc_param_slots="";}
+    let dbg_arg_count=count;if instance {dbg_arg_count=count+1;}dbg_set_args(dbg_arg_count);
+    if instance {
+        let access="r";if method_mode=="c" {access="R";}
+        declare_slot("self",access,concat("%this,",record_id(enclosing_type)));
+    }
+    if ctor {
+        ctor_fields=record_fields(enclosing_type);
+        ctor_index=0;ctor_ptr=allocate(llvm(returning));
+    }
+    definition_bind_params(count,names,signature,boundary);
+    consume_node(join("function ",original," "));inside=true;
+    let done=block();
+    if ctor {
+        if ctor_fields!="" {reject("constructor must initialize all fields");}
+        if !bad {install_table(enclosing_type,ctor_ptr);let value=load_slot(returning,ctor_ptr);release(false);let ty=llvm(returning);if !ir_off() {line(join("ret ",ty,concat(" ",value)));}}
+    }else {if !done {if returning=="o" {release(false);line("ret void");}else {reject("missing return");}}}
+    in_interrupt=false;inside=false;finish_body();if cloning {capture_flush();}
+    acc_active=false;abi_ret=saved_abi_ret;abi_sret=saved_abi_sret;
+}
+
+// Aggregate ABI boundary (0.81): library-mode top-level definitions and extern declarations are coerced to the target C ABI by the abi_* engine in
+// frontend_program.nx; internal, method, generic and executable-mode definitions keep the record value lowering.

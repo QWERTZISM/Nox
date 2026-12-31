@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: MIT
+// Web supervisor (split from server.nx at 0.91 for the
+// 1,200-line cap; import std:web/web for the full facade).
+import "server.nx";
+
+// Supervisor: spawn `workers` copies of this executable with
+// NIX_WEB_WORKER=1 in the environment (0.111; argv is left
+// untouched so strict application arg parsers keep working,
+// the old --nix-web-worker argv marker is still recognised),
+// restart any that exit (trap isolation),
+// forward SIGINT/SIGTERM as graceful shutdown. The application
+// main() calls web_serve_supervised when not a worker, and
+// web_serve_worker (reuseport=true) when it is.
+//
+// workers=0 (0.116, the Rust single-process model): serve in
+// the current process. No supervisor is spawned, no worker
+// recycle happens (max_requests_per_worker is ignored in this
+// mode, so legacy-string arena growth is the application's
+// problem again), and reuseport is forced off so a second
+// instance cannot silently share the port. The tradeoff is
+// explicit: a handler panic kills the whole process (exit
+// 101) with no restart, where workers>=1 isolates the panic
+// to one worker and the supervisor restarts it. In exchange
+// the process pays one copy of the runtime instead of
+// supervisor + N workers (idle RSS, WEB.md). Graceful
+// SIGINT/SIGTERM shutdown still drains in-process.
+// workers=1 with max_requests_per_worker<=0 also serves
+// in-process (pre-0.116 behaviour, unchanged); workers=1 with
+// recycle and workers>=2 are supervised as before. Negative
+// workers is rejected with -22 (EINVAL) rather than clamped
+// into a mode the operator did not ask for.
+function web_serve_worker<T>(app:T,
+                             config:WebServerConfig):long long {
+    // Framework-supervised worker (recycle handoff): the
+    // replacement must bind while this worker drains, so
+    // reuseport is not optional even at workers=1, whatever
+    // the application configured (0.111).
+    let supervisor=os_getenv_or("NIX_WEB_SUPERVISOR_PID","");
+    if supervisor.length()>0 {config.reuseport=true;}
+    let server=WebServer<T>(move app,move config);
+    return server.serve();
+}
+function web_is_worker():bool {
+    let marker=os_getenv_or("NIX_WEB_WORKER","");
+    if marker.equals_text("1") {return true;}
+    for i in range(0,argc()) {
+        if arg(i)=="--nix-web-worker" {return true;}
+    }
+    return false;
+}
+function web_serve_supervised<T>(app:T,
+                                 config:WebServerConfig):long long {
+    if web_is_worker() {
+        // Supervised worker re-exec: serve directly, with
+        // reuseport so a recycle replacement can bind while
+        // this worker drains (0.111 handoff).
+        config.reuseport=true;
+        let server=WebServer<T>(move app,move config);
+        return server.serve();
+    }
+    if config.workers<0 {return -22;}
+    if config.workers==0 {
+        // Single-process mode (0.116): no supervisor spawn,
+        // no recycle, no reuseport. See the header comment
+        // for the panic-isolation tradeoff.
+        config.max_requests_per_worker=0;
+        config.reuseport=false;
+        print("web single-process mode (workers=0): no supervisor, no recycle; a handler panic exits the process");
+        let server=WebServer<T>(move app,move config);
+        return server.serve();
+    }
+    if config.workers==1
+            && config.max_requests_per_worker<=0 {
+        let server=WebServer<T>(move app,move config);
+        return server.serve();
+    }
+    // Install signal handlers before spawning (0.116):
+    // workers can answer health checks while the supervisor
+    // is still spawning, and a SIGTERM in that window used
+    // to kill the supervisor by default action (rc -15,
+    // workers orphaned) instead of graceful shutdown. The
+    // handler only records a pending flag, which the loop
+    // below consumes once children exist.
+    let installed:int=0;
+    unsafe {
+        installed=nx2_signal_install(2);
+        installed=nx2_signal_install(15);
+        // SIGUSR1: worker-recycle handoff (0.111). A worker
+        // reaching its request limit signals before draining
+        // so the replacement is accepting before it exits.
+        installed=nx2_signal_install(10);
+    }
+    let children=Vector<PyPopen>();
+    for i in range(0,config.workers) {
+        let child=web_spawn_supervised_worker();
+        if child.is_err() {return -1;}
+        children.push(child.take());
+    }
+    // Base RSS: the supervisor never serves; drop the
+    // clean image pages startup touched (app construction,
+    // library relocations). The poll loop's pages refault.
+    let _trimmed=web_trim_clean_pages();
+    let idle_polls:long long=0;
+    while true {
+        let signal:int=0;
+        unsafe {signal=nx2_signal_pending();}
+        if signal==10 {
+            print("web worker recycling, spawning replacement");
+            let replacement=web_spawn_supervised_worker();
+            if replacement.is_ok() {
+                children.push(replacement.take());
+            }
+            let _retrimmed=web_trim_clean_pages();
+            signal=0;
+        }
+        if signal!=0 {
+            // Forward SIGTERM to every worker first so they
+            // drain in parallel, wait shutdown_timeout_ms
+            // plus slack, then kill stragglers.
+            // Drain into a second vector: swap_remove(0)+push
+            // on the same vector re-signals some workers and
+            // never signals others at workers>=3 (0.111 fix).
+            let signalled=Vector<PyPopen>();
+            while children.length()>0 {
+                let child=children.swap_remove(0);
+                let _terminated=child.terminate();
+                signalled.push(move child);
+            }
+            while signalled.length()>0 {
+                children.push(signalled.swap_remove(0));
+            }
+            let total=children.length();
+            let budget:long long=30000;
+            if config.shutdown_timeout_ms>0 {
+                budget=config.shutdown_timeout_ms+2000;
+            }
+            for i in range(0,total) {
+                let child=children.swap_remove(0);
+                let waited=child.wait(budget);
+                if waited.is_err() {
+                    let _killed=child.kill();
+                    let _reaped=child.wait(2000);
+                }
+                web_consume_child(move child);
+            }
+            return 0;
+        }
+        // Poll in place (rotate through the same vector):
+        // allocating a fresh alive vector every 50 ms kept
+        // heap pages touched for the supervisor's lifetime.
+        let checks=children.length();
+        let checked:long long=0;
+        while checked<checks {
+            checked=checked+1;
+            let child=children.swap_remove(0);
+            let status=child.poll();
+            if status.is_some() {
+                // Panic UX (0.80): a panicked worker exits 101
+                // and its panic reason/location/backtrace are on
+                // the inherited worker stderr immediately above
+                // this line (capturing it would buffer worker
+                // logs and risk pipe deadlock, so stderr stays
+                // inherited and the restart line names the panic).
+                let code=status.unwrap();
+                // Surplus child: a recycle replacement is
+                // already running, so this exit needs no
+                // respawn (count returns to target).
+                let surplus=children.length()>=config.workers;
+                if code==101 {
+                    print("web worker panicked (exit 101; panic reason on worker stderr above), restarting");
+                }else {
+                    if !surplus {
+                        print(f"web worker exited with status {code}, restarting");
+                    }
+                }
+                web_consume_child(move child);
+                if !surplus {
+                    let replacement=
+                        web_spawn_supervised_worker();
+                    if replacement.is_ok() {
+                        children.push(replacement.take());
+                    }
+                    let _retrimmed=web_trim_clean_pages();
+                }
+            }else {
+                children.push(move child);
+            }
+        }
+        // Re-trim every ~5 s: the poll loop refaults a
+        // slice of libc/app text after the first trim, and
+        // the supervisor needs none of it between polls.
+        idle_polls=idle_polls+1;
+        if idle_polls>=100 {
+            idle_polls=0;
+            let _idle_trimmed=web_trim_clean_pages();
+        }
+        let _slept=time_sleep(0.05);
+    }
+    return 0;
+}
+function web_consume_child(child:PyPopen):void {
+    child.close();
+}
+function web_spawn_worker():Result<PyPopen,int> {
+    return web_spawn_worker_env(false);
+}
+// Framework-supervised workers learn the supervisor pid via
+// the environment so a recycling worker can request its
+// replacement (SIGUSR1) before draining. Custom supervisors
+// using web_spawn_worker do not set it and are never
+// signalled.
+function web_spawn_supervised_worker():Result<PyPopen,int> {
+    return web_spawn_worker_env(true);
+}
+function web_spawn_worker_env(
+        supervised:bool):Result<PyPopen,int> {
+    let argv=Vector<String>();
+    argv.push(String.from(arg(0)));
+    for i in range(1,argc()) {
+        argv.push(String.from(arg(i)));
+    }
+    let args_copy=Vector<String>();
+    for i in range(0,argv.length()) {
+        let item=argv.remove(0);
+        args_copy.push(item.clone());
+        argv.push(move item);
+    }
+    let env=Vector<Vector<String>>();
+    let marker=Vector<String>();
+    marker.push(String.from("NIX_WEB_WORKER"));
+    marker.push(String.from("1"));
+    env.push(move marker);
+    if supervised {
+        let pair=Vector<String>();
+        pair.push(String.from("NIX_WEB_SUPERVISOR_PID"));
+        pair.push(pyi_i64_text(os_getpid()));
+        env.push(move pair);
+    }
+    let setup=pyi2_proc_setup(move argv,String(),"",
+                              move env);
+    if setup.is_err() {
+        return Result<PyPopen,int>.err(setup.unwrap_err());
+    }
+    let id:int=0;
+    unsafe {id=nx2_proc_start(0,0);}
+    if id<0 {return Result<PyPopen,int>.err(-id);}
+    return Result<PyPopen,int>.ok(PyPopen(id,move args_copy));
+}

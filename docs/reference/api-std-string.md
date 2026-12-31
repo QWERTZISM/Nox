@@ -1,0 +1,114 @@
+# `std/string.nx`
+
+Import: `import "std/string.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 1 top-level, 104 methods.
+
+- `class String` — `class String {`
+
+## Methods
+
+- `from(text:string):String`
+- `with_capacity(capacity:long long):String`
+- `length():long long`
+- `capacity():long long`
+- `is_empty():bool`
+- `reserve(total:long long):void`
+- `clear():void`
+- `take():String`
+- `append_byte(b:unsigned char):void`
+- `append(text:string):void`
+- `append_owned(other:String):void`
+- `append_slice(other:String,lo:long long, hi:long long):void`
+- `append_raw(text:string,count:long long):void`
+- `append_u64(value:unsigned long long):void`
+- `append_i64(value:long long):void`
+- `append_repeat(text:string,count:long long):void`
+- `byte_at(i:long long):unsigned char`
+- `load_u32be(off:long long) :unsigned long long`
+- `set_byte(i:long long,b:unsigned char):void`
+- `pop_byte():Option<unsigned char>`
+- `truncate(n:long long):void`
+- `resize(n:long long,fill:unsigned char):void`
+- `clone():String`
+- `substring(lo:long long,hi:long long):String`
+- `view(lo:long long,hi:long long) :BorrowedView`
+- `view_all():BorrowedView`
+- `view_length(view:BorrowedView) :long long`
+- `view_byte_at(view:BorrowedView, i:long long):unsigned char`
+- `view_slice(view:BorrowedView, lo:long long,hi:long long):BorrowedView`
+- `view_equals_text(view:BorrowedView, text:string):bool`
+- `view_starts_with_text(view:BorrowedView, prefix:string):bool`
+- `view_hash(view:BorrowedView):long long`
+- `view_find_byte(view:BorrowedView, needle:unsigned char):long long`
+- `view_substring(view:BorrowedView) :String`
+- `view_to_string(view:BorrowedView) :string`
+- `equals_text(text:string):bool`
+- `equals_owned(other:String):bool`
+- `starts_with_text(prefix:string):bool`
+- `find_byte(needle:unsigned char):long long`
+- `utf8_decode_at(at:long long):long long`
+- `utf8_first_invalid():long long`
+- `utf8_validate():bool`
+- `utf8_codepoint_count():long long`
+- `utf8_codepoint_sum():long long`
+- `hash():long long`
+- `split_byte(delimiter:unsigned char):Vector<String>`
+- `to_string():string`
+- `upper():String`
+- `lower():String`
+- `capitalize():String`
+- `title():String`
+- `strip():String`
+- `strip_chars(chars:string):String`
+- `lstrip():String`
+- `lstrip_chars(chars:string):String`
+- `rstrip():String`
+- `rstrip_chars(chars:string):String`
+- `strip(chars:string):String`
+- `lstrip(chars:string):String`
+- `rstrip(chars:string):String`
+- `startswith(prefix:string):bool`
+- `endswith(suffix:string):bool`
+- `removeprefix(prefix:string):String`
+- `removesuffix(suffix:string):String`
+- `find_owned(needle:String, start:long long):long long`
+- `find_byte_from(needle:unsigned char, start:long long):long long`
+- `find_byte_range(needle:unsigned char, lo:long long,hi:long long):long long`
+- `find(needle:string):long long`
+- `find(needle:string,start:long long):long long`
+- `find(needle:string,start:long long,end:long long):long long`
+- `rfind(needle:string):long long`
+- `rfind(needle:string,start:long long):long long`
+- `rfind(needle:string,start:long long,end:long long):long long`
+- `index(needle:string):long long`
+- `rindex(needle:string):long long`
+- `contains(needle:string):bool`
+- `count(needle:string):long long`
+- `replace(old:string,replacement:string):String`
+- `replace(old:string,replacement:string, limit:long long):String`
+- `split():Vector<String>`
+- `split(sep:string):Vector<String>`
+- `split(sep:string,limit:long long):Vector<String>`
+- `rsplit():Vector<String>`
+- `rsplit(sep:string):Vector<String>`
+- `rsplit(sep:string,limit:long long):Vector<String>`
+- `split_ws(limit:long long):Vector<String>`
+- `rsplit_ws(limit:long long):Vector<String>`
+- `join(parts:Vector<String>):String`
+- `join_text(parts:Vector<string>):String`
+- `partition(sep:string):Vector<String>`
+- `rpartition(sep:string):Vector<String>`
+- `isdigit():bool`
+- `isalpha():bool`
+- `isalnum():bool`
+- `isspace():bool`
+- `islower():bool`
+- `isupper():bool`
+- `center(width:long long):String`
+- `center(width:long long,fill:string):String`
+- `ljust(width:long long):String`
+- `ljust(width:long long,fill:string):String`
+- `rjust(width:long long):String`
+- `rjust(width:long long,fill:string):String`
+- `zfill(width:long long):String`

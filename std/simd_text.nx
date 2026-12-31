@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: MIT
+import "string.nx";
+import "vector.nx";
+
+// Item 15 group B: bulk byte kernels that need a
+// concrete unsigned char surface. Pure Nox, generic
+// x86-64/SSE2 default: no inline asm, no AVX2, no raw
+// pointers, no reads or writes outside the owned
+// allocation. The speed comes from bulk memmove shapes
+// the frontend already lowers (String.resize doubling
+// fill, Vector<unsigned char>.extend_from), which LLVM
+// turns into memset/memcpy-class code, instead of a
+// checked push/set per byte.
+//
+// Why this module exists: Vector<T>.fill/resize in
+// std/vector.nx are generic, and a generic body cannot
+// copy value per element (validated as move-only T) nor
+// call the unsigned-char-only extend_from builtin, so
+// the generic fill loop pays storage_get/storage_push
+// checks per element and measured 5-7x slower than the
+// reserve+push loop it replaces (300M elements: ~520 ms
+// generic fill vs ~80-95 ms push loop, load ~1.9). The
+// u8 functions below are the fast sieve shape. A
+// frontend storage_fill builtin (like extend_from)
+// would let Vector<T>.fill itself take this path for
+// scalar T; that is a coordinator integration item,
+// not something std code can express today.
+
+// A new Vector<unsigned char> of length count, every
+// byte value. Negative count traps (String.resize).
+// Sieve shape: let v=vector_u8_filled(0,n); replaces
+// reserve(n) plus n push(0) calls.
+function vector_u8_filled(value:unsigned char,
+        count:long long):Vector<unsigned char> {
+    let v=Vector<unsigned char>();
+    return vector_u8_fill(move v,value,count);
+}
+
+// Append count copies of value to v (consumed and
+// returned, the move-only collection idiom). One
+// reserve plus one bulk memmove.
+function vector_u8_fill(v:Vector<unsigned char>,
+        value:unsigned char,count:long long)
+        :Vector<unsigned char> {
+    if count<0 {panic("vector_u8_fill count negative");}
+    // Chunked source (<=1 MiB, cache-hot): one reserve
+    // for v plus repeated bulk memmoves. A count-sized
+    // source String would double the allocation and its
+    // page faults, which measured slower than the push
+    // loop at 30 MB despite the memmove.
+    let chunk=count;
+    if chunk>1048576 {chunk=1048576;}
+    let s=String();
+    s.resize(chunk,value);
+    v.reserve(v.length()+count);
+    let left=count;
+    while left>0 {
+        let take=chunk;
+        if take>left {take=left;}
+        v.extend_from(s,0,take);
+        left=left-take;
+    }
+    return move v;
+}
+
+// Resize v to exactly n bytes: truncate when shrinking,
+// bulk-fill with value when growing. Negative n traps.
+function vector_u8_resize(v:Vector<unsigned char>,
+        n:long long,value:unsigned char)
+        :Vector<unsigned char> {
+    if n<0 {panic("vector_u8_resize size negative");}
+    while v.length()>n {let dropped=v.pop();}
+    let need=n-v.length();
+    if need<0 {need=0;}
+    return vector_u8_fill(move v,value,need);
+}

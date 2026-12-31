@@ -1,0 +1,1176 @@
+// SPDX-License-Identifier: MIT
+// bootstrap/frontend_cinterop.nx -- frontend layer (0.101):
+// remaining-C surface. Interface: asm_i64/asm_i32/asm_f64/
+// asm_f32/asm_void/asm_void_x86/asm_v4i32/asm_v4f32 (+_x86
+// gated forms) and target_is_x86_64 (arbitrary template +
+// constraint-typed operands + clobbers, unsafe-only),
+// ptr_to_int/ptr_is_null/int_to_ptr_decl/ptr_byte_offset_decl
+// (checked raw-pointer arithmetic and pointer/integer casts,
+// unsafe-only), label_statement/goto_statement (backward-only
+// structured goto), select_type_expr (_Generic-like compile-time
+// type selection). Uses earlier layers only (core/types/records/
+// ownership/expr). All new forms are frontend-only (SEMANTICS
+// S9); the C seed rejects them. Safety contract: SEMANTICS
+// S5.5/S5.6/S7.5. Never splice unvalidated source text into IR:
+// templates/constraints/clobbers are validated character by
+// character and control-flow mnemonics are rejected, so inline
+// assembly cannot break the CFG or skip cleanup.
+
+// Item 29 checkpoint contract check, called from
+// invoke_with_receiver for direct calls. A jump skips
+// cleanup (defer/destructors) in every frame it crosses,
+// so a direct checkpoint_jump -- or a call to a may-jump
+// function (module scan registry) -- while cleanup is
+// live in the calling frame requires an explicit unsafe
+// block, or dropping the resources first. Deferring a
+// jumping call and jumping with literal code 0 are
+// rejected outright. Indirect calls (callbacks, methods,
+// generics, closures, extern C) are not propagated and
+// remain the documented trusted part of the contract.
+function checkpoint_call_check(key:string,receiver:string,mode:string):bool {
+    if receiver!="" {return true;}
+    let jumps=key=="checkpoint_jump" || (may_jump!="" && listed(may_jump,key));
+    if !jumps {return true;}
+    if mode=="defer" {reject("defer of a checkpoint-jumping call is not supported");return false;}
+    if key=="checkpoint_jump" && (token=="0" || token=="0x0" || token=="0b0") {
+        let saved_cursor=cursor;let saved_start=start;let saved_token=token;advance();
+        let literal=token==")" || token==",";
+        cursor=saved_cursor;start=saved_start;token=saved_token;
+        if literal {reject("checkpoint_jump code must be non-zero");return false;}
+    }
+    if unsafe_depth==0 && binding_cleanup_pending() {
+        reject("checkpoint jump would skip live cleanup; drop resources first or wrap the call in unsafe");
+        return false;
+    }
+    return true;
+}
+function cstr_token():string {
+    let raw=token;advance();
+    if len(raw)<2 || raw[0]!='"' {
+        reject("expected string literal");return "";
+    }
+    return substr(raw,1,len(raw)-1);
+}
+function asm_template_ok(t:string):bool {
+    let n=(long long)len(t);
+    if n<1 || n>512 {return false;}
+    let i=0;
+    while i<n {
+        let c=text_byte(t,i,n);
+        let ok=alpha(c) || digit(c) || c==' ' || c=='$' ||
+            c==',' || c=='.' || c=='_' || c==':' || c==';' ||
+            c=='+' || c=='-' || c=='*' || c=='/' || c=='(' ||
+            c==')' || c=='[' || c==']' || c=='#' || c=='{' ||
+            c=='}' || c=='!' || c=='<' || c=='>' || c=='=' ||
+            c=='%' || c=='@';
+        if !ok {return false;}
+        i=i+1;
+    }
+    // Control flow out of inline asm would bypass cleanup and
+    // the ownership CFG; it is a deliberate exclusion (use a
+    // linked glue function). Check the first word of every
+    // ;-separated instruction.
+    let at=0;
+    while at<n {
+        while at<n && text_byte(t,at,n)==' ' {at=at+1;}
+        let begin=at;
+        while at<n && (alpha(text_byte(t,at,n)) ||
+               digit(text_byte(t,at,n)) ||
+               text_byte(t,at,n)=='.') {at=at+1;}
+        let word=substr(t,begin,at);
+        if word=="call" || word=="ret" || word=="jmp" ||
+           word=="b" || word=="bl" || word=="blr" ||
+           word=="br" || word=="jal" || word=="jalr" ||
+           word=="leave" || word=="enter" ||
+           starts_with(word,"j") && len(word)>1 && word!="jmp" {
+            // jcc family (je/jne/jg/...); no other common
+            // mnemonic in the supported targets starts with j
+            // except jal/jalr, already rejected above.
+            return false;
+        }
+        while at<n && text_byte(t,at,n)!=';' {at=at+1;}
+        at=at+1;
+    }
+    return true;
+}
+function asm_name_ok(name:string):bool {
+    let n=(long long)len(name);
+    if n<1 || n>16 {return false;}
+    let i=0;
+    while i<n {
+        let c=text_byte(name,i,n);
+        if !alpha(c) && !digit(c) && c!='_' {return false;}
+        i=i+1;
+    }
+    return true;
+}
+// Constraint grammar (item 15, group A). One constraint per
+// operand, comma-separated; the constraint letter types the
+// operand, so one asm form can mix integer, floating-point
+// and memory operands:
+//   r        integer register; argument is i64 (i32 for
+//            asm_i32 / asm_v4i32 / asm_v4f32 scalar inputs)
+//   i        integer immediate; argument must be an integer
+//            literal (a variable here is a compile reject,
+//            not a backend error)
+//   x        SSE register; argument is f64 (f32 for
+//            asm_f32); in asm_v4i32/asm_v4f32 it is a checked
+//            4-lane view instead (see asm_vector)
+//   m        memory input; argument is the name of a live
+//            array/slice/buffer binding with >=1 element
+//            (runtime-checked), passed as a pointer; the
+//            template operand expands to a parenthesised
+//            address, e.g. "movq $1, $0". Displacements on
+//            a memory operand ("8$1") are rejected: LLVM
+//            assumes the declared object is accessed as a
+//            whole and its optimizer miscompiles offset
+//            forms at -O2 (observed); pass one slice operand
+//            per element instead, as std/cpu.nx does
+//   =m, +m   memory output (asm_void / asm_void_x86 / vector
+//            forms only); argument is a writable buffer name
+//   {reg}    explicit register; known x86 names type the
+//            operand (eax-class i32, rax-class i64, xmmN f64,
+//            or a 4-lane view in the vector forms), unknown
+//            names (other targets) take the form's scalar type
+// The first constraint of a value form is the output: =r/+r
+// (integer forms), =x/+x (float/vector forms) or ={reg}/
+// +{reg} of the matching class. + means read-write: the
+// first argument is both input and output (LLVM tied "0").
+// {ymmN}/{zmmN} are rejected: the generic target is
+// x86-64/SSE2, and wider vectors need a runtime-detected
+// path this frontend does not lower yet; a template may
+// still name ymm registers textually under unsafe, which
+// is the caller's explicit opt-in and never emitted by std.
+function asm_reg_kind(name:string):string {
+    if starts_with(name,"ymm") || starts_with(name,"zmm") {
+        return "Y";
+    }
+    if starts_with(name,"xmm") {return "d";}
+    if listed("eax|ebx|ecx|edx|esi|edi|ebp|esp|r8d|r9d|r10d|r11d|r12d|r13d|r14d|r15d|",name) {
+        return "c";
+    }
+    if listed("rax|rbx|rcx|rdx|rsi|rdi|rbp|rsp|r8|r9|r10|r11|r12|r13|r14|r15|",name) {
+        return "v";
+    }
+    return "";
+}
+function asm_constraint_body(c:string):string {
+    let body=c;
+    if starts_with(body,"=") || starts_with(body,"+") {
+        body=substr(body,1,len(body));
+    }
+    // Early-clobber marker on an output ( =&r / =&x ):
+    // the output register must not alias any input, which
+    // is required whenever the template writes $0 before
+    // it has finished reading the inputs (mov $1, $0;
+    // add $2, $0 with plain =r may allocate $0 over $2
+    // and silently compute with the overwritten input).
+    if starts_with(body,"&") {
+        body=substr(body,1,len(body));
+    }
+    return body;
+}
+function asm_constraint_reg(c:string):string {
+    let body=asm_constraint_body(c);
+    if len(body)>2 && body[0]=='{' &&
+       body[len(body)-1]=='}' {
+        return substr(body,1,len(body)-1);
+    }
+    return "";
+}
+// Shape check only; class/type agreement with the asm form
+// is checked by asm_operand_kind / asm_output_ok.
+function asm_constraint_ok(c:string,output:bool):bool {
+    let body=asm_constraint_body(c);
+    if starts_with(c,"=") || starts_with(c,"+") {
+        if !output && body!="m" {return false;}
+    }else {
+        if output {return false;}
+    }
+    if body=="r" || body=="x" || body=="m" {return true;}
+    if body=="i" {return !output;}
+    let reg=asm_constraint_reg(c);
+    if reg!="" {return asm_name_ok(reg);}
+    return false;
+}
+// Scalar kind an input constraint demands, or "m" for a
+// memory operand, or "" when the constraint cannot type an
+// input of this form. kind is the form kind: v/c/d/f/o.
+function asm_operand_kind(c:string,kind:string):string {
+    let body=asm_constraint_body(c);
+    if body=="m" {return "m";}
+    if body=="r" || body=="i" {
+        if kind=="c" {return "c";}
+        return "v";
+    }
+    if body=="x" {
+        if kind=="f" {return "f";}
+        return "d";
+    }
+    let reg=asm_constraint_reg(c);
+    if reg!="" {
+        let rk=asm_reg_kind(reg);
+        if rk=="Y" {return "";}
+        if rk!="" {return rk;}
+        if kind=="o" {return "v";}
+        return kind;
+    }
+    return "";
+}
+function asm_output_ok(c:string,kind:string):bool {
+    let body=asm_constraint_body(c);
+    let reg=asm_constraint_reg(c);
+    if reg!="" {
+        let rk=asm_reg_kind(reg);
+        if rk=="Y" {return false;}
+        if rk=="" {return true;}
+        if kind=="d" || kind=="f" {return rk=="d";}
+        return rk==kind;
+    }
+    if kind=="d" || kind=="f" {return body=="x";}
+    return body=="r";
+}
+// Template placeholders must name real operands: $n or
+// ${n} / ${n:modifier} with n < operands. $$ is a literal
+// $ (AT&T immediates: "pshufd $$27, $1, $0"). A bare $
+// is rejected here instead of failing in the backend.
+function asm_placeholders_ok(t:string,operands:long long):bool {
+    let n=(long long)len(t);let i=0;
+    while i<n {
+        if text_byte(t,i,n)=='$' {
+            i=i+1;
+            if i<n && text_byte(t,i,n)=='$' {
+                i=i+1;
+            }else {
+            if i<n && text_byte(t,i,n)=='{' {i=i+1;}
+            if i>=n || !digit(text_byte(t,i,n)) {return false;}
+            let value=0;
+            while i<n && digit(text_byte(t,i,n)) {
+                value=value*10+
+                    ((long long)text_byte(t,i,n)-'0');
+                i=i+1;
+            }
+            if value>=operands {return false;}
+            }
+        }else {
+            i=i+1;
+        }
+    }
+    return true;
+}
+// Reject displacement/index forms on memory operands:
+// digit or comma immediately before a $n whose operand is
+// a memory constraint. memflags is one char per operand
+// index ('m' memory, '.' other).
+function asm_memory_forms_ok(t:string,memflags:string):bool {
+    let n=(long long)len(t);let i=0;
+    while i<n {
+        if text_byte(t,i,n)=='$' &&
+           i+1<n && text_byte(t,i+1,n)=='$' {
+            i=i+2;
+        }else {
+        if text_byte(t,i,n)=='$' {
+            let prev:unsigned char=' ';
+            if i>0 {prev=text_byte(t,i-1,n);}
+            let j=i+1;
+            if j<n && text_byte(t,j,n)=='{' {j=j+1;}
+            let value=0;
+            while j<n && digit(text_byte(t,j,n)) {
+                value=value*10+
+                    ((long long)text_byte(t,j,n)-'0');
+                j=j+1;
+            }
+            if value<(long long)len(memflags) &&
+               memflags[value]=='m' &&
+               (digit(prev) || prev==',') {
+                return false;
+            }
+            i=j;
+        }else {
+            i=i+1;
+        }
+        }
+    }
+    return true;
+}
+// LLVM spelling of one constraint: memory operands are
+// indirect (*m) with an elementtype pointer argument.
+function asm_llvm_constraint(c:string):string {
+    if c=="m" {return "*m";}
+    if c=="=m" || c=="+m" {return "=*m";}
+    return c;
+}
+// Parse one memory operand argument: a buffer binding name.
+// Bounds (>=1 element) are runtime-checked exactly like the
+// SIMD view machinery; a writable operand rejects read-only
+// buffers. Returns the IR argument text, "" on reject.
+function asm_memory_arg(write:bool):string {
+    let key=identifier();
+    let span=byte_span(key,true);
+    if bad {return "";}
+    let data=binding_payload(find_binding(key,false));
+    if !contains_byte("hjlcwuqvfd",data[0]) {
+        reject("asm memory operand requires a scalar array, slice or buffer");
+        return "";
+    }
+    if write && span.readonly {
+        reject("asm memory output destination is read-only");
+        return "";
+    }
+    check_word_reason("ult","v",span.count,"1",
+        "asm memory operand buffer is empty");
+    // Declare the whole object when its length is a compile-
+    // time constant (fixed array): a template may then use
+    // displacements (8$1, 12$0) inside it. With a runtime
+    // length only one element is declared, and a template
+    // that accesses past it is outside the contract the
+    // optimizer sees -- slice to a fixed-size view first.
+    let elem=llvm(substr(data,0,1));
+    let count=span.count;let fixed=len(count)>0;
+    let i=0;
+    while i<(long long)len(count) {
+        if !digit(text_byte(count,i,(long long)len(count))) {
+            fixed=false;
+        }
+        i=i+1;
+    }
+    if fixed && count!="0" {
+        elem=join("[",count,join(" x ",elem,"]"));
+    }
+    return join("ptr elementtype(",elem,
+        concat(") ",span.base));
+}
+function asm_split(text:string):string {
+    // Returns count as text prefix "n|a|b|..." (<=9 parts used).
+    if text=="" {return "0";}
+    let out="";let count=0;let begin=0;let n=(long long)len(text);
+    let i=0;
+    while i<=n {
+        if i==n || text_byte(text,i,n)==',' {
+            let part=substr(text,begin,i);
+            // Trim spaces around the part.
+            while len(part)>0 && part[0]==' ' {
+                part=substr(part,1,len(part));
+            }
+            while len(part)>0 && part[len(part)-1]==' ' {
+                part=substr(part,0,len(part)-1);
+            }
+            out=join(out,"|",part);count=count+1;begin=i+1;
+        }
+        i=i+1;
+    }
+    return join(number(count),out,"");
+}
+function asm_part(parts:string,index:long long):string {
+    let n=(long long)len(parts);let at=0;let seen=0;
+    while at<n && seen<index {
+        if text_byte(parts,at,n)=='|' {seen=seen+1;}
+        at=at+1;
+    }
+    let begin=at;
+    while at<n && text_byte(parts,at,n)!='|' {at=at+1;}
+    return substr(parts,begin,at);
+}
+function asm_count(parts:string):long long {
+    let n=(long long)len(parts);let at=0;let value=0;
+    while at<n && digit(text_byte(parts,at,n)) {
+        value=value*10+((long long)text_byte(parts,at,n)-'0');
+        at=at+1;
+    }
+    return value;
+}
+// LLVM requires every output constraint before every
+// input constraint, while the source syntax lists operands
+// in template order ($0, $1, ...). asm_order computes the
+// LLVM constraint list, the argument order (memory-output
+// pointers first, then inputs) and the placeholder
+// remapping, encoded "x|constraints|argorder|map" with
+// argorder/map as comma-separated indices. The tied
+// read-write input keeps constraint "0" (the value
+// output) and is the first input in LLVM order.
+function asm_is_mem_output(c:string):bool {
+    return asm_constraint_body(c)=="m" &&
+        (starts_with(c,"=") || starts_with(c,"+"));
+}
+function asm_order(cparts:string,first_input:long long,
+        inputs:long long,has_output:bool,
+        read_write:bool):string {
+    let mem_outputs=0;let i=0;
+    while i<inputs {
+        if asm_is_mem_output(asm_part(cparts,first_input+i)) {
+            mem_outputs=mem_outputs+1;
+        }
+        i=i+1;
+    }
+    let base=0;
+    if has_output {base=1;}
+    let outputs=base+mem_outputs;
+    let constraints="";
+    if has_output {
+        let first=asm_part(cparts,1);
+        if read_write {
+            first=join("=",substr(first,1,len(first)),"");
+        }
+        constraints=asm_llvm_constraint(first);
+    }
+    let argorder="";let map="";
+    if has_output {map="0";}
+    // Memory outputs first in LLVM order.
+    let seen=0;i=0;
+    while i<inputs {
+        let c=asm_part(cparts,first_input+i);
+        if asm_is_mem_output(c) {
+            if constraints!="" {
+                constraints=concat(constraints,",");
+            }
+            constraints=concat(constraints,"=*m");
+            if argorder!="" {argorder=concat(argorder,",");}
+            argorder=concat(argorder,number(i));
+            seen=seen+1;
+        }
+        i=i+1;
+    }
+    // Then ordinary inputs (tied read-write input first,
+    // as it is input 0 in source order).
+    seen=0;i=0;
+    while i<inputs {
+        let c=asm_part(cparts,first_input+i);
+        if !asm_is_mem_output(c) {
+            if constraints!="" {
+                constraints=concat(constraints,",");
+            }
+            if read_write && i==0 {
+                constraints=concat(constraints,"0");
+            }else {
+                constraints=concat(constraints,
+                    asm_llvm_constraint(c));
+            }
+            if argorder!="" {argorder=concat(argorder,",");}
+            argorder=concat(argorder,number(i));
+            seen=seen+1;
+        }
+        i=i+1;
+    }
+    // Placeholder map in source operand order.
+    let mem_seen=0;let in_seen=0;i=0;
+    while i<inputs {
+        let c=asm_part(cparts,first_input+i);
+        let mapped=0;
+        if asm_is_mem_output(c) {
+            mapped=base+mem_seen;mem_seen=mem_seen+1;
+        }else {
+            mapped=outputs+in_seen;in_seen=in_seen+1;
+        }
+        if map!="" {map=concat(map,",");}
+        map=concat(map,number(mapped));
+        i=i+1;
+    }
+    return join("x|",constraints,
+        join("|",argorder,concat("|",map)));
+}
+function asm_remap_template(t:string,map_csv:string):string {
+    let map=asm_split(map_csv);
+    let n=(long long)len(t);let i=0;let out="";
+    while i<n {
+        let c=text_byte(t,i,n);
+        if c!='$' {
+            out=concat(out,substr(t,i,i+1));i=i+1;
+        }else {
+            if i+1<n && text_byte(t,i+1,n)=='$' {
+                out=concat(out,"$$");i=i+2;
+            }else {
+            i=i+1;
+            let braced=false;
+            if i<n && text_byte(t,i,n)=='{' {
+                braced=true;i=i+1;
+            }
+            let value=0;
+            while i<n && digit(text_byte(t,i,n)) {
+                value=value*10+
+                    ((long long)text_byte(t,i,n)-'0');
+                i=i+1;
+            }
+            let mapped=asm_part(map,value+1);
+            if braced {
+                out=join(out,"${",mapped);
+            }else {
+                out=join(out,"$",mapped);
+            }
+            }
+        }
+    }
+    return out;
+}
+// args_list is "|arg0|arg1|..." in source input order;
+// argorder picks the LLVM argument order.
+function asm_reorder_args(args_list:string,
+        argorder:string):string {
+    if argorder=="" {return "";}
+    let order=asm_split(argorder);
+    let count=asm_count(order);
+    let out="";let i=0;
+    while i<count {
+        let index=asm_count(asm_part(order,i+1));
+        if i>0 {out=concat(out,", ");}
+        out=concat(out,asm_part(args_list,index+1));
+        i=i+1;
+    }
+    return out;
+}
+// asm_i64("tmpl","=r,r","memory,cc",x) / asm_i32 /
+// asm_f64 / asm_f32 (value forms, first constraint is the
+// output) and asm_void("tmpl","=m,r","memory",buf,x)
+// (statement form; every constraint is an operand, memory
+// outputs included). At most 8 inputs. The template is
+// target assembly text with $0..$n operand placeholders
+// (LLVM inline-asm syntax; a literal register prefix is a
+// single % on x86, e.g. "movl %eax, $0"). Constraints and
+// clobbers follow LLVM rules. As in C inline asm, the
+// output register may alias an input register: a template
+// that writes $0 before it has finished reading inputs
+// must use an early-clobber output ( =&r / =&x ) or a
+// tied +r/+x operand. asm_void_x86 is the same
+// statement gated to x86-64 targets: on any other target
+// the arguments are still parsed, type-checked and
+// evaluated and buffer bounds still checked, but no asm is
+// emitted and memory outputs are left untouched, so std
+// code (std/cpu.nx) can probe x86 features and fall back
+// to false elsewhere instead of failing to assemble.
+function asm_full(kind:string,x86_only:bool):string {
+    if scoped_pointers {
+        reject("inline assembly forbidden in unsafe scoped");
+        return "0";
+    }
+    if unsafe_depth==0 {
+        reject("inline assembly requires unsafe");return "0";
+    }
+    need("(");
+    let tmpl=cstr_token();need(",");
+    let constraints=cstr_token();need(",");
+    let clobbers=cstr_token();
+    if bad {return "0";}
+    if !asm_template_ok(tmpl) {
+        reject("invalid assembly template (quotes, backslash, control flow and length >512 are rejected)");
+        return "0";
+    }
+    let cparts=asm_split(constraints);
+    let ccount=asm_count(cparts);
+    let has_output=kind!="o";
+    let read_write=false;
+    if has_output {
+        if ccount<1 || !asm_constraint_ok(asm_part(cparts,1),true) ||
+           !asm_output_ok(asm_part(cparts,1),kind) {
+            reject("first asm constraint must be a matching output (=r/+r integer, =x/+x float, ={reg}/+{reg})");
+            return "0";
+        }
+        read_write=starts_with(asm_part(cparts,1),"+");
+    }
+    let inputs=ccount;
+    if has_output && !read_write {inputs=ccount-1;}
+    if inputs<0 || inputs>8 {
+        reject("inline assembly takes at most 8 inputs");
+        return "0";
+    }
+    let first_input=1;
+    if has_output && !read_write {first_input=2;}
+    let operands=inputs;
+    if has_output && !read_write {operands=inputs+1;}
+    if has_output && read_write {operands=inputs+1;}
+    if !asm_placeholders_ok(tmpl,operands) {
+        reject("asm template placeholder names a missing operand ($n with n >= operand count)");
+        return "0";
+    }
+    let i=0;
+    while i<inputs {
+        let c=asm_part(cparts,first_input+i);
+        if read_write && i==0 {
+            // The +r/+x operand is both output and first input.
+        }else {
+            if !asm_constraint_ok(c,false) ||
+               asm_operand_kind(c,kind)=="" {
+                reject("asm input constraint must be r, i, x, m, =m/+m (void form) or {reg} of a known class");
+                return "0";
+            }
+            if asm_constraint_body(c)=="m" && has_output &&
+               (starts_with(c,"=") || starts_with(c,"+")) {
+                reject("asm memory output (=m/+m) requires asm_void or a vector form");
+                return "0";
+            }
+        }
+        i=i+1;
+    }
+    let memflags="";
+    if has_output {memflags=".";}
+    i=0;
+    while i<inputs {
+        let c=asm_part(cparts,first_input+i);
+        if asm_constraint_body(c)=="m" &&
+           !(read_write && i==0) {
+            memflags=concat(memflags,"m");
+        }else {
+            memflags=concat(memflags,".");
+        }
+        i=i+1;
+    }
+    if !asm_memory_forms_ok(tmpl,memflags) {
+        reject("asm displacement/index form on a memory operand is not supported; pass one slice operand per element");
+        return "0";
+    }
+    let kparts=asm_split(clobbers);
+    let kcount=asm_count(kparts);
+    if kcount>16 {reject("too many asm clobbers");return "0";}
+    let memory=false;let clobber_text="";
+    i=0;
+    while i<kcount {
+        let name=asm_part(kparts,i+1);
+        if !asm_name_ok(name) {
+            reject("invalid asm clobber name");return "0";
+        }
+        if name=="memory" {memory=true;}
+        clobber_text=join(clobber_text,",~{",concat(name,"}"));
+        i=i+1;
+    }
+    let args_list="";let any_memory=false;
+    i=0;
+    while i<inputs {
+        need(",");
+        let c=asm_part(cparts,first_input+i);
+        let arg_text="";
+        if read_write && i==0 {
+            let value=typed(expression(kind),kind);
+            arg_text=join(llvm(kind)," ",value.value);
+        }else {
+            let okind=asm_operand_kind(c,kind);
+            if okind=="m" {
+                any_memory=true;
+                let write=starts_with(c,"=") ||
+                    starts_with(c,"+");
+                arg_text=asm_memory_arg(write);
+            }else {
+                let raw=expression(okind);
+                if asm_constraint_body(c)=="i" &&
+                   kind_of(raw)!="n" {
+                    reject("asm i constraint requires an integer literal");
+                    return "0";
+                }
+                let value=typed(raw,okind);
+                arg_text=join(llvm(okind)," ",value.value);
+            }
+        }
+        args_list=join(args_list,"|",arg_text);
+        i=i+1;
+    }
+    need(")");
+    if kind=="o" {need(";");}
+    if bad {return "0";}
+    if x86_only && !starts_with(target_triple,"x86_64") {
+        // Gated form on a non-x86 target: no asm emitted;
+        // value forms yield zero of the result kind.
+        if kind=="o" {return "";}
+        if kind=="d" || kind=="f" {return "0.0";}
+        return "0";
+    }
+    let side="";
+    if kind=="o" || memory || any_memory {side=" sideeffect";}
+    let order=asm_order(cparts,first_input,inputs,
+        has_output,read_write);
+    let all_constraints=asm_part(order,1);
+    let args=asm_reorder_args(args_list,asm_part(order,2));
+    tmpl=asm_remap_template(tmpl,asm_part(order,3));
+    if clobber_text!="" {
+        if all_constraints!="" {
+            all_constraints=concat(all_constraints,clobber_text);
+        }else {
+            all_constraints=substr(clobber_text,1,len(clobber_text));
+        }
+    }
+    let head=join("call ",llvm(kind),join(" asm",side,concat(" \"",tmpl)));
+    let call=join(head,"\", \"",join(all_constraints,"\"(",concat(args,")")));
+    if kind=="o" {line(call);return "";}
+    let out=fresh(concat("%",kind));
+    line(join(out," = ",call));
+    return out;
+}
+// asm_v4i32("paddd $2, $0","=x,x,x","",dest,a,b) and
+// asm_v4f32: statement forms over checked 4-lane views,
+// exactly like simd_add4. The first argument is the
+// destination view (int[>=4] / float[>=4], writable,
+// bounds-checked); x/{xmmN} inputs are views of the same
+// element kind loaded as <4 x i32>/<4 x float> (align 1,
+// unaligned slices keep their semantics), r/i inputs are
+// i32 scalars, m/=m inputs are memory operands as in
+// asm_void. +x makes the destination the tied first input.
+// At most 8 inputs after the destination. The _x86 forms
+// emit nothing on non-x86-64 targets (destination left
+// untouched) for runtime-detected std paths with a scalar
+// fallback; the plain forms are portable only as far as
+// the template text itself is.
+function asm_vector(kind:string,x86_only:bool):string {
+    if scoped_pointers {
+        reject("inline assembly forbidden in unsafe scoped");
+        return "";
+    }
+    if unsafe_depth==0 {
+        reject("inline assembly requires unsafe");return "";
+    }
+    if in_interrupt {
+        reject("inline assembly in interrupt handler");
+        return "";
+    }
+    need("(");
+    let tmpl=cstr_token();need(",");
+    let constraints=cstr_token();need(",");
+    let clobbers=cstr_token();
+    if bad {return "";}
+    if !asm_template_ok(tmpl) {
+        reject("invalid assembly template (quotes, backslash, control flow and length >512 are rejected)");
+        return "";
+    }
+    let cparts=asm_split(constraints);
+    let ccount=asm_count(cparts);
+    if ccount<1 || !asm_constraint_ok(asm_part(cparts,1),true) {
+        reject("first vector asm constraint must be an output (=x, +x, ={xmmN}, +{xmmN})");
+        return "";
+    }
+    let out_body=asm_constraint_body(asm_part(cparts,1));
+    let out_reg=asm_constraint_reg(asm_part(cparts,1));
+    if out_body!="x" && asm_reg_kind(out_reg)!="d" {
+        reject("vector asm output must be =x/+x or ={xmmN}/+{xmmN}");
+        return "";
+    }
+    let read_write=starts_with(asm_part(cparts,1),"+");
+    let inputs=ccount-1;
+    if read_write {inputs=ccount;}
+    if inputs<0 || inputs>8 {
+        reject("vector inline assembly takes at most 8 inputs");
+        return "";
+    }
+    let first_input=2;
+    if read_write {first_input=1;}
+    if !asm_placeholders_ok(tmpl,inputs+1) {
+        reject("asm template placeholder names a missing operand ($n with n >= operand count)");
+        return "";
+    }
+    let memflags=".";
+    let i=0;
+    while i<inputs {
+        let c=asm_part(cparts,first_input+i);
+        if asm_constraint_body(c)=="m" &&
+           !(read_write && i==0) {
+            memflags=concat(memflags,"m");
+        }else {
+            memflags=concat(memflags,".");
+        }
+        i=i+1;
+    }
+    if !asm_memory_forms_ok(tmpl,memflags) {
+        reject("asm displacement/index form on a memory operand is not supported; pass one slice operand per element");
+        return "";
+    }
+    let kparts=asm_split(clobbers);
+    let kcount=asm_count(kparts);
+    if kcount>16 {reject("too many asm clobbers");return "";}
+    let memory=false;let clobber_text="";
+    i=0;
+    while i<kcount {
+        let name=asm_part(kparts,i+1);
+        if !asm_name_ok(name) {
+            reject("invalid asm clobber name");return "";
+        }
+        if name=="memory" {memory=true;}
+        clobber_text=join(clobber_text,",~{",concat(name,"}"));
+        i=i+1;
+    }
+    need(",");
+    let dest=simd_view(true);
+    if dest.kind!=kind {
+        reject("vector asm destination element type mismatch");
+        return "";
+    }
+    let ty=join("<4 x ",llvm(kind),">");
+    let args_list="";let any_memory=false;
+    i=0;
+    while i<inputs {
+        let c=asm_part(cparts,first_input+i);
+        let arg_text="";
+        if read_write && i==0 {
+            let loaded=fresh("%vec");
+            line(join(loaded," = load ",join(ty,", ptr ",
+                concat(dest.value,", align 1"))));
+            arg_text=join(ty," ",loaded);
+        }else {
+            need(",");
+            let body=asm_constraint_body(c);
+            let reg=asm_constraint_reg(c);
+            if (starts_with(c,"=") || starts_with(c,"+")) &&
+               body!="m" {
+                reject("vector asm input constraint must not be an output constraint");
+                return "";
+            }
+            if body=="x" || asm_reg_kind(reg)=="d" {
+                let view=simd_view(false);
+                if view.kind!=kind {
+                    reject("vector asm input element type mismatch");
+                    return "";
+                }
+                let loaded=fresh("%vec");
+                line(join(loaded," = load ",join(ty,", ptr ",
+                    concat(view.value,", align 1"))));
+                arg_text=join(ty," ",loaded);
+            }else {
+                if body=="m" {
+                    any_memory=true;
+                    let write=starts_with(c,"=") ||
+                        starts_with(c,"+");
+                    arg_text=asm_memory_arg(write);
+                }else {
+                    if !asm_constraint_ok(c,false) ||
+                       asm_operand_kind(c,"c")=="" ||
+                       body=="x" {
+                        reject("vector asm input constraint must be x, {xmmN}, r, i, m, =m/+m or {reg}");
+                        return "";
+                    }
+                    let okind=asm_operand_kind(c,"c");
+                    let raw=expression(okind);
+                    if body=="i" && kind_of(raw)!="n" {
+                        reject("asm i constraint requires an integer literal");
+                        return "";
+                    }
+                    let value=typed(raw,okind);
+                    arg_text=join(llvm(okind)," ",value.value);
+                }
+            }
+        }
+        args_list=join(args_list,"|",arg_text);
+        i=i+1;
+    }
+    need(")");need(";");
+    if bad {return "";}
+    if x86_only && !starts_with(target_triple,"x86_64") {
+        return "";
+    }
+    let side="";
+    if memory || any_memory {side=" sideeffect";}
+    let order=asm_order(cparts,first_input,inputs,
+        true,read_write);
+    let all_constraints=asm_part(order,1);
+    let args=asm_reorder_args(args_list,asm_part(order,2));
+    tmpl=asm_remap_template(tmpl,asm_part(order,3));
+    if clobber_text!="" {
+        all_constraints=concat(all_constraints,clobber_text);
+    }
+    let out=fresh("%vec");
+    let head=join(out," = call ",
+        join(ty,join(" asm",side,concat(" \"",tmpl)),""));
+    let call=join(head,"\", \"",
+        join(all_constraints,"\"(",concat(args,")")));
+    line(call);
+    line(join(join("store ",ty," "),out,
+        join(", ptr ",dest.value,", align 1")));
+    return "";
+}
+// Compile-time target fact (safe, no unsafe needed): true
+// exactly when this compilation targets x86-64. Runtime
+// feature detection is std/cpu.nx; this only separates
+// "not x86" from "x86 without the feature".
+function target_x86_expr():string {
+    need("(");need(")");
+    let out=fresh("%b");
+    let value="false";
+    if starts_with(target_triple,"x86_64") {value="true";}
+    line(join(out," = icmp eq i1 ",concat(value,", true")));
+    return out;
+}
+// ---- raw pointer / integer casts (unsafe-only, checked) ----
+function ptr_to_int_expr():string {
+    if unsafe_depth==0 {
+        reject("ptr_to_int requires unsafe");return "0";
+    }
+    need("(");let place=pointer_ref();need(")");
+    if bad {return "0";}
+    let kind="q";if arm32 {kind="u";}if ptr16 {kind="w";}
+    let out=fresh(concat("%",kind));
+    line(join(out," = ptrtoint ptr ",
+              join(place.value," to ",llvm(kind))));
+    return out;
+}
+function ptr_is_null_expr():string {
+    if unsafe_depth==0 {
+        reject("ptr_is_null requires unsafe");return "0";
+    }
+    need("(");let place=pointer_ref();need(")");
+    if bad {return "0";}
+    let out=fresh("%b");
+    line(join(out," = icmp eq ptr ",concat(place.value,", null")));
+    return out;
+}
+// let p:int* = int_to_ptr(addr);  Null and misaligned addresses
+// trap (checked option); any other address is the caller's
+// responsibility (provenance, S5.2). The result carries no
+// bounds metadata: ptr_offset/ptr_byte_offset on it reject.
+function int_to_ptr_decl(key:string,k:string):void {
+    if unsafe_depth==0 {
+        reject("int_to_ptr requires unsafe");return;
+    }
+    if k=="" || !contains_byte("hjlcwuqvfdb",k[0]) {
+        reject("int_to_ptr requires an annotated scalar pointer type (let p:int*=int_to_ptr(addr))");
+        return;
+    }
+    need("(");
+    let addr_kind="q";if arm32 {addr_kind="u";}if ptr16 {addr_kind="w";}
+    let address=typed(expression(addr_kind),addr_kind);
+    need(")");need(";");
+    if bad {return;}
+    let ty=llvm(addr_kind);
+    let zero=fresh("%t");
+    line(join(zero," = icmp eq ",join(ty," ",concat(address.value,", 0"))));
+    guard_reason(zero,"null pointer from int_to_ptr");
+    let align=(long long)len(bytes_per(k));
+    if bytes_per(k)=="2" {align=2;}
+    if bytes_per(k)=="4" {align=4;}
+    if bytes_per(k)=="8" {align=8;}
+    if align>1 {
+        let low=fresh("%t");let unaligned=fresh("%t");
+        line(join(low," = and ",join(ty," ",
+            concat(address.value,concat(", ",number(align-1))))));
+        line(join(unaligned," = icmp ne ",
+                  join(ty," ",concat(low,", 0"))));
+        guard_reason(unaligned,"misaligned pointer from int_to_ptr");
+    }
+    let ptr=fresh("%p");
+    conversion(ptr,"inttoptr",ty,address.value,"ptr");
+    declare_slot(key,"p",concat(k,ptr));
+}
+// let q = ptr_byte_offset(p, n);  Byte-granular checked
+// arithmetic: the destination byte position must stay inside
+// the allocation and land on an element boundary (both trap).
+function ptr_byte_offset_decl(key:string,k:string):void {
+    if unsafe_depth==0 {
+        reject("ptr_byte_offset requires unsafe");return;
+    }
+    need("(");let source_ptr=pointer_ref();need(",");
+    let delta=expression("");need(")");need(";");
+    if bad {return;}
+    if k!="" && k!=source_ptr.kind {
+        reject("pointer type mismatch");return;
+    }
+    if kind_of(delta)=="q" {delta=cast_number(delta,"v");}
+    else {delta=widen(delta);}
+    let info=bounds_of(source_ptr.value);if bad {return;}
+    let index=pointer_part(info,1);let count=pointer_part(info,2);
+    let size=bytes_per(source_ptr.kind);
+    let base=word_op("mul","v",index,size);
+    let total=word_op("mul","v",count,size);
+    let pos=word_op("add","v",base,delta);
+    check_word("uge","v",pos,total);
+    if size!="1" {
+        let rem=word_op("srem","v",pos,size);
+        check_word("ne","v",rem,"0");
+    }
+    let ptr=fresh("%p");
+    line(join(ptr," = getelementptr i8, ptr ",
+              join(source_ptr.value,", i64 ",delta)));
+    let revised=word_op("sdiv","v",pos,size);
+    remember_pointer(ptr,pointer_part(info,0),revised,count);
+    declare_slot(key,"p",concat(source_ptr.kind,ptr));
+}
+// ---- goto / label (backward-only, cleanup-checked) ----
+// label name; ... goto name;  Forward goto is rejected (use
+// defer/Result for cleanup paths, if/while for forward flow).
+// A goto is accepted only when the binding table is byte-for-
+// byte what it was at the label (no declaration, defer, move
+// or drop in between), the label scope encloses the goto, and
+// loop depth does not decrease. That makes skipping cleanup
+// or re-entering a scope a compile-time reject, not UB.
+static let goto_labels:string="";
+function goto_reset():void {goto_labels="";scope_stack="";}
+function goto_entry(name:string):string {
+    // Entries are "name=dest/scope/loop/table" lines; the
+    // binding table contains no newline, so lines are exact.
+    let n=(long long)len(goto_labels);let at=0;
+    while at<n {
+        let end=at;
+        while end<n && text_byte(goto_labels,end,n)!='\n' {
+            end=end+1;
+        }
+        let line_text=substr(goto_labels,at,end);
+        let eq=split_at(line_text,'=');
+        if substr(line_text,0,eq)==name {
+            return substr(line_text,eq+1,len(line_text));
+        }
+        at=end+1;
+    }
+    return "";
+}
+// label name; vs internal label(dest) call: peek ahead.
+function label_peek():bool {
+    let saved_cursor=cursor;let saved_start=start;
+    let saved_token=token;advance();
+    let is_label=token!="" && alpha(token[0]);
+    if is_label {advance();is_label=token==";";}
+    cursor=saved_cursor;start=saved_start;token=saved_token;
+    if !is_label {return false;}
+    advance();label_statement();return true;
+}
+function label_statement():bool {
+    let name=identifier();need(";");
+    if bad {return false;}
+    if goto_entry(name)!="" {
+        reject("duplicate label");return false;
+    }
+    let dest=fresh("goto_");
+    let entry=join(name,"=",join(dest,"/",
+        join(number(current_scope),"/",
+        join(number(loop_depth),"/",binding_local_table()))));
+    goto_labels=join(goto_labels,entry,"\n");
+    jump(dest);label(dest);
+    return false;
+}
+function goto_statement():bool {
+    let name=identifier();need(";");
+    if bad {return true;}
+    let rest=goto_entry(name);
+    if rest=="" {
+        reject("goto to unknown or forward label (backward-only; use defer/if/while for forward flow)");
+        return true;
+    }
+    let s1=split_at(rest,'/');
+    let dest=substr(rest,0,s1);
+    let tail=substr(rest,s1+1,len(rest));
+    let s2=split_at(tail,'/');
+    let scope_text=substr(tail,0,s2);
+    tail=substr(tail,s2+1,len(tail));
+    let s3=split_at(tail,'/');
+    let loop_text=substr(tail,0,s3);
+    let table=substr(tail,s3+1,len(tail));
+    let current=binding_local_table();
+    while len(current)>0 && current[0]=='|' {
+        current=substr(current,1,len(current));
+    }
+    while len(table)>0 && table[0]=='|' {
+        table=substr(table,1,len(table));
+    }
+    if table!=current {
+        reject("goto crosses a declaration, defer, move or drop since the label; move the label after the declarations");
+        return true;
+    }
+    if loop_text!=number(loop_depth) && loop_text!="0" {
+        reject("goto crosses a loop boundary");return true;
+    }
+    let scope_known=scope_text=="0" || scope_text==number(current_scope);
+    if !scope_known {
+        let needle=concat("|",scope_text);
+        let n=(long long)len(scope_stack);
+        let m=(long long)len(needle);let at=0;
+        while at+m<=n && !scope_known {
+            if substr(scope_stack,at,at+m)==needle &&
+               (at+m==n ||
+                text_byte(scope_stack,at+m,n)=='|') {
+                scope_known=true;
+            }
+            at=at+1;
+        }
+    }
+    if !scope_known {
+        reject("goto label is not in an enclosing scope");
+        return true;
+    }
+    jump(dest);
+    return true;
+}
+// ---- select_type: _Generic-like compile-time selection ----
+// select_type(x, int: a, double: b, default: c) evaluates x
+// once, then only the arm whose type name matches x's static
+// type (default last, optional). Non-selected arms are not
+// type-checked or evaluated, matching C _Generic.
+function select_type_kind(name:string):string {
+    if name=="int" || name=="int32_t" {return "c";}
+    if name=="unsigned int" || name=="uint32_t" {return "u";}
+    if name=="long long" || name=="int64_t" {return "v";}
+    if name=="unsigned long long" || name=="uint64_t" {
+        return "q";
+    }
+    if name=="double" {return "d";}
+    if name=="float" {return "f";}
+    if name=="bool" {return "b";}
+    if name=="string" {return "s";}
+    if name=="char" || name=="int8_t" {return "h";}
+    if name=="unsigned char" || name=="uint8_t" {return "j";}
+    if name=="short" || name=="int16_t" {return "l";}
+    if name=="unsigned short" || name=="uint16_t" {return "w";}
+    if name=="size_t" {if ptr16 {return "w";}if arm32 {return "u";}return "q";}
+    return "";
+}
+function skip_arm_expr():void {
+    let depth=0;
+    while !bad && token!="" {
+        if depth==0 && (token=="," || token==")") {return;}
+        if token=="(" || token=="[" || token=="{" {
+            depth=depth+1;
+        }
+        if token==")" || token=="]" || token=="}" {
+            depth=depth-1;
+        }
+        advance();
+    }
+}
+function select_type_expr(hint:string):string {
+    need("(");
+    let scrutinee=expression("");
+    let k=kind_of(scrutinee);
+    if k=="n" {k="c";}
+    let result="";let matched=false;let saw_default=false;
+    while !bad && take(",") {
+        let name="default";
+        if take("default") {}else {name=identifier();}
+        if token!=":" {
+            // Two-word type names: unsigned int, long long...
+            name=join(name," ",identifier());
+            if token!=":" {
+                name=join(name," ",identifier());
+            }
+        }
+        need(":");
+        let is_default=name=="default";
+        if is_default {saw_default=true;}
+        if saw_default && !is_default {
+            reject("select_type default arm must be last");
+            return "0";
+        }
+        let arm_kind=select_type_kind(name);
+        if !is_default && arm_kind=="" {
+            reject("unknown type name in select_type arm");
+            return "0";
+        }
+        let take_arm=!matched && (is_default || arm_kind==k);
+        if take_arm {
+            result=expression(hint);matched=true;
+        }else {
+            skip_arm_expr();
+        }
+    }
+    need(")");
+    if !matched {
+        reject("select_type has no arm for the scrutinee type and no default");
+        return "0";
+    }
+    return result;
+}
+
+// Primary-expression dispatch for the 0.101 forms;
+// returns a sentinel when the token is not one of them.
+function cinterop_primary(hint:string):string {
+    if take("asm_i64") {return asm_full("v",false);}
+    if take("asm_i32") {return asm_full("c",false);}
+    if take("asm_f64") {return asm_full("d",false);}
+    if take("asm_f32") {return asm_full("f",false);}
+    if take("asm_i64_x86") {return asm_full("v",true);}
+    if take("asm_i32_x86") {return asm_full("c",true);}
+    if take("asm_f64_x86") {return asm_full("d",true);}
+    if take("asm_f32_x86") {return asm_full("f",true);}
+    if take("target_is_x86_64") {return target_x86_expr();}
+    if take("ptr_to_int") {return ptr_to_int_expr();}
+    if take("ptr_is_null") {return ptr_is_null_expr();}
+    if take("select_type") {return select_type_expr(hint);}
+    return "~cinterop-none~";
+}

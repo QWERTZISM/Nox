@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: MIT
+// X.509 certificate issuance for local CAs (0.112 crypto
+// depth), pure Nox: build TBSCertificate with SAN, basic
+// constraints, key usage, SKI/AKI extensions and sign with
+// RSA (PKCS#1 v1.5 SHA-256), ECDSA (P-256/P-384 with the
+// curve hash) or Ed25519. Intended for local/private PKI and
+// tests; public-CA policy is out of scope.
+// Errors: err 1 invalid params/key, err 5 RNG unavailable.
+import "../string.nx";
+import "../vector.nx";
+import "../outcome.nx";
+import "bignum.nx";
+import "crypto_hash.nx";
+import "der.nx";
+import "rsa.nx";
+import "ecdsa.nx";
+import "ed25519.nx";
+import "x509.nx";
+
+function x509_name(cn:String,org:String,country:String)
+        :Result<String,int> {
+    let body=String();
+    if country.length()>0 {
+        if country.length()!=2 {
+            return Result<String,int>.err(1);
+        }
+        body.append_owned(x5ii_rdn("2.5.4.6",
+            der_printable(country.clone())));
+    }
+    if org.length()>0 {
+        body.append_owned(x5ii_rdn("2.5.4.10",
+            der_utf8(org.clone())));
+    }
+    if cn.length()>0 {
+        body.append_owned(x5ii_rdn("2.5.4.3",
+            der_utf8(cn.clone())));
+    }
+    return Result<String,int>.ok(der_sequence(move body));
+}
+function x5ii_rdn(oid_text:string,value_der:String):String {
+    let oid_r=der_oid(oid_text);
+    let body=String();
+    if oid_r.is_ok() {body.append_owned(oid_r.take());}
+    body.append_owned(move value_der);
+    return der_set(der_sequence(move body));
+}
+class X509CertParams {
+    public let serial:long long;
+    public let subject_der:String;
+    public let issuer_der:String;
+    public let not_before:long long;
+    public let not_after:long long;
+    public let san_dns:String;
+    public let san_ip:String;
+    public let is_ca:bool;
+    public let path_len:long long;
+    public constructor(serial:long long,subject_der:String,
+            issuer_der:String,not_before:long long,
+            not_after:long long) {
+        self.serial=serial;
+        self.subject_der=move subject_der;
+        self.issuer_der=move issuer_der;
+        self.not_before=not_before;
+        self.not_after=not_after;
+        self.san_dns=String();self.san_ip=String();
+        self.is_ca=false;self.path_len=0-1;
+    }
+}
+function x5ii_extension(oid_text:string,critical:bool,
+        value:String):String {
+    let body=String();
+    let oid_r=der_oid(oid_text);
+    if oid_r.is_ok() {body.append_owned(oid_r.take());}
+    if critical {body.append_owned(der_boolean(true));}
+    body.append_owned(der_octet_string(move value));
+    return der_sequence(move body);
+}
+function x5ii_split_csv(text:String):Vector<String> {
+    let out=Vector<String>();
+    let start:long long=0;
+    let i:long long=0;
+    while i<=text.length() {
+        if i==text.length() || text.byte_at(i)==44 {
+            if i>start {
+                out.push(text.substring(start,i));
+            }
+            start=i+1;
+        }
+        i=i+1;
+    }
+    return move out;
+}
+function x5ii_ip_bytes(text:String):String {
+    // IPv4 dotted quad only for issuance.
+    let out=String();
+    let parts=x5ii_split_csv(text.clone());
+    // split_csv splits on commas; redo on dots:
+    let start:long long=0;
+    let i:long long=0;
+    let count:long long=0;
+    while i<=text.length() {
+        if i==text.length() || text.byte_at(i)==46 {
+            let value:long long=0;
+            for j in range(start,i) {
+                let b=(long long)text.byte_at(j);
+                if b<48 || b>57 {return String();}
+                value=value*10+(b-48);
+            }
+            if value>255 {return String();}
+            out.append_byte((unsigned char)value);
+            count=count+1;
+            start=i+1;
+        }
+        i=i+1;
+    }
+    if count!=4 {return String();}
+    return move out;
+}
+function x5ii_extensions(params:X509CertParams,
+        subject_spki_der:String):String {
+    let exts=String();
+    // Basic constraints (critical).
+    let bc_body=String();
+    if params.is_ca {
+        bc_body.append_owned(der_boolean(true));
+        if params.path_len>=0 {
+            bc_body.append_owned(
+                der_integer_long(params.path_len));
+        }
+    }
+    exts.append_owned(x5ii_extension("2.5.29.19",true,
+        der_sequence(move bc_body)));
+    // Key usage (critical): CA = certSign|CRLSign (0x06
+    // with 1 unused bit... encoded byte 0x06), leaf =
+    // digitalSignature|keyEncipherment (0xa0).
+    let ku_body=String();
+    if params.is_ca {
+        ku_body.append_byte(1);
+        ku_body.append_byte(6);
+    }else {
+        ku_body.append_byte(5);
+        ku_body.append_byte(160);
+    }
+    exts.append_owned(x5ii_extension("2.5.29.15",true,
+        der_tlv(3,move ku_body)));
+    // SAN when present.
+    if params.san_dns.length()>0 || params.san_ip.length()>0 {
+        let names=String();
+        let dns_list=x5ii_split_csv(params.san_dns.clone());
+        while dns_list.length()>0 {
+            let name=dns_list.remove(0);
+            names.append_owned(der_tlv(130,move name));
+        }
+        let ip_list=x5ii_split_csv(params.san_ip.clone());
+        while ip_list.length()>0 {
+            let ip_text=ip_list.remove(0);
+            let ip_bytes=x5ii_ip_bytes(move ip_text);
+            if ip_bytes.length()==4 {
+                names.append_owned(der_tlv(135,ip_bytes.clone()));
+            }
+        }
+        exts.append_owned(x5ii_extension("2.5.29.17",false,
+            der_sequence(move names)));
+    }
+    // Subject key id = SHA-1 of SPKI BIT STRING contents is
+    // the common method; use SHA-256 truncated labelled by
+    // value only (opaque identifier).
+    let digest=crypto_sha256(subject_spki_der.clone());
+    let ski=der_octet_string(digest.substring(0,20));
+    exts.append_owned(x5ii_extension("2.5.29.14",false,
+        move ski));
+    return der_explicit(3,der_sequence(move exts));
+}
+function x5ii_tbs(params:X509CertParams,
+        subject_spki_der:String,alg_der:String):String {
+    let body=String();
+    let version_body=String();
+    version_body.append_owned(der_integer_long(2));
+    body.append_owned(der_explicit(0,move version_body));
+    body.append_owned(der_integer_long(params.serial));
+    body.append_owned(alg_der.clone());
+    body.append_owned(params.issuer_der.clone());
+    let validity=String();
+    validity.append_owned(der_time(params.not_before));
+    validity.append_owned(der_time(params.not_after));
+    body.append_owned(der_sequence(move validity));
+    body.append_owned(params.subject_der.clone());
+    body.append_owned(subject_spki_der.clone());
+    body.append_owned(x5ii_extensions(move params,
+        subject_spki_der.clone()));
+    return der_sequence(move body);
+}
+function x5ii_alg_der(oid_text:string,with_null:bool):String {
+    let body=String();
+    let oid_r=der_oid(oid_text);
+    if oid_r.is_ok() {body.append_owned(oid_r.take());}
+    if with_null {body.append_owned(der_null());}
+    return der_sequence(move body);
+}
+function x5ii_assemble(tbs:String,alg_der:String,
+        signature:String):String {
+    let body=String();
+    body.append_owned(move tbs);
+    body.append_owned(move alg_der);
+    body.append_owned(der_bit_string(move signature));
+    return der_sequence(move body);
+}
+function x509_issue_rsa(params:X509CertParams,
+        subject_spki_der:String,ca_key:RsaPrivateKey)
+        :Result<String,int> {
+    let alg=x5ii_alg_der("1.2.840.113549.1.1.11",true);
+    let tbs=x5ii_tbs(move params,subject_spki_der.clone(),
+        alg.clone());
+    let sig_r=rsa_sign_pkcs1(move ca_key,"sha256",tbs.clone());
+    if sig_r.is_err() {return move sig_r;}
+    return Result<String,int>.ok(
+        x5ii_assemble(move tbs,move alg,sig_r.take()));
+}
+function x509_issue_ecdsa(params:X509CertParams,
+        subject_spki_der:String,curve_name:string,
+        ca_private_key:String):Result<String,int> {
+    let hash_name="sha256";
+    let oid_text="1.2.840.10045.4.3.2";
+    if curve_name=="P-384" {
+        hash_name="sha384";
+        oid_text="1.2.840.10045.4.3.3";
+    }
+    let alg=x5ii_alg_der(oid_text,false);
+    let tbs=x5ii_tbs(move params,subject_spki_der.clone(),
+        alg.clone());
+    let sig_r=ecdsa_sign_der(curve_name,move ca_private_key,
+        hash_name,tbs.clone());
+    if sig_r.is_err() {return move sig_r;}
+    return Result<String,int>.ok(
+        x5ii_assemble(move tbs,move alg,sig_r.take()));
+}
+function x509_issue_ed25519(params:X509CertParams,
+        subject_spki_der:String,ca_seed:String)
+        :Result<String,int> {
+    let alg=x5ii_alg_der("1.3.101.112",false);
+    let tbs=x5ii_tbs(move params,subject_spki_der.clone(),
+        alg.clone());
+    let sig_r=ed25519_sign(move ca_seed,tbs.clone());
+    if sig_r.is_err() {return move sig_r;}
+    return Result<String,int>.ok(
+        x5ii_assemble(move tbs,move alg,sig_r.take()));
+}

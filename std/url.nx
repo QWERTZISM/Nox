@@ -1,0 +1,865 @@
+// SPDX-License-Identifier: MIT
+import "string.nx";
+import "outcome.nx";
+
+// Url: the typed URL-depth layer (item 13, Blood url
+// row; clean-room Nox design, Blood not executed or
+// copied). std/nx/urllib_parse.nx remains the
+// Python-named subset (quote/unquote that silently
+// pass invalid '%' through, urlparse into five loose
+// strings, urljoin for common cases). This module is
+// the strict RFC 3986 layer on top of none of it:
+//
+//   * Url.parse splits scheme / authority (userinfo,
+//     host, port) / path / query / fragment and
+//     VALIDATES: scheme grammar, port digits and
+//     0..65535 range, bracketed IPv6 host characters,
+//     strict percent-encoding in every component (a
+//     '%' not followed by two hex digits is err 22,
+//     never passed through), and no space, control or
+//     " < > \ ^ ` { | } bytes anywhere. urllib.parse
+//     accepts several of those; each such case is a
+//     labelled strictness divergence, differential-
+//     tested as an expected rejection, not silently
+//     matched. Scheme and host are ASCII-lowercased
+//     (host like urllib's .hostname; the raw netloc
+//     case is not preserved). Components otherwise
+//     stay percent-encoded exactly as written --
+//     decoding is explicit (url_percent_decode /
+//     url_form_decode), so parse/to_string round-trips
+//     byte-exactly except scheme/host case and the
+//     RFC 3986 5.3 recomposition rule that an authority
+//     with an empty path serializes with '/' (so
+//     'http://h' -> 'http://h/', where urllib keeps
+//     'http://h'; labelled divergence).
+//   * An empty port ('http://h:/') is err 22 here;
+//     urllib reports port None. A non-numeric or
+//     out-of-range port is err 22 at parse time;
+//     urllib only raises when .port is read.
+//   * resolve() is RFC 3986 5.2 strict reference
+//     resolution including remove_dot_segments, so
+//     the 5.4 example table holds exactly. Two
+//     labelled divergences from urllib urljoin follow
+//     from strictness: a same-scheme reference such as
+//     'http:g' stays 'http:g' (urljoin merges it), and
+//     '//g' resolves to 'http://g/' (urljoin drops
+//     the recomposition slash).
+//   * Percent encoding: url_percent_encode leaves only
+//     unreserved bytes (A-Z a-z 0-9 - . _ ~) literal;
+//     url_form_encode is the
+//     application/x-www-form-urlencoded spelling
+//     (space as '+', matching urllib quote_plus with
+//     safe=''). Decoders are strict about '%' and
+//     differ only on '+'. Query parse/build round-trip:
+//     parse splits on '&' only (';' is data), a pair
+//     without '=' keeps has_value=false distinct from
+//     'key=', empty segments are skipped, keys/values
+//     are form-decoded strictly; build form-encodes,
+//     so build(parse(q)) is the canonical form of q.
+//
+// Ownership: Url and UrlQueryPair own their Strings
+// (move-only); clone() copies. Url parameters are
+// consumed (tree idiom); receivers are read-only
+// (const). Errors are must-use Result err 22.
+//
+// Remainder, labelled: no IDNA/punycode (a non-ASCII
+// host byte is rejected, not encoded), no IPv6 zone
+// identifiers, no IPv4 validation beyond reg-name
+// characters ('999.1.1.1' parses as a reg-name, as in
+// urllib), no scheme-specific rules (mailto:, data:
+// and friends parse as opaque paths), no
+// normalization beyond scheme/host case and resolve's
+// dot-segment removal (percent-case and default-port
+// elision are preserved; effective_port() reports the
+// well-known port without rewriting the Url), no
+// WHATWG URL quirks (backslashes, tabs/newlines and
+// C0 controls are rejected, not stripped).
+// Unsafe/FFI: none (0 externs, 0 unsafe blocks).
+
+function urli_is_alpha(b:unsigned char):bool {
+    return (b>=65 && b<=90) || (b>=97 && b<=122);
+}
+function urli_is_digit(b:unsigned char):bool {
+    return b>=48 && b<=57;
+}
+function urli_is_alnum(b:unsigned char):bool {
+    return urli_is_alpha(b) || urli_is_digit(b);
+}
+function urli_is_unreserved(b:unsigned char):bool {
+    return urli_is_alnum(b) || b==45 || b==46
+        || b==95 || b==126;
+}
+function urli_is_sub_delim(b:unsigned char):bool {
+    // ! $ & ' ( ) * + , ; =
+    return b==33 || b==36 || b==38 || b==39 || b==40
+        || b==41 || b==42 || b==43 || b==44 || b==59
+        || b==61;
+}
+function urli_hex_value(b:unsigned char):long long {
+    if b>=48 && b<=57 {return (long long)b-48;}
+    if b>=65 && b<=70 {return (long long)b-55;}
+    if b>=97 && b<=102 {return (long long)b-87;}
+    return -1;
+}
+function urli_hex_digit(v:long long):unsigned char {
+    if v<10 {return (unsigned char)(48+v);}
+    return (unsigned char)(55+v);
+}
+// Strict percent validation over text[lo,hi).
+function urli_percent_ok(text:String,lo:long long,
+        hi:long long):bool {
+    let i=lo;
+    while i<hi {
+        if text.byte_at(i)==37 {
+            if i+2>=hi {return false;}
+            if urli_hex_value(text.byte_at(i+1))<0 {
+                return false;
+            }
+            if urli_hex_value(text.byte_at(i+2))<0 {
+                return false;
+            }
+            i=i+3;
+            continue;
+        }
+        i=i+1;
+    }
+    return true;
+}
+function urli_lower(text:String):String {
+    let out=String.with_capacity(text.length());
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if b>=65 && b<=90 {b=(unsigned char)(b+32);}
+        out.append_byte(b);
+    }
+    return move out;
+}
+
+// Percent-encode every byte except unreserved.
+function url_percent_encode(text:string):String {
+    let n=(long long)len(text);
+    let out=String.with_capacity(n);
+    for i in range(0,n) {
+        let b=(unsigned char)text[i];
+        if urli_is_unreserved(b) {
+            out.append_byte(b);
+        }else {
+            out.append_byte(37);
+            out.append_byte(urli_hex_digit(
+                (long long)b/16));
+            out.append_byte(urli_hex_digit(
+                (long long)b%16));
+        }
+    }
+    return move out;
+}
+// Form encoding: space as '+', rest as above
+// (urllib quote_plus with safe='').
+function url_form_encode(text:string):String {
+    let n=(long long)len(text);
+    let out=String.with_capacity(n);
+    for i in range(0,n) {
+        let b=(unsigned char)text[i];
+        if b==32 {
+            out.append_byte(43);
+            continue;
+        }
+        if urli_is_unreserved(b) {
+            out.append_byte(b);
+        }else {
+            out.append_byte(37);
+            out.append_byte(urli_hex_digit(
+                (long long)b/16));
+            out.append_byte(urli_hex_digit(
+                (long long)b%16));
+        }
+    }
+    return move out;
+}
+function urli_decode(text:string,plus_space:bool)
+        :Result<String,int> {
+    let n=(long long)len(text);
+    let out=String.with_capacity(n);
+    let i:long long=0;
+    while i<n {
+        let b=(unsigned char)text[i];
+        if b==37 {
+            if i+2>=n {
+                return Result<String,int>.err(22);
+            }
+            let hi=urli_hex_value(
+                (unsigned char)text[i+1]);
+            let lo=urli_hex_value(
+                (unsigned char)text[i+2]);
+            if hi<0 || lo<0 {
+                return Result<String,int>.err(22);
+            }
+            out.append_byte((unsigned char)(hi*16+lo));
+            i=i+3;
+            continue;
+        }
+        if plus_space && b==43 {
+            out.append_byte(32);
+            i=i+1;
+            continue;
+        }
+        out.append_byte(b);
+        i=i+1;
+    }
+    return Result<String,int>.ok(move out);
+}
+// Strict decode; '+' stays a plus.
+function url_percent_decode(text:string)
+        :Result<String,int> {
+    return urli_decode(text,false);
+}
+// Strict form decode; '+' means space.
+function url_form_decode(text:string)
+        :Result<String,int> {
+    return urli_decode(text,true);
+}
+
+class UrlQueryPair {
+    public let key:String;
+    public let value:String;
+    // false for a bare 'key' segment, true for 'key='
+    // (even when the value is empty).
+    public let has_value:bool;
+    public constructor(key:String,value:String,
+            has_value:bool) {
+        self.key=move key;
+        self.value=move value;
+        self.has_value=has_value;
+    }
+    public const function clone():UrlQueryPair {
+        return UrlQueryPair(self.key.clone(),
+            self.value.clone(),self.has_value);
+    }
+}
+
+// Parse a query string (without the leading '?').
+// Strict form decoding; err 22 on a bad '%'.
+function url_query_parse(query:string)
+        :Result<Vector<UrlQueryPair>,int> {
+    let out=Vector<UrlQueryPair>();
+    let text=String.from(query);
+    if text.length()==0 {
+        return Result<Vector<UrlQueryPair>,int>.ok(
+            move out);
+    }
+    let segments=text.split_byte(38);
+    while segments.length()>0 {
+        let segment=segments.remove(0);
+        if segment.length()==0 {continue;}
+        let eq=segment.find_byte(61);
+        if eq<0 {
+            let key=url_form_decode(
+                segment.to_string());
+            if key.is_err() {
+                return Result<Vector<UrlQueryPair>,int>
+                    .err(key.unwrap_err());
+            }
+            out.push(UrlQueryPair(key.take(),String(),
+                false));
+            continue;
+        }
+        let key_text=segment.substring(0,eq);
+        let value_text=segment.substring(
+            eq+1,segment.length());
+        let key=url_form_decode(key_text.to_string());
+        if key.is_err() {
+            return Result<Vector<UrlQueryPair>,int>
+                .err(key.unwrap_err());
+        }
+        let value=url_form_decode(value_text.to_string());
+        if value.is_err() {
+            return Result<Vector<UrlQueryPair>,int>
+                .err(value.unwrap_err());
+        }
+        out.push(UrlQueryPair(key.take(),value.take(),
+            true));
+    }
+    return Result<Vector<UrlQueryPair>,int>.ok(move out);
+}
+// Build the canonical query string from consumed pairs.
+function url_query_build(pairs:Vector<UrlQueryPair>)
+        :String {
+    let out=String();
+    let first=true;
+    while pairs.length()>0 {
+        let pair=pairs.remove(0);
+        if !first {out.append("&");}
+        first=false;
+        out.append_owned(url_form_encode(
+            pair.key.to_string()));
+        if pair.has_value {
+            out.append("=");
+            out.append_owned(url_form_encode(
+                pair.value.to_string()));
+        }
+    }
+    return move out;
+}
+
+// RFC 3986 5.2.4 dot-segment removal on a raw path.
+// Unlike Path.normalize this clamps at the root, as
+// the RFC algorithm specifies ('/../g' -> '/g').
+function url_remove_dot_segments(path:string):String {
+    let input=String.from(path);
+    let output=String();
+    while input.length()>0 {
+        if input.starts_with_text("../") {
+            let rest=input.substring(3,input.length());
+            input.clear();
+            input.append_owned(move rest);
+            continue;
+        }
+        if input.starts_with_text("./") {
+            let rest=input.substring(2,input.length());
+            input.clear();
+            input.append_owned(move rest);
+            continue;
+        }
+        if input.starts_with_text("/./") {
+            let rest=input.substring(2,input.length());
+            input.clear();
+            input.append_owned(move rest);
+            continue;
+        }
+        if input.equals_text("/.") {
+            input.clear();
+            input.append("/");
+            continue;
+        }
+        if input.starts_with_text("/../") {
+            let rest=input.substring(3,input.length());
+            input.clear();
+            input.append_owned(move rest);
+            let trimmed=urli_drop_last_segment(
+                output.clone());
+            output.clear();
+            output.append_owned(move trimmed);
+            continue;
+        }
+        if input.equals_text("/..") {
+            input.clear();
+            input.append("/");
+            let trimmed=urli_drop_last_segment(
+                output.clone());
+            output.clear();
+            output.append_owned(move trimmed);
+            continue;
+        }
+        if input.equals_text(".")
+            || input.equals_text("..") {
+            input.clear();
+            continue;
+        }
+        // Move the first segment (with its leading '/'
+        // if any) from input to output.
+        let start:long long=0;
+        if input.byte_at(0)==47 {start=1;}
+        let slash:long long=-1;
+        let i=start;
+        while i<input.length() {
+            if input.byte_at(i)==47 {slash=i;break;}
+            i=i+1;
+        }
+        let take=input.length();
+        if slash>=0 {take=slash;}
+        output.append_owned(input.substring(0,take));
+        let rest=input.substring(take,input.length());
+        input.clear();
+        input.append_owned(move rest);
+    }
+    return move output;
+}
+function urli_drop_last_segment(output:String):String {
+    let slash:long long=-1;
+    for i in range(0,output.length()) {
+        if output.byte_at(i)==47 {slash=i;}
+    }
+    if slash>=0 {output.truncate(slash);}
+    else {output.clear();}
+    return move output;
+}
+
+class Url {
+    public let scheme:String;
+    public let has_authority:bool;
+    public let userinfo:String;
+    public let has_userinfo:bool;
+    // Lowercased; IPv6 without brackets (see
+    // host_is_ipv6). Empty when there is no authority.
+    public let host:String;
+    public let host_is_ipv6:bool;
+    // -1 when absent.
+    public let port:long long;
+    public let path:String;
+    public let query:String;
+    public let has_query:bool;
+    public let fragment:String;
+    public let has_fragment:bool;
+    // Internal: use Url.parse / url_parse.
+    public constructor(scheme:String,has_authority:bool,
+            userinfo:String,has_userinfo:bool,
+            host:String,host_is_ipv6:bool,
+            port:long long,path:String,
+            query:String,has_query:bool,
+            fragment:String,has_fragment:bool) {
+        self.scheme=move scheme;
+        self.has_authority=has_authority;
+        self.userinfo=move userinfo;
+        self.has_userinfo=has_userinfo;
+        self.host=move host;
+        self.host_is_ipv6=host_is_ipv6;
+        self.port=port;
+        self.path=move path;
+        self.query=move query;
+        self.has_query=has_query;
+        self.fragment=move fragment;
+        self.has_fragment=has_fragment;
+    }
+    public const function clone():Url {
+        return Url(self.scheme.clone(),self.has_authority,
+            self.userinfo.clone(),self.has_userinfo,
+            self.host.clone(),self.host_is_ipv6,self.port,
+            self.path.clone(),self.query.clone(),
+            self.has_query,self.fragment.clone(),
+            self.has_fragment);
+    }
+    public static function parse(text:string)
+            :Result<Url,int> {
+        let rest=String.from(text);
+        // Fragment first, then query (RFC grammar order
+        // for splitting: '#' starts the fragment even
+        // inside what would otherwise be the query).
+        let fragment=String();
+        let has_fragment=false;
+        let hash_at=rest.find_byte(35);
+        if hash_at>=0 {
+            has_fragment=true;
+            fragment.append_owned(rest.substring(
+                hash_at+1,rest.length()));
+            let head=rest.substring(0,hash_at);
+            rest.clear();
+            rest.append_owned(move head);
+        }
+        let query=String();
+        let has_query=false;
+        let q_at=rest.find_byte(63);
+        if q_at>=0 {
+            has_query=true;
+            query.append_owned(rest.substring(
+                q_at+1,rest.length()));
+            let head=rest.substring(0,q_at);
+            rest.clear();
+            rest.append_owned(move head);
+        }
+        // Scheme: ALPHA *(alnum / '+' / '-' / '.') ':'
+        // and the ':' must precede any '/'. A ':' in
+        // the first segment with an invalid scheme is
+        // an error, not a path ('1http://x').
+        let scheme=String();
+        let colon:long long=-1;
+        let slash:long long=-1;
+        for i in range(0,rest.length()) {
+            let b=rest.byte_at(i);
+            if b==58 && colon<0 {colon=i;}
+            if b==47 && slash<0 {slash=i;}
+        }
+        if colon>=0 && (slash<0 || colon<slash) {
+            if colon==0 {
+                return Result<Url,int>.err(22);
+            }
+            if !urli_is_alpha(rest.byte_at(0)) {
+                return Result<Url,int>.err(22);
+            }
+            for i in range(1,colon) {
+                let b=rest.byte_at(i);
+                if !urli_is_alnum(b) && b!=43 && b!=45
+                    && b!=46 {
+                    return Result<Url,int>.err(22);
+                }
+            }
+            let raw_scheme=rest.substring(0,colon);
+            scheme.append_owned(urli_lower(
+                move raw_scheme));
+            let tail=rest.substring(
+                colon+1,rest.length());
+            rest.clear();
+            rest.append_owned(move tail);
+        }
+        // Authority.
+        let has_authority=false;
+        let userinfo=String();
+        let has_userinfo=false;
+        let host=String();
+        let host_is_ipv6=false;
+        let port:long long=-1;
+        if rest.starts_with_text("//") {
+            has_authority=true;
+            let after=rest.substring(2,rest.length());
+            let end=after.find_byte(47);
+            let authority=after.clone();
+            if end>=0 {
+                authority.clear();
+                authority.append_owned(
+                    after.substring(0,end));
+                let tail=after.substring(
+                    end,after.length());
+                rest.clear();
+                rest.append_owned(move tail);
+            }else {
+                rest.clear();
+            }
+            // Userinfo ends at the LAST '@'.
+            let at:long long=-1;
+            for i in range(0,authority.length()) {
+                if authority.byte_at(i)==64 {at=i;}
+            }
+            let hostport=authority.clone();
+            if at>=0 {
+                has_userinfo=true;
+                userinfo.append_owned(
+                    authority.substring(0,at));
+                hostport.clear();
+                hostport.append_owned(authority.substring(
+                    at+1,authority.length()));
+                // userinfo = *(unreserved / pct /
+                // sub-delims / ':')
+                for i in range(0,userinfo.length()) {
+                    let b=userinfo.byte_at(i);
+                    if !urli_is_unreserved(b)
+                        && !urli_is_sub_delim(b)
+                        && b!=58 && b!=37 {
+                        return Result<Url,int>.err(22);
+                    }
+                }
+                if !urli_percent_ok(userinfo.clone(),0,
+                        userinfo.length()) {
+                    return Result<Url,int>.err(22);
+                }
+            }
+            if hostport.length()>0
+                && hostport.byte_at(0)==91 {
+                // Bracketed IPv6 (zone ids rejected).
+                host_is_ipv6=true;
+                let close=hostport.find_byte(93);
+                if close<0 {
+                    return Result<Url,int>.err(22);
+                }
+                let inside=hostport.substring(1,close);
+                if inside.length()==0 {
+                    return Result<Url,int>.err(22);
+                }
+                let has_colon=false;
+                for i in range(0,inside.length()) {
+                    let b=inside.byte_at(i);
+                    if b==58 {has_colon=true;continue;}
+                    if b==46 {continue;}
+                    if urli_hex_value(b)<0 {
+                        return Result<Url,int>.err(22);
+                    }
+                }
+                if !has_colon {
+                    return Result<Url,int>.err(22);
+                }
+                host.append_owned(urli_lower(move inside));
+                if close+1<hostport.length() {
+                    if hostport.byte_at(close+1)!=58 {
+                        return Result<Url,int>.err(22);
+                    }
+                    let port_text=hostport.substring(
+                        close+2,hostport.length());
+                    let parsed=urli_parse_port(
+                        move port_text);
+                    if parsed<0 {
+                        return Result<Url,int>.err(22);
+                    }
+                    port=parsed;
+                }
+            }else {
+                let port_colon:long long=-1;
+                for i in range(0,hostport.length()) {
+                    if hostport.byte_at(i)==58 {
+                        port_colon=i;
+                    }
+                }
+                let raw_host=hostport.clone();
+                if port_colon>=0 {
+                    raw_host.clear();
+                    raw_host.append_owned(
+                        hostport.substring(0,port_colon));
+                    let port_text=hostport.substring(
+                        port_colon+1,hostport.length());
+                    let parsed=urli_parse_port(
+                        move port_text);
+                    if parsed<0 {
+                        return Result<Url,int>.err(22);
+                    }
+                    port=parsed;
+                }
+                if raw_host.length()==0 {
+                    return Result<Url,int>.err(22);
+                }
+                // reg-name = *(unreserved / pct /
+                // sub-delims); non-ASCII rejected (no
+                // IDNA, see header remainder).
+                for i in range(0,raw_host.length()) {
+                    let b=raw_host.byte_at(i);
+                    if !urli_is_unreserved(b)
+                        && !urli_is_sub_delim(b)
+                        && b!=37 {
+                        return Result<Url,int>.err(22);
+                    }
+                }
+                if !urli_percent_ok(raw_host.clone(),0,
+                        raw_host.length()) {
+                    return Result<Url,int>.err(22);
+                }
+                host.append_owned(urli_lower(
+                    move raw_host));
+            }
+        }
+        // Path / query / fragment character validation.
+        // pchar = unreserved / pct / sub-delims / ':' /
+        // '@'; path adds '/'; query/fragment add '?' and
+        // '/' and allow the same set. Everything else
+        // (space, controls, " < > \ ^ ` { | }) is err.
+        if !urli_path_ok(rest.clone(),false) {
+            return Result<Url,int>.err(22);
+        }
+        if !urli_path_ok(query.clone(),true) {
+            return Result<Url,int>.err(22);
+        }
+        if !urli_path_ok(fragment.clone(),true) {
+            return Result<Url,int>.err(22);
+        }
+        return Result<Url,int>.ok(Url(move scheme,
+            has_authority,move userinfo,has_userinfo,
+            move host,host_is_ipv6,port,move rest,
+            move query,has_query,move fragment,
+            has_fragment));
+    }
+    public const function is_absolute():bool {
+        return self.scheme.length()>0;
+    }
+    // RFC 3986 5.3 recomposition (authority + empty
+    // path serializes with '/'; see header).
+    public const function to_string():String {
+        let out=String();
+        if self.scheme.length()>0 {
+            out.append_owned(self.scheme.clone());
+            out.append(":");
+        }
+        if self.has_authority {
+            out.append("//");
+            if self.has_userinfo {
+                out.append_owned(self.userinfo.clone());
+                out.append("@");
+            }
+            if self.host_is_ipv6 {out.append("[");}
+            out.append_owned(self.host.clone());
+            if self.host_is_ipv6 {out.append("]");}
+            if self.port>=0 {
+                out.append(":");
+                out.append_i64(self.port);
+            }
+            if self.path.length()==0 {out.append("/");}
+        }
+        out.append_owned(self.path.clone());
+        if self.has_query {
+            out.append("?");
+            out.append_owned(self.query.clone());
+        }
+        if self.has_fragment {
+            out.append("#");
+            out.append_owned(self.fragment.clone());
+        }
+        return move out;
+    }
+    // Well-known port for the scheme, or none.
+    public const function default_port():Option<long long> {
+        if self.scheme.equals_text("http")
+            || self.scheme.equals_text("ws") {
+            return some<long long>(80);
+        }
+        if self.scheme.equals_text("https")
+            || self.scheme.equals_text("wss") {
+            return some<long long>(443);
+        }
+        if self.scheme.equals_text("ftp") {
+            return some<long long>(21);
+        }
+        if self.scheme.equals_text("ssh") {
+            return some<long long>(22);
+        }
+        if self.scheme.equals_text("postgres")
+            || self.scheme.equals_text("postgresql") {
+            return some<long long>(5432);
+        }
+        if self.scheme.equals_text("mysql") {
+            return some<long long>(3306);
+        }
+        if self.scheme.equals_text("redis") {
+            return some<long long>(6379);
+        }
+        return none<long long>();
+    }
+    // Explicit port if present, else the default.
+    public const function effective_port()
+            :Option<long long> {
+        if self.port>=0 {
+            return some<long long>(self.port);
+        }
+        return self.default_port();
+    }
+    // Decoded path segments (split on '/', empties
+    // dropped, each percent-decoded strictly -- parse
+    // already validated, so this cannot fail on a
+    // parsed Url; a hand-built Url may err).
+    public const function path_segments()
+            :Result<Vector<String>,int> {
+        let out=Vector<String>();
+        let parts=self.path.split_byte(47);
+        while parts.length()>0 {
+            let part=parts.remove(0);
+            if part.length()==0 {continue;}
+            let decoded=url_percent_decode(
+                part.to_string());
+            if decoded.is_err() {
+                return Result<Vector<String>,int>.err(
+                    decoded.unwrap_err());
+            }
+            out.push(decoded.take());
+        }
+        return Result<Vector<String>,int>.ok(move out);
+    }
+    // RFC 3986 5.2 strict resolution of reference
+    // `ref` (consumed) against self as the base.
+    public const function resolve(ref:Url):Url {
+        if ref.scheme.length()>0 {
+            return Url(ref.scheme.clone(),
+                ref.has_authority,ref.userinfo.clone(),
+                ref.has_userinfo,ref.host.clone(),
+                ref.host_is_ipv6,ref.port,
+                url_remove_dot_segments(
+                    ref.path.to_string()),
+                ref.query.clone(),ref.has_query,
+                ref.fragment.clone(),ref.has_fragment);
+        }
+        if ref.has_authority {
+            return Url(self.scheme.clone(),true,
+                ref.userinfo.clone(),ref.has_userinfo,
+                ref.host.clone(),ref.host_is_ipv6,
+                ref.port,
+                url_remove_dot_segments(
+                    ref.path.to_string()),
+                ref.query.clone(),ref.has_query,
+                ref.fragment.clone(),ref.has_fragment);
+        }
+        let path=String();
+        let query=ref.query.clone();
+        let has_query=ref.has_query;
+        if ref.path.length()==0 {
+            path.append_owned(self.path.clone());
+            if !has_query {
+                query.clear();
+                query.append_owned(self.query.clone());
+                has_query=self.has_query;
+            }
+        }else {
+            if ref.path.byte_at(0)==47 {
+                path.append_owned(
+                    url_remove_dot_segments(
+                        ref.path.to_string()));
+            }else {
+                let merged=urli_merge_paths(
+                    self.has_authority,
+                    self.path.clone(),
+                    ref.path.clone());
+                path.append_owned(
+                    url_remove_dot_segments(
+                        merged.to_string()));
+            }
+        }
+        return Url(self.scheme.clone(),
+            self.has_authority,self.userinfo.clone(),
+            self.has_userinfo,self.host.clone(),
+            self.host_is_ipv6,self.port,move path,
+            move query,has_query,ref.fragment.clone(),
+            ref.has_fragment);
+    }
+}
+
+function urli_parse_port(text:String):long long {
+    if text.length()==0 || text.length()>5 {return -1;}
+    let value:long long=0;
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if !urli_is_digit(b) {return -1;}
+        value=value*10+((long long)b-48);
+    }
+    if value>65535 {return -1;}
+    return value;
+}
+function urli_path_ok(text:String,query_like:bool):bool {
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if urli_is_unreserved(b) || urli_is_sub_delim(b)
+            || b==37 || b==58 || b==64 || b==47 {
+            continue;
+        }
+        if query_like && b==63 {continue;}
+        // Non-ASCII bytes are allowed raw in path /
+        // query / fragment (IRI-style pass-through,
+        // preserved byte-exactly; percent-encode with
+        // url_percent_encode for wire form). Hosts
+        // reject them instead (no IDNA).
+        if b>=128 {continue;}
+        return false;
+    }
+    return urli_percent_ok(text.clone(),0,text.length());
+}
+// RFC 3986 5.2.3 merge.
+function urli_merge_paths(base_has_authority:bool,
+        base_path:String,ref_path:String):String {
+    if base_has_authority && base_path.length()==0 {
+        let out=String.from("/");
+        out.append_owned(move ref_path);
+        return move out;
+    }
+    let slash:long long=-1;
+    for i in range(0,base_path.length()) {
+        if base_path.byte_at(i)==47 {slash=i;}
+    }
+    let out=String();
+    if slash>=0 {
+        out.append_owned(base_path.substring(0,slash+1));
+    }
+    out.append_owned(move ref_path);
+    return move out;
+}
+
+function url_parse(text:string):Result<Url,int> {
+    return Url.parse(text);
+}
+// Parse + resolve in one call; err 22 if either side
+// fails strict parsing.
+function url_resolve_text(base:string,ref:string)
+        :Result<Url,int> {
+    let base_parsed=Url.parse(base);
+    if base_parsed.is_err() {
+        return Result<Url,int>.err(
+            base_parsed.unwrap_err());
+    }
+    let ref_parsed=Url.parse(ref);
+    if ref_parsed.is_err() {
+        return Result<Url,int>.err(
+            ref_parsed.unwrap_err());
+    }
+    let base_url=base_parsed.take();
+    return Result<Url,int>.ok(
+        base_url.resolve(ref_parsed.take()));
+}

@@ -1,0 +1,664 @@
+// SPDX-License-Identifier: MIT
+// Binary-format reader subset (item 15): ELF64 headers,
+// sections, and symbols here; PE32+ in std/binfmt_pe.nx
+// (BinfmtPeReader extends this reader), parsed from an owned
+// in-memory byte string. This is a reader only; no writer is
+// provided or claimed here (object emission lives in the
+// compiler backend, not in this module), and Mach-O is only
+// recognized by binfmt kind sniffing, not parsed. The binfmt
+// matrix row therefore stays partial.
+//
+// Ownership shape: BinfmtReader owns its bytes (constructed
+// from a String it consumes, or via binfmt_read_file), and
+// every query borrows the reader, so one load serves any
+// number of header/section/symbol queries. Names and section
+// data are returned as fresh owned Strings (copies); there is
+// no zero-copy view into the reader, labelled remainder.
+//
+// Error contract: every fallible query returns
+// Result<_,int> and never traps on malformed input, however
+// truncated or inconsistent. Codes:
+//   1  truncated / out of bounds (a table, string, or data
+//      range runs past the end of the file)
+//   2  bad magic or signature (not ELF / not PE, bad ELF
+//      class/data/version bytes, bad optional-header magic)
+//   3  unsupported variant (ELF32, PE32): recognized, but
+//      this reader is ELF64 + PE32+ only
+//   4  malformed (inconsistent sizes/counts, entry sizes
+//      other than the format's fixed sizes, a string-table
+//      section of the wrong type, NOBITS section data, an
+//      over-large copy request, scan caps exceeded)
+//   5  not found (index out of range, no such section /
+//      symbol table / directory / name, unmapped RVA)
+//   6  bad string (name offset outside its string table, or
+//      no NUL terminator within the table/file bounds)
+//   7  I/O error in binfmt_read_file (open/read failure);
+//      a file larger than the caller's limit is err 4
+// All offset arithmetic is checked against the actual length
+// before any byte is read; counts from the file are never
+// trusted to size an allocation. Copy-out operations
+// (section data, byte_range) are capped at 256 MiB.
+//
+// ELF64: little- and big-endian, program headers, section
+// headers and names (via e_shstrndx), .symtab/.dynsym symbols
+// and names (via the linked string table), and the extended
+// numbering escapes (e_shnum==0, e_shstrndx==SHN_XINDEX,
+// e_phnum==PN_XNUM resolved through section header 0).
+// Header counts returned are the resolved counts. Relocation
+// entries, notes, version sections, and DWARF are not parsed.
+//
+// PE32+: DOS stub + PE signature, COFF header, optional
+// header fields, data directories, sections (including
+// long names through the COFF string table), RVA-to-offset
+// mapping, the export table (functions, names, ordinals,
+// forwarder strings, DLL name), the import table
+// (descriptors, DLL names, thunk entries by name or ordinal,
+// hints), and raw COFF symbols with names. Delay-load
+// imports, bound imports, resources, TLS, and debug
+// directories are exposed only as raw data-directory entries,
+// not parsed. Tables are assumed contiguous in the file once
+// their start RVA is mapped (true for normally linked
+// images); a table straddling a section's raw-data end is
+// reported truncated (err 1), not followed across sections.
+//
+// Differential evidence: tests/item15_rows.py against
+// Python struct parsing and readelf/objdump on system
+// binaries, a synthetic PE32+ built byte-by-byte in the test
+// (no PE binary exists on this Linux host), and
+// malformed/truncated negatives for both formats.
+import "outcome.nx";import "string.nx";
+
+struct BinfmtElf64Header {
+    elf_type:long long; machine:long long;
+    version:unsigned long long; entry:unsigned long long;
+    phoff:unsigned long long; shoff:unsigned long long;
+    flags:unsigned long long; ehsize:long long;
+    phentsize:long long; phnum:long long;
+    shentsize:long long; shnum:long long;
+    shstrndx:long long; little_endian:long long;
+    osabi:long long;
+}
+struct BinfmtElf64ProgramHeader {
+    p_type:unsigned long long; flags:unsigned long long;
+    offset:unsigned long long; vaddr:unsigned long long;
+    paddr:unsigned long long; filesz:unsigned long long;
+    memsz:unsigned long long; align:unsigned long long;
+}
+struct BinfmtElf64SectionHeader {
+    name_offset:unsigned long long;
+    sh_type:unsigned long long; flags:unsigned long long;
+    addr:unsigned long long; offset:unsigned long long;
+    size:unsigned long long; link:unsigned long long;
+    info:unsigned long long; addralign:unsigned long long;
+    entsize:unsigned long long;
+}
+struct BinfmtElf64Symbol {
+    name_offset:unsigned long long; info:long long;
+    other:long long; shndx:long long;
+    value:unsigned long long; size:unsigned long long;
+}
+struct BinfmtPeHeader {
+    machine:long long; num_sections:long long;
+    timestamp:unsigned long long;
+    symbol_table_ptr:unsigned long long;
+    num_symbols:unsigned long long;
+    optional_header_size:long long;
+    characteristics:long long; magic:long long;
+    entry_rva:unsigned long long;
+    image_base:unsigned long long;
+    section_alignment:unsigned long long;
+    file_alignment:unsigned long long;
+    size_of_image:unsigned long long;
+    size_of_headers:unsigned long long;
+    subsystem:long long; dll_characteristics:long long;
+    num_data_directories:long long;
+    coff_offset:long long; optional_offset:long long;
+    sections_offset:long long;
+}
+struct BinfmtPeSection {
+    virtual_size:unsigned long long;
+    virtual_address:unsigned long long;
+    raw_size:unsigned long long;
+    raw_ptr:unsigned long long;
+    characteristics:unsigned long long;
+}
+struct BinfmtPeDataDirectory {
+    rva:unsigned long long; size:unsigned long long;
+}
+struct BinfmtPeExport {
+    ordinal:unsigned long long; rva:unsigned long long;
+    is_forwarder:long long;
+}
+struct BinfmtPeImportDescriptor {
+    original_first_thunk:unsigned long long;
+    timestamp:unsigned long long;
+    forwarder_chain:unsigned long long;
+    name_rva:unsigned long long;
+    first_thunk:unsigned long long;
+}
+struct BinfmtPeImportEntry {
+    ordinal_flag:long long; ordinal:long long;
+    hint:long long; name_rva:unsigned long long;
+}
+struct BinfmtPeCoffSymbol {
+    name_is_offset:long long;
+    name_offset:unsigned long long;
+    value:unsigned long long; section_number:long long;
+    symbol_type:long long; storage_class:long long;
+    aux_count:long long;
+}
+
+class BinfmtReader {
+    protected let data:String;
+    public constructor(bytes:String) {self.data=move bytes;}
+    public const function length():long long {
+        return self.data.length();
+    }
+    // 0 unknown, 1 ELF magic, 2 MZ magic, 3 Mach-O magic.
+    // Sniffing only: a kind result does not validate the file.
+    public const function kind():long long {
+        let n=self.data.length();
+        if n>=4 && self.data.byte_at(0)==127
+                && self.data.byte_at(1)==69
+                && self.data.byte_at(2)==76
+                && self.data.byte_at(3)==70 {return 1;}
+        if n>=2 && self.data.byte_at(0)==77
+                && self.data.byte_at(1)==90 {return 2;}
+        if n>=4 {
+            let a=self.data.byte_at(0);
+            let b=self.data.byte_at(1);
+            let c=self.data.byte_at(2);
+            let d=self.data.byte_at(3);
+            // Mach-O 32/64, both byte orders, and fat.
+            if a==254 && b==237 && c==250
+                    && (d==206 || d==207) {return 3;}
+            if (a==206 || a==207) && b==250 && c==237
+                    && d==254 {return 3;}
+            if a==202 && b==254 && c==186 && d==190 {
+                return 3;
+            }
+        }
+        return 0;
+    }
+    // ---- raw access; callers validate ranges first ----
+    protected const function range_ok(off:unsigned long long,
+            size:unsigned long long):bool {
+        let n=(unsigned long long)self.data.length();
+        return off<=n && size<=n-off;
+    }
+    protected const function raw_u8(off:long long)
+            :unsigned long long {
+        return (unsigned long long)self.data.byte_at(off);
+    }
+    protected const function raw_u16(off:long long,
+            little:bool):unsigned long long {
+        let a=self.raw_u8(off);
+        let b=self.raw_u8(off+1);
+        if little {return a | (b<<8);}
+        return (a<<8) | b;
+    }
+    protected const function raw_u32(off:long long,
+            little:bool):unsigned long long {
+        let a=self.raw_u16(off,little);
+        let b=self.raw_u16(off+2,little);
+        if little {return a | (b<<16);}
+        return (a<<16) | b;
+    }
+    protected const function raw_u64(off:long long,
+            little:bool):unsigned long long {
+        let a=self.raw_u32(off,little);
+        let b=self.raw_u32(off+4,little);
+        if little {return a | (b<<32);}
+        return (a<<32) | b;
+    }
+    // NUL-terminated string at [off,end); err 6 when the
+    // terminator is not inside the bounds.
+    protected const function cstr_at(off:unsigned long long,
+            end:unsigned long long):Result<String,int> {
+        if off>=end
+                || !self.range_ok(off,end-off) {
+            return Result<String,int>.err(6);
+        }
+        let out=String();
+        let i=off;
+        while i<end {
+            let byte=self.data.byte_at((long long)i);
+            if byte==0 {
+                return Result<String,int>.ok(move out);
+            }
+            out.append_byte(byte);
+            i=i+1;
+        }
+        return Result<String,int>.err(6);
+    }
+    protected const function copy_range(off:unsigned long long,
+            size:unsigned long long):Result<String,int> {
+        if size>268435456 {
+            return Result<String,int>.err(4);
+        }
+        if !self.range_ok(off,size) {
+            return Result<String,int>.err(1);
+        }
+        let out=String.with_capacity((long long)size);
+        let i:unsigned long long=0;
+        while i<size {
+            out.append_byte(
+                self.data.byte_at((long long)(off+i)));
+            i=i+1;
+        }
+        return Result<String,int>.ok(move out);
+    }
+    // Bounds-checked raw byte copy, format-agnostic.
+    public const function byte_range(off:long long,
+            count:long long):Result<String,int> {
+        if off<0 || count<0 {
+            return Result<String,int>.err(1);
+        }
+        return self.copy_range((unsigned long long)off,
+            (unsigned long long)count);
+    }
+
+    // ---- ELF64 ----
+    public const function elf_header()
+            :Result<BinfmtElf64Header,int> {
+        let n=self.data.length();
+        if n<16 {
+            return Result<BinfmtElf64Header,int>.err(1);
+        }
+        if self.kind()!=1 {
+            return Result<BinfmtElf64Header,int>.err(2);
+        }
+        let elf_class=self.data.byte_at(4);
+        if elf_class==1 {
+            return Result<BinfmtElf64Header,int>.err(3);
+        }
+        if elf_class!=2 {
+            return Result<BinfmtElf64Header,int>.err(2);
+        }
+        let data_enc=self.data.byte_at(5);
+        if data_enc!=1 && data_enc!=2 {
+            return Result<BinfmtElf64Header,int>.err(2);
+        }
+        if self.data.byte_at(6)!=1 {
+            return Result<BinfmtElf64Header,int>.err(2);
+        }
+        if n<64 {
+            return Result<BinfmtElf64Header,int>.err(1);
+        }
+        let little=data_enc==1;
+        let elf_type=(long long)self.raw_u16(16,little);
+        let machine=(long long)self.raw_u16(18,little);
+        let version=self.raw_u32(20,little);
+        let entry=self.raw_u64(24,little);
+        let phoff=self.raw_u64(32,little);
+        let shoff=self.raw_u64(40,little);
+        let flags=self.raw_u32(48,little);
+        let ehsize=(long long)self.raw_u16(52,little);
+        let phentsize=(long long)self.raw_u16(54,little);
+        let phnum_raw=self.raw_u16(56,little);
+        let shentsize=(long long)self.raw_u16(58,little);
+        let shnum_raw=self.raw_u16(60,little);
+        let shstrndx_raw=self.raw_u16(62,little);
+        if ehsize!=0 && (ehsize<64 || ehsize>n) {
+            return Result<BinfmtElf64Header,int>.err(4);
+        }
+        if (phnum_raw>0 || phoff!=0) && phentsize!=56 {
+            return Result<BinfmtElf64Header,int>.err(4);
+        }
+        if shoff!=0 && shentsize!=64 {
+            return Result<BinfmtElf64Header,int>.err(4);
+        }
+        // Extended numbering through section header 0.
+        let phnum=phnum_raw;
+        let shnum=shnum_raw;
+        let shstrndx=shstrndx_raw;
+        let need_sec0=(shnum_raw==0 && shoff!=0)
+            || shstrndx_raw==65535 || phnum_raw==65535;
+        if need_sec0 {
+            if shoff==0
+                    || !self.range_ok(shoff,64) {
+                return Result<BinfmtElf64Header,int>.err(1);
+            }
+            let base=(long long)shoff;
+            if shnum_raw==0 {
+                shnum=self.raw_u64(base+32,little);
+            }
+            if shstrndx_raw==65535 {
+                shstrndx=self.raw_u32(base+40,little);
+            }
+            if phnum_raw==65535 {
+                phnum=self.raw_u32(base+44,little);
+            }
+        }
+        if shoff==0 && (shnum!=0 || shstrndx!=0) {
+            return Result<BinfmtElf64Header,int>.err(4);
+        }
+        if phnum>0 && phoff==0 {
+            return Result<BinfmtElf64Header,int>.err(4);
+        }
+        if phnum>2147483647 || shnum>2147483647
+                || shstrndx>2147483647 {
+            return Result<BinfmtElf64Header,int>.err(4);
+        }
+        if shstrndx!=0 && shstrndx>=shnum {
+            return Result<BinfmtElf64Header,int>.err(4);
+        }
+        // Whole-table ranges, checked without multiplying
+        // past the file length.
+        if phnum>0 {
+            if !self.range_ok(phoff,56)
+                    || phnum>((unsigned long long)n-phoff)/56 {
+                return Result<BinfmtElf64Header,int>.err(1);
+            }
+        }
+        if shnum>0 {
+            if !self.range_ok(shoff,64)
+                    || shnum>((unsigned long long)n-shoff)/64 {
+                return Result<BinfmtElf64Header,int>.err(1);
+            }
+        }
+        let little_flag:long long=0;
+        if little {little_flag=1;}
+        return Result<BinfmtElf64Header,int>.ok(
+            BinfmtElf64Header(elf_type,machine,version,entry,
+                phoff,shoff,flags,ehsize,phentsize,
+                (long long)phnum,shentsize,(long long)shnum,
+                (long long)shstrndx,little_flag,
+                (long long)self.data.byte_at(7)));
+    }
+    private const function elf_little(
+            header:BinfmtElf64Header):bool {
+        return header.little_endian==1;
+    }
+    public const function elf_program_header(index:long long)
+            :Result<BinfmtElf64ProgramHeader,int> {
+        let hr=self.elf_header();
+        if hr.is_err() {
+            return Result<BinfmtElf64ProgramHeader,int>.err(
+                hr.unwrap_err());
+        }
+        let header=hr.unwrap();
+        if index<0 || index>=header.phnum {
+            return Result<BinfmtElf64ProgramHeader,int>.err(5);
+        }
+        let little=self.elf_little(header);
+        let base=(long long)(header.phoff
+            +(unsigned long long)index*56);
+        return Result<BinfmtElf64ProgramHeader,int>.ok(
+            BinfmtElf64ProgramHeader(
+                self.raw_u32(base,little),
+                self.raw_u32(base+4,little),
+                self.raw_u64(base+8,little),
+                self.raw_u64(base+16,little),
+                self.raw_u64(base+24,little),
+                self.raw_u64(base+32,little),
+                self.raw_u64(base+40,little),
+                self.raw_u64(base+48,little)));
+    }
+    public const function elf_section_header(index:long long)
+            :Result<BinfmtElf64SectionHeader,int> {
+        let hr=self.elf_header();
+        if hr.is_err() {
+            return Result<BinfmtElf64SectionHeader,int>.err(
+                hr.unwrap_err());
+        }
+        let header=hr.unwrap();
+        if index<0 || index>=header.shnum {
+            return Result<BinfmtElf64SectionHeader,int>.err(5);
+        }
+        let little=self.elf_little(header);
+        let base=(long long)(header.shoff
+            +(unsigned long long)index*64);
+        return Result<BinfmtElf64SectionHeader,int>.ok(
+            BinfmtElf64SectionHeader(
+                self.raw_u32(base,little),
+                self.raw_u32(base+4,little),
+                self.raw_u64(base+8,little),
+                self.raw_u64(base+16,little),
+                self.raw_u64(base+24,little),
+                self.raw_u64(base+32,little),
+                self.raw_u32(base+40,little),
+                self.raw_u32(base+44,little),
+                self.raw_u64(base+48,little),
+                self.raw_u64(base+56,little)));
+    }
+    // Name from a string-table section, fully bounds-checked.
+    private const function elf_strtab_name(
+            strtab:BinfmtElf64SectionHeader,
+            name_offset:unsigned long long)
+            :Result<String,int> {
+        if strtab.sh_type!=3 {
+            return Result<String,int>.err(4);
+        }
+        if name_offset>=strtab.size {
+            return Result<String,int>.err(6);
+        }
+        if !self.range_ok(strtab.offset,strtab.size) {
+            return Result<String,int>.err(1);
+        }
+        return self.cstr_at(strtab.offset+name_offset,
+            strtab.offset+strtab.size);
+    }
+    public const function elf_section_name(index:long long)
+            :Result<String,int> {
+        let hr=self.elf_header();
+        if hr.is_err() {
+            return Result<String,int>.err(hr.unwrap_err());
+        }
+        let header=hr.unwrap();
+        if header.shstrndx==0 {
+            return Result<String,int>.err(5);
+        }
+        let sr=self.elf_section_header(index);
+        if sr.is_err() {
+            return Result<String,int>.err(sr.unwrap_err());
+        }
+        let section=sr.unwrap();
+        let tr=self.elf_section_header(header.shstrndx);
+        if tr.is_err() {
+            return Result<String,int>.err(tr.unwrap_err());
+        }
+        return self.elf_strtab_name(tr.unwrap(),
+            section.name_offset);
+    }
+    public const function elf_section_by_name(name:string)
+            :Result<long long,int> {
+        let hr=self.elf_header();
+        if hr.is_err() {
+            return Result<long long,int>.err(hr.unwrap_err());
+        }
+        let header=hr.unwrap();
+        for i in range(0,header.shnum) {
+            let nr=self.elf_section_name(i);
+            if nr.is_err() {
+                return Result<long long,int>.err(
+                    nr.unwrap_err());
+            }
+            let candidate=nr.take();
+            if candidate.equals_text(name) {
+                return Result<long long,int>.ok(i);
+            }
+        }
+        return Result<long long,int>.err(5);
+    }
+    public const function elf_section_data(index:long long)
+            :Result<String,int> {
+        let sr=self.elf_section_header(index);
+        if sr.is_err() {
+            return Result<String,int>.err(sr.unwrap_err());
+        }
+        let section=sr.unwrap();
+        if section.sh_type==8 {
+            // SHT_NOBITS occupies no file bytes.
+            return Result<String,int>.err(4);
+        }
+        return self.copy_range(section.offset,section.size);
+    }
+    // First section of the given type (2 symtab, 11 dynsym).
+    private const function elf_find_section(
+            sh_type:unsigned long long):Result<long long,int> {
+        let hr=self.elf_header();
+        if hr.is_err() {
+            return Result<long long,int>.err(hr.unwrap_err());
+        }
+        let header=hr.unwrap();
+        for i in range(0,header.shnum) {
+            let sr=self.elf_section_header(i);
+            if sr.is_err() {
+                return Result<long long,int>.err(
+                    sr.unwrap_err());
+            }
+            let section=sr.unwrap();
+            if section.sh_type==sh_type {
+                return Result<long long,int>.ok(i);
+            }
+        }
+        return Result<long long,int>.err(5);
+    }
+    private const function elf_symbol_table(
+            sh_type:unsigned long long)
+            :Result<BinfmtElf64SectionHeader,int> {
+        let fr=self.elf_find_section(sh_type);
+        if fr.is_err() {
+            return Result<BinfmtElf64SectionHeader,int>.err(
+                fr.unwrap_err());
+        }
+        let sr=self.elf_section_header(fr.unwrap());
+        if sr.is_err() {
+            return Result<BinfmtElf64SectionHeader,int>.err(
+                sr.unwrap_err());
+        }
+        let table=sr.unwrap();
+        if table.entsize!=24 || table.size%24!=0 {
+            return Result<BinfmtElf64SectionHeader,int>.err(4);
+        }
+        if table.size>0
+                && !self.range_ok(table.offset,table.size) {
+            return Result<BinfmtElf64SectionHeader,int>.err(1);
+        }
+        return Result<BinfmtElf64SectionHeader,int>.ok(table);
+    }
+    private const function elf_symbol_count_of(
+            sh_type:unsigned long long):Result<long long,int> {
+        let tr=self.elf_symbol_table(sh_type);
+        if tr.is_err() {
+            return Result<long long,int>.err(tr.unwrap_err());
+        }
+        let table=tr.unwrap();
+        let count=table.size/24;
+        if count>2147483647 {
+            return Result<long long,int>.err(4);
+        }
+        return Result<long long,int>.ok((long long)count);
+    }
+    private const function elf_symbol_of(
+            sh_type:unsigned long long,index:long long)
+            :Result<BinfmtElf64Symbol,int> {
+        let hr=self.elf_header();
+        if hr.is_err() {
+            return Result<BinfmtElf64Symbol,int>.err(
+                hr.unwrap_err());
+        }
+        let header=hr.unwrap();
+        let tr=self.elf_symbol_table(sh_type);
+        if tr.is_err() {
+            return Result<BinfmtElf64Symbol,int>.err(
+                tr.unwrap_err());
+        }
+        let table=tr.unwrap();
+        if index<0
+                || (unsigned long long)index>=table.size/24 {
+            return Result<BinfmtElf64Symbol,int>.err(5);
+        }
+        let little=self.elf_little(header);
+        let base=(long long)(table.offset
+            +(unsigned long long)index*24);
+        return Result<BinfmtElf64Symbol,int>.ok(
+            BinfmtElf64Symbol(
+                self.raw_u32(base,little),
+                (long long)self.raw_u8(base+4),
+                (long long)self.raw_u8(base+5),
+                (long long)self.raw_u16(base+6,little),
+                self.raw_u64(base+8,little),
+                self.raw_u64(base+16,little)));
+    }
+    private const function elf_symbol_name_of(
+            sh_type:unsigned long long,index:long long)
+            :Result<String,int> {
+        let tr=self.elf_symbol_table(sh_type);
+        if tr.is_err() {
+            return Result<String,int>.err(tr.unwrap_err());
+        }
+        let table=tr.unwrap();
+        let sr=self.elf_symbol_of(sh_type,index);
+        if sr.is_err() {
+            return Result<String,int>.err(sr.unwrap_err());
+        }
+        let symbol=sr.unwrap();
+        if table.link>2147483647 {
+            return Result<String,int>.err(4);
+        }
+        let lr=self.elf_section_header((long long)table.link);
+        if lr.is_err() {
+            return Result<String,int>.err(lr.unwrap_err());
+        }
+        return self.elf_strtab_name(lr.unwrap(),
+            symbol.name_offset);
+    }
+    public const function elf_dynsym_count()
+            :Result<long long,int> {
+        return self.elf_symbol_count_of(11);
+    }
+    public const function elf_dynsym(index:long long)
+            :Result<BinfmtElf64Symbol,int> {
+        return self.elf_symbol_of(11,index);
+    }
+    public const function elf_dynsym_name(index:long long)
+            :Result<String,int> {
+        return self.elf_symbol_name_of(11,index);
+    }
+    public const function elf_symtab_count()
+            :Result<long long,int> {
+        return self.elf_symbol_count_of(2);
+    }
+    public const function elf_symtab(index:long long)
+            :Result<BinfmtElf64Symbol,int> {
+        return self.elf_symbol_of(2,index);
+    }
+    public const function elf_symtab_name(index:long long)
+            :Result<String,int> {
+        return self.elf_symbol_name_of(2,index);
+    }
+
+}
+
+// Load a whole file into a reader. limit is the maximum
+// accepted size in bytes (1..256 MiB); larger files are
+// err 4, unreadable files err 7.
+function binfmt_load_bytes(path:string,limit:long long)
+        :Result<String,int> {
+    if limit<1 || limit>268435456 {
+        return Result<String,int>.err(4);
+    }
+    let bytes:unsigned char[]=alloc(limit+1);
+    let count=read_file(path,bytes);
+    if count<0 {
+        return Result<String,int>.err(7);
+    }
+    if count>limit {
+        return Result<String,int>.err(4);
+    }
+    let out=String.with_capacity(count);
+    for i in range(0,count) {out.append_byte(bytes[i]);}
+    return Result<String,int>.ok(move out);
+}
+function binfmt_read_file(path:string,limit:long long)
+        :Result<BinfmtReader,int> {
+    let loaded=binfmt_load_bytes(path,limit);
+    if loaded.is_err() {
+        return Result<BinfmtReader,int>.err(
+            loaded.unwrap_err());
+    }
+    return Result<BinfmtReader,int>.ok(
+        BinfmtReader(loaded.take()));
+}

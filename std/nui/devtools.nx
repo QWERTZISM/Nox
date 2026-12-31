@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: MIT
+// Nui developer tools (0.66 phase 4): trace viewer, network
+// waterfall, flame graph, dependency/commit graphs, CI pipeline,
+// test explorer, regex tester (std/nx re), query builder, hex
+// viewer. Row data is newline-separated, tab-separated cells,
+// matching the data layer convention.
+// Layer of the pure-Nox Nui port (design reference:
+// yappologistic/CUI, MIT; reimplemented in Nox, no CUI C code).
+// See NUI.md and STYLE.md. Interface: extends NuiConversation.
+import "conversation.nx";
+import "../nx/re.nx";
+
+class NuiDevtools extends NuiConversation {
+    public constructor(w:int,h:int,scale:double) {
+        super(w,h,scale);
+    }
+
+    // Shared span-bar rows for trace/waterfall: each row is
+    // "label\tstart\tduration" in arbitrary time units; bars are
+    // scaled to the max end. Returns hovered row or -1.
+    protected function span_rows(title:string,rows_text:string,
+            height:double,show_labels:bool):int {
+        let lines=nui_split_options(rows_text);
+        let rect=self.chart_frame(title,height);
+        let plot=NuiRect(rect.x+16.0,rect.y+40.0,rect.w-32.0,
+            rect.h-56.0);
+        let max_end=0.0;
+        for i in range(0,lines.length()) {
+            let cells=nui_split_tab(lines.at(i));
+            if cells.length()>=3 {
+                let end=nui_parse_double(cells.at(1))
+                    +nui_parse_double(cells.at(2));
+                if end>max_end {max_end=end;}
+            }
+        }
+        if max_end<=0.0 {max_end=1.0;}
+        let result:int=-1;
+        let row_h=plot.h/(double)lines.length();
+        if row_h>26.0 {row_h=26.0;}
+        for i in range(0,lines.length()) {
+            let cells=nui_split_tab(lines.at(i));
+            if cells.length()<3 {continue;}
+            let start=nui_parse_double(cells.at(1));
+            let dur=nui_parse_double(cells.at(2));
+            let label_w=0.0;
+            if show_labels {label_w=150.0;}
+            let bar_x=plot.x+label_w
+                +(plot.w-label_w)*start/max_end;
+            let bar_w=(plot.w-label_w)*dur/max_end;
+            if bar_w<3.0 {bar_w=3.0;}
+            let bar=NuiRect(bar_x,plot.y+(double)i*row_h+2.0,bar_w,
+                row_h-5.0);
+            if show_labels {
+                self.text_at(plot.x,bar.y+row_h-8.0,cells.at(0),
+                    12.0,self.theme.text_secondary);
+            }
+            let color=nui_chart_color((int)i%8);
+            if self.hovered(bar) {
+                result=(int)i;
+                color=nui_mix(color,nui_rgb(255,255,255),0.25);
+                let tip=join2(cells.at(0),
+                    join2("  ",self.num_text(dur)));
+                self.hover_tip(self.input.mouse_x,
+                    self.input.mouse_y,tip);
+            }
+            self.rrect(bar.x,bar.y,bar.w,bar.h,4.0,color);
+            if !show_labels {
+                self.text_at(bar.x+6.0,bar.y+row_h-8.0,cells.at(0),
+                    11.0,nui_rgb(255,255,255));
+            }
+        }
+        return result;
+    }
+
+    // Trace viewer: labelled span bars. Hovered row or -1.
+    public function trace_viewer(title:string,spans_text:string,
+            height:double):int {
+        return self.span_rows(title,spans_text,height,true);
+    }
+
+    // Network waterfall: "method url\tstart\tduration" rows with
+    // labels inside bars. Hovered row or -1.
+    public function network_waterfall(title:string,
+            requests_text:string,height:double):int {
+        return self.span_rows(title,requests_text,height,false);
+    }
+
+    // Flame graph: "name\tdepth\tweight" rows; width by weight,
+    // stacked by depth. Hovered row or -1.
+    public function flame_graph(title:string,frames_text:string,
+            height:double):int {
+        let lines=nui_split_options(frames_text);
+        let rect=self.chart_frame(title,height);
+        let plot=NuiRect(rect.x+16.0,rect.y+40.0,rect.w-32.0,
+            rect.h-56.0);
+        let max_depth:int=0;
+        let total_weight=0.0;
+        for i in range(0,lines.length()) {
+            let cells=nui_split_tab(lines.at(i));
+            if cells.length()>=3 {
+                let depth=(int)nui_parse_double(cells.at(1));
+                if depth>max_depth {max_depth=depth;}
+                if depth==0 {
+                    total_weight=total_weight
+                        +nui_parse_double(cells.at(2));
+                }
+            }
+        }
+        if total_weight<=0.0 {total_weight=1.0;}
+        let row_h=plot.h/(double)(max_depth+1);
+        if row_h>28.0 {row_h=28.0;}
+        // Per-depth x cursors (depth capped at 32).
+        let cursors=Vector<double>();
+        for d in range(0,32) {cursors.push(plot.x);}
+        let result:int=-1;
+        for i in range(0,lines.length()) {
+            let cells=nui_split_tab(lines.at(i));
+            if cells.length()<3 {continue;}
+            let depth=(int)nui_parse_double(cells.at(1));
+            if depth<0 {depth=0;}
+            if depth>31 {depth=31;}
+            let weight=nui_parse_double(cells.at(2));
+            let w=plot.w*weight/total_weight;
+            if w<2.0 {w=2.0;}
+            let x=cursors.at((long long)depth);
+            let y=plot.y+plot.h-(double)(depth+1)*row_h;
+            let bar=NuiRect(x,y+1.0,w-1.0,row_h-2.0);
+            cursors.set((long long)depth,x+w);
+            let color=nui_mix(nui_rgb(249,115,22),
+                nui_rgb(220,38,38),(double)depth/8.0);
+            if self.hovered(bar) {
+                result=(int)i;
+                color=nui_mix(color,nui_rgb(255,255,255),0.3);
+            }
+            self.rrect(bar.x,bar.y,bar.w,bar.h,3.0,color);
+            if bar.w>56.0 {
+                self.text_at(bar.x+6.0,bar.y+row_h-8.0,cells.at(0),
+                    11.0,nui_rgb(255,255,255));
+            }
+        }
+        return result;
+    }
+
+    // Dependency graph: nodes in a grid with directed edges
+    // ("from\tto" indices). Static layout; node_editor is the
+    // interactive variant. Hovered node or -1.
+    public function dependency_graph(nodes_text:string,
+            edges_text:string,height:double):int {
+        let nodes=nui_split_options(nodes_text);
+        let edges=nui_split_options(edges_text);
+        let rect=self.chart_frame("Dependencies",height);
+        let count=(int)nodes.length();
+        if count<1 {count=1;}
+        let cols:int=4;
+        if count<4 {cols=count;}
+        let rows=(count+cols-1)/cols;
+        let cell_w=(rect.w-32.0)/(double)cols;
+        let cell_h=(rect.h-56.0)/(double)rows;
+        let result:int=-1;
+        for e in range(0,edges.length()) {
+            let cells=nui_split_tab(edges.at(e));
+            if cells.length()<2 {continue;}
+            let a=(int)nui_parse_double(cells.at(0));
+            let b=(int)nui_parse_double(cells.at(1));
+            if a<0 || b<0 || a>=count || b>=count {continue;}
+            let ax=rect.x+16.0+((double)(a%cols)+0.5)*cell_w;
+            let ay=rect.y+40.0+((double)(a/cols)+0.5)*cell_h;
+            let bx=rect.x+16.0+((double)(b%cols)+0.5)*cell_w;
+            let by=rect.y+40.0+((double)(b/cols)+0.5)*cell_h;
+            self.seg(ax,ay,bx,by,1.5,self.theme.border);
+            self.circle(bx,by,3.0,self.theme.accent);
+        }
+        for i in range(0,nodes.length()) {
+            let cx=rect.x+16.0+((double)((int)i%cols)+0.5)*cell_w;
+            let cy=rect.y+40.0+((double)((int)i/cols)+0.5)*cell_h;
+            let box=NuiRect(cx-52.0,cy-16.0,104.0,32.0);
+            if self.hovered(box) {result=(int)i;}
+            self.rrect(box.x,box.y,box.w,box.h,8.0,
+                self.theme.surface);
+            self.rborder(box.x,box.y,box.w,box.h,8.0,1.0,
+                self.theme.border);
+            let label=nodes.at(i);
+            let lw=self.text_w(label,12.0);
+            self.text_at(cx-lw/2.0,cy+4.0,label,12.0,
+                self.theme.text);
+        }
+        return result;
+    }
+
+    // Commit graph: "hash\tmessage\tbranch" rows on branch lanes
+    // with connecting lines. Clicked row or -1.
+    public function commit_graph(commits_text:string,
+            height:double):int {
+        let lines=nui_split_options(commits_text);
+        let id=self.next_id("commit-graph");
+        let rect=self.chart_frame("Commits",height);
+        let result:int=-1;
+        let row_h=34.0;
+        for i in range(0,lines.length()) {
+            let cells=nui_split_tab(lines.at(i));
+            if cells.length()<3 {continue;}
+            let branch=(int)nui_parse_double(cells.at(2));
+            let cx=rect.x+36.0+(double)branch*26.0;
+            let cy=rect.y+52.0+(double)i*row_h;
+            if i+1<lines.length() {
+                let next_cells=nui_split_tab(lines.at(i+1));
+                let next_branch=branch;
+                if next_cells.length()>=3 {
+                    next_branch=(int)nui_parse_double(
+                        next_cells.at(2));
+                }
+                let nx=rect.x+36.0+(double)next_branch*26.0;
+                self.seg(cx,cy,nx,cy+row_h,2.0,
+                    nui_chart_color(branch%8));
+            }
+            self.circle(cx,cy,6.0,nui_chart_color(branch%8));
+            self.circle(cx,cy,2.5,self.theme.surface);
+            let row=NuiRect(rect.x+90.0,cy-14.0,rect.w-106.0,28.0);
+            if self.clicked(id^(1000+(int)i),row) {result=(int)i;}
+            self.text_at(row.x,cy+4.0,cells.at(0),12.0,
+                self.theme.accent);
+            let hw=self.text_w(cells.at(0),12.0);
+            self.text_at(row.x+hw+12.0,cy+4.0,cells.at(1),13.0,
+                self.theme.text);
+        }
+        return result;
+    }
+
+    // CI pipeline: stage chips connected by arrows; statuses is
+    // one char per stage: p pass, f fail, r running, . pending.
+    // Clicked stage or -1.
+    public function ci_pipeline(stages_text:string,
+            statuses:string):int {
+        let stages=nui_split_options(stages_text);
+        let id=self.next_id("ci-pipeline");
+        let rect=self.alloc_rect(-1.0,64.0);
+        self.panel(rect);
+        let result:int=-1;
+        let count=(int)stages.length();
+        if count<1 {count=1;}
+        let chip_w=(rect.w-32.0-(double)(count-1)*24.0)
+            /(double)count;
+        let n=(long long)len(statuses);
+        for i in range(0,stages.length()) {
+            let x=rect.x+16.0+(double)i*(chip_w+24.0);
+            let chip=NuiRect(x,rect.y+14.0,chip_w,36.0);
+            let status:int=46;
+            if i<n {status=(int)text_byte(statuses,i,n);}
+            let color=self.theme.border;
+            if status==112 {color=self.theme.success;}
+            if status==102 {color=self.theme.danger;}
+            if status==114 {color=self.theme.warning;}
+            if self.clicked(id^(1100+(int)i),chip) {result=(int)i;}
+            self.rrect(chip.x,chip.y,chip.w,chip.h,9.0,
+                nui_with_alpha(color,30));
+            self.rborder(chip.x,chip.y,chip.w,chip.h,9.0,1.5,
+                color);
+            self.circle(chip.x+16.0,chip.y+18.0,6.0,color);
+            if status==112 {
+                self.draw_icon(nui_icon_check,chip.x+10.0,
+                    chip.y+12.0,12.0,nui_rgb(255,255,255));
+            }
+            if status==102 {
+                self.draw_icon(nui_icon_x,chip.x+10.0,chip.y+12.0,
+                    12.0,nui_rgb(255,255,255));
+            }
+            self.text_at(chip.x+28.0,chip.y+22.0,stages.at(i),13.0,
+                self.theme.text);
+            if i+1<stages.length() {
+                self.seg(chip.x+chip.w+4.0,chip.y+18.0,
+                    chip.x+chip.w+20.0,chip.y+18.0,2.0,
+                    self.theme.border);
+                self.draw_icon(nui_icon_chevron_right,
+                    chip.x+chip.w+8.0,chip.y+10.0,16.0,
+                    self.theme.text_secondary);
+            }
+        }
+        return result;
+    }
+
+    // Test explorer: "name\tstatus" rows (p/f/.), summary header,
+    // click select. Returns selected index.
+    public function test_explorer(tests_text:string,selected:int,
+            height:double):int {
+        let lines=nui_split_options(tests_text);
+        let id=self.next_id("test-explorer");
+        let rect=self.alloc_rect(-1.0,height);
+        self.panel(rect);
+        let passed:int=0;
+        let failed:int=0;
+        for i in range(0,lines.length()) {
+            let cells=nui_split_tab(lines.at(i));
+            if cells.length()>=2 {
+                if cells.at(1)=="p" {passed=passed+1;}
+                if cells.at(1)=="f" {failed=failed+1;}
+            }
+        }
+        let passed_s=nui_format_double((double)passed,0);
+        let failed_s=nui_format_double((double)failed,0);
+        let summary=join2(join2(passed_s.to_string()," passed  "),
+            join2(failed_s.to_string()," failed"));
+        self.text_at(rect.x+14.0,rect.y+24.0,summary,13.0,
+            self.theme.text);
+        let result=selected;
+        for i in range(0,lines.length()) {
+            let cells=nui_split_tab(lines.at(i));
+            if cells.length()<2 {continue;}
+            let row=NuiRect(rect.x+6.0,rect.y+34.0+(double)i*30.0,
+                rect.w-12.0,28.0);
+            if row.y+row.h>rect.y+rect.h-4.0 {continue;}
+            if (int)i==result {
+                self.rrect(row.x,row.y,row.w,row.h,7.0,
+                    self.theme.surface_sunken);
+            }
+            if self.clicked(id^(1200+(int)i),row) {result=(int)i;}
+            let color=self.theme.border;
+            let icon=nui_icon_clock;
+            if cells.at(1)=="p" {
+                color=self.theme.success; icon=nui_icon_check;
+            }
+            if cells.at(1)=="f" {
+                color=self.theme.danger; icon=nui_icon_x;
+            }
+            self.draw_icon(icon,row.x+8.0,row.y+6.0,16.0,color);
+            self.text_at(row.x+32.0,row.y+19.0,cells.at(0),13.0,
+                self.theme.text);
+        }
+        return result;
+    }
+
+    // Regex tester: pattern + text with the first match span
+    // highlighted, evaluated with std/nx re each frame. Returns
+    // match count (findall), 0 for no match, -1 pattern error.
+    public function regex_tester(pattern:string,text:string):int {
+        let rect=self.alloc_rect(-1.0,104.0);
+        self.panel(rect);
+        self.text_at(rect.x+14.0,rect.y+24.0,"Pattern",12.0,
+            self.theme.text_secondary);
+        self.text_at(rect.x+84.0,rect.y+24.0,pattern,13.0,
+            self.theme.accent);
+        self.text_at(rect.x+14.0,rect.y+52.0,"Text",12.0,
+            self.theme.text_secondary);
+        let found=re_search(pattern,text);
+        let count:int=0;
+        if found.is_err() {
+            self.text_at(rect.x+84.0,rect.y+52.0,text,13.0,
+                self.theme.text);
+            self.text_at(rect.x+14.0,rect.y+84.0,
+                "Invalid pattern",13.0,self.theme.danger);
+            return -1;
+        }
+        let maybe=found.take();
+        if maybe.is_some() {
+            let m=maybe.take();
+            let before=substr(text,0,m.start);
+            let hit=substr(text,m.start,m.end);
+            let after=substr(text,m.end,(long long)len(text));
+            let x=rect.x+84.0;
+            self.text_at(x,rect.y+52.0,before,13.0,self.theme.text);
+            x=x+self.text_w(before,13.0);
+            let hit_w=self.text_w(hit,13.0);
+            self.rrect(x-2.0,rect.y+38.0,hit_w+4.0,20.0,4.0,
+                nui_with_alpha(self.theme.warning,90));
+            self.text_at(x,rect.y+52.0,hit,13.0,self.theme.text);
+            x=x+hit_w;
+            self.text_at(x,rect.y+52.0,after,13.0,self.theme.text);
+            let all=re_findall(pattern,text);
+            if !all.is_err() {
+                let matches=all.take();
+                count=(int)matches.length();
+            }
+        } else {
+            self.text_at(rect.x+84.0,rect.y+52.0,text,13.0,
+                self.theme.text);
+        }
+        let count_s=nui_format_double((double)count,0);
+        let label=join2(count_s.to_string()," match(es)");
+        let color=self.theme.success;
+        if count==0 {color=self.theme.text_secondary;}
+        self.text_at(rect.x+14.0,rect.y+84.0,label,13.0,color);
+        return count;
+    }
+
+    // Query builder: field chips + operator + value preview.
+    // Returns selected field index.
+    public function query_builder(fields_text:string,selected:int,
+            operator_text:string,value_text:string):int {
+        let fields=nui_split_options(fields_text);
+        let id=self.next_id("query-builder");
+        let rect=self.alloc_rect(-1.0,96.0);
+        self.panel(rect);
+        self.text_at(rect.x+14.0,rect.y+24.0,"WHERE",12.0,
+            self.theme.text_secondary);
+        let result=selected;
+        let x=rect.x+70.0;
+        for i in range(0,fields.length()) {
+            let label=fields.at(i);
+            let w=self.text_w(label,13.0)+24.0;
+            let chip=NuiRect(x,rect.y+8.0,w,30.0);
+            let bg=self.theme.surface_sunken;
+            let fg=self.theme.text;
+            if (int)i==result {
+                bg=self.theme.accent; fg=self.theme.accent_text;
+            }
+            if self.clicked(id^(1300+(int)i),chip) {result=(int)i;}
+            self.rrect(chip.x,chip.y,chip.w,chip.h,8.0,bg);
+            self.text_at(chip.x+12.0,chip.y+20.0,label,13.0,fg);
+            x=x+w+8.0;
+        }
+        let field="field";
+        if result>=0 && result<(int)fields.length() {
+            field=fields.at((long long)result);
+        }
+        let preview=join2(join2(field,join2(" ",operator_text)),
+            join2(" ",value_text));
+        self.rrect(rect.x+14.0,rect.y+50.0,rect.w-28.0,34.0,8.0,
+            self.theme.surface_sunken);
+        self.text_at(rect.x+26.0,rect.y+72.0,preview,13.0,
+            self.theme.text);
+        return result;
+    }
+
+    // Hex viewer: offset, hex bytes, ASCII gutter; 16 per row.
+    public function hex_viewer(data:string,height:double):void {
+        let rect=self.chart_frame("Hex",height);
+        let n=(long long)len(data);
+        let rows=(n+15)/16;
+        let max_rows=(int)((rect.h-56.0)/20.0);
+        if rows>(long long)max_rows {rows=(long long)max_rows;}
+        let hex_digits="0123456789abcdef";
+        for r in range(0,rows) {
+            let y=rect.y+58.0+(double)r*20.0;
+            let offset=nui_format_double((double)(r*16),0);
+            self.text_at(rect.x+16.0,y,offset.to_string(),12.0,
+                self.theme.text_secondary);
+            let hex=String();
+            let ascii=String();
+            for c in range(0,16) {
+                let index=r*16+c;
+                if index<n {
+                    let b=text_byte(data,index,n);
+                    hex.append_byte((unsigned char)text_byte(
+                        hex_digits,(long long)(b/16),16));
+                    hex.append_byte((unsigned char)text_byte(
+                        hex_digits,(long long)(b%16),16));
+                    hex.append(" ");
+                    if b>=32 && b<127 {
+                        ascii.append_byte((unsigned char)b);
+                    } else {ascii.append(".");}
+                } else {
+                    hex.append("   ");
+                    ascii.append(" ");
+                }
+            }
+            self.text_at(rect.x+70.0,y,hex.to_string(),12.0,
+                self.theme.text);
+            let hex_w=self.text_w(hex.to_string(),12.0);
+            self.text_at(rect.x+84.0+hex_w,y,ascii.to_string(),12.0,
+                self.theme.text_secondary);
+        }
+    }
+}

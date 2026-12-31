@@ -1,0 +1,581 @@
+// SPDX-License-Identifier: MIT
+// Explicit-state model checking + deterministic simulation (item 12). Import
+// "std/testing_model.nx"; not pulled in by std/testing.nx. Pure Nox, single-
+// threaded, no ambient state: same model + bounds + seed gives the same
+// verdict, counts, order, and trace. A model is three closures over encoded
+// states: int states (ModelChecker) or string keys (StringModelChecker);
+// encode compound state into one key yourself (e.g. holders a*2+b).
+// Enumeration is count + nth successor, in the user's order: next_count(s)
+// < 0 means transitions undecidable, >= 0 is the successor count,
+// next_at(s,i) is the i-th successor. Predicates are tri-state: 1 holds, 0
+// fails, anything else undecidable. Closures must be pure and terminating;
+// a trap/panic in one kills the process (no isolation), it is not UNKNOWN. Verdicts are honest and never upgraded:
+//   PROVED  finite space fully exhausted within bounds, invariant held everywhere, goal (if set) reached.
+//   VIOLATED  invariant failed; trace is a replayable counterexample.
+//   BOUNDED  depth/state cap cut exploration; invariant held on explored
+//           states only. Never a proof, even with a goal found.
+//   SAMPLED  random walk finished; evidence only, never a proof.
+//   UNKNOWN  no initial state, bad sample budget, or undecidable predicate/transition.
+//   GOAL_UNREACHABLE  exhausted, invariant held, goal proved unreachable.
+// Goal is checked on discovery; first goal trace kept, exploration
+// continues (stopping at the goal could not prove safety); once found the
+// goal predicate is not evaluated again. Counts: states = distinct visited
+// (discovery order), transitions = successor edges examined while expanding
+// (a depth-bound next_count probe is not an edge). Visited lookup is a
+// linear scan: a test-scale checker, not a Spin/TLC.
+import "string.nx"; import "vector.nx";
+closure ModelNextCount(state:long long):long long; closure ModelNextAt(state:long long,index:long long) :long long;
+closure ModelPredicate(state:long long):long long; closure ModelKeyNextCount(state:String):long long;
+closure ModelKeyNextAt(state:String,index:long long) :String; closure ModelKeyPredicate(state:String):long long;
+// Deterministic xorshift64 RNG for sampling and simulation. Shifts/xor only (checked arithmetic
+// has no wrapping multiply). Seed is scrambled so seed 0 is usable; state is never zero.
+class DeterministicRng {
+    private let state:unsigned long long;
+    public constructor(seed:long long) {
+        self.state=match(((unsigned long long)seed
+            ^(unsigned long long)2685821657736338717)
+            ==(unsigned long long)0,
+            true:(unsigned long long)1,
+            false:(unsigned long long)seed
+            ^(unsigned long long)2685821657736338717);
+    }
+    public function next_u64():unsigned long long {
+        let x=self.state; x=x^(x<<13); x=x^(x>>7); x=x^(x<<17); self.state=x;
+        return x;
+    }
+    // Uniformity is not claimed (modulo reduction); determinism is. bound <= 0 returns 0, no draw.
+    public function next_below(bound:long long) :long long {
+        if bound<=0 {return 0;}
+        return (long long)(self.next_u64()
+            %(unsigned long long)bound);
+    }
+}
+// Ordered simulation event log with a deterministic digest, for asserting two runs are identical (or
+// that failure injection changed the outcome).
+class SimTrace {
+    private let text:String; private let events:long long;
+    public constructor() { self.text=String(); self.events=0; }
+    public function record(event:string):void {
+        self.text.append(event); self.text.append("\n"); self.events=self.events+1;
+    }
+    public const function count():long long { return self.events; }
+    public const function text_copy():String { return self.text.clone(); }
+    // XOR-shift mix over every byte; equal traces always give equal digests (collisions possible,
+    // so assert text_copy() for exact equality).
+    public const function digest():unsigned long long {
+        let h=(unsigned long long)1469598103934665603;
+        for i in range(0,self.text.length()) {
+            h=h^(unsigned long long)self.text.byte_at(i); h=h^(h<<13); h=h^(h>>7); h=h^(h<<17);
+        }
+        return h;
+    }
+    public const function digest_text():String {
+        let out=String(); out.append_u64(self.digest());
+        return move out;
+    }
+}
+class ModelResult {
+    public let verdict:String; public let reason:String;
+    public let trace_kind:String; public let states:Vector<long long>;
+    public let states_keys:Vector<String>; public let trace:Vector<long long>;
+    public let trace_keys:Vector<String>; public let transitions:long long;
+    public let max_depth_reached:long long; public let truncated:bool;
+    public let goal_reached:bool; public let has_unknown:bool;
+    public let unknown_state:long long; public let seed:long long;
+    public constructor() {
+        self.verdict=String.from("UNKNOWN"); self.reason=String.from("not run");
+        self.trace_kind=String.from("none"); self.states=Vector<long long>();
+        self.states_keys=Vector<String>(); self.trace=Vector<long long>();
+        self.trace_keys=Vector<String>(); self.transitions=0; self.max_depth_reached=0; self.truncated=false;
+        self.goal_reached=false; self.has_unknown=false; self.unknown_state=0; self.seed=0;
+    }
+    public function set_labels(verdict:string,reason:string,kind:string):void {
+        self.verdict.clear(); self.verdict.append(verdict);
+        self.reason.clear(); self.reason.append(reason);
+        self.trace_kind.clear(); self.trace_kind.append(kind);
+    }
+    public function set_trace_from(walk:Vector<long long>):void {
+        self.trace.clear();
+        for i in range(0,walk.length()) {self.trace.push(walk.at(i));}
+    }
+    public const function state_count():long long { return self.states.length(); }
+    public const function is_proved():bool { return self.verdict.equals_text("PROVED"); }
+    // "0->2->3" for int traces, "idle->both" for key traces, "" when there is no trace.
+    public function trace_text():String {
+        let out=String();
+        if self.trace_keys.length()>0 {
+            for i in range(0,self.trace_keys.length()) {
+                if i>0 {out.append("->");}
+                let key=self.trace_keys.remove(0); out.append_owned(key.clone()); self.trace_keys.push(move key);
+            }
+            return move out;
+        }
+        for i in range(0,self.trace.length()) {
+            if i>0 {out.append("->");}
+            out.append_i64(self.trace.at(i));
+        }
+        return move out;
+    }
+    public function report():String {
+        let out=self.verdict.clone(); out.append(" states=");
+        out.append_i64(self.state_count()); out.append(" transitions=");
+        out.append_i64(self.transitions); out.append(" depth=");
+        out.append_i64(self.max_depth_reached); out.append(" trace="); out.append_owned(self.trace_text());
+        return move out;
+    }
+}
+// Int-state checker. Defaults: BFS, no depth bound (max_depth -1), no state cap (max_states 0), no
+// goal. An unbounded model with no bounds does not terminate; set bounds for anything not known finite.
+class ModelChecker {
+    private let initials:Vector<long long>; private let next_count:ModelNextCount;
+    private let next_at:ModelNextAt; private let invariant:ModelPredicate;
+    private let goal:ModelPredicate; private let has_goal:bool;
+    private let max_depth:long long; private let max_states:long long;
+    private let dfs:bool; private let visited:Vector<long long>;
+    private let parents:Vector<long long>; private let depths:Vector<long long>;
+    private let goal_index:long long; private let stop_index:long long;
+    public constructor(next_count:ModelNextCount, next_at:ModelNextAt, invariant:ModelPredicate) {
+        self.initials=Vector<long long>(); self.next_count=move next_count;
+        self.next_at=move next_at; self.invariant=move invariant;
+        self.goal=closure (state:long long):long long {
+            return 0;
+        };
+        self.has_goal=false; self.max_depth=-1; self.max_states=0; self.dfs=false;
+        self.visited=Vector<long long>(); self.parents=Vector<long long>();
+        self.depths=Vector<long long>(); self.goal_index=-1; self.stop_index=-1;
+    }
+    public function add_initial(state:long long):void { self.initials.push(state); }
+    public function set_goal(goal:ModelPredicate):void { self.goal=move goal; self.has_goal=true; }
+    // depth -1 = unbounded, states 0 = uncapped. Invalid values are rejected, old bounds kept.
+    public function set_bounds(depth:long long, states:long long):bool {
+        if depth<-1 || states<0 {return false;}
+        self.max_depth=depth; self.max_states=states;
+        return true;
+    }
+    public function set_dfs(enabled:bool):void { self.dfs=enabled; }
+    private const function index_of(state:long long) :long long {
+        for i in range(0,self.visited.length()) {
+            if self.visited.at(i)==state {return i;}
+        }
+        return -1;
+    }
+    // 0 continue, 1 violated, 2 unknown. Appends the state and evaluates invariant (then goal).
+    private function discover(state:long long, parent:long long,depth:long long) :long long {
+        let index=self.visited.length(); self.visited.push(state);
+        self.parents.push(parent); self.depths.push(depth); let holds=self.invariant(state);
+        if holds==0 {
+            self.stop_index=index;
+            return 1;
+        }
+        if holds!=1 {
+            self.stop_index=index;
+            return 2;
+        }
+        if self.has_goal && self.goal_index<0 {
+            let reached=self.goal(state);
+            if reached==1 {self.goal_index=index;}
+            if reached!=0 && reached!=1 {
+                self.stop_index=index;
+                return 2;
+            }
+        }
+        return 0;
+    }
+    private const function trace_to(index:long long) :Vector<long long> {
+        let reversed=Vector<long long>(); let at=index;
+        while at>=0 { reversed.push(self.visited.at(at)); at=self.parents.at(at); }
+        let out=Vector<long long>(); let i=reversed.length()-1;
+        while i>=0 { out.push(reversed.at(i)); i=i-1; }
+        return move out;
+    }
+    private function finish(verdict:string, reason:string,trace_kind:string,
+            trace_index:long long,transitions:long long, truncated:bool,seed:long long) :ModelResult {
+        if trace_index<0 && trace_kind=="goal" {trace_kind="none";}
+        let result=ModelResult();
+        result.set_labels(verdict,reason,trace_kind);
+        for i in range(0,self.visited.length()) {
+            result.states.push(self.visited.at(i));
+        }
+        result.transitions=transitions;
+        result.truncated=truncated; result.goal_reached=self.goal_index>=0; result.seed=seed;
+        for i in range(0,self.depths.length()) {
+            if self.depths.at(i)
+                    >result.max_depth_reached { result.max_depth_reached=self.depths.at(i); }
+        }
+        if trace_index>=0 {
+            result.set_trace_from(self.trace_to(trace_index));
+        }
+        if verdict=="UNKNOWN" && self.stop_index>=0 {
+            result.has_unknown=true;
+            result.unknown_state
+                =self.visited.at(self.stop_index);
+        }
+        return move result;
+    }
+    public function check():ModelResult {
+        self.visited.clear(); self.parents.clear();
+        self.depths.clear(); self.goal_index=-1; self.stop_index=-1;
+        if self.initials.length()==0 { return self.finish("UNKNOWN", "no initial state","none",-1,0,false,0); }
+        let truncated=false; let work=Vector<long long>();
+        for i in range(0,self.initials.length()) {
+            let state=self.initials.at(i);
+            if self.index_of(state)>=0 {continue;}
+            if self.max_states>0 && self.visited.length()
+                        >=self.max_states { truncated=true; continue; }
+            let code=self.discover(state,-1,0);
+            if code==1 {
+                return self.finish("VIOLATED", "invariant violated","counterexample", self.stop_index,0,truncated,0);
+            }
+            if code==2 {
+                return self.finish("UNKNOWN", "predicate undecidable","unknown", self.stop_index,0,truncated,0);
+            }
+            work.push(self.visited.length()-1);
+        }
+        if self.dfs {work.reverse();}
+        let transitions:long long=0; let head:long long=0;
+        while head<work.length() {
+            let index:long long=0;
+            if self.dfs {
+                index=work.pop();
+            }else { index=work.at(head); head=head+1; }
+            let state=self.visited.at(index); let depth=self.depths.at(index); let count=self.next_count(state);
+            if count<0 {
+                self.stop_index=index;
+                return self.finish("UNKNOWN", "transitions undecidable","unknown", index,transitions,truncated,0);
+            }
+            if self.max_depth>=0 && depth>=self.max_depth {
+                if count>0 {truncated=true;}
+                continue;
+            }
+            let fresh=Vector<long long>();
+            for i in range(0,count) {
+                let next=self.next_at(state,i); transitions=transitions+1;
+                if self.index_of(next)>=0 {continue;}
+                if self.max_states>0 && self.visited.length()
+                            >=self.max_states { truncated=true; continue; }
+                let code=self.discover(next,index, depth+1);
+                if code==1 {
+                    return self.finish("VIOLATED", "invariant violated",
+                        "counterexample",self.stop_index, transitions,truncated,0);
+                }
+                if code==2 {
+                    return self.finish("UNKNOWN", "predicate undecidable","unknown",
+                        self.stop_index,transitions, truncated,0);
+                }
+                fresh.push(self.visited.length()-1);
+            }
+            if self.dfs {
+                fresh.reverse();
+                for i in range(0,fresh.length()) { work.push(fresh.at(i)); }
+            }else {
+                for i in range(0,fresh.length()) { work.push(fresh.at(i)); }
+            }
+        }
+        if truncated {
+            return self.finish("BOUNDED", "bound cut exploration; not proved",
+                "goal",self.goal_index,transitions, true,0);
+        }
+        if self.has_goal && self.goal_index<0 {
+            return self.finish("GOAL_UNREACHABLE", "exhausted; goal unreachable","none", -1,transitions,false,0);
+        }
+        return self.finish("PROVED", "state space exhausted","goal", self.goal_index,transitions,false,0);
+    }
+    // Seeded random walk, at most steps transitions from one initial state (chosen by the same RNG;
+    // the draw happens even for a single initial). trace is the whole walk; states are the distinct
+    // states in first-visit order. truncated means the step budget stopped the walk (not a dead end).
+    private function sample_finish(verdict:string,reason:string,kind:string,
+            walk:Vector<long long>,transitions:long long,truncated:bool,
+            seed:long long):ModelResult {
+        let result=self.finish(verdict,reason,kind,self.stop_index,
+            transitions,truncated,seed);
+        result.set_trace_from(move walk);
+        result.max_depth_reached=transitions;
+        return move result;
+    }
+    public function sample(seed:long long, steps:long long):ModelResult {
+        self.visited.clear(); self.parents.clear();
+        self.depths.clear(); self.goal_index=-1; self.stop_index=-1;
+        if self.initials.length()==0 || steps<0 {
+            return self.finish("UNKNOWN", "no initial state or bad budget","none", -1,0,false,seed);
+        }
+        let rng=DeterministicRng(seed); let pick=rng.next_below(self.initials.length());
+        let state=self.initials.at(pick); let walk=Vector<long long>();
+        walk.push(state); let code=self.discover(state,-1,0);
+        if code==1 {
+            return self.sample_finish("VIOLATED","invariant violated",
+                "counterexample",move walk,0,false,seed);
+        }
+        if code==2 {
+            return self.sample_finish("UNKNOWN","predicate undecidable",
+                "unknown",move walk,0,false,seed);
+        }
+        let transitions:long long=0; let truncated=true;
+        for step in range(0,steps) {
+            let count=self.next_count(state);
+            if count<0 {
+                self.stop_index=self.index_of(state);
+                return self.sample_finish("UNKNOWN",
+                    "transitions undecidable","unknown",move walk,
+                    transitions,false,seed);
+            }
+            if count==0 { truncated=false; break; }
+            let next=self.next_at(state, rng.next_below(count)); transitions=transitions+1; walk.push(next);
+            if self.index_of(next)<0 {
+                let found=self.discover(next, self.index_of(state),transitions);
+                if found==1 {
+                    return self.sample_finish("VIOLATED",
+                        "invariant violated","counterexample",move walk,
+                        transitions,false,seed);
+                }
+                if found==2 {
+                    return self.sample_finish("UNKNOWN",
+                        "predicate undecidable","unknown",move walk,
+                        transitions,false,seed);
+                }
+            }else {
+                let holds=self.invariant(next);
+                if holds==0 {
+                    self.stop_index=self.index_of(next);
+                    return self.sample_finish("VIOLATED",
+                        "invariant violated","counterexample",move walk,
+                        transitions,false,seed);
+                }
+                if holds!=1 {
+                    self.stop_index=self.index_of(next);
+                    return self.sample_finish("UNKNOWN",
+                        "predicate undecidable","unknown",move walk,
+                        transitions,false,seed);
+                }
+            }
+            state=next;
+        }
+        self.stop_index=-1;
+        return self.sample_finish("SAMPLED","random walk; not proved",
+            "sample",move walk,transitions,truncated,seed);
+    }
+    // Replay a trace against the model. 1: valid and final state violates. 0: valid, no violation.
+    // -1: empty, non-initial start, or bad transition. -2: undecidable predicate/transitions. -3: valid
+    // transitions but a violation before the final state (not a minimal counterexample).
+    public function replay( trace:Vector<long long>):long long {
+        if trace.length()==0 {return -1;}
+        let initial=false;
+        for i in range(0,self.initials.length()) {
+            if self.initials.at(i)==trace.at(0) { initial=true; }
+        }
+        if !initial {return -1;}
+        let violation:long long=-1;
+        for i in range(0,trace.length()) {
+            let holds=self.invariant(trace.at(i));
+            if holds==0 && violation<0 {violation=i;}
+            if holds!=0 && holds!=1 {return -2;}
+            if i+1<trace.length() {
+                let count=self.next_count(trace.at(i));
+                if count<0 {return -2;}
+                let ok=false;
+                for j in range(0,count) {
+                    if self.next_at(trace.at(i),j)
+                            ==trace.at(i+1) { ok=true; }
+                }
+                if !ok {return -1;}
+            }
+        }
+        if violation<0 {return 0;}
+        if violation==trace.length()-1 {return 1;}
+        return -3;
+    }
+}
+// String-key checker: same verdicts/bounds/order as ModelChecker, states are exact byte keys (no
+// normalisation). check() and replay_keys() only; sampling is on the int checker. Keys live in one
+// blob plus offset/length vectors, like MemFs. Result states/trace hold discovery indices and
+// states_keys/trace_keys the keys themselves.
+class StringModelChecker {
+    private let initial_blob:String; private let initial_off:Vector<long long>;
+    private let initial_len:Vector<long long>; private let next_count:ModelKeyNextCount;
+    private let next_at:ModelKeyNextAt; private let invariant:ModelKeyPredicate;
+    private let goal:ModelKeyPredicate; private let has_goal:bool;
+    private let max_depth:long long; private let max_states:long long; private let dfs:bool; private let blob:String;
+    private let off:Vector<long long>; private let lens:Vector<long long>;
+    private let parents:Vector<long long>; private let depths:Vector<long long>;
+    private let goal_index:long long; private let stop_index:long long;
+    public constructor(next_count:ModelKeyNextCount, next_at:ModelKeyNextAt, invariant:ModelKeyPredicate) {
+        self.initial_blob=String(); self.initial_off=Vector<long long>();
+        self.initial_len=Vector<long long>(); self.next_count=move next_count;
+        self.next_at=move next_at; self.invariant=move invariant;
+        self.goal=closure (state:String):long long {
+            return 0;
+        };
+        self.has_goal=false; self.max_depth=-1; self.max_states=0; self.dfs=false;
+        self.blob=String(); self.off=Vector<long long>();
+        self.lens=Vector<long long>(); self.parents=Vector<long long>();
+        self.depths=Vector<long long>(); self.goal_index=-1; self.stop_index=-1;
+    }
+    public function add_initial(state:string):void {
+        self.initial_off.push(self.initial_blob.length());
+        self.initial_len.push((long long)len(state)); self.initial_blob.append(state);
+    }
+    public function set_goal( goal:ModelKeyPredicate):void { self.goal=move goal; self.has_goal=true; }
+    public function set_bounds(depth:long long, states:long long):bool {
+        if depth<-1 || states<0 {return false;}
+        self.max_depth=depth; self.max_states=states;
+        return true;
+    }
+    public function set_dfs(enabled:bool):void { self.dfs=enabled; }
+    private const function key_at(index:long long) :String {
+        return self.blob.substring(self.off.at(index), self.off.at(index)+self.lens.at(index));
+    }
+    private const function index_of(key:String) :long long {
+        for i in range(0,self.off.length()) {
+            let stored=self.key_at(i);
+            if stored.equals_owned(key.clone()) { return i; }
+        }
+        return -1;
+    }
+    private function discover(key:String, parent:long long,depth:long long) :long long {
+        let index=self.off.length(); self.off.push(self.blob.length());
+        self.lens.push(key.length()); self.blob.append_owned(key.clone());
+        self.parents.push(parent); self.depths.push(depth); let holds=self.invariant(key.clone());
+        if holds==0 {
+            self.stop_index=index;
+            return 1;
+        }
+        if holds!=1 {
+            self.stop_index=index;
+            return 2;
+        }
+        if self.has_goal && self.goal_index<0 {
+            let reached=self.goal(key.clone());
+            if reached==1 {self.goal_index=index;}
+            if reached!=0 && reached!=1 {
+                self.stop_index=index;
+                return 2;
+            }
+        }
+        return 0;
+    }
+    private function finish(verdict:string, reason:string,trace_kind:string,
+            trace_index:long long,transitions:long long, truncated:bool):ModelResult {
+        if trace_index<0 && trace_kind=="goal" {trace_kind="none";}
+        let result=ModelResult();
+        result.set_labels(verdict,reason,trace_kind);
+        result.transitions=transitions; result.truncated=truncated; result.goal_reached=self.goal_index>=0;
+        for i in range(0,self.off.length()) {
+            result.states.push(i); result.states_keys.push(self.key_at(i));
+            if self.depths.at(i)
+                    >result.max_depth_reached { result.max_depth_reached=self.depths.at(i); }
+        }
+        if trace_index>=0 {
+            let reversed=Vector<long long>(); let at=trace_index;
+            while at>=0 { reversed.push(at); at=self.parents.at(at); }
+            let i=reversed.length()-1;
+            while i>=0 {
+                result.trace.push(reversed.at(i)); result.trace_keys.push( self.key_at(reversed.at(i))); i=i-1;
+            }
+        }
+        if verdict=="UNKNOWN" && self.stop_index>=0 { result.has_unknown=true; result.unknown_state=self.stop_index; }
+        return move result;
+    }
+    public function check():ModelResult {
+        self.blob.clear(); self.off.clear();
+        self.lens.clear(); self.parents.clear();
+        self.depths.clear(); self.goal_index=-1; self.stop_index=-1;
+        if self.initial_off.length()==0 { return self.finish("UNKNOWN", "no initial state","none",-1,0,false); }
+        let truncated=false; let work=Vector<long long>();
+        for i in range(0,self.initial_off.length()) {
+            let key=self.initial_blob.substring( self.initial_off.at(i), self.initial_off.at(i)
+                    +self.initial_len.at(i));
+            if self.index_of(key.clone())>=0 {continue;}
+            if self.max_states>0 && self.off.length()
+                        >=self.max_states { truncated=true; continue; }
+            let code=self.discover(move key,-1,0);
+            if code==1 {
+                return self.finish("VIOLATED", "invariant violated","counterexample", self.stop_index,0,truncated);
+            }
+            if code==2 {
+                return self.finish("UNKNOWN", "predicate undecidable","unknown", self.stop_index,0,truncated);
+            }
+            work.push(self.off.length()-1);
+        }
+        if self.dfs {work.reverse();}
+        let transitions:long long=0; let head:long long=0;
+        while head<work.length() {
+            let index:long long=0;
+            if self.dfs {
+                index=work.pop();
+            }else { index=work.at(head); head=head+1; }
+            let key=self.key_at(index); let depth=self.depths.at(index); let count=self.next_count(key.clone());
+            if count<0 {
+                self.stop_index=index;
+                return self.finish("UNKNOWN", "transitions undecidable","unknown", index,transitions,truncated);
+            }
+            if self.max_depth>=0 && depth>=self.max_depth {
+                if count>0 {truncated=true;}
+                continue;
+            }
+            let fresh=Vector<long long>();
+            for i in range(0,count) {
+                let next=self.next_at(key.clone(),i); transitions=transitions+1;
+                if self.index_of(next.clone())>=0 { continue; }
+                if self.max_states>0 && self.off.length()
+                            >=self.max_states { truncated=true; continue; }
+                let code=self.discover(move next,index, depth+1);
+                if code==1 {
+                    return self.finish("VIOLATED", "invariant violated",
+                        "counterexample",self.stop_index, transitions,truncated);
+                }
+                if code==2 {
+                    return self.finish("UNKNOWN", "predicate undecidable","unknown",
+                        self.stop_index,transitions, truncated);
+                }
+                fresh.push(self.off.length()-1);
+            }
+            if self.dfs {fresh.reverse();}
+            for i in range(0,fresh.length()) { work.push(fresh.at(i)); }
+        }
+        if truncated {
+            return self.finish("BOUNDED", "bound cut exploration; not proved",
+                "goal",self.goal_index,transitions,true);
+        }
+        if self.has_goal && self.goal_index<0 {
+            return self.finish("GOAL_UNREACHABLE", "exhausted; goal unreachable","none", -1,transitions,false);
+        }
+        return self.finish("PROVED", "state space exhausted","goal", self.goal_index,transitions,false);
+    }
+    // Same codes as ModelChecker.replay, over keys. Consumes the trace vector (keys are moved out).
+    public function replay_keys( trace:Vector<String>):long long {
+        if trace.length()==0 {return -1;}
+        let keys=Vector<String>();
+        while trace.length()>0 { keys.push(trace.remove(0)); }
+        let initial=false;
+        for i in range(0,self.initial_off.length()) {
+            let stored=self.initial_blob.substring( self.initial_off.at(i), self.initial_off.at(i)
+                    +self.initial_len.at(i));
+            let first=keys.remove(0);
+            if stored.equals_owned(first.clone()) { initial=true; }
+            keys.insert(0,move first);
+        }
+        if !initial {return -1;}
+        let violation:long long=-1;
+        for i in range(0,keys.length()) {
+            let key=keys.remove(i); let holds=self.invariant(key.clone()); keys.insert(i,move key);
+            if holds==0 && violation<0 {violation=i;}
+            if holds!=0 && holds!=1 {return -2;}
+            if i+1<keys.length() {
+                let from=keys.remove(i); let count=self.next_count(from.clone());
+                if count<0 {
+                    keys.insert(i,move from);
+                    return -2;
+                }
+                let want=keys.remove(i); let ok=false;
+                for j in range(0,count) {
+                    let got=self.next_at(from.clone(),j);
+                    if got.equals_owned(want.clone()) { ok=true; }
+                }
+                keys.insert(i,move want); keys.insert(i,move from);
+                if !ok {return -1;}
+            }
+        }
+        if violation<0 {return 0;}
+        if violation==keys.length()-1 {return 1;}
+        return -3;
+    }
+}

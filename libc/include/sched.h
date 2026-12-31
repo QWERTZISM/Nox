@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT
+#ifndef _NIX_SCHED_H
+#define _NIX_SCHED_H
+#include "_nix_libc.h"
+#include <sys/types.h>
+struct sched_param { int sched_priority; };
+#define SCHED_OTHER 0
+#define SCHED_FIFO 1
+#define SCHED_RR 2
+int sched_yield(void);
+int sched_get_priority_max(int);
+int sched_get_priority_min(int);
+#endif

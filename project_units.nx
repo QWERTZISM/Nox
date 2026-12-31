@@ -1,0 +1,275 @@
+// Functions share the native launcher's path and metadata helpers.
+import "project_interface.nx";
+extern function link(source:string,destination:string):int;
+static let separate:bool=false;
+static let force:bool=false;
+static let verbose:bool=false;
+static let cache:string="build/.units";
+static let tool_key:string="";
+static let active_units:string="";
+static let built_units:string="";
+static let layouts:string="";
+static let members:string="";
+static let unit_count:long long=0;
+
+function last_dir(name:string):string {
+    let end=0;
+    for i in range(0,len(name)) {if name[i]=='/' {end=i+1;}}
+    return substr(name,0,end);
+}
+function init_project():int {
+    let lib=false;let dir="";let i:int=2;
+    while i<argc() {
+        let item=arg(i);i=i+1;
+        if item=="--lib" && !lib {lib=true;}
+        else {if dir!="" || starts_with(item,"-") || item=="" {return 2;}dir=item;}
+    }
+    if dir=="" {dir=".";}
+    let canonical=real_path(dir);
+    if canonical=="" {canonical=dir;}
+    let name=substr(canonical,len(last_dir(canonical)),len(canonical));
+    if !valid_name(name) {print("invalid project name");return 1;}
+    if path_kind(dir)==0 && !make_dir(dir) {print("cannot create directory");return 1;}
+    if path_kind(dir)!=2 {return 1;}
+    let entries=list_dir(dir);
+    if !entries.is_ok() || entries.unwrap()!="" {print("project directory must be empty");return 1;}
+    let kind="app";let unit="src/core.nx";
+    if lib {kind="lib";unit="main.nx";}
+    let spec=cat("[package]\nname = ",quote(name),"\nversion = \"0.1.0\"\nkind = ");
+    spec=cat(spec,quote(kind),"\n\n[dependencies]\n");
+    if !make_dir(path(dir,"tests")) {return 1;}
+    if !lib {
+        if !make_dir(path(dir,"src")) {return 1;}
+        if !write_new(path(dir,"main.nx"),"import \"src/core.nx\" as core;\nprint(core::answer());\n") {return 1;}
+    }
+    let smoke=cat("import ",quote(unit)," {answer};\nif answer()!=42 {set_exit_code(1);}\n");
+    if !write_new(path(dir,unit),"namespace core;\npublic function answer():int {return 42;}\n") ||
+       !write_new(path(dir,"nix.toml"),spec) || !write_new(path(dir,"tests/smoke.nx"),smoke) ||
+       !write_new(path(dir,".gitignore"),"/build/\n") {print("could not write project");return 1;}
+    print(cat("Initialized ",kind,concat(" ",name)));return 0;
+}
+
+function lookup_row(rows:string,name:string):string {
+    let prefix=concat(name,"\t");let begin=0;
+    for i in range(0,len(rows)) {
+        if rows[i]=='\n' {
+            let item=substr(rows,begin,i);
+            if starts_with(item,prefix) {return substr(item,len(prefix),len(item));}
+            begin=i+1;
+        }
+    }
+    return "";
+}
+function remember_row(rows:string,name:string,value:string):string {
+    return cat(rows,cat(name,"\t",value),"\n");
+}
+function check_layouts(file:string):bool {
+    let read=read_text(file,262144);
+    if !read.is_ok() {return fail("cannot read layout metadata");}
+    let rows=read.unwrap();
+    while rows!="" {
+        let line=head(rows);rows=tail(rows);
+        let at=split(line,' ');
+        if at==0 || at+1>=(long long)len(line) {return fail("invalid layout metadata");}
+        let ty=substr(line,0,at);
+        if starts_with(ty,"nxu$") || starts_with(ty,"nxp$") {
+            let layout=substr(line,at+1,len(line));
+            let old=lookup_row(layouts,ty);
+            if old!="" && layout!=old {return fail(concat("ABI layout mismatch for ",ty));}
+            if old=="" {layouts=remember_row(layouts,ty,layout);}
+        }
+    }
+    return true;
+}
+function stamp_for(key:string,obj:string,layout:string):string {
+    let a=sha256_file(obj);let b=sha256_file(layout);
+    if a=="" || b=="" {return "";}
+    return cat(key,a,b);
+}
+function reuse_unit(key:string,obj:string,layout:string,stamp:string):bool {
+    if force || path_kind(obj)!=1 || path_kind(layout)!=1 || path_kind(stamp)!=1 {return false;}
+    let read=read_text(stamp,192);
+    if !read.is_ok() {return false;}
+    let expected=stamp_for(key,obj,layout);
+    return expected!="" && read.unwrap()==expected;
+}
+function compile_unit(name:string,mode:string,obj:string,layout:string,stamp:string,key:string):bool {
+    if !process_start(path(home,"nxc-self")) || !process_arg(mode) || !process_arg(name) ||
+       !process_arg("--separate") || !process_arg("--unit-layout") || !process_arg(opt) ||
+       !process_arg("-o") || !process_arg("unit.tmp") {return fail("compiler launch failed");}
+    if target!="" && (!process_arg("--target") || !process_arg(target)) {return false;}
+    let report=path(stage,"layout.tmp");let fresh=path(stage,"unit.tmp");
+    if process_run_in(stage,"layout.tmp")!=0 {
+        let diagnostic=read_text(report,262144);
+        if diagnostic.is_ok() {print(diagnostic.unwrap());}
+        return fail(concat("failed compilation of ",name));
+    }
+    let record=stamp_for(key,fresh,report);let tmp=path(stage,"stamp.tmp");
+    if record=="" || !write_new(tmp,record) || !rename_path(fresh,obj) ||
+       !rename_path(report,layout) || !rename_path(tmp,stamp) {return fail("cannot publish object cache");}
+    return true;
+}
+// Match the current unit's exported ABI and require definitions for all
+// referenced Nox exports, including when ar will only package the objects.
+static let definitions:string="";
+static let references:string="";
+static let host_runtime:bool=false;
+function verify_symbols(member:string,abi:string):bool {
+    let report=path(stage,"symbols.tmp");
+    if !process_start("/usr/bin/nm") || !process_arg("-g") || !process_arg(member) ||
+       process_run_in("",report)!=0 {return fail("cannot inspect object symbols");}
+    let read=read_text(report,262144);
+    if !read.is_ok() || !remove_file(report) {return fail("cannot read object symbols");}
+    let rows=read.unwrap();
+    while rows!="" {
+        let line=head(rows);rows=tail(rows);
+        let at=0;
+        for i in range(0,len(line)) {if line[i]==' ' {at=i+1;}}
+        if at<3 {continue;}
+        let symbol=substr(line,at,len(line));
+        let external=line[at-2]=='U';
+        if external && listed("nx_byte|nx_kind|nx_real|nx_home|nx_temp|nx_list|nx_sha|nx_file_sha|nx_clear|nx_arg|nx_execute|nx_execute_in|",symbol) {
+            host_runtime=true;
+        }
+        if !starts_with(symbol,"mini_nxu$") {continue;}
+        if external {references=cat(references,symbol,"\n");}
+        else {
+            let suffix=substr(symbol,9,len(symbol));let end=split(suffix,'$');
+            if end>=(long long)len(suffix) || !starts_with(substr(suffix,end+1,len(suffix)),concat(abi,"$")) ||
+               listed(definitions,symbol) {return fail(concat("invalid ABI definition ",symbol));}
+            definitions=cat(definitions,symbol,"|");
+        }
+    }
+    return true;
+}
+function unit_object(name:string,mode:string,key:string,abi:string):bool {
+    let base=path(cache,key);let obj=concat(base,".o");
+    let layout=concat(base,".layout");let stamp=concat(base,".stamp");
+    let hit=reuse_unit(key,obj,layout,stamp);
+    if !hit && !compile_unit(name,mode,obj,layout,stamp,key) {return false;}
+    if !check_layouts(layout) {return false;}
+    if verbose {
+        if hit {print(concat("cached ",name));}else {print(concat("compiled ",name));}
+    }
+    // A hard link pins the selected object until this invocation finishes.
+    let letters="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
+    let i=unit_count;unit_count=unit_count+1;
+    let member=path(stage,cat("unit",substr(letters,i,i+1),".o"));
+    unsafe {if link(obj,member)!=0 {return fail("cannot stage object");}}
+    if !verify_symbols(member,abi) {return false;}
+    members=cat(members,member,"\n");
+    return true;
+}
+function child_path(name:string,spec:string):string {
+    if starts_with(spec,"pkg:") {return cat("packages/",substr(spec,4,len(spec)),"/main.nx");}
+    if !source_file(spec) || spec[0]=='/' {return "";}
+    for i in range(0,len(spec)) {
+        if !scan_alpha((int)spec[i]) && !scan_digit((int)spec[i]) && !contains_byte("./-",spec[i]) {return "";}
+    }
+    let base=concat(real_path(stage),"/");
+    let full=real_path(path(stage,concat(last_dir(name),spec)));
+    if !starts_with(full,base) {return "";}
+    return substr(full,len(base),len(full));
+}
+static let discovered:long long=0;
+function visit_unit(name:string):bool {
+    if lookup_row(built_units,name)!="" {return true;}
+    if listed(active_units,name) {return fail(concat("import cycle at ",name));}
+    discovered=discovered+1;
+    if discovered>32 {return fail("module limit");}
+    let previous=active_units;active_units=cat(active_units,name,"|");
+    let file=path(stage,name);
+    let read=read_text(file,1048576);
+    if !read.is_ok() {return fail(concat("missing module ",name));}
+    let source=read.unwrap();input_text=source;offset=0;
+    let app=name=="main.nx" && !library;
+    let word=next_word();let space="";
+    if word=="namespace" {
+        if app {return fail("separate app entry must be flat");}
+        space=next_word();
+        if space=="" || next_word()!=";" {return fail("invalid namespace");}
+        word=next_word();
+    }else {if !app {return fail(concat("expected namespace in ",name));}}
+    let children="";let std_key="";
+    while word=="import" {
+        let literal=next_word();
+        if len(literal)<3 || literal[0]!='"' {return fail("invalid import");}
+        let spec=substr(literal,1,len(literal)-1);
+        if starts_with(spec,"std:") {
+            if !app {return fail("standard imports require app entry in separate mode");}
+            std_key=sha256(hashes);
+        }else {
+            let child=child_path(name,spec);
+            if child=="" {return fail(concat("invalid module path ",spec));}
+            children=cat(children,child,"\n");
+        }
+        while word!=";" {if word=="" {return fail("incomplete import");}word=next_word();}
+        word=next_word();
+    }
+    let header="";
+    if !app {
+        if !interfaces(word,space) {return fail(concat("cannot extract interface of ",name));}
+        header=concat(interface_text,"\n");
+    }
+    let deps="";
+    while children!="" {
+        let child=head(children);children=tail(children);
+        if !visit_unit(child) {return false;}
+        deps=concat(deps,lookup_row(built_units,child));
+    }
+    let inherited="";
+    if starts_with(header,"// typed") {inherited=deps;}
+    let identity=cat(cat(project,"\n",name),"\n",target);
+    let abi=concat("a",sha256(cat(identity,sha256(header),inherited)));
+    let mode="obj";let prefix="";
+    if !app {
+        mode="lib";prefix=cat("abi ",abi,"; ");
+        if !remove_file(file) || !write_new(file,concat(prefix,source)) {return fail("cannot prepare implementation");}
+    }
+    let key=sha256(cat(cat(tool_key,mode,abi),sha256(source),concat(deps,std_key)));
+    if key=="" || !unit_object(name,mode,key,abi) {return false;}
+    if !app && (!remove_file(file) || !write_new(file,concat(prefix,header))) {return fail("cannot stage interface");}
+    built_units=remember_row(built_units,name,abi);active_units=previous;
+    return true;
+}
+function split_build(action:string):int {
+    verbose=action=="build";
+    if path_kind(cache)==0 {make_dir(cache);}
+    if path_kind(cache)!=2 {print("invalid module cache directory");return 1;}
+    let compiler=sha256_file(path(home,"nxc-self"));let driver=sha256_file(path(home,"nx-native"));
+    if compiler=="" || driver=="" {print("missing toolchain");return 1;}
+    // The driver binary hash does not cover a swapped shared LLVM
+    // library; its --version line names the backend actually loaded.
+    let version_file=path(stage,"version.tmp");
+    if !process_start(path(home,"nxc-self")) || !process_arg("--version") ||
+       process_run_in("",version_file)!=0 {print("missing toolchain");return 1;}
+    let backend=sha256_file(version_file);
+    if backend=="" {print("missing toolchain");return 1;}
+    tool_key=cat(compiler,driver,cat(backend,opt,target));
+    if !visit_unit("main.nx") {print(problem);return 1;}
+    while references!="" {
+        let symbol=head(references);references=tail(references);
+        if !listed(definitions,symbol) {print(concat("unresolved module ABI ",symbol));return 1;}
+    }
+    result_path=path("build",project);
+    if target!="" {result_path=cat(result_path,"-",target);}
+    result_path=concat(result_path,".split");
+    let archive=library || target!="";
+    let fresh=path(stage,"product");
+    if archive {
+        result_path=concat(result_path,".a");
+        if !process_start("/usr/bin/ar") || !process_arg("rcsD") || !process_arg(fresh) {return 1;}
+    }else {if !process_start("/usr/bin/cc") {return 1;}}
+    while members!="" {
+        if !process_arg(head(members)) {return 1;}
+        members=tail(members);
+    }
+    if !archive {
+        if host_runtime && (!process_arg(path(home,"std/host.o")) || !process_arg("-lcrypto")) {return 1;}
+        if !process_arg(path(home,"std/threads.o")) || !process_arg("-pthread") || !process_arg("-lm") ||
+           !process_arg("-o") || !process_arg(fresh) {return 1;}
+    }
+    if process_run()!=0 || !rename_path(fresh,result_path) {print("cannot link separate output");return 1;}
+    if verbose {print(result_path);}
+    return 0;
+}

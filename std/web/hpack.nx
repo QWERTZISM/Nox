@@ -1,0 +1,751 @@
+// SPDX-License-Identifier: MIT
+// HPACK (RFC 7541) for HTTP/2: header lists, Huffman
+// encode/decode, static+dynamic tables, encoder/decoder.
+// Split from http2.nx at 0.81 (L008 file cap).
+import "../nx/socket.nx";
+
+function h2_blob_u32(data:String,at:long long):long long {
+    let value:long long=0;
+    for i in range(0,4) {
+        value=value*256+(long long)data.byte_at(at+i);
+    }
+    return value;
+}
+function h2_blob_entry(name:String,value:String):String {
+    let out=String();
+    let name_len=name.length();
+    let value_len=value.length();
+    for i in range(0,4) {
+        out.append_byte((unsigned char)(
+            (name_len>>(24-i*8))%256));
+    }
+    out.append_owned(move name);
+    for i in range(0,4) {
+        out.append_byte((unsigned char)(
+            (value_len>>(24-i*8))%256));
+    }
+    out.append_owned(move value);
+    return move out;
+}
+// Byte offset of entry i in blob, or -1.
+function h2_blob_offset(blob:String,i:long long):long long {
+    let pos:long long=0;
+    let index:long long=0;
+    while pos<blob.length() {
+        if index==i {return pos;}
+        let name_len=h2_blob_u32(blob.clone(),pos);
+        let value_at=pos+4+name_len;
+        let value_len=h2_blob_u32(blob.clone(),value_at);
+        pos=value_at+4+value_len;
+        index=index+1;
+    }
+    return -1;
+}
+function h2_blob_name_at(blob:String,i:long long):String {
+    let pos=h2_blob_offset(blob.clone(),i);
+    if pos<0 {return String();}
+    let name_len=h2_blob_u32(blob.clone(),pos);
+    return blob.substring(pos+4,pos+4+name_len);
+}
+function h2_blob_value_at(blob:String,i:long long):String {
+    let pos=h2_blob_offset(blob.clone(),i);
+    if pos<0 {return String();}
+    let name_len=h2_blob_u32(blob.clone(),pos);
+    let value_at=pos+4+name_len;
+    let value_len=h2_blob_u32(blob.clone(),value_at);
+    return blob.substring(value_at+4,value_at+4+value_len);
+}
+function h2_blob_truncate(blob:String,count:long long):String {
+    // Keep the first `count` entries.
+    let pos=h2_blob_offset(blob.clone(),count);
+    if pos<0 {return move blob;}
+    return blob.substring(0,pos);
+}
+
+// Ordered header list. Names are stored as sent; HPACK
+// requires lowercase on the wire (validated by the connection
+// layer, not here, so HPACK test vectors decode verbatim).
+class H2HeaderList {
+    public let blob:String;
+    public let count:long long;
+    public constructor() {
+        self.blob=String();
+        self.count=0;
+    }
+    public const function length():long long {return self.count;}
+    public function add(name:string,value:string):void {
+        self.add_owned(String.from(name),String.from(value));
+    }
+    public function add_owned(name:String,value:String):void {
+        let entry=h2_blob_entry(move name,move value);
+        self.blob.append_owned(move entry);
+        self.count=self.count+1;
+    }
+    public const function name_at(i:long long):String {
+        return h2_blob_name_at(self.blob.clone(),i);
+    }
+    public const function value_at(i:long long):String {
+        return h2_blob_value_at(self.blob.clone(),i);
+    }
+    public const function get(name:string):String {
+        for i in range(0,self.count) {
+            let candidate=self.name_at(i);
+            if candidate.equals_text(name) {
+                return self.value_at(i);
+            }
+        }
+        return String();
+    }
+    public const function has(name:string):bool {
+        for i in range(0,self.count) {
+            let candidate=self.name_at(i);
+            if candidate.equals_text(name) {return true;}
+        }
+        return false;
+    }
+    public function assign(other:H2HeaderList):void {
+        self.blob.clear();
+        self.blob.append_owned(other.blob.clone());
+        self.count=other.count;
+    }
+    public const function clone():H2HeaderList {
+        let out=H2HeaderList();
+        out.blob.append_owned(self.blob.clone());
+        out.count=self.count;
+        return move out;
+    }
+    // HPACK entry size accounting (name + value + 32 each).
+    public const function wire_size():long long {
+        let total:long long=0;
+        for i in range(0,self.count) {
+            let name=self.name_at(i);
+            let value=self.value_at(i);
+            total=total+name.length()+value.length()+32;
+        }
+        return total;
+    }
+}
+
+// ---- HPACK Huffman (RFC 7541 Appendix B) ----
+// Packed table: 257 entries (0..255 + EOS 256), each 8 hex
+// digits of code + 2 decimal digits of bit length.
+function h2_huff_table_text():String {
+    let out=String();
+    out.append("00001ff813007fffd8230fffffe2280fffffe3280fffffe4280fffffe5280fffffe6280fffffe7280fffffe82800ffffea243ffffffc300fffffe9280fffffea283ffffffd300fffffeb280fffffec28");
+    out.append("0fffffed280fffffee280fffffef280ffffff0280ffffff1280ffffff2283ffffffe300ffffff3280ffffff4280ffffff5280ffffff6280ffffff7280ffffff8280ffffff9280ffffffa280ffffffb28");
+    out.append("0000001406000003f810000003f91000000ffa1200001ff9130000001506000000f808000007fa11000003fa10000003fb10000000f908000007fb11000000fa08000000160600000017060000001806");
+    out.append("00000000050000000105000000020500000019060000001a060000001b060000001c060000001d060000001e060000001f060000005c07000000fb0800007ffc15000000200600000ffb12000003fc10");
+    out.append("00001ffa1300000021060000005d070000005e070000005f0700000060070000006107000000620700000063070000006407000000650700000066070000006707000000680700000069070000006a07");
+    out.append("0000006b070000006c070000006d070000006e070000006f07000000700700000071070000007207000000fc080000007307000000fd0800001ffb130007fff01900001ffc1300003ffc140000002206");
+    out.append("00007ffd1500000003050000002306000000040500000024060000000505000000250600000026060000002706000000060500000074070000007507000000280600000029060000002a060000000705");
+    out.append("0000002b0600000076070000002c06000000080500000009050000002d060000007707000000780700000079070000007a070000007b0700007ffe15000007fc1100003ffd1400001ffd130ffffffc28");
+    out.append("000fffe620003fffd222000fffe720000fffe820003fffd322003fffd422003fffd522007fffd923003fffd622007fffda23007fffdb23007fffdc23007fffdd23007fffde2300ffffeb24007fffdf23");
+    out.append("00ffffec2400ffffed24003fffd722007fffe02300ffffee24007fffe123007fffe223007fffe323007fffe423001fffdc21003fffd822007fffe523003fffd922007fffe623007fffe72300ffffef24");
+    out.append("003fffda22001fffdd21000fffe920003fffdb22003fffdc22007fffe823007fffe923001fffde21007fffea23003fffdd22003fffde2200fffff024001fffdf21003fffdf22007fffeb23007fffec23");
+    out.append("001fffe021001fffe121003fffe022001fffe221007fffed23003fffe122007fffee23007fffef23000fffea20003fffe222003fffe322003fffe422007ffff023003fffe522003fffe622007ffff123");
+    out.append("03ffffe02603ffffe126000fffeb200007fff119003fffe722007ffff223003fffe82201ffffec2503ffffe22603ffffe32603ffffe42607ffffde2707ffffdf2703ffffe52600fffff12401ffffed25");
+    out.append("0007fff219001fffe32103ffffe62607ffffe02707ffffe12703ffffe72607ffffe22700fffff224001fffe421001fffe52103ffffe82603ffffe9260ffffffd2807ffffe32707ffffe42707ffffe527");
+    out.append("000fffec2000fffff324000fffed20001fffe621003fffe922001fffe721001fffe821007ffff323003fffea22003fffeb2201ffffee2501ffffef2500fffff42400fffff52403ffffea26007ffff423");
+    out.append("03ffffeb2607ffffe62703ffffec2603ffffed2607ffffe72707ffffe82707ffffe92707ffffea2707ffffeb270ffffffe2807ffffec2707ffffed2707ffffee2707ffffef2707fffff02703ffffee26");
+    out.append("3fffffff30");
+    return move out;
+}
+function h2_hex_digit(b:unsigned char):long long {
+    if b>=48 && b<=57 {return (long long)b-48;}
+    if b>=97 && b<=102 {return (long long)b-87;}
+    if b>=65 && b<=70 {return (long long)b-55;}
+    return -1;
+}
+function h2_huff_codes():Vector<long long> {
+    let text=h2_huff_table_text();
+    let out=Vector<long long>();
+    for sym in range(0,257) {
+        let base=sym*10;
+        let code:long long=0;
+        for i in range(0,8) {
+            code=code*16+h2_hex_digit(text.byte_at(base+i));
+        }
+        out.push(code);
+    }
+    return move out;
+}
+function h2_huff_lengths():Vector<long long> {
+    let text=h2_huff_table_text();
+    let out=Vector<long long>();
+    for sym in range(0,257) {
+        let base=sym*10;
+        let code_len=(long long)(text.byte_at(base+8)-48)*10
+            +(long long)(text.byte_at(base+9)-48);
+        out.push(code_len);
+    }
+    return move out;
+}
+class H2Huffman {
+    public let codes:Vector<long long>;
+    public let lengths:Vector<long long>;
+    public constructor() {
+        self.codes=h2_huff_codes();
+        self.lengths=h2_huff_lengths();
+    }
+    public const function encoded_length(data:String):long long {
+        let total:long long=0;
+        for i in range(0,data.length()) {
+            total=total+self.lengths.at((long long)data.byte_at(i));
+        }
+        return (total+7)/8;
+    }
+    public const function encode(data:String):String {
+        let out=String();
+        let acc:unsigned long long=0;
+        let pending:long long=0;
+        for i in range(0,data.length()) {
+            let sym=(long long)data.byte_at(i);
+            let code=(unsigned long long)self.codes.at(sym);
+            let code_len=self.lengths.at(sym);
+            acc=(acc<<(unsigned long long)code_len)+code;
+            pending=pending+code_len;
+            while pending>=8 {
+                pending=pending-8;
+                out.append_byte((unsigned char)(
+                    (acc>>(unsigned long long)pending)%256));
+            }
+            if pending>0 {
+                acc=acc%((unsigned long long)1
+                    <<(unsigned long long)pending);
+            }else {acc=0;}
+        }
+        if pending>0 {
+            let pad=8-pending;
+            let last=(acc<<(unsigned long long)pad)
+                +((unsigned long long)1
+                    <<(unsigned long long)pad)-1;
+            out.append_byte((unsigned char)(last%256));
+        }
+        return move out;
+    }
+    // Err 2002 on EOS symbol, non-ones padding, padding of 8+
+    // bits, or a truncated code.
+    public const function decode(data:String)
+            :Result<String,int> {
+        let out=String();
+        let acc:long long=0;
+        let acc_len:long long=0;
+        for i in range(0,data.length()) {
+            let byte=(long long)data.byte_at(i);
+            let bit_pos:long long=7;
+            while bit_pos>=0 {
+                let bit=(byte>>bit_pos)%2;
+                acc=acc*2+bit;
+                acc_len=acc_len+1;
+                if acc_len>30 {
+                    return Result<String,int>.err(2002);
+                }
+                let matched:long long=-1;
+                for sym in range(0,257) {
+                    if self.lengths.at(sym)==acc_len
+                            && self.codes.at(sym)==acc {
+                        matched=sym;
+                        break;
+                    }
+                }
+                if matched>=0 {
+                    if matched==256 {
+                        return Result<String,int>.err(2002);
+                    }
+                    out.append_byte((unsigned char)matched);
+                    acc=0;
+                    acc_len=0;
+                }
+                bit_pos=bit_pos-1;
+            }
+        }
+        if acc_len>0 {
+            // Remaining bits must be EOS-prefix padding: all
+            // ones, fewer than 8 of them.
+            if acc_len>=8 {
+                return Result<String,int>.err(2002);
+            }
+            if acc!=(1<<acc_len)-1 {
+                return Result<String,int>.err(2002);
+            }
+        }
+        return Result<String,int>.ok(move out);
+    }
+}
+function h2_huffman_encode(data:String):String {
+    let codec=H2Huffman();
+    return codec.encode(move data);
+}
+function h2_huffman_decode(data:String):Result<String,int> {
+    let codec=H2Huffman();
+    return codec.decode(move data);
+}
+
+// ---- HPACK static table (RFC 7541 Appendix A, 61 entries) ----
+function h2_static_names():String {
+    let out=String();
+    out.append(":authority\n:method\n:method\n:path\n:path\n");
+    out.append(":scheme\n:scheme\n:status\n:status\n:status\n");
+    out.append(":status\n:status\n:status\n:status\n");
+    out.append("accept-charset\naccept-encoding\naccept-language\n");
+    out.append("accept-ranges\naccept\naccess-control-allow-origin\n");
+    out.append("age\nallow\nauthorization\ncache-control\n");
+    out.append("content-disposition\ncontent-encoding\n");
+    out.append("content-language\ncontent-length\ncontent-location\n");
+    out.append("content-range\ncontent-type\ncookie\ndate\netag\n");
+    out.append("expect\nexpires\nfrom\nhost\nif-match\n");
+    out.append("if-modified-since\nif-none-match\nif-range\n");
+    out.append("if-unmodified-since\nlast-modified\nlink\nlocation\n");
+    out.append("max-forwards\nproxy-authenticate\n");
+    out.append("proxy-authorization\nrange\nreferer\nrefresh\n");
+    out.append("retry-after\nserver\nset-cookie\n");
+    out.append("strict-transport-security\ntransfer-encoding\n");
+    out.append("user-agent\nvary\nvia\nwww-authenticate");
+    return move out;
+}
+function h2_static_values():String {
+    let out=String();
+    out.append("\nGET\nPOST\n/\n/index.html\nhttp\nhttps\n200\n");
+    out.append("204\n206\n304\n400\n404\n500\n\ngzip, deflate\n");
+    out.append("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n");
+    out.append("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n");
+    return move out;
+}
+function h2_static_line(owned:String,index:long long):String {
+    // 1-based line of a newline-separated table.
+    let pos:long long=0;
+    let current:long long=1;
+    while pos<=owned.length() {
+        let end=pos;
+        while end<owned.length()
+                && owned.byte_at(end)!=10 {
+            end=end+1;
+        }
+        if current==index {
+            return owned.substring(pos,end);
+        }
+        if end>=owned.length() {break;}
+        pos=end+1;
+        current=current+1;
+    }
+    return String();
+}
+function h2_static_name(index:long long):String {
+    return h2_static_line(h2_static_names(),index);
+}
+function h2_static_value(index:long long):String {
+    return h2_static_line(h2_static_values(),index);
+}
+
+// Dynamic table: newest entry first in the blob; HPACK index
+// = 62 + position. Eviction from the tail while size exceeds
+// capacity; an entry larger than capacity empties the table
+// and is not stored (RFC 7541 4.4).
+class HpackTable {
+    public let blob:String;
+    public let sizes:Vector<long long>;
+    public let size:long long;
+    public let capacity:long long;
+    public constructor(capacity:long long) {
+        self.blob=String();
+        self.sizes=Vector<long long>();
+        self.size=0;
+        self.capacity=capacity;
+    }
+    public const function count():long long {
+        return self.sizes.length();
+    }
+    public function set_capacity(capacity:long long):void {
+        self.capacity=capacity;
+        self.evict();
+    }
+    public function evict():void {
+        while self.size>self.capacity
+                && self.sizes.length()>0 {
+            let dropped=self.sizes.pop();
+            self.size=self.size-dropped;
+            let kept=h2_blob_truncate(self.blob.clone(),
+                                      self.sizes.length());
+            self.blob.clear();
+            self.blob.append_owned(move kept);
+        }
+    }
+    public function add(name:String,value:String):void {
+        let entry_size=name.length()+value.length()+32;
+        if entry_size>self.capacity {
+            self.blob.clear();
+            self.sizes.clear();
+            self.size=0;
+            return;
+        }
+        while self.size+entry_size>self.capacity
+                && self.sizes.length()>0 {
+            let dropped=self.sizes.pop();
+            self.size=self.size-dropped;
+            let kept=h2_blob_truncate(self.blob.clone(),
+                                      self.sizes.length());
+            self.blob.clear();
+            self.blob.append_owned(move kept);
+        }
+        let entry=h2_blob_entry(move name,move value);
+        entry.append_owned(self.blob.clone());
+        self.blob.clear();
+        self.blob.append_owned(move entry);
+        self.sizes.insert(0,entry_size);
+        self.size=self.size+entry_size;
+    }
+    public const function has_index(index:long long):bool {
+        if index>=1 && index<=61 {return true;}
+        return index>=62 && index-62<self.sizes.length();
+    }
+    public const function name_of(index:long long):String {
+        if index>=1 && index<=61 {
+            return h2_static_name(index);
+        }
+        return h2_blob_name_at(self.blob.clone(),index-62);
+    }
+    public const function value_of(index:long long):String {
+        if index>=1 && index<=61 {
+            return h2_static_value(index);
+        }
+        return h2_blob_value_at(self.blob.clone(),index-62);
+    }
+    // Exact (name,value) match index, or -1.
+    public const function find_exact(name:String,
+                                     value:String):long long {
+        for i in range(1,62) {
+            let static_name=h2_static_name(i);
+            let static_value=h2_static_value(i);
+            if static_name.equals_owned(name.clone())
+                    && static_value.equals_owned(value.clone()) {
+                return i;
+            }
+        }
+        for i in range(0,self.sizes.length()) {
+            let dyn_name=h2_blob_name_at(self.blob.clone(),i);
+            let dyn_value=h2_blob_value_at(self.blob.clone(),i);
+            if dyn_name.equals_owned(name.clone())
+                    && dyn_value.equals_owned(value.clone()) {
+                return 62+i;
+            }
+        }
+        return -1;
+    }
+    // First index with this name (static preferred), or -1.
+    public const function find_name(name:String):long long {
+        for i in range(1,62) {
+            let static_name=h2_static_name(i);
+            if static_name.equals_owned(name.clone()) {
+                return i;
+            }
+        }
+        for i in range(0,self.sizes.length()) {
+            let dyn_name=h2_blob_name_at(self.blob.clone(),i);
+            if dyn_name.equals_owned(name.clone()) {
+                return 62+i;
+            }
+        }
+        return -1;
+    }
+}
+
+class HpackEncoder {
+    public let table:HpackTable;
+    public let huffman:H2Huffman;
+    public let pending_table_size:long long;
+    private let out_buf:String;
+    public constructor() {
+        self.table=HpackTable(4096);
+        self.huffman=H2Huffman();
+        self.pending_table_size=-1;
+        self.out_buf=String();
+    }
+    // Peer SETTINGS_HEADER_TABLE_SIZE: shrink/grow our table
+    // and emit a dynamic table size update at the start of the
+    // next header block (required by RFC 7541 6.3).
+    public function set_capacity(capacity:long long):void {
+        self.table.set_capacity(capacity);
+        self.pending_table_size=capacity;
+    }
+    // HPACK integer with prefix (RFC 7541 5.1); prefix_value
+    // carries the pattern bits of the first byte.
+    private function append_int(prefix_value:long long,
+                                prefix_bits:long long,
+                                value:long long):void {
+        let limit=(1<<prefix_bits)-1;
+        if value<limit {
+            self.out_buf.append_byte(
+                (unsigned char)(prefix_value+value));
+            return;
+        }
+        self.out_buf.append_byte(
+            (unsigned char)(prefix_value+limit));
+        let rest=value-limit;
+        while rest>=128 {
+            self.out_buf.append_byte(
+                (unsigned char)(128+(rest%128)));
+            rest=rest/128;
+        }
+        self.out_buf.append_byte((unsigned char)rest);
+    }
+    private function append_string(value:String):void {
+        let coded=self.huffman.encode(value.clone());
+        if coded.length()<value.length() {
+            self.append_int(128,7,coded.length());
+            self.out_buf.append_owned(move coded);
+            return;
+        }
+        self.append_int(0,7,value.length());
+        self.out_buf.append_owned(move value);
+    }
+    // Sensitive fields are never indexed (RFC 7541 7.1.3).
+    private const function sensitive(name:String):bool {
+        return name.equals_text("authorization")
+            || name.equals_text("cookie")
+            || name.equals_text("proxy-authorization")
+            || name.equals_text("set-cookie");
+    }
+    public function encode(headers:H2HeaderList):String {
+        self.out_buf.clear();
+        if self.pending_table_size>=0 {
+            self.append_int(32,5,self.pending_table_size);
+            self.pending_table_size=-1;
+        }
+        for i in range(0,headers.length()) {
+            let name=headers.name_at(i);
+            let value=headers.value_at(i);
+            let exact=self.table.find_exact(name.clone(),
+                                            value.clone());
+            if exact>0 {
+                self.append_int(128,7,exact);
+                continue;
+            }
+            let name_index=self.table.find_name(name.clone());
+            if self.sensitive(name.clone()) {
+                // Never indexed: 0001xxxx, prefix 4.
+                if name_index>0 {self.append_int(16,4,name_index);}
+                else {self.append_int(16,4,0);}
+                if name_index<=0 {
+                    self.append_string(name.clone());
+                }
+                self.append_string(value.clone());
+                continue;
+            }
+            // Literal with incremental indexing: 01xxxxxx.
+            if name_index>0 {self.append_int(64,6,name_index);}
+            else {self.append_int(64,6,0);}
+            if name_index<=0 {
+                self.append_string(name.clone());
+            }
+            self.append_string(value.clone());
+            self.table.add(move name,move value);
+        }
+        let out=self.out_buf.clone();
+        self.out_buf.clear();
+        return move out;
+    }
+}
+
+class HpackDecoder {
+    public let table:HpackTable;
+    public let huffman:H2Huffman;
+    public let max_capacity:long long;
+    public constructor() {
+        self.table=HpackTable(4096);
+        self.huffman=H2Huffman();
+        self.max_capacity=4096;
+    }
+    // Our advertised SETTINGS_HEADER_TABLE_SIZE bound; a size
+    // update above it is a COMPRESSION_ERROR.
+    public function set_max_capacity(capacity:long long):void {
+        self.max_capacity=capacity;
+        if self.table.capacity>capacity {
+            self.table.set_capacity(capacity);
+        }
+    }
+    // Decode a prefix integer starting at pos; -1 on
+    // truncation/overflow. Position after it: int_end().
+    private const function decode_int(data:String,pos:long long,
+                                      prefix_bits:long long)
+            :long long {
+        if pos>=data.length() {return -1;}
+        let limit=(1<<prefix_bits)-1;
+        let first=(long long)data.byte_at(pos)%(limit+1);
+        if first<limit {return first;}
+        let value=limit;
+        let shift:long long=0;
+        let at=pos+1;
+        while true {
+            if at>=data.length() {return -1;}
+            if shift>28 {return -1;}
+            let byte=(long long)data.byte_at(at);
+            at=at+1;
+            value=value+(byte%128)*(1<<shift);
+            if value>268435455 {return -1;}
+            if byte<128 {break;}
+            shift=shift+7;
+        }
+        return value;
+    }
+    private const function int_end(data:String,pos:long long,
+                                   prefix_bits:long long)
+            :long long {
+        if pos>=data.length() {return -1;}
+        let limit=(1<<prefix_bits)-1;
+        let first=(long long)data.byte_at(pos)%(limit+1);
+        if first<limit {return pos+1;}
+        let at=pos+1;
+        while at<data.length() {
+            let byte=(long long)data.byte_at(at);
+            at=at+1;
+            if byte<128 {return at;}
+        }
+        return -1;
+    }
+    // String literal at pos: (H=1 Huffman) 7-bit length.
+    // Empty string with string_end() -1 signals an error.
+    private const function decode_string(
+            data:String,pos:long long):String {
+        if pos>=data.length() {return String();}
+        let coded=(long long)data.byte_at(pos)>=128;
+        let str_len=self.decode_int(data.clone(),pos,7);
+        if str_len<0 {return String();}
+        let at=self.int_end(data.clone(),pos,7);
+        if at<0 || at+str_len>data.length() {
+            return String();
+        }
+        let raw=data.substring(at,at+str_len);
+        if coded {
+            let decoded=self.huffman.decode(move raw);
+            if decoded.is_err() {return String();}
+            return decoded.take();
+        }
+        return move raw;
+    }
+    public function decode(block:String)
+            :Result<H2HeaderList,int> {
+        let out=H2HeaderList();
+        let pos:long long=0;
+        let seen_field=false;
+        while pos<block.length() {
+            let first=(long long)block.byte_at(pos);
+            if first>=128 {
+                // Indexed field.
+                let index=self.decode_int(block.clone(),pos,7);
+                if index<=0 {
+                    return Result<H2HeaderList,int>.err(2002);
+                }
+                pos=self.last_pos(block.clone(),pos,7);
+                if !self.table.has_index(index) {
+                    return Result<H2HeaderList,int>.err(2002);
+                }
+                out.add_owned(self.table.name_of(index),
+                              self.table.value_of(index));
+                seen_field=true;
+                continue;
+            }
+            if first>=64 {
+                // Literal, incremental indexing.
+                let index=self.decode_int(block.clone(),pos,6);
+                if index<0 {
+                    return Result<H2HeaderList,int>.err(2002);
+                }
+                pos=self.last_pos(block.clone(),pos,6);
+                let name=self.literal_name(block.clone(),pos,
+                                           index);
+                if name.length()<0 {
+                    return Result<H2HeaderList,int>.err(2002);
+                }
+                pos=self.literal_name_end(block.clone(),pos,
+                                          index);
+                if pos<0 {
+                    return Result<H2HeaderList,int>.err(2002);
+                }
+                let value=self.decode_string(block.clone(),pos);
+                pos=self.string_end(block.clone(),pos);
+                if pos<0 {
+                    return Result<H2HeaderList,int>.err(2002);
+                }
+                out.add_owned(name.clone(),value.clone());
+                self.table.add(move name,move value);
+                seen_field=true;
+                continue;
+            }
+            if first>=32 {
+                // Dynamic table size update; must precede any
+                // header field in the block.
+                if seen_field {
+                    return Result<H2HeaderList,int>.err(2002);
+                }
+                let size=self.decode_int(block.clone(),pos,5);
+                if size<0 || size>self.max_capacity {
+                    return Result<H2HeaderList,int>.err(2002);
+                }
+                pos=self.last_pos(block.clone(),pos,5);
+                self.table.set_capacity(size);
+                continue;
+            }
+            // Literal without indexing (0000xxxx) or never
+            // indexed (0001xxxx): same wire shape, prefix 4.
+            let index=self.decode_int(block.clone(),pos,4);
+            if index<0 {
+                return Result<H2HeaderList,int>.err(2002);
+            }
+            pos=self.last_pos(block.clone(),pos,4);
+            let name=self.literal_name(block.clone(),pos,index);
+            pos=self.literal_name_end(block.clone(),pos,index);
+            if pos<0 {
+                return Result<H2HeaderList,int>.err(2002);
+            }
+            let value=self.decode_string(block.clone(),pos);
+            pos=self.string_end(block.clone(),pos);
+            if pos<0 {
+                return Result<H2HeaderList,int>.err(2002);
+            }
+            out.add_owned(move name,move value);
+            seen_field=true;
+        }
+        return Result<H2HeaderList,int>.ok(move out);
+    }
+    private const function last_pos(data:String,pos:long long,
+                                    prefix_bits:long long)
+            :long long {
+        return self.int_end(move data,pos,prefix_bits);
+    }
+    private const function string_end(data:String,
+                                      pos:long long):long long {
+        if pos<0 || pos>=data.length() {return -1;}
+        let coded=(long long)data.byte_at(pos)>=128;
+        let str_len=self.decode_int(data.clone(),pos,7);
+        if str_len<0 {return -1;}
+        let at=self.int_end(data.clone(),pos,7);
+        if at<0 || at+str_len>data.length() {return -1;}
+        if coded {
+            let raw=data.substring(at,at+str_len);
+            let decoded=self.huffman.decode(move raw);
+            if decoded.is_err() {return -1;}
+        }
+        return at+str_len;
+    }
+    private const function literal_name(data:String,
+                                        pos:long long,
+                                        index:long long):String {
+        if index>0 {
+            if !self.table.has_index(index) {return String();}
+            return self.table.name_of(index);
+        }
+        return self.decode_string(move data,pos);
+    }
+    private const function literal_name_end(data:String,
+                                            pos:long long,
+                                            index:long long)
+            :long long {
+        if index>0 {
+            if !self.table.has_index(index) {return -1;}
+            return pos;
+        }
+        return self.string_end(move data,pos);
+    }
+}
+
+// ---- Frames and streams ----

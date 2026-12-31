@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: MIT
+// OAuth 2.0 client helpers with PKCE (0.122 P5, Xu-queue
+// 5.18; clean-room from RFC 6749 and RFC 7636). Helpers
+// only: no HTTP client, no token storage, no discovery.
+// PKCE S256 is the default everywhere; "plain" exists for
+// interop with servers that require it and is labelled
+// weaker (the verifier travels in the authorize request).
+// Errors: 1 malformed response, 2 error response from the
+// authorization server, 22 bad argument.
+import "nx/json.nx";
+import "nx/base64.nx";
+import "nx/hashlib.nx";
+import "nx/urllib_parse.nx";
+import "nx/ct.nx";
+import "nx/crypto_rng.nx";
+
+function oauth2i_b64url(data:String):String {
+    let encoded=base64_urlsafe_b64encode(move data);
+    while encoded.length()>0
+            && encoded.byte_at(encoded.length()-1)==61 {
+        encoded.truncate(encoded.length()-1);
+    }
+    return move encoded;
+}
+function oauth2_pkce_verifier_valid(verifier:string):bool {
+    let n=(long long)len(verifier);
+    if n<43 || n>128 {return false;}
+    for i in range(0,n) {
+        let b=text_byte(verifier,i,n);
+        let ok=pyi_is_alnum(b) || b==45 || b==46
+            || b==95 || b==126;
+        if !ok {return false;}
+    }
+    return true;
+}
+function oauth2_pkce_generate_verifier()
+        :Result<String,int> {
+    let bytes=crypto_random_bytes(32);
+    if bytes.is_err() {return Result<String,int>.err(1);}
+    return Result<String,int>.ok(
+        oauth2i_b64url(bytes.take()));
+}
+function oauth2_pkce_challenge_s256(verifier:string)
+        :Result<String,int> {
+    if !oauth2_pkce_verifier_valid(verifier) {
+        return Result<String,int>.err(22);
+    }
+    let digest=hashlib_sha256(String.from(verifier));
+    return Result<String,int>.ok(oauth2i_b64url(move digest));
+}
+function oauth2_pkce_challenge_plain(verifier:string)
+        :Result<String,int> {
+    if !oauth2_pkce_verifier_valid(verifier) {
+        return Result<String,int>.err(22);
+    }
+    return Result<String,int>.ok(String.from(verifier));
+}
+function oauth2_pkce_verify(verifier:string,
+        challenge:string,method:string):bool {
+    if method=="S256" {
+        let computed=oauth2_pkce_challenge_s256(verifier);
+        if computed.is_err() {return false;}
+        return ct_equal(computed.take(),
+            String.from(challenge));
+    }
+    if method=="plain" {
+        let computed=oauth2_pkce_challenge_plain(verifier);
+        if computed.is_err() {return false;}
+        return ct_equal(computed.take(),
+            String.from(challenge));
+    }
+    return false;
+}
+function oauth2_generate_state():Result<String,int> {
+    let bytes=crypto_random_bytes(16);
+    if bytes.is_err() {return Result<String,int>.err(1);}
+    return Result<String,int>.ok(
+        oauth2i_b64url(bytes.take()));
+}
+function oauth2_generate_nonce():Result<String,int> {
+    return oauth2_generate_state();
+}
+class OAuth2Params {
+    private let out:String;
+    private let first:bool;
+    public constructor() {
+        self.out=String();
+        self.first=true;
+    }
+    public function add(name:string,value:string):void {
+        if len(value)==0 {return;}
+        if !self.first {self.out.append("&");}
+        self.first=false;
+        self.out.append(name);
+        self.out.append("=");
+        self.out.append_owned(
+            urllib_parse_quote_plus(value));
+    }
+    public function finish():String {
+        return self.out.clone();
+    }
+}
+// Authorization request URL (response_type=code). Empty
+// scope/state/challenge/nonce are omitted. If a challenge
+// is given, method defaults to S256 when empty.
+function oauth2_authorize_url(base:string,client_id:string,
+        redirect_uri:string,scope:string,state:string,
+        code_challenge:string,code_challenge_method:string,
+        nonce:string):String {
+    let params=OAuth2Params();
+    params.add("response_type","code");
+    params.add("client_id",client_id);
+    params.add("redirect_uri",redirect_uri);
+    params.add("scope",scope);
+    params.add("state",state);
+    params.add("nonce",nonce);
+    params.add("code_challenge",code_challenge);
+    if len(code_challenge)>0 {
+        if len(code_challenge_method)==0 {
+            params.add("code_challenge_method","S256");
+        }else {
+            params.add("code_challenge_method",
+                code_challenge_method);
+        }
+    }
+    let out=String.from(base);
+    let has_query=false;
+    for i in range(0,(long long)len(base)) {
+        if base[i]==63 {has_query=true;}
+    }
+    if has_query {out.append("&");}
+    else {out.append("?");}
+    out.append_owned(params.finish());
+    return move out;
+}
+// Token request bodies (application/x-www-form-urlencoded).
+function oauth2_token_request_body(client_id:string,
+        code:string,redirect_uri:string,
+        code_verifier:string):String {
+    let params=OAuth2Params();
+    params.add("grant_type","authorization_code");
+    params.add("client_id",client_id);
+    params.add("code",code);
+    params.add("redirect_uri",redirect_uri);
+    params.add("code_verifier",code_verifier);
+    return params.finish();
+}
+function oauth2_refresh_request_body(client_id:string,
+        refresh_token:string,scope:string):String {
+    let params=OAuth2Params();
+    params.add("grant_type","refresh_token");
+    params.add("client_id",client_id);
+    params.add("refresh_token",refresh_token);
+    params.add("scope",scope);
+    return params.finish();
+}
+function oauth2_client_credentials_body(client_id:string,
+        scope:string):String {
+    let params=OAuth2Params();
+    params.add("grant_type","client_credentials");
+    params.add("client_id",client_id);
+    params.add("scope",scope);
+    return params.finish();
+}
+// HTTP Basic client authentication (RFC 6749 2.3.1): the
+// id and secret are form-encoded before joining with ':'.
+function oauth2_basic_auth_header(client_id:string,
+        client_secret:string):String {
+    let joined=urllib_parse_quote_plus(client_id);
+    joined.append(":");
+    joined.append_owned(
+        urllib_parse_quote_plus(client_secret));
+    let out=String.from("Basic ");
+    out.append_owned(base64_b64encode(move joined));
+    return move out;
+}
+
+class OAuth2Token {
+    public let access_token:String;
+    public let token_type:String;
+    public let expires_in:long long;
+    public let refresh_token:String;
+    public let scope:String;
+    public let id_token:String;
+    public constructor(access_token:String,
+            token_type:String,expires_in:long long,
+            refresh_token:String,scope:String,
+            id_token:String) {
+        self.access_token=move access_token;
+        self.token_type=move token_type;
+        self.expires_in=expires_in;
+        self.refresh_token=move refresh_token;
+        self.scope=move scope;
+        self.id_token=move id_token;
+    }
+}
+class OAuth2Error {
+    public let error:String;
+    public let description:String;
+    public constructor(error:String,description:String) {
+        self.error=move error;
+        self.description=move description;
+    }
+}
+function oauth2i_string_field(value:PyJsonValue,name:string)
+        :String {
+    let found=value.get(name);
+    if found.is_none() {return String();}
+    let field=found.take();
+    let text=field.as_string();
+    if text.is_err() {return String();}
+    return text.take();
+}
+function oauth2_parse_token_response(body:string)
+        :Result<OAuth2Token,int> {
+    let parsed=json_loads(body);
+    if parsed.is_err() {
+        return Result<OAuth2Token,int>.err(1);
+    }
+    let value=parsed.take();
+    if value.kind!=6 {
+        return Result<OAuth2Token,int>.err(1);
+    }
+    let error_field=value.get("error");
+    if error_field.is_some() {
+        return Result<OAuth2Token,int>.err(2);
+    }
+    let access=oauth2i_string_field(value.clone(),
+        "access_token");
+    if access.length()==0 {
+        return Result<OAuth2Token,int>.err(1);
+    }
+    let expires_in:long long=0;
+    let expires=value.get("expires_in");
+    if expires.is_some() {
+        let field=expires.take();
+        if field.kind==2 {expires_in=field.int_value;}
+        if field.kind==3 {
+            expires_in=(long long)field.double_value;
+        }
+    }
+    return Result<OAuth2Token,int>.ok(OAuth2Token(
+        move access,
+        oauth2i_string_field(value.clone(),"token_type"),
+        expires_in,
+        oauth2i_string_field(value.clone(),
+            "refresh_token"),
+        oauth2i_string_field(value.clone(),"scope"),
+        oauth2i_string_field(value.clone(),"id_token")));
+}
+function oauth2_parse_error_response(body:string)
+        :Result<OAuth2Error,int> {
+    let parsed=json_loads(body);
+    if parsed.is_err() {
+        return Result<OAuth2Error,int>.err(1);
+    }
+    let value=parsed.take();
+    if value.kind!=6 {
+        return Result<OAuth2Error,int>.err(1);
+    }
+    let error=oauth2i_string_field(value.clone(),"error");
+    if error.length()==0 {
+        return Result<OAuth2Error,int>.err(1);
+    }
+    return Result<OAuth2Error,int>.ok(OAuth2Error(
+        move error,
+        oauth2i_string_field(value.clone(),
+            "error_description")));
+}

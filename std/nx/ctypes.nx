@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MIT
+// Python ctypes module (0.69 tier 3): LABELLED MAPPING, not a
+// dynamic FFI. Nox FFI is compile-time `extern function` inside
+// `unsafe` (SEMANTICS S7): there is no runtime library loading
+// or arbitrary signature construction, by design. This module
+// provides the ctypes-shaped data helpers that do map:
+// C type sizes/alignments on the executed target (x86-64
+// Linux; other targets per SEMANTICS S8.1), create_string_buffer
+// equivalent (owned byte buffer with NUL-terminated view),
+// and pack/unpack of C scalars in native layout. Calling a C
+// library from Nox: declare extern functions and link the
+// library — see LANGUAGE.md FFI section. CDLL/WinDLL loading,
+// ctypes.Structure subclassing and callbacks-from-C beyond
+// the callback type are remainder-by-design.
+import "common.nx";
+
+// sizeof for C scalar type names; err 22 unknown type.
+function ctypes_sizeof(name:string):Result<long long,int> {
+    if name=="c_bool" || name=="c_char" || name=="c_byte"
+        || name=="c_ubyte" || name=="c_int8" || name=="c_uint8" {
+        return Result<long long,int>.ok(1);
+    }
+    if name=="c_short" || name=="c_ushort" || name=="c_int16"
+        || name=="c_uint16" {
+        return Result<long long,int>.ok(2);
+    }
+    if name=="c_int" || name=="c_uint" || name=="c_float"
+        || name=="c_int32" || name=="c_uint32" {
+        return Result<long long,int>.ok(4);
+    }
+    if name=="c_long" || name=="c_ulong" || name=="c_longlong"
+        || name=="c_ulonglong" || name=="c_double"
+        || name=="c_int64" || name=="c_uint64"
+        || name=="c_size_t" || name=="c_ssize_t"
+        || name=="c_void_p" || name=="c_char_p" {
+        return Result<long long,int>.ok(8);
+    }
+    if name=="c_longdouble" {
+        // x86-64 SysV 80-bit extended stored in 16 bytes.
+        return Result<long long,int>.ok(16);
+    }
+    return Result<long long,int>.err(22);
+}
+function ctypes_alignment(name:string):Result<long long,int> {
+    // Natural alignment on x86-64 SysV for these scalars.
+    return ctypes_sizeof(name);
+}
+
+// create_string_buffer equivalent: fixed-capacity owned bytes.
+class PyCStringBuffer {
+    private let data:String;
+    private let capacity:long long;
+    public constructor(capacity:long long) {
+        self.data=String();
+        self.capacity=capacity;
+    }
+    public const function size():long long {return self.capacity;}
+    public const function length():long long {
+        return self.data.length();
+    }
+    // .value: bytes up to first NUL.
+    public const function value():String {
+        let end=self.data.find_byte(0);
+        if end<0 {return self.data.clone();}
+        return self.data.substring(0,end);
+    }
+    public const function raw():String {return self.data.clone();}
+    public function set_value(text:String):Result<long long,int> {
+        if text.length()+1>self.capacity {
+            return Result<long long,int>.err(22);
+        }
+        self.data.clear();
+        self.data.append_owned(move text);
+        self.data.append_byte(0);
+        return Result<long long,int>.ok(0);
+    }
+    public function set_byte(at:long long,b:unsigned char):Result<long long,int> {
+        if at<0 || at>=self.capacity {
+            return Result<long long,int>.err(22);
+        }
+        while self.data.length()<=at {self.data.append_byte(0);}
+        self.data.set_byte(at,b);
+        return Result<long long,int>.ok(0);
+    }
+    public const function byte_at(at:long long):Result<long long,int> {
+        if at<0 || at>=self.capacity {
+            return Result<long long,int>.err(22);
+        }
+        if at>=self.data.length() {
+            return Result<long long,int>.ok(0);
+        }
+        return Result<long long,int>.ok(
+            (long long)self.data.byte_at(at));
+    }
+}
+function ctypes_create_string_buffer(capacity:long long):Result<PyCStringBuffer,int> {
+    if capacity<=0 {return Result<PyCStringBuffer,int>.err(22);}
+    return Result<PyCStringBuffer,int>.ok(PyCStringBuffer(capacity));
+}
+function ctypes_create_string_buffer_init(init:String):PyCStringBuffer {
+    let capacity=init.length()+1;
+    let buffer=PyCStringBuffer(capacity);
+    let _set=buffer.set_value(move init);
+    return move buffer;
+}
+// Native-layout scalar pack/unpack (little-endian x86-64).
+function ctypes_pack_int32(value:long long):String {
+    let out=String();
+    let u=value;
+    if u<0 {u=u+4294967296;}
+    for i in range(0,4) {
+        out.append_byte((unsigned char)(u%256));
+        u=u/256;
+    }
+    return move out;
+}
+function ctypes_unpack_int32(data:String):Result<long long,int> {
+    if data.length()<4 {return Result<long long,int>.err(22);}
+    let v:long long=0;
+    let mul:long long=1;
+    for i in range(0,4) {
+        v=v+(long long)data.byte_at(i)*mul;
+        mul=mul*256;
+    }
+    if v>=2147483648 {v=v-4294967296;}
+    return Result<long long,int>.ok(v);
+}
+function ctypes_pack_int64(value:long long):String {
+    let out=String();
+    let u=value;
+    for i in range(0,8) {
+        let byte=u%256;
+        if byte<0 {byte=byte+256;}
+        out.append_byte((unsigned char)byte);
+        u=(u-byte)/256;
+    }
+    return move out;
+}
+function ctypes_unpack_int64(data:String):Result<long long,int> {
+    if data.length()<8 {return Result<long long,int>.err(22);}
+    let v:long long=0;
+    let mul:long long=1;
+    for i in range(0,7) {
+        v=v+(long long)data.byte_at(i)*mul;
+        mul=mul*256;
+    }
+    // Top byte sign-extends.
+    let top=(long long)data.byte_at(7);
+    if top>=128 {top=top-256;}
+    v=v+top*mul;
+    return Result<long long,int>.ok(v);
+}

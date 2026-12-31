@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MIT
+// Nox demo kernel — pure Nox policy, minimal asm glue (start.S).
+// Target: qemu-system-aarch64 -machine virt (PL011 UART, GICv2,
+// generic timer). See KERNEL.md for honest limits.
+extern function kern_set_vbar(addr:uintptr_t):void;
+extern function kern_vectors_addr():uintptr_t;
+extern function kern_enable_irq():void;
+extern function kern_timer_freq():uint64_t;
+extern function kern_timer_arm(tval:uint64_t):void;
+extern function kern_heap_base():uintptr_t;
+extern function kern_task_stack_top(id:int):uintptr_t;
+extern function kern_entry_addr(id:int):uintptr_t;
+extern function kern_switch_ids(from:int,to:int):void;
+extern function kern_set_sp(id:int,sp:uint64_t):void;
+extern function kern_mmu_enable(ttbr:uintptr_t):void;
+
+
+function heapbase():uintptr_t { unsafe { return kern_heap_base(); } }
+function mmu_enable(t:uintptr_t):void { unsafe { kern_mmu_enable(t); } }
+function timer_arm(v:uint64_t):void { unsafe { kern_timer_arm(v); } }
+function switch_ids(from:int,to:int):void { unsafe { kern_switch_ids(from,to); } }
+
+static let ticks:uint64_t=0;
+static let current:int=0;
+static let count_a:uint64_t=0;
+static let count_b:uint64_t=0;
+static let done:bool=false;
+static let page_bitmap:uint64_t=0;
+static let heap_next:uint64_t=0;
+static let timer_period:uint64_t=0;
+
+function uart_putc(c:unsigned int):void {
+    unsafe {
+        while (mmio_read32((uintptr_t)150994968) & 32) != 0 { asm("yield"); }
+        mmio_write32((uintptr_t)150994944,c);
+    }
+}
+function printz(s:string):void {
+    unsafe {
+        let base=string_addr(s);
+        let i:uint64_t=0;
+        while mmio_read8(base+i) != 0 {
+            uart_putc(mmio_read8(base+i));
+            i=i+1;
+        }
+    }
+}
+function print_u64(v:uint64_t):void {
+    if v >= 10 { print_u64(v/10); }
+    uart_putc((unsigned int)(48 + (v % 10)));
+}
+// Panic hook (0.80): the freestanding panic runtime calls this
+// with reason/file/line/col/function/message, then traps if it
+// returns. The kernel prints to the UART and halts in wfi.
+function nix_panic_handler(reason:string,file:string,
+        line:long long,col:long long,func:string,msg:string):void {
+    printz("panic: "); printz(reason);
+    unsafe {
+        if string_addr(msg) != 0 { printz(": "); printz(msg); }
+    }
+    printz("\n  at "); printz(file); printz(":");
+    print_u64((uint64_t)line); printz(":");
+    print_u64((uint64_t)col); printz(" in "); printz(func);
+    printz("\nkernel halted\n");
+    while true { unsafe { asm("wfi"); } }
+}
+function mem_read64(addr:uintptr_t):uint64_t {
+    unsafe { return mmio_read64(addr); }
+}
+function mem_write64(addr:uintptr_t,v:uint64_t):void {
+    unsafe { mmio_write64(addr,v); }
+}
+// Physical page allocator: 64 pages of 4KiB over the asm-reserved
+// heap region, bitmap in one word. Returns 0 when exhausted.
+function alloc_page():uintptr_t {
+    let i:int=0;
+    while i < 64 {
+        let bit:uint64_t=1;
+        bit=bit << (uint64_t)i;
+        if (page_bitmap & bit) == 0 {
+            page_bitmap=page_bitmap | bit;
+            let addr=heapbase() + (uintptr_t)(i*4096);
+            let j:int=0;
+            while j < 512 { mem_write64(addr+(uintptr_t)(j*8),0); j=j+1; }
+            return addr;
+        }
+        i=i+1;
+    }
+    return (uintptr_t)0;
+}
+function free_page(addr:uintptr_t):void {
+    let idx:int=(int)((addr-heapbase())/(uintptr_t)4096);
+    if idx >= 0 && idx < 64 {
+        let bit:uint64_t=1;
+        bit=bit << (uint64_t)idx;
+        page_bitmap=page_bitmap & ~bit;
+    }
+}
+function pages_used():uint64_t {
+    let n:uint64_t=0;let i:int=0;
+    while i < 64 {
+        let bit:uint64_t=1;bit=bit << (uint64_t)i;
+        if (page_bitmap & bit) != 0 { n=n+1; }
+        i=i+1;
+    }
+    return n;
+}
+// Simple bump heap above the page pool (256KiB), 16-byte aligned.
+// No free: labelled demo allocator, page allocator above frees.
+function heap_alloc(bytes:uint64_t):uintptr_t {
+    if heap_next == 0 { heap_next=(uint64_t)heapbase()+262144; }
+    let addr:uint64_t=(heap_next+15) & ~(uint64_t)15;
+    heap_next=addr+bytes;
+    return (uintptr_t)addr;
+}
+// Identity paging: one L1 table, 1GiB blocks. Entry 0 = device
+// (UART/GIC), entry 1 = normal RAM. Table built in Nox; only the
+// system-register sequence is asm glue.
+function paging_init():void {
+    let table=alloc_page();
+    let device:uint64_t=1 + 1024 + 4;
+    let normal:uint64_t=1073741824 + 1 + 1024 + 768;
+    mem_write64(table,device);
+    mem_write64(table+(uintptr_t)8,normal);
+    unsafe { asm("dsb sy"); }
+    mmu_enable(table);
+    printz("paging: identity map on (device+RAM 1GiB blocks)\n");
+}
+function gic_timer_init():void {
+    unsafe {
+        mmio_write32((uintptr_t)134217728,0);
+        mmio_write32((uintptr_t)134217984,1073741824);
+        mmio_write8((uintptr_t)134218782,128);
+        mmio_write32((uintptr_t)134217728,1);
+        mmio_write32((uintptr_t)134283268,255);
+        mmio_write32((uintptr_t)134283264,1);
+    }
+    unsafe { kern_set_vbar(kern_vectors_addr()); }
+    unsafe { timer_period=kern_timer_freq()/100; }
+    timer_arm(timer_period);
+    unsafe { kern_enable_irq(); }
+    printz("gic+timer: 100Hz tick armed\n");
+}
+function irq_handler():void {
+    unsafe {
+        let iar=mmio_read32((uintptr_t)134283276);
+        let id=iar & 1023;
+        if id == 30 {
+            ticks=ticks+1;
+            timer_arm(timer_period);
+        }
+        mmio_write32((uintptr_t)134283280,iar);
+    }
+}
+function yield_task():void {
+    if done { switch_ids(current,3); return; }
+    let from=current;
+    let to=(current+1)%3;
+    current=to;
+    switch_ids(from,to);
+}
+function task_a():void {
+    printz("task A: started\n");
+    while true {
+        count_a=count_a+1;
+        yield_task();
+    }
+}
+function task_b():void {
+    printz("task B: started\n");
+    while true {
+        count_b=count_b+1;
+        yield_task();
+    }
+}
+function uart_getc():unsigned int {
+    unsafe {
+        while (mmio_read32((uintptr_t)150994968) & 16) != 0 { asm("wfi"); }
+        return mmio_read32((uintptr_t)150994944) & 255;
+    }
+}
+function cmd_buf():uintptr_t { return heapbase()+(uintptr_t)524288; }
+function cmd_eq(n:int,word:string):bool {
+    unsafe {
+        let base=string_addr(word);
+        let i:int=0;
+        while mmio_read8(base+(uint64_t)i) != 0 {
+            if i >= n { return false; }
+            if mmio_read8(cmd_buf()+(uint64_t)i) != mmio_read8(base+(uint64_t)i) { return false; }
+            i=i+1;
+        }
+        return i == n;
+    }
+}
+function cmd_prefix(n:int,word:string):bool {
+    unsafe {
+        let base=string_addr(word);
+        let i:int=0;
+        while mmio_read8(base+(uint64_t)i) != 0 {
+            if i >= n { return false; }
+            if mmio_read8(cmd_buf()+(uint64_t)i) != mmio_read8(base+(uint64_t)i) { return false; }
+            i=i+1;
+        }
+        return true;
+    }
+}
+function shell_task():void {
+    printz("shell: help/echo/ticks/tasks/pages/panic/exit\n");
+    while true {
+        printz("Nox> ");
+        let nlen:int=0;
+        let reading:bool=true;
+        while reading {
+            let c=uart_getc();
+            if c == 13 || c == 10 {
+                uart_putc(10);
+                reading=false;
+            } else {
+                if nlen < 63 { unsafe { mmio_write8(cmd_buf()+(uint64_t)nlen,c); } nlen=nlen+1; uart_putc(c); }
+            }
+            yield_task();
+        }
+        let handled:bool=false;
+        if cmd_eq(nlen,"help") { handled=true;
+            printz("commands: help echo <text> ticks tasks pages panic exit\n"); }
+        if cmd_eq(nlen,"ticks") { handled=true;
+            printz("ticks="); print_u64(ticks); printz("\n"); }
+        if cmd_eq(nlen,"tasks") { handled=true;
+            printz("A="); print_u64(count_a);
+            printz(" B="); print_u64(count_b); printz("\n"); }
+        if cmd_eq(nlen,"pages") { handled=true;
+            printz("pages_used="); print_u64(pages_used()); printz("\n"); }
+        if nlen > 5 && cmd_prefix(nlen,"echo ") { handled=true;
+            let i:int=5;
+            while i < nlen { unsafe { uart_putc(mmio_read8(cmd_buf()+(uint64_t)i)); } i=i+1; }
+            printz("\n"); }
+        if cmd_eq(nlen,"panic") { handled=true;
+            panic("shell requested panic"); }
+        if cmd_eq(nlen,"exit") { handled=true;
+            printz("bye\n"); done=true; yield_task(); }
+        if !handled && nlen > 0 { printz("unknown command\n"); }
+    }
+}
+function spawn(id:int):void {
+    let top:uintptr_t=(uintptr_t)0; unsafe { top=kern_task_stack_top(id); }
+    let frame=top-(uintptr_t)96;
+    let entry:uintptr_t=(uintptr_t)0; unsafe { entry=kern_entry_addr(id); } mem_write64(frame+(uintptr_t)88,(uint64_t)entry);
+unsafe { kern_set_sp(id,(uint64_t)frame); }
+}
+function kernel():int {
+    printz("Nox kernel 0.122.0 (aarch64 virt, pure Nox + asm glue)\n");
+    paging_init();
+    let probe=heap_alloc(64);
+    mem_write64(probe,42);
+    printz("heap: probe=");
+    print_u64(mem_read64(probe));
+    printz("\n");
+    gic_timer_init();
+    spawn(0); spawn(1); spawn(2);
+    current=0;
+    printz("scheduler: 3 tasks, cooperative yield + timer tick\n");
+    switch_ids(3,0);
+    printz("kernel: shell exited, ticks=");
+    print_u64(ticks);
+    printz("\nNox-KERNEL-OK\n");
+    return 36;
+}

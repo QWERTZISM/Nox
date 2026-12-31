@@ -1,0 +1,601 @@
+// SPDX-License-Identifier: MIT
+// nx-json: jq-subset filter dogfooding std/nx/json.nx.
+//
+//   nx-json [-r] [-c] [-e] FILTER [FILE]
+//   -r raw string output (strings unquoted)
+//   -c compact output (default: 2-space pretty)
+//   -e exit 1 when the last output is false or null
+//
+// Filter subset (labelled; not full jq):
+//   .                 identity
+//   .field .a.b       object field (missing/null -> null)
+//   .["field"]        quoted field
+//   .[0] .[-1] .a[2]  array index (out of range -> null)
+//   .[] .a[]          iterate array items / object values
+//   length            string/array/object length,
+//                     number absolute value, null -> 0
+//   keys              sorted object keys / array indices
+//   type              "null"/"boolean"/"number"/"string"/
+//                     "array"/"object"
+//   A | B             pipe stages (each stage above)
+// No arithmetic, construction, functions, variables,
+// recursion (..), optional (?), or string interpolation.
+// Input is ONE JSON value from FILE or stdin (jq's
+// stream of values is not supported); stdin is read
+// line-wise and rejoined, which is exact for JSON text
+// (raw newlines cannot occur inside strings).
+// Exit codes: 0 ok, 1 -e false/null last output,
+// 2 usage, 3 input read/parse error, 5 filter error
+// (jq-compatible for the last two classes it defines).
+import "std:nx/json";
+import "std:fs";
+import "std:nx/sys";
+
+// ---- emitter (jq-shaped spacing) ---------------------
+
+function json_emit(value:PyJsonValue,compact:bool,
+        level:long long):String {
+    if value.kind==0 {return String.from("null");}
+    if value.kind==1 {
+        if value.bool_value {
+            return String.from("true");
+        }
+        return String.from("false");
+    }
+    if value.kind==2 {
+        let out=String();
+        out.append_i64(value.int_value);
+        return move out;
+    }
+    if value.kind==3 {
+        return json_dumps(value.clone());
+    }
+    if value.kind==4 {
+        return json_dumps_utf8(value.clone());
+    }
+    if value.length()==0 {
+        if value.kind==5 {return String.from("[]");}
+        return String.from("{}");
+    }
+    let out=String();
+    if value.kind==5 {out.append("[");}else {
+        out.append("{");
+    }
+    for i in range(0,value.length()) {
+        if i>0 {out.append(",");}
+        if !compact {
+            out.append("\n");
+            out.append_repeat("  ",level+1);
+        }
+        if value.kind==6 {
+            let key_opt=value.key_at(i);
+            let key=key_opt.take();
+            let key_text=json_dumps_utf8(
+                json_string(move key));
+            out.append(key_text.to_string());
+            out.append(":");
+            if !compact {out.append(" ");}
+        }
+        let item_opt=value.value_at(i);
+        let item=item_opt.take();
+        let rendered=json_emit(move item,compact,
+            level+1);
+        out.append(rendered.to_string());
+    }
+    if !compact {
+        out.append("\n");
+        out.append_repeat("  ",level);
+    }
+    if value.kind==5 {out.append("]");}else {
+        out.append("}");
+    }
+    return move out;
+}
+
+// ---- filter evaluation -------------------------------
+// Values flow as Vector<PyJsonValue>; a stage maps each
+// input to zero or more outputs. Errors set a message
+// in the returned pair shape via a module-level style
+// holder class (no globals in Nox).
+
+class FilterResult {
+    public let values:Vector<PyJsonValue>;
+    public let error:String;
+    public constructor(values:Vector<PyJsonValue>,
+            error:String) {
+        self.values=move values;
+        self.error=move error;
+    }
+    public function take_values():Vector<PyJsonValue> {
+        let out=Vector<PyJsonValue>();
+        while self.values.length()>0 {
+            out.push(self.values.remove(0));
+        }
+        return move out;
+    }
+}
+
+function json_type_name(kind:long long):string {
+    if kind==0 {return "null";}
+    if kind==1 {return "boolean";}
+    if kind==2 || kind==3 {return "number";}
+    if kind==4 {return "string";}
+    if kind==5 {return "array";}
+    return "object";
+}
+
+function json_apply_field(value:PyJsonValue,key:string)
+        :FilterResult {
+    let out=Vector<PyJsonValue>();
+    if value.kind==0 {
+        out.push(json_null());
+        return FilterResult(move out,String());
+    }
+    if value.kind!=6 {
+        let msg=String.from("cannot index ");
+        msg.append(json_type_name(value.kind));
+        msg.append(" with \"");
+        msg.append(key);
+        msg.append("\"");
+        return FilterResult(move out,move msg);
+    }
+    let found=value.get(key);
+    if found.is_none() {
+        out.push(json_null());
+        return FilterResult(move out,String());
+    }
+    out.push(found.take());
+    return FilterResult(move out,String());
+}
+
+function json_apply_index(value:PyJsonValue,
+        index:long long):FilterResult {
+    let out=Vector<PyJsonValue>();
+    if value.kind==0 {
+        out.push(json_null());
+        return FilterResult(move out,String());
+    }
+    if value.kind!=5 {
+        let msg=String.from("cannot index ");
+        msg.append(json_type_name(value.kind));
+        return FilterResult(move out,move msg);
+    }
+    let at=index;
+    if at<0 {at=at+value.length();}
+    if at<0 || at>=value.length() {
+        out.push(json_null());
+        return FilterResult(move out,String());
+    }
+    let item_opt=value.at(at);
+    out.push(item_opt.take());
+    return FilterResult(move out,String());
+}
+
+function json_apply_iterate(value:PyJsonValue)
+        :FilterResult {
+    let out=Vector<PyJsonValue>();
+    if value.kind!=5 && value.kind!=6 {
+        let msg=String.from("cannot iterate over ");
+        msg.append(json_type_name(value.kind));
+        return FilterResult(move out,move msg);
+    }
+    for i in range(0,value.length()) {
+        let item_opt=value.value_at(i);
+        out.push(item_opt.take());
+    }
+    return FilterResult(move out,String());
+}
+
+function json_apply_builtin(value:PyJsonValue,
+        name:string):FilterResult {
+    let out=Vector<PyJsonValue>();
+    if name=="length" {
+        if value.kind==0 {
+            out.push(json_int(0));
+            return FilterResult(move out,String());
+        }
+        if value.kind==2 {
+            let v=value.int_value;
+            if v<0 {v=0-v;}
+            out.push(json_int(v));
+            return FilterResult(move out,String());
+        }
+        if value.kind==3 {
+            let v=value.double_value;
+            if v<0.0 {v=0.0-v;}
+            out.push(json_double(v));
+            return FilterResult(move out,String());
+        }
+        if value.kind==4 {
+            // jq counts Unicode code points; count
+            // non-continuation UTF-8 bytes.
+            let text_r=value.as_string();
+            let text=text_r.take();
+            let count:long long=0;
+            for i in range(0,text.length()) {
+                let b=text.byte_at(i);
+                if b<128 || b>=192 {
+                    count=count+1;
+                }
+            }
+            out.push(json_int(count));
+            return FilterResult(move out,String());
+        }
+        if value.kind==5 || value.kind==6 {
+            out.push(json_int(value.length()));
+            return FilterResult(move out,String());
+        }
+        return FilterResult(move out,
+            String.from("boolean has no length"));
+    }
+    if name=="keys" {
+        let keys=json_array();
+        if value.kind==5 {
+            for i in range(0,value.length()) {
+                keys.append(json_int(i));
+            }
+            out.push(move keys);
+            return FilterResult(move out,String());
+        }
+        if value.kind==6 {
+            let names=value.keys_clone();
+            // Byte-sort (jq sorts by code point; equal
+            // for valid UTF-8).
+            let sorted=Vector<string>();
+            while names.length()>0 {
+                let name=names.remove(0);
+                sorted.push(name.to_string());
+            }
+            sorted.sort();
+            for i in range(0,sorted.length()) {
+                keys.append(json_string(
+                    String.from(sorted.at(i))));
+            }
+            out.push(move keys);
+            return FilterResult(move out,String());
+        }
+        let msg=String.from("cannot get keys of ");
+        msg.append(json_type_name(value.kind));
+        return FilterResult(move out,move msg);
+    }
+    // type
+    out.push(json_string(String.from(
+        json_type_name(value.kind))));
+    return FilterResult(move out,String());
+}
+
+// Parse and apply one path stage like .a[0].b[] or .
+// Returns outputs plus an error message (empty = ok).
+function json_apply_path(value:PyJsonValue,stage:string)
+        :FilterResult {
+    let current=Vector<PyJsonValue>();
+    current.push(move value);
+    let error=String();
+    let n=(long long)len(stage);
+    let i:long long=1;  // skip leading '.'
+    if n==1 {return FilterResult(move current,String());}
+    while i<n {
+        if error.length()>0 {
+            return FilterResult(move current,move error);
+        }
+        let next=Vector<PyJsonValue>();
+        if stage[i]==46 || (i==1 && stage[i]!=91) {
+            // .field (the first segment follows the
+            // leading dot directly)
+            if stage[i]==46 {i=i+1;}
+            let begin=i;
+            while i<n && stage[i]!=46 && stage[i]!=91 {
+                let b=stage[i];
+                let ident=(b>=65 && b<=90)
+                    || (b>=97 && b<=122)
+                    || (b>=48 && b<=57) || b==95
+                    || b>=128;
+                if !ident {
+                    return FilterResult(move current,
+                        String.from(
+                            "unsupported filter syntax"));
+                }
+                i=i+1;
+            }
+            if i==begin {
+                return FilterResult(move current,String.from("syntax error in filter"));
+            }
+            let key=substr(stage,begin,i);
+            while current.length()>0 {
+                let item=current.remove(0);
+                let produced=json_apply_field(
+                    move item,key);
+                if produced.error.length()>0
+                    && error.length()==0 {
+                    error.append(
+                        produced.error.to_string());
+                }
+                next.extend(produced.take_values());
+            }
+        }else {
+            if stage[i]!=91 {
+                return FilterResult(move current,String.from("syntax error in filter"));
+            }
+            // [ ... ]
+            i=i+1;
+            if i<n && stage[i]==93 {
+                i=i+1;
+                while current.length()>0 {
+                    let item=current.remove(0);
+                    let produced=json_apply_iterate(
+                        move item);
+                    if produced.error.length()>0
+                        && error.length()==0 {
+                        error.append(
+                            produced.error.to_string());
+                    }
+                    next.extend(produced.take_values());
+                }
+            }else {
+                if i<n && stage[i]==34 {
+                    // ["field"]: scan to closing quote,
+                    // honoring backslash escapes, then
+                    // decode via the JSON parser.
+                    let begin=i;
+                    i=i+1;
+                    let closed=false;
+                    while i<n {
+                        if stage[i]==92 {i=i+2;continue;}
+                        if stage[i]==34 {
+                            closed=true;
+                            break;
+                        }
+                        i=i+1;
+                    }
+                    if !closed || i+1>=n
+                        || stage[i+1]!=93 {
+                        return FilterResult(move current,String.from("syntax error in filter"));
+                    }
+                    let quoted=substr(stage,begin,i+1);
+                    i=i+2;
+                    let parsed=json_loads(quoted);
+                    if parsed.is_err() {
+                        let _pos=parsed.unwrap_err();
+                        return FilterResult(move current,String.from("syntax error in filter"));
+                    }
+                    let key_value=parsed.take();
+                    let key_r=key_value.as_string();
+                    let key_owned=key_r.take();
+                    let key=key_owned.to_string();
+                    while current.length()>0 {
+                        let item=current.remove(0);
+                        let produced=json_apply_field(
+                            move item,key);
+                        if produced.error.length()>0
+                            && error.length()==0 {
+                            error.append(
+                                produced.error.to_string());
+                        }
+                        next.extend(produced.take_values());
+                    }
+                }else {
+                    let negative=false;
+                    if i<n && stage[i]==45 {
+                        negative=true;
+                        i=i+1;
+                    }
+                    let begin=i;
+                    let index:long long=0;
+                    while i<n && stage[i]>=48
+                        && stage[i]<=57 {
+                        index=index*10
+                            +((long long)stage[i]-48);
+                        i=i+1;
+                    }
+                    if i==begin || i>=n
+                        || stage[i]!=93 {
+                        return FilterResult(move current,String.from("syntax error in filter"));
+                    }
+                    i=i+1;
+                    if negative {index=0-index;}
+                    while current.length()>0 {
+                        let item=current.remove(0);
+                        let produced=json_apply_index(
+                            move item,index);
+                        if produced.error.length()>0
+                            && error.length()==0 {
+                            error.append(
+                                produced.error.to_string());
+                        }
+                        next.extend(produced.take_values());
+                    }
+                }
+            }
+        }
+        current.extend(move next);
+    }
+    return FilterResult(move current,move error);
+}
+
+function json_trim(text:string):string {
+    let n=(long long)len(text);
+    let lo:long long=0;
+    let hi=n;
+    while lo<hi && (text[lo]==32 || text[lo]==9) {
+        lo=lo+1;
+    }
+    while hi>lo && (text[hi-1]==32 || text[hi-1]==9) {
+        hi=hi-1;
+    }
+    return substr(text,lo,hi);
+}
+
+function json_run():int {
+    let raw=false;
+    let compact=false;
+    let exit_status=false;
+    let filter="";
+    let have_filter=false;
+    let file="";
+    let have_file=false;
+    let i:int=1;
+    while i<argc() {
+        let arg_text=arg(i);
+        i=i+1;
+        if !have_filter && len(arg_text)>1
+            && arg_text[0]==45 && arg_text!="--" {
+            let bad=false;
+            for j in range(1,(long long)len(arg_text)) {
+                let flag=arg_text[j];
+                if flag==114 {raw=true;}
+                if flag==99 {compact=true;}
+                if flag==101 {exit_status=true;}
+                if flag!=114 && flag!=99 && flag!=101 {
+                    bad=true;
+                }
+            }
+            if bad {
+                let _n=sys_stderr_write(
+                    "usage: nx-json [-rce] FILTER [FILE]\n");
+                return 2;
+            }
+            continue;
+        }
+        if !have_filter {
+            if arg_text=="--" {continue;}
+            filter=arg_text;
+            have_filter=true;
+            continue;
+        }
+        if have_file {
+            let _n=sys_stderr_write(
+                "usage: nx-json [-rce] FILTER [FILE]\n");
+            return 2;
+        }
+        file=arg_text;
+        have_file=true;
+    }
+    if !have_filter {
+        let _n=sys_stderr_write(
+            "usage: nx-json [-rce] FILTER [FILE]\n");
+        return 2;
+    }
+    let input=String();
+    if have_file {
+        let read=read_text(file,67108864);
+        if read.is_err() {
+            let code=read.unwrap_err();
+            let msg=String.from("error: cannot read ");
+            msg.append(file);
+            msg.append(" (errno ");
+            msg.append_i64((long long)code);
+            msg.append(")\n");
+            let _n=sys_stderr_write(msg.to_string());
+            return 3;
+        }
+        input.append(read.take());
+    }else {
+        while true {
+            let line_opt=sys_stdin_readline();
+            if line_opt.is_none() {break;}
+            let line=line_opt.take();
+            input.append(line.to_string());
+            input.append("\n");
+        }
+    }
+    let parsed=json_loads(input.to_string());
+    if parsed.is_err() {
+        let position=parsed.unwrap_err()-1;
+        let msg=String.from("error: parse error at byte ");
+        msg.append_i64(position);
+        msg.append("\n");
+        let _n=sys_stderr_write(msg.to_string());
+        return 3;
+    }
+    let error=String();
+    let current=Vector<PyJsonValue>();
+    current.push(parsed.take());
+    // Split filter into pipe stages.
+    let stages=Vector<string>();
+    let stage_begin:long long=0;
+    let filter_len=(long long)len(filter);
+    for pos in range(0,filter_len+1) {
+        if pos==filter_len || filter[pos]==124 {
+            stages.push(json_trim(substr(filter,
+                stage_begin,pos)));
+            stage_begin=pos+1;
+        }
+    }
+    for s in range(0,stages.length()) {
+        let stage=stages.at(s);
+        if len(stage)==0 {
+            error.append("syntax error in filter");
+            break;
+        }
+        let next=Vector<PyJsonValue>();
+        while current.length()>0 {
+            let item=current.remove(0);
+            if stage=="length" || stage=="keys"
+                || stage=="type" {
+                let produced=json_apply_builtin(
+                    move item,stage);
+                if produced.error.length()>0
+                    && error.length()==0 {
+                    error.append(
+                        produced.error.to_string());
+                }
+                next.extend(produced.take_values());
+            }else {
+                if stage[0]!=46 {
+                    if error.length()==0 {
+                        error.append(
+                            "unsupported filter stage");
+                    }
+                    let dropped=move item;
+                }else {
+                    let produced=json_apply_path(
+                        move item,stage);
+                    if produced.error.length()>0
+                        && error.length()==0 {
+                        error.append(
+                            produced.error.to_string());
+                    }
+                    next.extend(produced.take_values());
+                }
+            }
+        }
+        current.extend(move next);
+        if error.length()>0 {break;}
+    }
+    if error.length()>0 {
+        let msg=String.from("error: ");
+        msg.append(error.to_string());
+        msg.append("\n");
+        let _n=sys_stderr_write(msg.to_string());
+        return 5;
+    }
+    let last_false_or_null=false;
+    let any_output=false;
+    while current.length()>0 {
+        let item=current.remove(0);
+        any_output=true;
+        last_false_or_null=item.kind==0
+            || (item.kind==1 && !item.bool_value);
+        if raw && item.kind==4 {
+            let text_r=item.as_string();
+            let text=text_r.take();
+            let out=String();
+            out.append(text.to_string());
+            out.append("\n");
+            let _n=sys_stdout_write(out.to_string());
+            let dropped=move item;
+        }else {
+            let rendered=json_emit(move item,compact,0);
+            rendered.append("\n");
+            let _n=sys_stdout_write(
+                rendered.to_string());
+        }
+    }
+    if exit_status && (!any_output
+        || last_false_or_null) {
+        return 1;
+    }
+    return 0;
+}
+
+set_exit_code(json_run());

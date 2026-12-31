@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: MIT
+// Bundled BCrypt declarations from the documented API.
+#ifndef _NIX_BCRYPT_H
+#define _NIX_BCRYPT_H
+#include <windows.h>
+typedef void *BCRYPT_HANDLE;
+typedef void *BCRYPT_ALG_HANDLE;
+typedef void *BCRYPT_HASH_HANDLE;
+typedef void *BCRYPT_KEY_HANDLE;
+typedef long NTSTATUS;
+#define BCRYPT_SHA256_ALGORITHM L"SHA256"
+#define BCRYPT_SHA1_ALGORITHM L"SHA1"
+#define BCRYPT_MD5_ALGORITHM L"MD5"
+#define BCRYPT_RNG_ALGORITHM L"RNG"
+#define BCRYPT_USE_SYSTEM_PREFERRED_RNG 0x00000002
+NTSTATUS WINAPI BCryptOpenAlgorithmProvider(BCRYPT_ALG_HANDLE *,
+                                            LPCWSTR, LPCWSTR, ULONG);
+NTSTATUS WINAPI BCryptCloseAlgorithmProvider(BCRYPT_ALG_HANDLE, ULONG);
+NTSTATUS WINAPI BCryptCreateHash(BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE *,
+                                 PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+NTSTATUS WINAPI BCryptHashData(BCRYPT_HASH_HANDLE, PUCHAR, ULONG, ULONG);
+NTSTATUS WINAPI BCryptFinishHash(BCRYPT_HASH_HANDLE, PUCHAR, ULONG, ULONG);
+NTSTATUS WINAPI BCryptDestroyHash(BCRYPT_HASH_HANDLE);
+NTSTATUS WINAPI BCryptGenRandom(BCRYPT_ALG_HANDLE, PUCHAR, ULONG, ULONG);
+#endif

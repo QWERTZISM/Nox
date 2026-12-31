@@ -1,0 +1,682 @@
+// SPDX-License-Identifier: MIT
+// Barrier / CountDownLatch / Semaphore (item 13 tranche B;
+// clean-room Nox design, Blood not executed or copied).
+// These were absent from std/sync.nx and std/sync_go.nx
+// (WaitGroup/Once/Pool/SyncMap live there); a Python-shaped
+// PySemaphore exists separately in std/nx/threading.nx, this
+// module is the native clone-sharing surface like Mutex and
+// WaitGroup: clone() shares the same state, the last drop
+// frees it, and every handle is Send+Sync because all state
+// sits behind a seam lock + condition variable with an
+// atomic refcount. Hosted only (links std/nx_host.o, like
+// std/sync.nx). Importing this module also imports
+// std/sync.nx (AtomicLong, Mutex, assert_send, ...).
+//
+// Waiting is a real condition-variable wait (nx2_cond_wait
+// releases the seam lock atomically with parking and
+// reacquires it before returning), never polling: the
+// predicate is always rechecked under the lock, so no
+// wakeup can be lost and spurious wakeups are harmless.
+// Blocking caveat, same as Mutex: wait()/acquire() block
+// the OS thread, so inside a fiber they block that worker;
+// a Barrier whose parties exceed the fiber worker count
+// deadlocks until a timeout breaks it. Use OS threads
+// (std/thread_job.nx) or enough workers. A panic in a
+// waiting thread kills the process (panic contract), it
+// does not break the barrier for the others.
+//
+// Fallible operations return must-use Result<_,long long>
+// with the sync_err_* codes below (discarding one is a
+// compile error); expected contention outcomes that are
+// not errors (latch/semaphore timeout) return bool.
+// Timeouts are milliseconds; timeout_ms < 0 waits forever,
+// 0 is a pure try, and values above 10^12 ms are clamped
+// to 10^12 ms so deadline arithmetic cannot overflow.
+import "sync.nx";
+import "outcome.nx";
+
+function sync_err_timeout():long long {return 1;}
+function sync_err_broken():long long {return 2;}
+function sync_err_invalid():long long {return 3;}
+function sync_err_overflow():long long {return 4;}
+
+// ---- internal helpers (barri_ = barrier internal) ----
+// Unsafe audit: 19 unsafe blocks and 6 unsafe Send/Sync
+// impls in this module (std/typed_arena.nx has none).
+// The unsafe blocks are exactly: lock
+// acquire/release, cond new/wait/notify/free, lock free,
+// and the atomic refcount add in clone/destructor (the
+// synci_* substrate from std/sync.nx carries its own).
+function barri_lock(lock_id:int):void {
+    let r:int=0;
+    unsafe {r=nx2_lock_acquire(lock_id,-1);}
+    if r!=0 {synci_trap();}
+}
+function barri_unlock(lock_id:int):void {
+    unsafe {let _r=nx2_lock_release(lock_id);}
+}
+// Caller must hold lock_id; returns holding it again.
+function barri_cond_wait(cond_id:int,lock_id:int,
+                         timeout_ms:long long):void {
+    unsafe {
+        let _r=nx2_cond_wait(cond_id,lock_id,timeout_ms);
+    }
+}
+function barri_notify_all(cond_id:int):void {
+    unsafe {let _r=nx2_cond_notify(cond_id,1);}
+}
+function barri_now_ms():long long {
+    return time_monotonic_ns()/1000000;
+}
+function barri_deadline(timeout_ms:long long):long long {
+    if timeout_ms<0 {return -1;}
+    let clamped=timeout_ms;
+    if clamped>1000000000000 {clamped=1000000000000;}
+    return barri_now_ms()+clamped;
+}
+// Milliseconds left, -1 unbounded, <=0 expired.
+function barri_remaining(deadline:long long):long long {
+    if deadline<0 {return -1;}
+    return deadline-barri_now_ms();
+}
+// Item 26 containment: lock/cond creation and freeing
+// used to be free helpers taking a raw state address
+// (barri_new_lock_cond / barri_free_lock_cond), callable
+// from safe code with a forged address (demonstrated
+// SIGSEGV in barri_free_lock_cond). They are now private
+// methods on each class below, operating only on
+// self.state at that class's fixed offsets; the state
+// itself is only ever minted by the private-constructor
+// classes' try_new/with_max. The remaining barri_*
+// helpers take seam lock/cond ids, which the seam
+// table-validates (a forged id traps, never derefs).
+
+// ---- Barrier: cyclic, N parties, reusable across phases
+// wait()/wait_timeout() arrive at the current phase and
+// park until all parties arrive; exactly one caller per
+// completed phase (the last arrival) gets leader=true,
+// everyone gets the phase number they completed (phases
+// start at 0). The barrier is then immediately reusable
+// for the next phase; a fast thread may arrive at phase
+// p+1 while a slow thread has not yet returned from
+// phase p, and the slow thread still reports phase p
+// success (completion is judged by its own phase number,
+// never by later state).
+//
+// Broken semantics (labelled, Java/Python-shaped): if a
+// wait_timeout() expires before its phase completes, the
+// barrier BREAKS: that caller gets Err(sync_err_timeout),
+// every other waiter of the phase gets
+// Err(sync_err_broken), and every later wait() fails
+// immediately with Err(sync_err_broken) without arriving,
+// until reset() is called. abort() breaks the current
+// phase the same way (all waiters Err(broken)). reset()
+// abandons the current phase (its waiters, if any, get
+// Err(broken); waiters of already-completed phases still
+// succeed), clears the broken state and the arrival
+// count, and advances to a fresh phase number, so phase
+// numbers are never reused. wait_timeout(0) is not a
+// non-committal try: it still arrives, and if it is not
+// the last arrival it times out at once and breaks the
+// barrier as above (there is no try_wait; arrival is a
+// commitment). parties==1 never parks:
+// every wait is its own phase and returns leader=true.
+// Phase is a checked i64; overflowing it traps (2^63
+// phases is not reachable in practice, labelled).
+struct BarrierWait {
+    leader:bool;
+    phase:long long;
+}
+
+// State words: refs, parties, arrived, phase,
+// broken_phase (-1 = not broken), lock, cond, breaks.
+class Barrier {
+    private let state:long long;
+    private constructor() {self.state=0;}
+    public static function try_new(parties:long long)
+            :Result<Barrier,long long> {
+        if parties<1 {
+            return Result<Barrier,long long>.err(
+                sync_err_invalid());
+        }
+        let barrier=Barrier();
+        barrier.state=synci_state_new(8);
+        synci_set_word(barrier.state,0,1);
+        synci_set_word(barrier.state,8,parties);
+        synci_set_word(barrier.state,32,-1);
+        barrier.init_lock_cond();
+        return Result<Barrier,long long>.ok(move barrier);
+    }
+    // Panics when parties < 1; try_new reports it instead.
+    public static function new(parties:long long):Barrier {
+        let made=Barrier.try_new(parties);
+        if made.is_err() {
+            panic("Barrier parties must be at least 1");
+        }
+        return made.take();
+    }
+    public const function clone():Barrier {
+        unsafe {let _old=nx2_atomic_add_addr(self.state,1);}
+        let barrier=Barrier();
+        barrier.state=self.state;
+        return move barrier;
+    }
+    public const function strong_count():long long {
+        unsafe {return nx2_atomic_add_addr(self.state,0);}
+    }
+    private const function lock_id():int {
+        return (int)synci_word(self.state,40);
+    }
+    private const function cond_id():int {
+        return (int)synci_word(self.state,48);
+    }
+    private function init_lock_cond():void {
+        let lock_id:int=0;
+        let cond_id:int=0;
+        unsafe {
+            lock_id=nx2_lock_new(0);
+            cond_id=nx2_cond_new();
+        }
+        if lock_id<0 || cond_id<0 {synci_trap();}
+        synci_set_word(self.state,40,(long long)lock_id);
+        synci_set_word(self.state,48,(long long)cond_id);
+    }
+    private function free_lock_cond():void {
+        unsafe {
+            let _a=nx2_cond_free((int)synci_word(
+                self.state,48));
+            let _b=nx2_lock_free((int)synci_word(
+                self.state,40));
+            let _c=nx2_box_free(self.state);
+        }
+    }
+    public const function parties():long long {
+        return synci_word(self.state,8);
+    }
+    // Current phase number (the one arrivals join now).
+    public const function phase():long long {
+        barri_lock(self.lock_id());
+        let phase=synci_word(self.state,24);
+        barri_unlock(self.lock_id());
+        return phase;
+    }
+    // Arrivals parked in the current phase. While broken
+    // this keeps the abandoned phase's arrival count
+    // until reset(); the leader never counts (it leaves).
+    public const function n_waiting():long long {
+        barri_lock(self.lock_id());
+        let arrived=synci_word(self.state,16);
+        barri_unlock(self.lock_id());
+        return arrived;
+    }
+    public const function is_broken():bool {
+        barri_lock(self.lock_id());
+        let broken=synci_word(self.state,32)
+            ==synci_word(self.state,24);
+        barri_unlock(self.lock_id());
+        return broken;
+    }
+    // How many times a timeout or abort broke the barrier.
+    public const function breaks():long long {
+        barri_lock(self.lock_id());
+        let breaks=synci_word(self.state,56);
+        barri_unlock(self.lock_id());
+        return breaks;
+    }
+    public const function wait()
+            :Result<BarrierWait,long long> {
+        return self.wait_timeout(-1);
+    }
+    public const function wait_timeout(timeout_ms:long long)
+            :Result<BarrierWait,long long> {
+        barri_lock(self.lock_id());
+        let phase=synci_word(self.state,24);
+        if synci_word(self.state,32)==phase {
+            barri_unlock(self.lock_id());
+            return Result<BarrierWait,long long>.err(
+                sync_err_broken());
+        }
+        let arrived=synci_word(self.state,16)+1;
+        if arrived>=synci_word(self.state,8) {
+            // Last arrival: complete the phase and release
+            // every waiter. Arrivals reset before the phase
+            // advances, both under the lock, so the next
+            // phase starts empty however threads interleave.
+            synci_set_word(self.state,16,0);
+            synci_set_word(self.state,24,phase+1);
+            barri_notify_all(self.cond_id());
+            barri_unlock(self.lock_id());
+            return Result<BarrierWait,long long>.ok(
+                BarrierWait(true,phase));
+        }
+        synci_set_word(self.state,16,arrived);
+        let deadline=barri_deadline(timeout_ms);
+        while true {
+            if synci_word(self.state,24)!=phase {
+                // Our phase completed. A break recorded
+                // for a later phase does not revoke it;
+                // a break of our phase keeps phase equal
+                // and is handled below.
+                if synci_word(self.state,32)==phase {
+                    barri_unlock(self.lock_id());
+                    return Result<BarrierWait,
+                        long long>.err(sync_err_broken());
+                }
+                barri_unlock(self.lock_id());
+                return Result<BarrierWait,long long>.ok(
+                    BarrierWait(false,phase));
+            }
+            if synci_word(self.state,32)==phase {
+                barri_unlock(self.lock_id());
+                return Result<BarrierWait,long long>.err(
+                    sync_err_broken());
+            }
+            let remaining=barri_remaining(deadline);
+            if remaining==0 || (deadline>=0
+                    && remaining<0) {
+                // Timeout breaks the barrier (see header).
+                synci_set_word(self.state,32,phase);
+                synci_set_word(self.state,56,
+                    synci_word(self.state,56)+1);
+                barri_notify_all(self.cond_id());
+                barri_unlock(self.lock_id());
+                return Result<BarrierWait,long long>.err(
+                    sync_err_timeout());
+            }
+            barri_cond_wait(self.cond_id(),self.lock_id(),
+                remaining);
+        }
+        // Unreachable: the loop only exits by returning.
+        synci_trap();
+        return Result<BarrierWait,long long>.err(
+            sync_err_broken());
+    }
+    // Break the current phase now: its waiters and every
+    // later wait fail with Err(broken) until reset().
+    // Breaking an already-broken barrier is a no-op.
+    public const function abort():void {
+        barri_lock(self.lock_id());
+        let phase=synci_word(self.state,24);
+        if synci_word(self.state,32)!=phase {
+            synci_set_word(self.state,32,phase);
+            synci_set_word(self.state,56,
+                synci_word(self.state,56)+1);
+            barri_notify_all(self.cond_id());
+        }
+        barri_unlock(self.lock_id());
+    }
+    // Abandon the current phase and start a fresh one:
+    // current waiters get Err(broken), the broken state
+    // clears, arrivals reset, phase advances by one.
+    // Safe to call when healthy (waiters are broken) or
+    // broken (the normal recovery path); calling it while
+    // other threads keep arriving is a caller race the
+    // phase numbers make observable, not memory-unsafe.
+    public const function reset():void {
+        barri_lock(self.lock_id());
+        let phase=synci_word(self.state,24);
+        if synci_word(self.state,16)>0
+                && synci_word(self.state,32)!=phase {
+            synci_set_word(self.state,32,phase);
+        }
+        synci_set_word(self.state,16,0);
+        synci_set_word(self.state,24,phase+1);
+        barri_notify_all(self.cond_id());
+        barri_unlock(self.lock_id());
+    }
+    destructor() {
+        if self.state==0 {return;}
+        let old:long long=0;
+        unsafe {old=nx2_atomic_add_addr(self.state,-1);}
+        if old==1 {
+            self.free_lock_cond();
+        }
+    }
+}
+unsafe impl Send for Barrier;
+unsafe impl Sync for Barrier;
+
+// ---- CountDownLatch: one-shot countdown gate ----
+// count_down() decrements toward zero and opens the gate
+// at zero, releasing every waiter; extra count_down()
+// calls at zero return false and never underflow (labelled
+// divergence from WaitGroup, whose negative counter
+// panics: a latch count is fixed at construction, so an
+// extra countdown is a benign observable, not corruption).
+// The latch is one-shot: there is no reset/rearm, create a
+// new latch for the next gate (labelled remainder; a
+// reusable gate is Barrier, a reusable counter is
+// WaitGroup). wait_timeout() returning false does not
+// disturb the latch; later countdowns still open it.
+// State words: refs, count, initial, lock, cond.
+class CountDownLatch {
+    private let state:long long;
+    private constructor() {self.state=0;}
+    public static function try_new(count:long long)
+            :Result<CountDownLatch,long long> {
+        if count<0 {
+            return Result<CountDownLatch,long long>.err(
+                sync_err_invalid());
+        }
+        let latch=CountDownLatch();
+        latch.state=synci_state_new(5);
+        synci_set_word(latch.state,0,1);
+        synci_set_word(latch.state,8,count);
+        synci_set_word(latch.state,16,count);
+        latch.init_lock_cond();
+        return Result<CountDownLatch,long long>.ok(
+            move latch);
+    }
+    // Panics when count < 0; try_new reports it instead.
+    public static function new(count:long long)
+            :CountDownLatch {
+        let made=CountDownLatch.try_new(count);
+        if made.is_err() {
+            panic("CountDownLatch count must not be negative");
+        }
+        return made.take();
+    }
+    public const function clone():CountDownLatch {
+        unsafe {let _old=nx2_atomic_add_addr(self.state,1);}
+        let latch=CountDownLatch();
+        latch.state=self.state;
+        return move latch;
+    }
+    public const function strong_count():long long {
+        unsafe {return nx2_atomic_add_addr(self.state,0);}
+    }
+    private const function lock_id():int {
+        return (int)synci_word(self.state,24);
+    }
+    private const function cond_id():int {
+        return (int)synci_word(self.state,32);
+    }
+    private function init_lock_cond():void {
+        let lock_id:int=0;
+        let cond_id:int=0;
+        unsafe {
+            lock_id=nx2_lock_new(0);
+            cond_id=nx2_cond_new();
+        }
+        if lock_id<0 || cond_id<0 {synci_trap();}
+        synci_set_word(self.state,24,(long long)lock_id);
+        synci_set_word(self.state,32,(long long)cond_id);
+    }
+    private function free_lock_cond():void {
+        unsafe {
+            let _a=nx2_cond_free((int)synci_word(
+                self.state,32));
+            let _b=nx2_lock_free((int)synci_word(
+                self.state,24));
+            let _c=nx2_box_free(self.state);
+        }
+    }
+    public const function count():long long {
+        barri_lock(self.lock_id());
+        let count=synci_word(self.state,8);
+        barri_unlock(self.lock_id());
+        return count;
+    }
+    public const function initial_count():long long {
+        return synci_word(self.state,16);
+    }
+    public const function is_open():bool {
+        return self.count()==0;
+    }
+    // True when this call decremented; false at zero.
+    public const function count_down():bool {
+        return self.count_down_n(1)==1;
+    }
+    // Decrement by n, clamped at zero: returns how much
+    // the count actually dropped (0 when already open or
+    // n <= 0). Opening the gate wakes every waiter.
+    public const function count_down_n(n:long long)
+            :long long {
+        if n<=0 {return 0;}
+        barri_lock(self.lock_id());
+        let count=synci_word(self.state,8);
+        let dropped=n;
+        if dropped>count {dropped=count;}
+        synci_set_word(self.state,8,count-dropped);
+        if count-dropped==0 && dropped>0 {
+            barri_notify_all(self.cond_id());
+        }
+        barri_unlock(self.lock_id());
+        return dropped;
+    }
+    public const function try_wait():bool {
+        return self.is_open();
+    }
+    // True when the gate opened, false on timeout. A
+    // timeout leaves the latch fully usable.
+    public const function wait_timeout(timeout_ms:long long)
+            :bool {
+        let deadline=barri_deadline(timeout_ms);
+        barri_lock(self.lock_id());
+        while synci_word(self.state,8)>0 {
+            let remaining=barri_remaining(deadline);
+            if deadline>=0 && remaining<=0 {
+                barri_unlock(self.lock_id());
+                return false;
+            }
+            barri_cond_wait(self.cond_id(),self.lock_id(),
+                remaining);
+        }
+        barri_unlock(self.lock_id());
+        return true;
+    }
+    public const function wait():void {
+        let opened=self.wait_timeout(-1);
+        if !opened {synci_trap();}
+    }
+    destructor() {
+        if self.state==0 {return;}
+        let old:long long=0;
+        unsafe {old=nx2_atomic_add_addr(self.state,-1);}
+        if old==1 {
+            self.free_lock_cond();
+        }
+    }
+}
+unsafe impl Send for CountDownLatch;
+unsafe impl Sync for CountDownLatch;
+
+// ---- Semaphore: bounded counting semaphore ----
+// new(permits) is bounded by its initial count (Python
+// BoundedSemaphore shape): release() past the maximum is
+// Err(sync_err_overflow) and changes nothing, which
+// catches double-release bugs instead of silently
+// inflating the pool. with_max(permits,max) separates the
+// initial count from the ceiling. acquire_n/release_n are
+// all-or-nothing. Fairness is NOT guaranteed (labelled):
+// release broadcasts and whichever waiter reacquires the
+// lock first wins, so starvation is possible under
+// contention; there is no FIFO queue and no permit
+// ownership tracking (any thread may release a permit
+// another acquired, like counting semaphores generally).
+// acquire timeout returns false and takes no permit.
+// acquire() on a maximum-0 semaphore traps instead of
+// parking forever on an impossible request (labelled).
+// State words: refs, permits, max, waiters, lock, cond,
+// total acquired, total released.
+class Semaphore {
+    private let state:long long;
+    private constructor() {self.state=0;}
+    public static function try_with_max(permits:long long,
+            maximum:long long):Result<Semaphore,long long> {
+        if permits<0 || maximum<permits {
+            return Result<Semaphore,long long>.err(
+                sync_err_invalid());
+        }
+        let sem=Semaphore();
+        sem.state=synci_state_new(8);
+        synci_set_word(sem.state,0,1);
+        synci_set_word(sem.state,8,permits);
+        synci_set_word(sem.state,16,maximum);
+        sem.init_lock_cond();
+        return Result<Semaphore,long long>.ok(move sem);
+    }
+    public static function try_new(permits:long long)
+            :Result<Semaphore,long long> {
+        return Semaphore.try_with_max(permits,permits);
+    }
+    // Panics on invalid counts; try_new reports instead.
+    public static function new(permits:long long)
+            :Semaphore {
+        let made=Semaphore.try_new(permits);
+        if made.is_err() {
+            panic("Semaphore permits must not be negative");
+        }
+        return made.take();
+    }
+    public static function with_max(permits:long long,
+            maximum:long long):Semaphore {
+        let made=Semaphore.try_with_max(permits,maximum);
+        if made.is_err() {
+            panic("Semaphore maximum below initial permits");
+        }
+        return made.take();
+    }
+    public const function clone():Semaphore {
+        unsafe {let _old=nx2_atomic_add_addr(self.state,1);}
+        let sem=Semaphore();
+        sem.state=self.state;
+        return move sem;
+    }
+    public const function strong_count():long long {
+        unsafe {return nx2_atomic_add_addr(self.state,0);}
+    }
+    private const function lock_id():int {
+        return (int)synci_word(self.state,32);
+    }
+    private const function cond_id():int {
+        return (int)synci_word(self.state,40);
+    }
+    private function init_lock_cond():void {
+        let lock_id:int=0;
+        let cond_id:int=0;
+        unsafe {
+            lock_id=nx2_lock_new(0);
+            cond_id=nx2_cond_new();
+        }
+        if lock_id<0 || cond_id<0 {synci_trap();}
+        synci_set_word(self.state,32,(long long)lock_id);
+        synci_set_word(self.state,40,(long long)cond_id);
+    }
+    private function free_lock_cond():void {
+        unsafe {
+            let _a=nx2_cond_free((int)synci_word(
+                self.state,40));
+            let _b=nx2_lock_free((int)synci_word(
+                self.state,32));
+            let _c=nx2_box_free(self.state);
+        }
+    }
+    public const function permits():long long {
+        barri_lock(self.lock_id());
+        let permits=synci_word(self.state,8);
+        barri_unlock(self.lock_id());
+        return permits;
+    }
+    public const function max_permits():long long {
+        return synci_word(self.state,16);
+    }
+    public const function waiters():long long {
+        barri_lock(self.lock_id());
+        let waiters=synci_word(self.state,24);
+        barri_unlock(self.lock_id());
+        return waiters;
+    }
+    public const function total_acquired():long long {
+        barri_lock(self.lock_id());
+        let total=synci_word(self.state,48);
+        barri_unlock(self.lock_id());
+        return total;
+    }
+    public const function total_released():long long {
+        barri_lock(self.lock_id());
+        let total=synci_word(self.state,56);
+        barri_unlock(self.lock_id());
+        return total;
+    }
+    // All-or-nothing acquire of n permits. n <= 0 or
+    // n > max can never succeed and returns false at once
+    // (even for an unbounded wait, labelled: parking
+    // forever on an impossible request would be a hang,
+    // not backpressure).
+    public const function acquire_n(n:long long,
+            timeout_ms:long long):bool {
+        if n<=0 || n>synci_word(self.state,16) {
+            return false;
+        }
+        let deadline=barri_deadline(timeout_ms);
+        barri_lock(self.lock_id());
+        while synci_word(self.state,8)<n {
+            let remaining=barri_remaining(deadline);
+            if deadline>=0 && remaining<=0 {
+                barri_unlock(self.lock_id());
+                return false;
+            }
+            synci_set_word(self.state,24,
+                synci_word(self.state,24)+1);
+            barri_cond_wait(self.cond_id(),self.lock_id(),
+                remaining);
+            synci_set_word(self.state,24,
+                synci_word(self.state,24)-1);
+        }
+        synci_set_word(self.state,8,
+            synci_word(self.state,8)-n);
+        synci_set_word(self.state,48,
+            synci_word(self.state,48)+n);
+        barri_unlock(self.lock_id());
+        return true;
+    }
+    public const function acquire_timeout(timeout_ms:long long)
+            :bool {
+        return self.acquire_n(1,timeout_ms);
+    }
+    public const function try_acquire():bool {
+        return self.acquire_n(1,0);
+    }
+    public const function acquire():void {
+        let got=self.acquire_n(1,-1);
+        if !got {synci_trap();}
+    }
+    // All-or-nothing release; Err(overflow) and no change
+    // when it would pass the maximum, Err(invalid) for
+    // n <= 0. Ok carries the permit count after release.
+    public const function release_n(n:long long)
+            :Result<long long,long long> {
+        if n<=0 {
+            return Result<long long,long long>.err(
+                sync_err_invalid());
+        }
+        barri_lock(self.lock_id());
+        let permits=synci_word(self.state,8);
+        if n>synci_word(self.state,16)-permits {
+            barri_unlock(self.lock_id());
+            return Result<long long,long long>.err(
+                sync_err_overflow());
+        }
+        synci_set_word(self.state,8,permits+n);
+        synci_set_word(self.state,56,
+            synci_word(self.state,56)+n);
+        barri_notify_all(self.cond_id());
+        barri_unlock(self.lock_id());
+        return Result<long long,long long>.ok(permits+n);
+    }
+    public const function release()
+            :Result<long long,long long> {
+        return self.release_n(1);
+    }
+    destructor() {
+        if self.state==0 {return;}
+        let old:long long=0;
+        unsafe {old=nx2_atomic_add_addr(self.state,-1);}
+        if old==1 {
+            self.free_lock_cond();
+        }
+    }
+}
+unsafe impl Send for Semaphore;
+unsafe impl Sync for Semaphore;

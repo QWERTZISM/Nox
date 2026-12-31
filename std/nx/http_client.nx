@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: MIT
+// Python http.client module (0.67 tier 2) subset: HTTPConnection
+// / HTTPSConnection semantics merged into PyHTTPConnection;
+// request() sends and reads the full response (Python's separate
+// getresponse() is folded in, documented). Keep-alive reuse when
+// the response framing allows it; chunked request bodies via
+// request_chunked(). No automatic retry on stale connections.
+// Errors: errno, 1001 TLS, 1003 protocol, 27 too large.
+import "http_common.nx";
+import "../context.nx";
+
+class PyHTTPConnection {
+    private let host:String;
+    private let port:long long;
+    private let timeout_ms:long long;
+    private let use_tls:bool;
+    private let context:Option<PySslContext>;
+    private let conn:Option<PyHttpConnection>;
+    public constructor(host:string,port:long long,timeout_ms:long long,
+                       use_tls:bool) {
+        self.host=String.from(host);
+        self.port=port;
+        self.timeout_ms=timeout_ms;
+        self.use_tls=use_tls;
+        self.context=none<PySslContext>();
+        self.conn=none<PyHttpConnection>();
+    }
+    public static function http(host:string,port:long long,timeout_ms:long long):PyHTTPConnection {
+        return PyHTTPConnection(host,port,timeout_ms,false);
+    }
+    public static function https(host:string,port:long long,timeout_ms:long long):PyHTTPConnection {
+        return PyHTTPConnection(host,port,timeout_ms,true);
+    }
+    public function set_context(context:PySslContext):void {
+        self.context.replace(move context);
+    }
+    public const function is_connected():bool {return self.conn.is_some();}
+    public function close():void {
+        if self.conn.is_some() {
+            let conn=self.conn.take();
+            conn.close();
+        }
+    }
+    destructor() {self.close();}
+    public function connect():Result<long long,int> {
+        if self.conn.is_some() {return Result<long long,int>.ok(0);}
+        let sock_r=socket_create_connection(
+            self.host.to_string(),self.port,self.timeout_ms);
+        if sock_r.is_err() {
+            return Result<long long,int>.err(sock_r.unwrap_err());
+        }
+        let sock=sock_r.take();
+        if !self.use_tls {
+            self.conn.replace(PyHttpConnection.from_socket(move sock));
+            return Result<long long,int>.ok(0);
+        }
+        if self.context.is_none() {
+            let ctx_r=ssl_create_default_context();
+            if ctx_r.is_err() {
+                return Result<long long,int>.err(ctx_r.unwrap_err());
+            }
+            self.context.replace(ctx_r.take());
+        }
+        let context=self.context.take();
+        let tls_r=context.wrap_socket(move sock,self.host.to_string());
+        self.context.replace(move context);
+        if tls_r.is_err() {
+            return Result<long long,int>.err(tls_r.unwrap_err());
+        }
+        self.conn.replace(PyHttpConnection.from_tls(tls_r.take()));
+        return Result<long long,int>.ok(0);
+    }
+    private function host_header():String {
+        let out=self.host.clone();
+        let default_port:long long=80;
+        if self.use_tls {default_port=443;}
+        if self.port!=default_port {
+            out.append(":");
+            out.append_owned(pyi_i64_text(self.port));
+        }
+        return move out;
+    }
+    public function request(method:string,path:string,body:String,
+                            headers:PyHeaders):Result<PyHttpResponse,int> {
+        return self.request_inner(method,path,move body,move headers,false);
+    }
+    // Context form (0.92, Go http.NewRequestWithContext):
+    // pre-cancelled fails without dialing; connect and the
+    // socket timeout are bounded by the remaining time.
+    // Err 1004 cancelled / 1005 deadline. On a ctx error
+    // the connection is closed, never reused.
+    public function request_ctx(ctx:Context,method:string,
+            path:string,body:String,headers:PyHeaders
+            ):Result<PyHttpResponse,int> {
+        if ctx.is_done() {
+            return Result<PyHttpResponse,int>.err(
+                context_client_err(ctx.clone()));
+        }
+        let remaining=ctx.remaining_ms();
+        let saved_timeout=self.timeout_ms;
+        if remaining>=0
+            && (saved_timeout<0 || remaining<saved_timeout) {
+            self.timeout_ms=remaining;
+        }
+        let connected=self.connect();
+        if connected.is_ok() && remaining>=0
+            && self.conn.is_some() {
+            let conn=self.conn.take();
+            let _set=conn.set_timeout_ms(remaining);
+            self.conn.replace(move conn);
+        }
+        let result=self.request_inner(method,path,move body,
+                                      move headers,false);
+        self.timeout_ms=saved_timeout;
+        if result.is_err() && ctx.is_done() {
+            self.close();
+            return Result<PyHttpResponse,int>.err(
+                context_client_err(ctx.clone()));
+        }
+        return move result;
+    }
+    public function request_chunked(method:string,path:string,body:String,
+                                    headers:PyHeaders):Result<PyHttpResponse,int> {
+        return self.request_inner(method,path,move body,move headers,true);
+    }
+    private function request_inner(method:string,path:string,body:String,
+                                   headers:PyHeaders,
+                                   chunked:bool):Result<PyHttpResponse,int> {
+        let connected=self.connect();
+        if connected.is_err() {
+            return Result<PyHttpResponse,int>.err(connected.unwrap_err());
+        }
+        let head=String();
+        head.append(method);
+        head.append(" ");
+        head.append(path);
+        head.append(" HTTP/1.1\r\n");
+        if !headers.contains("Host") {
+            let host_value=self.host_header();
+            headers.add("Host",host_value.to_string());
+        }
+        if !headers.contains("Accept-Encoding") {
+            headers.add("Accept-Encoding","identity");
+        }
+        if chunked {
+            headers.set("Transfer-Encoding","chunked");
+        }else {
+            if body.length()>0 || method=="POST" || method=="PUT"
+                || method=="PATCH" {
+                if !headers.contains("Content-Length") {
+                    let length_text=pyi_i64_text(body.length());
+                    headers.add("Content-Length",length_text.to_string());
+                }
+            }
+        }
+        head.append_owned(headers.to_text());
+        head.append("\r\n");
+        let conn=self.conn.take();
+        let sent=conn.sendall(move head);
+        if sent.is_err() {
+            conn.close();
+            return Result<PyHttpResponse,int>.err(sent.unwrap_err());
+        }
+        if chunked {
+            let framed=String();
+            if body.length()>0 {
+                framed.append_owned(pyi_hex_text(
+                    (unsigned long long)body.length(),1));
+                framed.append("\r\n");
+                framed.append_owned(body.clone());
+                framed.append("\r\n");
+            }
+            framed.append("0\r\n\r\n");
+            let sent_body=conn.sendall(move framed);
+            if sent_body.is_err() {
+                conn.close();
+                return Result<PyHttpResponse,int>.err(sent_body.unwrap_err());
+            }
+        }else {
+            if body.length()>0 {
+                let sent_body=conn.sendall(body.clone());
+                if sent_body.is_err() {
+                    conn.close();
+                    return Result<PyHttpResponse,int>.err(
+                        sent_body.unwrap_err());
+                }
+            }
+        }
+        // Read response head, skipping 100 Continue interims.
+        let status:long long=0;
+        let reason=String();
+        let version=String();
+        let response_headers_opt=none<PyHeaders>();
+        while true {
+            let head_r=conn.read_head();
+            if head_r.is_err() {
+                let code=head_r.unwrap_err();
+                conn.close();
+                return Result<PyHttpResponse,int>.err(code);
+            }
+            let head=head_r.take();
+            let parts=pyi2_split(head.start_line.to_string(),32);
+            if parts.length()<2
+                || !pyi_starts_with(parts.at(0),"HTTP/") {
+                conn.close();
+                return Result<PyHttpResponse,int>.err(1003);
+            }
+            status=pyi2_parse_uint(parts.at(1));
+            if status<100 || status>999 {
+                conn.close();
+                return Result<PyHttpResponse,int>.err(1003);
+            }
+            version.clear();
+            version.append(parts.at(0));
+            reason.clear();
+            for i in range(2,parts.length()) {
+                if i>2 {reason.append(" ");}
+                reason.append(parts.at(i));
+            }
+            response_headers_opt.replace(head.headers.clone());
+            if status!=100 {break;}
+        }
+        let response_headers=response_headers_opt.take();
+        let no_body=method=="HEAD" || status==204 || status==304
+            || (status>=100 && status<200);
+        let body_out=String();
+        if !no_body {
+            let eof_body=!pyi2_http_is_chunked(response_headers.clone())
+                && !response_headers.contains("Content-Length");
+            let body_r=conn.read_body(response_headers.clone(),true);
+            if body_r.is_err() {
+                let code=body_r.unwrap_err();
+                conn.close();
+                return Result<PyHttpResponse,int>.err(code);
+            }
+            body_out.append_owned(body_r.take());
+            if eof_body {
+                conn.close();
+                return Result<PyHttpResponse,int>.ok(PyHttpResponse(
+                    status,move reason,move version,move response_headers,
+                    move body_out,String()));
+            }
+        }
+        if pyi2_http_keep_alive(version.to_string(),
+                                response_headers.clone()) {
+            self.conn.replace(move conn);
+        }else {
+            conn.close();
+            drop(conn);
+        }
+        return Result<PyHttpResponse,int>.ok(PyHttpResponse(
+            status,move reason,move version,move response_headers,
+            move body_out,String()));
+    }
+    public function get(path:string):Result<PyHttpResponse,int> {
+        return self.request("GET",path,String(),PyHeaders());
+    }
+    public function post(path:string,body:String,content_type:string):Result<PyHttpResponse,int> {
+        let headers=PyHeaders();
+        if len(content_type)>0 {headers.add("Content-Type",content_type);}
+        return self.request("POST",path,move body,move headers);
+    }
+}
+// Parse "host[:port]" netloc (userinfo stripped; IPv6 literals
+// in brackets supported, zone ids are remainder).
+function pyi2_split_netloc(netloc:string,default_port:long long):PySockAddr {
+    let hostport=netloc;
+    let at=pyi_find(hostport,"@",0);
+    while at>=0 {
+        hostport=substr(hostport,at+1,(long long)len(hostport));
+        at=pyi_find(hostport,"@",0);
+    }
+    if len(hostport)>0 && hostport[0]==91 {
+        let close=pyi_find(hostport,"]",0);
+        if close>0 {
+            let host=substr(hostport,1,close);
+            let port=default_port;
+            if close+1<(long long)len(hostport) && hostport[close+1]==58 {
+                port=pyi2_parse_uint(substr(hostport,close+2,
+                    (long long)len(hostport)));
+            }
+            return PySockAddr(String.from(host),port);
+        }
+    }
+    let colon=-1;
+    for i in range(0,(long long)len(hostport)) {
+        if hostport[i]==58 {colon=i;}
+    }
+    if colon>0 {
+        let port=pyi2_parse_uint(substr(hostport,colon+1,
+            (long long)len(hostport)));
+        if port>0 {
+            return PySockAddr(String.from(substr(hostport,0,colon)),port);
+        }
+    }
+    return PySockAddr(String.from(hostport),default_port);
+}
+// One-shot request by absolute http/https URL (no redirects;
+// urllib_request adds those). TLS verification on by default.
+function http_client_request(method:string,url:string,body:String,
+                             headers:PyHeaders,
+                             timeout_ms:long long):Result<PyHttpResponse,int> {
+    let parts=urllib_parse_urlparse(url);
+    let scheme=parts.scheme.clone();
+    let use_tls=scheme.equals_text("https");
+    if !use_tls && !scheme.equals_text("http") {
+        return Result<PyHttpResponse,int>.err(22);
+    }
+    let default_port:long long=80;
+    if use_tls {default_port=443;}
+    let addr=pyi2_split_netloc(parts.netloc.to_string(),default_port);
+    let path=parts.path.clone();
+    if path.length()==0 {path.append("/");}
+    if parts.query.length()>0 {
+        path.append("?");
+        path.append_owned(parts.query.clone());
+    }
+    let client=PyHTTPConnection(addr.host.to_string(),addr.port,
+                                timeout_ms,use_tls);
+    let response_r=client.request(method,path.to_string(),move body,
+                                  move headers);
+    if response_r.is_err() {return move response_r;}
+    let response=response_r.take();
+    let out=PyHttpResponse(response.status,response.reason.clone(),
+        response.version.clone(),response.headers.clone(),
+        response.body.clone(),String.from(url));
+    return Result<PyHttpResponse,int>.ok(move out);
+}
+function http_client_get(url:string,timeout_ms:long long):Result<PyHttpResponse,int> {
+    return http_client_request("GET",url,String(),PyHeaders(),timeout_ms);
+}

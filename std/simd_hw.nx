@@ -1,0 +1,515 @@
+// SPDX-License-Identifier: MIT
+// Hardware-backed safe SIMD (item 15, group A): the
+// std/simd.nx lane API with real vector lowering, no
+// unsafe exposed to the caller.
+//
+// Three lowering tiers, all with identical semantics to
+// the scalar definitions in std/simd.nx (differential-
+// tested, including tails and unaligned offsets):
+//   1. Portable vector IR (simd_add4 family): <4 x i32> /
+//      <4 x float> operations with checked-overflow traps
+//      for integer lanes. Lowers to SSE2 on generic
+//      x86-64, NEON on aarch64; no AVX/ymm is ever emitted
+//      by the default path.
+//   2. x86 SSE2 inline asm (asm_v4i32_x86/asm_v4f32_x86),
+//      taken only when cpu_has_sse2() (std/cpu.nx runtime
+//      detection); scalar fallback otherwise, including
+//      every non-x86 target, where the gated asm form
+//      emits nothing at all.
+//   3. Runtime-detected SSE4.1 (pmulld, blendvps/pblendvb
+//      select), taken only when cpu_has_sse41(); scalar
+//      fallback otherwise. This is the only wider-than-
+//      baseline path and it is opt-in by detection, never
+//      by build flag.
+// Checked arithmetic stays checked and wrapping stays
+// labelled *_wrapping, exactly as in std/simd.nx. Float
+// min/max keep the scalar NaN-propagating semantics (the
+// SSE path is taken only when no lane is NaN, because
+// minps/maxps return the second operand on NaN).
+//
+// Unsafe audit surface: 12 unsafe blocks in this file,
+// each wrapping one asm_v4*_x86 statement whose operands
+// are checked views / fixed buffers; no externs. This
+// module is frontend-only (simd_add4 family, asm_v4*_x86
+// and std/cpu.nx are frontend forms, SEMANTICS S9); the C
+// seed rejects it. std/simd.nx remains the seed-safe
+// scalar module.
+//
+// Load/store shape: a free function taking Vector<T>
+// would consume it (move-only), so buffers are owning
+// classes holding a Vector and operations take
+// BorrowedView ranges into them, the std/blas.nx shape.
+// load4/store4 are bounds-checked and panic out of range;
+// bulk add returns 0 ok / 1 shape mismatch with no partial
+// write on shape error (a checked-overflow trap mid-bulk
+// may leave earlier chunks written, like a scalar loop).
+import "simd.nx";
+import "cpu.nx";
+import "vector.nx";
+import "string.nx";
+
+// ---- tier 1: portable checked vector IR ----
+function i32x4_add_hw_checked(x:I32x4,y:I32x4):I32x4 {
+    let a:int[4]=[x.a,x.b,x.c,x.d];
+    let b:int[4]=[y.a,y.b,y.c,y.d];
+    let d:int[4]=[0,0,0,0];
+    simd_add4(d,a,b);
+    return I32x4(d[0],d[1],d[2],d[3]);
+}
+function i32x4_sub_hw_checked(x:I32x4,y:I32x4):I32x4 {
+    let a:int[4]=[x.a,x.b,x.c,x.d];
+    let b:int[4]=[y.a,y.b,y.c,y.d];
+    let d:int[4]=[0,0,0,0];
+    simd_sub4(d,a,b);
+    return I32x4(d[0],d[1],d[2],d[3]);
+}
+function i32x4_mul_hw_checked(x:I32x4,y:I32x4):I32x4 {
+    let a:int[4]=[x.a,x.b,x.c,x.d];
+    let b:int[4]=[y.a,y.b,y.c,y.d];
+    let d:int[4]=[0,0,0,0];
+    simd_mul4(d,a,b);
+    return I32x4(d[0],d[1],d[2],d[3]);
+}
+function i32x4_xor_hw(x:I32x4,y:I32x4):I32x4 {
+    let a:int[4]=[x.a,x.b,x.c,x.d];
+    let b:int[4]=[y.a,y.b,y.c,y.d];
+    let d:int[4]=[0,0,0,0];
+    simd_xor4(d,a,b);
+    return I32x4(d[0],d[1],d[2],d[3]);
+}
+function i32x4_dot_hw_checked(x:I32x4,y:I32x4):int {
+    let a:int[4]=[x.a,x.b,x.c,x.d];
+    let b:int[4]=[y.a,y.b,y.c,y.d];
+    return simd_dot4(a,b);
+}
+function f32x4_add_hw(x:F32x4,y:F32x4):F32x4 {
+    let a:float[4]=[x.a,x.b,x.c,x.d];
+    let b:float[4]=[y.a,y.b,y.c,y.d];
+    let d:float[4]=[0.0,0.0,0.0,0.0];
+    simd_add4(d,a,b);
+    return F32x4(d[0],d[1],d[2],d[3]);
+}
+function f32x4_sub_hw(x:F32x4,y:F32x4):F32x4 {
+    let a:float[4]=[x.a,x.b,x.c,x.d];
+    let b:float[4]=[y.a,y.b,y.c,y.d];
+    let d:float[4]=[0.0,0.0,0.0,0.0];
+    simd_sub4(d,a,b);
+    return F32x4(d[0],d[1],d[2],d[3]);
+}
+function f32x4_mul_hw(x:F32x4,y:F32x4):F32x4 {
+    let a:float[4]=[x.a,x.b,x.c,x.d];
+    let b:float[4]=[y.a,y.b,y.c,y.d];
+    let d:float[4]=[0.0,0.0,0.0,0.0];
+    simd_mul4(d,a,b);
+    return F32x4(d[0],d[1],d[2],d[3]);
+}
+
+// ---- tier 2/3: wrapping, min/max, masks, shuffle, select ----
+function i32x4_add_wrapping_hw(x:I32x4,y:I32x4):I32x4 {
+    if !cpu_has_sse2() {return i32x4_add_wrapping(x,y);}
+    let a:int[4]=[x.a,x.b,x.c,x.d];
+    let b:int[4]=[y.a,y.b,y.c,y.d];
+    let d:int[4]=[0,0,0,0];
+    unsafe {
+        asm_v4i32_x86("movdqa $1, $0; paddd $2, $0",
+            "=&x,x,x","",d,a,b);
+    }
+    return I32x4(d[0],d[1],d[2],d[3]);
+}
+function i32x4_sub_wrapping_hw(x:I32x4,y:I32x4):I32x4 {
+    if !cpu_has_sse2() {return i32x4_sub_wrapping(x,y);}
+    let a:int[4]=[x.a,x.b,x.c,x.d];
+    let b:int[4]=[y.a,y.b,y.c,y.d];
+    let d:int[4]=[0,0,0,0];
+    unsafe {
+        asm_v4i32_x86("movdqa $1, $0; psubd $2, $0",
+            "=&x,x,x","",d,a,b);
+    }
+    return I32x4(d[0],d[1],d[2],d[3]);
+}
+function i32x4_mul_wrapping_hw(x:I32x4,y:I32x4):I32x4 {
+    // pmulld is SSE4.1, not SSE2: runtime-detected tier.
+    if !cpu_has_sse41() {return i32x4_mul_wrapping(x,y);}
+    let a:int[4]=[x.a,x.b,x.c,x.d];
+    let b:int[4]=[y.a,y.b,y.c,y.d];
+    let d:int[4]=[0,0,0,0];
+    unsafe {
+        asm_v4i32_x86("movdqa $1, $0; pmulld $2, $0",
+            "=&x,x,x","",d,a,b);
+    }
+    return I32x4(d[0],d[1],d[2],d[3]);
+}
+function simdhw_any_nan(x:F32x4,y:F32x4):bool {
+    return x.a!=x.a || x.b!=x.b || x.c!=x.c || x.d!=x.d ||
+        y.a!=y.a || y.b!=y.b || y.c!=y.c || y.d!=y.d;
+}
+function f32x4_min_hw(x:F32x4,y:F32x4):F32x4 {
+    if !cpu_has_sse2() || simdhw_any_nan(x,y) {
+        return f32x4_min(x,y);
+    }
+    let a:float[4]=[x.a,x.b,x.c,x.d];
+    let b:float[4]=[y.a,y.b,y.c,y.d];
+    let d:float[4]=[0.0,0.0,0.0,0.0];
+    unsafe {
+        asm_v4f32_x86("movaps $1, $0; minps $2, $0",
+            "=&x,x,x","",d,a,b);
+    }
+    return F32x4(d[0],d[1],d[2],d[3]);
+}
+function f32x4_max_hw(x:F32x4,y:F32x4):F32x4 {
+    if !cpu_has_sse2() || simdhw_any_nan(x,y) {
+        return f32x4_max(x,y);
+    }
+    let a:float[4]=[x.a,x.b,x.c,x.d];
+    let b:float[4]=[y.a,y.b,y.c,y.d];
+    let d:float[4]=[0.0,0.0,0.0,0.0];
+    unsafe {
+        asm_v4f32_x86("movaps $1, $0; maxps $2, $0",
+            "=&x,x,x","",d,a,b);
+    }
+    return F32x4(d[0],d[1],d[2],d[3]);
+}
+function simdhw_compress_mask(byte_mask:int):int {
+    let m:int=0;
+    // pmovmskb sets one bit per byte: lane i owns bits
+    // 4i..4i+3, all set or all clear for pcmpeqd.
+    if (byte_mask&1)!=0 {m=m|1;}
+    if (byte_mask&16)!=0 {m=m|2;}
+    if (byte_mask&256)!=0 {m=m|4;}
+    if (byte_mask&4096)!=0 {m=m|8;}
+    return m;
+}
+function i32x4_mask_eq_hw(x:I32x4,y:I32x4):int {
+    if !cpu_has_sse2() {return i32x4_mask_eq(x,y);}
+    let a:int[4]=[x.a,x.b,x.c,x.d];
+    let b:int[4]=[y.a,y.b,y.c,y.d];
+    let d:int[4]=[0,0,0,0];
+    let out:int[1]=[0];
+    unsafe {
+        asm_v4i32_x86(
+            "movdqa $1, $0; pcmpeqd $2, $0; pmovmskb $0, %eax; movl %eax, $3",
+            "=&x,x,x,=m","eax,memory",d,a,b,out);
+    }
+    return simdhw_compress_mask(out[0]);
+}
+function f32x4_mask_eq_hw(x:F32x4,y:F32x4):int {
+    if !cpu_has_sse2() {return f32x4_mask_eq(x,y);}
+    let a:float[4]=[x.a,x.b,x.c,x.d];
+    let b:float[4]=[y.a,y.b,y.c,y.d];
+    let d:float[4]=[0.0,0.0,0.0,0.0];
+    let out:int[1]=[0];
+    unsafe {
+        asm_v4f32_x86(
+            "movaps $1, $0; cmpeqps $2, $0; movmskps $0, %eax; movl %eax, $3",
+            "=&x,x,x,=m","eax,memory",d,a,b,out);
+    }
+    return out[0]&15;
+}
+function i32x4_reverse_hw(x:I32x4):I32x4 {
+    if !cpu_has_sse2() {return i32x4_reverse(x);}
+    let a:int[4]=[x.a,x.b,x.c,x.d];
+    let d:int[4]=[0,0,0,0];
+    unsafe {
+        asm_v4i32_x86("pshufd $$27, $1, $0","=x,x","",d,a);
+    }
+    return I32x4(d[0],d[1],d[2],d[3]);
+}
+function f32x4_reverse_hw(x:F32x4):F32x4 {
+    if !cpu_has_sse2() {return f32x4_reverse(x);}
+    let a:float[4]=[x.a,x.b,x.c,x.d];
+    let d:float[4]=[0.0,0.0,0.0,0.0];
+    unsafe {
+        asm_v4f32_x86("movaps $1, $0; shufps $$27, $1, $0",
+            "=x,x","",d,a);
+    }
+    return F32x4(d[0],d[1],d[2],d[3]);
+}
+function i32x4_select_mask_hw(mask:int,x:I32x4,y:I32x4):I32x4 {
+    mask4_check(mask);
+    if !cpu_has_sse41() {return i32x4_select_mask(mask,x,y);}
+    let m0:int=0;if (mask&1)!=0 {m0=-1;}
+    let m1:int=0;if (mask&2)!=0 {m1=-1;}
+    let m2:int=0;if (mask&4)!=0 {m2=-1;}
+    let m3:int=0;if (mask&8)!=0 {m3=-1;}
+    let mv:int[4]=[m0,m1,m2,m3];
+    // pblendvb dest,src,xmm0 picks src where mask sign is
+    // set: dest starts as y, src is x, mask picks x.
+    let d:int[4]=[y.a,y.b,y.c,y.d];
+    let b:int[4]=[x.a,x.b,x.c,x.d];
+    unsafe {
+        asm_v4i32_x86("pblendvb $3, $0","+x,{xmm0},x","",
+            d,mv,b);
+    }
+    return I32x4(d[0],d[1],d[2],d[3]);
+}
+function f32x4_select_mask_hw(mask:int,x:F32x4,y:F32x4):F32x4 {
+    mask4_check(mask);
+    if !cpu_has_sse41() {return f32x4_select_mask(mask,x,y);}
+    let m0:float=0.0;if (mask&1)!=0 {m0=-1.0;}
+    let m1:float=0.0;if (mask&2)!=0 {m1=-1.0;}
+    let m2:float=0.0;if (mask&4)!=0 {m2=-1.0;}
+    let m3:float=0.0;if (mask&8)!=0 {m3=-1.0;}
+    let mv:float[4]=[m0,m1,m2,m3];
+    // blendvps dest,src,xmm0 picks src where mask sign is
+    // set: dest starts as y, src is x, mask picks x.
+    let d:float[4]=[y.a,y.b,y.c,y.d];
+    let b:float[4]=[x.a,x.b,x.c,x.d];
+    unsafe {
+        asm_v4f32_x86("blendvps $3, $0","+x,{xmm0},x","",
+            d,mv,b);
+    }
+    return F32x4(d[0],d[1],d[2],d[3]);
+}
+
+// ---- load/store buffers (bounds-checked views) ----
+class SimdI32Buffer {
+    private let data:Vector<int>;
+    public constructor() {self.data=Vector<int>();}
+    public const function length():long long {
+        return self.data.length();
+    }
+    public function push(value:int):void {
+        self.data.push(value);
+    }
+    public const function at(i:long long):int {
+        return self.data.at(i);
+    }
+    public function set(i:long long,value:int):void {
+        self.data.set(i,value);
+    }
+    public const function view(lo:long long,hi:long long)
+            :BorrowedView {
+        return self.data.view(lo,hi);
+    }
+    public const function view_all():BorrowedView {
+        return self.data.view_all();
+    }
+    public const function load4(view:BorrowedView,
+            off:long long):I32x4 {
+        return I32x4(self.data.at(view,off),
+            self.data.at(view,off+1),
+            self.data.at(view,off+2),
+            self.data.at(view,off+3));
+    }
+    public function store4(view:BorrowedView,off:long long,
+            value:I32x4):void {
+        self.data.view_set(view,off,value.a);
+        self.data.view_set(view,off+1,value.b);
+        self.data.view_set(view,off+2,value.c);
+        self.data.view_set(view,off+3,value.d);
+    }
+    // dst[i] += src[i] over whole views, 4-wide hardware
+    // chunks plus a scalar tail; checked overflow traps.
+    public function add_checked_hw(dst:BorrowedView,
+            src:BorrowedView):long long {
+        let n=dst.hi-dst.lo;
+        if n!=src.hi-src.lo {return 1;}
+        let i:long long=0;
+        while i+4<=n {
+            let sum=i32x4_add_hw_checked(
+                self.load4(dst,i),self.load4(src,i));
+            self.store4(dst,i,sum);
+            i=i+4;
+        }
+        while i<n {
+            self.data.view_set(dst,i,
+                self.data.at(dst,i)+self.data.at(src,i));
+            i=i+1;
+        }
+        return 0;
+    }
+    public function add_wrapping_hw(dst:BorrowedView,
+            src:BorrowedView):long long {
+        let n=dst.hi-dst.lo;
+        if n!=src.hi-src.lo {return 1;}
+        let i:long long=0;
+        while i+4<=n {
+            let sum=i32x4_add_wrapping_hw(
+                self.load4(dst,i),self.load4(src,i));
+            self.store4(dst,i,sum);
+            i=i+4;
+        }
+        while i<n {
+            self.data.view_set(dst,i,wrapping_add(
+                self.data.at(dst,i),self.data.at(src,i)));
+            i=i+1;
+        }
+        return 0;
+    }
+}
+class SimdF32Buffer {
+    private let data:Vector<float>;
+    public constructor() {self.data=Vector<float>();}
+    public const function length():long long {
+        return self.data.length();
+    }
+    public function push(value:float):void {
+        self.data.push(value);
+    }
+    public const function at(i:long long):float {
+        return self.data.at(i);
+    }
+    public function set(i:long long,value:float):void {
+        self.data.set(i,value);
+    }
+    public const function view(lo:long long,hi:long long)
+            :BorrowedView {
+        return self.data.view(lo,hi);
+    }
+    public const function view_all():BorrowedView {
+        return self.data.view_all();
+    }
+    public const function load4(view:BorrowedView,
+            off:long long):F32x4 {
+        return F32x4(self.data.at(view,off),
+            self.data.at(view,off+1),
+            self.data.at(view,off+2),
+            self.data.at(view,off+3));
+    }
+    public function store4(view:BorrowedView,off:long long,
+            value:F32x4):void {
+        self.data.view_set(view,off,value.a);
+        self.data.view_set(view,off+1,value.b);
+        self.data.view_set(view,off+2,value.c);
+        self.data.view_set(view,off+3,value.d);
+    }
+    public function add_hw(dst:BorrowedView,
+            src:BorrowedView):long long {
+        let n=dst.hi-dst.lo;
+        if n!=src.hi-src.lo {return 1;}
+        let i:long long=0;
+        while i+4<=n {
+            let sum=f32x4_add_hw(
+                self.load4(dst,i),self.load4(src,i));
+            self.store4(dst,i,sum);
+            i=i+4;
+        }
+        while i<n {
+            self.data.view_set(dst,i,
+                self.data.at(dst,i)+self.data.at(src,i));
+            i=i+1;
+        }
+        return 0;
+    }
+}
+
+// ---- byte search (memchr class, SSE2 pcmpeqb tier) ----
+function simdhw_pack4(b0:unsigned char,b1:unsigned char,
+        b2:unsigned char,b3:unsigned char):int {
+    return wrapping_add(wrapping_add((int)b0,
+        wrapping_shl((int)b1,8)),
+        wrapping_add(wrapping_shl((int)b2,16),
+        wrapping_shl((int)b3,24)));
+}
+// First index in [0,16) where chunk byte equals target,
+// or -1. Bytes are packed little-endian into int lanes;
+// pcmpeqb compares bytewise regardless of lane packing.
+function simdhw_find16(chunk:U8x16,
+        target:unsigned char):long long {
+    if !cpu_has_sse2() {
+        return u8x16_find_byte(chunk,target);
+    }
+    let data:int[4]=[
+        simdhw_pack4(chunk.a,chunk.b,chunk.c,chunk.d),
+        simdhw_pack4(chunk.e,chunk.f,chunk.g,chunk.h),
+        simdhw_pack4(chunk.i,chunk.j,chunk.k,chunk.l),
+        simdhw_pack4(chunk.m,chunk.n,chunk.o,chunk.p)];
+    let splat:int=simdhw_pack4(target,target,target,target);
+    let sv:int[4]=[splat,splat,splat,splat];
+    let d:int[4]=[0,0,0,0];
+    let out:int[1]=[0];
+    unsafe {
+        asm_v4i32_x86(
+            "movdqa $1, $0; pcmpeqb $2, $0; pmovmskb $0, %eax; movl %eax, $3",
+            "=&x,x,x,=m","eax,memory",d,data,sv,out);
+    }
+    let mask=out[0];
+    if mask==0 {return -1;}
+    let i:int=0;
+    while ((mask>>i)&1)==0 {i=i+1;}
+    return (long long)i;
+}
+// Consumes text (String is move-only; clone to reuse),
+// like std/search.nx search_find_byte.
+function u8x16_load_string(text:String,
+        off:long long):U8x16 {
+    return U8x16(text.byte_at(off),text.byte_at(off+1),
+        text.byte_at(off+2),text.byte_at(off+3),
+        text.byte_at(off+4),text.byte_at(off+5),
+        text.byte_at(off+6),text.byte_at(off+7),
+        text.byte_at(off+8),text.byte_at(off+9),
+        text.byte_at(off+10),text.byte_at(off+11),
+        text.byte_at(off+12),text.byte_at(off+13),
+        text.byte_at(off+14),text.byte_at(off+15));
+}
+// Byte offset of the first target byte at or after start,
+// or -1. Byte semantics: UTF-8 text is searched by bytes,
+// so a Persian/Arabic lead byte matches its first byte
+// position. start<0 panics; start>=length returns -1.
+// Consumes text (move-only String); clone to reuse, or
+// use SimdU8Buffer.find_byte for a borrowed receiver.
+function u8_find_byte_string_hw(text:String,
+        target:unsigned char,start:long long):long long {
+    if start<0 {panic("u8 find start out of range");}
+    let n=text.length();
+    let i=start;
+    while i+16<=n {
+        let chunk=U8x16(text.byte_at(i),text.byte_at(i+1),
+            text.byte_at(i+2),text.byte_at(i+3),
+            text.byte_at(i+4),text.byte_at(i+5),
+            text.byte_at(i+6),text.byte_at(i+7),
+            text.byte_at(i+8),text.byte_at(i+9),
+            text.byte_at(i+10),text.byte_at(i+11),
+            text.byte_at(i+12),text.byte_at(i+13),
+            text.byte_at(i+14),text.byte_at(i+15));
+        let hit=simdhw_find16(chunk,target);
+        if hit>=0 {return i+hit;}
+        i=i+16;
+    }
+    while i<n {
+        if text.byte_at(i)==target {return i;}
+        i=i+1;
+    }
+    return -1;
+}
+class SimdU8Buffer {
+    private let data:Vector<unsigned char>;
+    public constructor() {
+        self.data=Vector<unsigned char>();
+    }
+    public const function length():long long {
+        return self.data.length();
+    }
+    public function push(value:unsigned char):void {
+        self.data.push(value);
+    }
+    public const function at(i:long long):unsigned char {
+        return self.data.at(i);
+    }
+    public const function load16(off:long long):U8x16 {
+        return U8x16(self.data.at(off),self.data.at(off+1),
+            self.data.at(off+2),self.data.at(off+3),
+            self.data.at(off+4),self.data.at(off+5),
+            self.data.at(off+6),self.data.at(off+7),
+            self.data.at(off+8),self.data.at(off+9),
+            self.data.at(off+10),self.data.at(off+11),
+            self.data.at(off+12),self.data.at(off+13),
+            self.data.at(off+14),self.data.at(off+15));
+    }
+    public const function find_byte(target:unsigned char,
+            start:long long):long long {
+        if start<0 {panic("u8 find start out of range");}
+        let n=self.data.length();
+        let i=start;
+        while i+16<=n {
+            let hit=simdhw_find16(self.load16(i),target);
+            if hit>=0 {return i+hit;}
+            i=i+16;
+        }
+        while i<n {
+            if self.data.at(i)==target {return i;}
+            i=i+1;
+        }
+        return -1;
+    }
+}

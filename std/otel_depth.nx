@@ -1,0 +1,696 @@
+// SPDX-License-Identifier: MIT
+// OpenTelemetry depth layer (item 13 tranche D) on
+// std/trace_propagation.nx: strict W3C traceparent /
+// tracestate (ABNF-exact, duplicate keys rejected,
+// mutation with move-to-front + 32-member eviction),
+// baggage with properties preserved, deterministic
+// sampling (parent-based and trace-id-ratio in exact
+// parts-per-million), OTEL_* env-config parsing, and
+// OTLP/JSON encoding for spans, metrics (gauge / sum /
+// histogram) and logs with validation.
+//
+// Existing std/trace*.nx already provides the tracer
+// provider and OTLP/HTTP trace export; this module
+// does not replace it. It adds the strictness and the
+// metrics/logs bridges that were labelled gaps.
+// Labelled limits: OTLP/gRPC and protobuf encoding
+// not claimed, no tail sampling, no exemplars, no
+// summary metric type, attribute values are the
+// TraceAttr kinds (string/int/double/bool/string
+// array; kvlist values are a remainder). No real
+// collector was contacted; proof is a Python json
+// oracle plus a loopback fake collector in tests.
+//
+// Error codes: 4201 traceparent, 4202 tracestate,
+// 4203 baggage, 4204 sampler config, 4205 metric,
+// 4206 log record, 4207 env config, 4208 span.
+import "trace_propagation.nx";
+
+function od_err_name(code:long long):string {
+    if code==4201 {return "invalid-traceparent";}
+    if code==4202 {return "invalid-tracestate";}
+    if code==4203 {return "invalid-baggage";}
+    if code==4204 {return "invalid-sampler-config";}
+    if code==4205 {return "invalid-metric";}
+    if code==4206 {return "invalid-log-record";}
+    if code==4207 {return "invalid-env-config";}
+    if code==4208 {return "invalid-span";}
+    return "unknown";
+}
+class OdKv {
+    public let key:string;
+    public let value:string;
+    public constructor(key:string,value:string) {
+        self.key=key;
+        self.value=value;
+    }
+    public const function clone():OdKv {
+        return OdKv(self.key,self.value);
+    }
+}
+function odi_is_lower_hex(b:unsigned char):bool {
+    return (b>=48 && b<=57) || (b>=97 && b<=102);
+}
+function odi_hex_value(b:unsigned char):long long {
+    if b>=48 && b<=57 {return (long long)b-48;}
+    if b>=97 && b<=102 {return (long long)b-87;}
+    return -1;
+}
+function odi_valid_id(text:string,
+                      length:long long):bool {
+    if (long long)len(text)!=length {return false;}
+    let all_zero=true;
+    for i in range(0,length) {
+        if !odi_is_lower_hex(text[i]) {return false;}
+        if text[i]!=48 {all_zero=false;}
+    }
+    return !all_zero;
+}
+
+// ---- strict traceparent ----
+// No surrounding whitespace is trimmed (the base
+// parser trims; strict mode rejects), version "ff"
+// is invalid, version "00" must have exactly four
+// fields, future versions may carry extra fields
+// which are ignored after validation of the first
+// four. Reserved flag bits are reported, not fatal:
+// receivers must ignore bits they do not understand.
+class OdTraceContext {
+    public let version:long long;
+    public let trace_id:string;
+    public let span_id:string;
+    public let flags:long long;
+    public constructor(version:long long,
+            trace_id:string,span_id:string,
+            flags:long long) {
+        self.version=version;
+        self.trace_id=trace_id;
+        self.span_id=span_id;
+        self.flags=flags;
+    }
+    public const function clone():OdTraceContext {
+        return OdTraceContext(self.version,self.trace_id,
+                              self.span_id,self.flags);
+    }
+    public const function sampled():bool {
+        return self.flags%2==1;
+    }
+    public const function reserved_flag_bits():long long {
+        return self.flags-((self.flags)%2);
+    }
+    public const function is_valid():bool {
+        return self.version>=0 && self.version<255
+            && odi_valid_id(self.trace_id,32)
+            && odi_valid_id(self.span_id,16);
+    }
+    // Always emits version 00 (the version this
+    // implementation speaks), sampled bit only.
+    public const function traceparent():String {
+        let out=String.from("00-");
+        out.append(self.trace_id);
+        out.append("-");
+        out.append(self.span_id);
+        out.append("-");
+        if self.sampled() {
+            out.append("01");
+        }else {
+            out.append("00");
+        }
+        return move out;
+    }
+}
+function od_parse_traceparent_strict(text:string)
+        :Result<OdTraceContext,int> {
+    let n=(long long)len(text);
+    if n<55 {
+        return Result<OdTraceContext,int>.err(4201);
+    }
+    for i in range(0,n) {
+        let b=text[i];
+        if b<=32 || b>=127 {
+            return Result<OdTraceContext,int>.err(4201);
+        }
+    }
+    let parts=Vector<string>();
+    let start:long long=0;
+    for i in range(0,n+1) {
+        if i==n || text[i]==45 {
+            parts.push(substr(text,start,i));
+            start=i+1;
+        }
+    }
+    if parts.length()<4 {
+        return Result<OdTraceContext,int>.err(4201);
+    }
+    let version_text=parts.at(0);
+    if len(version_text)!=2
+            || !odi_is_lower_hex(version_text[0])
+            || !odi_is_lower_hex(version_text[1]) {
+        return Result<OdTraceContext,int>.err(4201);
+    }
+    let version=odi_hex_value(version_text[0])*16
+        +odi_hex_value(version_text[1]);
+    if version==255 {
+        return Result<OdTraceContext,int>.err(4201);
+    }
+    if version==0 && parts.length()!=4 {
+        return Result<OdTraceContext,int>.err(4201);
+    }
+    if version>0 {
+        for i in range(4,parts.length()) {
+            if len(parts.at(i))==0 {
+                return Result<OdTraceContext,int>.err(4201);
+            }
+        }
+    }
+    let trace_id=parts.at(1);
+    let span_id=parts.at(2);
+    if !odi_valid_id(trace_id,32)
+            || !odi_valid_id(span_id,16) {
+        return Result<OdTraceContext,int>.err(4201);
+    }
+    let flags_text=parts.at(3);
+    if len(flags_text)!=2
+            || !odi_is_lower_hex(flags_text[0])
+            || !odi_is_lower_hex(flags_text[1]) {
+        return Result<OdTraceContext,int>.err(4201);
+    }
+    let flags=odi_hex_value(flags_text[0])*16
+        +odi_hex_value(flags_text[1]);
+    return Result<OdTraceContext,int>.ok(
+        OdTraceContext(version,trace_id,span_id,flags));
+}
+
+// ---- strict tracestate (W3C ABNF) ----
+// key = lcalpha 0*255(lcalpha/DIGIT/"_"/"-"/"*"/"/")
+//     | (lcalpha/DIGIT) 0*240(...) "@" lcalpha
+//       0*13(lcalpha/DIGIT/"_"/"-"/"*"/"/")
+// value = 0*255(nblkchar) nblkchar, where nblkchar is
+// 0x21-0x2B / 0x2D-0x3C / 0x3E-0x7E (no comma, no
+// equals, no trailing space). Max 32 members, keys
+// unique. Optional whitespace is SP/HTAB around the
+// commas only.
+function odi_tracestate_key_char(b:unsigned char):bool {
+    return (b>=97 && b<=122) || (b>=48 && b<=57)
+        || b==95 || b==45 || b==42 || b==47;
+}
+function od_tracestate_key_valid(key:string):bool {
+    let n=(long long)len(key);
+    if n==0 || n>256 {return false;}
+    let at=pyi_find(key,"@",0);
+    if at<0 {
+        if !(key[0]>=97 && key[0]<=122) {return false;}
+        for i in range(0,n) {
+            if !odi_tracestate_key_char(key[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Multi-tenant form: tenant@system.
+    if at==0 || at>241 {return false;}
+    if n-at-1<1 || n-at-1>14 {return false;}
+    let first=key[0];
+    let first_ok=(first>=97 && first<=122)
+        || (first>=48 && first<=57);
+    if !first_ok {return false;}
+    for i in range(0,at) {
+        if !odi_tracestate_key_char(key[i]) {
+            return false;
+        }
+    }
+    if !(key[at+1]>=97 && key[at+1]<=122) {
+        return false;
+    }
+    for i in range(at+1,n) {
+        if !odi_tracestate_key_char(key[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+function od_tracestate_value_valid(value:string):bool {
+    let n=(long long)len(value);
+    if n==0 || n>256 {return false;}
+    for i in range(0,n) {
+        let b=(long long)value[i];
+        let ok=(b>=33 && b<=43) || (b>=45 && b<=60)
+            || (b>=62 && b<=126);
+        if i<n-1 && b==32 {ok=true;}
+        if !ok {return false;}
+    }
+    return true;
+}
+function odi_trim_ows(text:string):string {
+    let start:long long=0;
+    let end=(long long)len(text);
+    while start<end
+            && (text[start]==32 || text[start]==9) {
+        start=start+1;
+    }
+    while end>start
+            && (text[end-1]==32 || text[end-1]==9) {
+        end=end-1;
+    }
+    return substr(text,start,end);
+}
+function od_parse_tracestate(text:string)
+        :Result<Vector<OdKv>,int> {
+    let out=Vector<OdKv>();
+    if len(odi_trim_ows(text))==0 {
+        return Result<Vector<OdKv>,int>.ok(move out);
+    }
+    let n=(long long)len(text);
+    let start:long long=0;
+    for i in range(0,n+1) {
+        if i==n || text[i]==44 {
+            let member=odi_trim_ows(substr(text,start,i));
+            start=i+1;
+            if len(member)==0 {
+                return Result<Vector<OdKv>,int>.err(4202);
+            }
+            let eq=pyi_find(member,"=",0);
+            if eq<=0 {
+                return Result<Vector<OdKv>,int>.err(4202);
+            }
+            let key=substr(member,0,eq);
+            let value=substr(member,eq+1,
+                             (long long)len(member));
+            if !od_tracestate_key_valid(key)
+                    || !od_tracestate_value_valid(value) {
+                return Result<Vector<OdKv>,int>.err(4202);
+            }
+            for j in range(0,out.length()) {
+                if out.at(j).key==key {
+                    return Result<Vector<OdKv>,int>.err(
+                        4202);
+                }
+            }
+            out.push(OdKv(key,value));
+            if out.length()>32 {
+                return Result<Vector<OdKv>,int>.err(4202);
+            }
+        }
+    }
+    return Result<Vector<OdKv>,int>.ok(move out);
+}
+function od_tracestate_encode(members:Vector<OdKv>)
+        :String {
+    let out=String();
+    for i in range(0,members.length()) {
+        if i>0 {out.append(",");}
+        out.append(members.at(i).key);
+        out.append("=");
+        out.append(members.at(i).value);
+    }
+    return move out;
+}
+function od_tracestate_get(members:Vector<OdKv>,
+                           key:string):Option<string> {
+    for i in range(0,members.length()) {
+        if members.at(i).key==key {
+            return some<string>(members.at(i).value);
+        }
+    }
+    return none<string>();
+}
+// Mutation semantics: set moves the member to the
+// front, evicting from the end beyond 32 members.
+function od_tracestate_set(members:Vector<OdKv>,
+        key:string,value:string)
+        :Result<Vector<OdKv>,int> {
+    if !od_tracestate_key_valid(key)
+            || !od_tracestate_value_valid(value) {
+        return Result<Vector<OdKv>,int>.err(4202);
+    }
+    let out=Vector<OdKv>();
+    out.push(OdKv(key,value));
+    for i in range(0,members.length()) {
+        let member=members.at(i);
+        if member.key!=key && out.length()<32 {
+            out.push(member.clone());
+        }
+    }
+    return Result<Vector<OdKv>,int>.ok(move out);
+}
+function od_tracestate_delete(members:Vector<OdKv>,
+                              key:string)
+        :Vector<OdKv> {
+    let out=Vector<OdKv>();
+    for i in range(0,members.length()) {
+        let member=members.at(i);
+        if member.key!=key {
+            out.push(member.clone());
+        }
+    }
+    return move out;
+}
+
+// ---- baggage with properties preserved ----
+class OdBaggageMember {
+    public let key:string;
+    public let value:string;
+    public let properties:string;
+    public constructor(key:string,value:string,
+                       properties:string) {
+        self.key=key;
+        self.value=value;
+        self.properties=properties;
+    }
+    public const function clone():OdBaggageMember {
+        return OdBaggageMember(self.key,self.value,
+                               self.properties);
+    }
+}
+function odi_token_valid(text:string):bool {
+    if len(text)==0 {return false;}
+    for i in range(0,(long long)len(text)) {
+        let b=text[i];
+        let ok=(b>=97 && b<=122) || (b>=65 && b<=90)
+            || (b>=48 && b<=57) || b==33 || b==35
+            || b==36 || b==37 || b==38 || b==39
+            || b==42 || b==43 || b==45 || b==46
+            || b==94 || b==95 || b==96 || b==124
+            || b==126;
+        if !ok {return false;}
+    }
+    return true;
+}
+function odi_percent_decode_strict(text:string)
+        :Result<String,int> {
+    let out=String();
+    let n=(long long)len(text);
+    let i:long long=0;
+    while i<n {
+        if text[i]==37 {
+            if i+2>=n {
+                return Result<String,int>.err(4203);
+            }
+            let hi=pyi_hex_value(text[i+1]);
+            let lo=pyi_hex_value(text[i+2]);
+            if hi<0 || lo<0 {
+                return Result<String,int>.err(4203);
+            }
+            out.append_byte((unsigned char)(hi*16+lo));
+            i=i+3;
+            continue;
+        }
+        out.append_byte(text[i]);
+        i=i+1;
+    }
+    return Result<String,int>.ok(move out);
+}
+function odi_percent_encode_baggage(text:string)
+        :String {
+    let out=String();
+    let hex="0123456789ABCDEF";
+    for i in range(0,(long long)len(text)) {
+        let b=text[i];
+        let safe=(b>=97 && b<=122) || (b>=65 && b<=90)
+            || (b>=48 && b<=57) || b==33 || b==35
+            || b==36 || b==38 || b==39 || b==40
+            || b==41 || b==42 || b==43 || b==45
+            || b==46 || b==47 || b==58 || b==60
+            || b==62 || b==63 || b==64 || b==91
+            || b==93 || b==94 || b==95 || b==96
+            || b==123 || b==124 || b==125 || b==126;
+        if safe {
+            out.append_byte(b);
+        }else {
+            out.append_byte(37);
+            out.append_byte(hex[(long long)b/16]);
+            out.append_byte(hex[(long long)b%16]);
+        }
+    }
+    return move out;
+}
+function od_parse_baggage_strict(text:string)
+        :Result<Vector<OdBaggageMember>,int> {
+    let out=Vector<OdBaggageMember>();
+    if len(odi_trim_ows(text))==0 {
+        return Result<Vector<OdBaggageMember>,int>.ok(
+            move out);
+    }
+    let n=(long long)len(text);
+    let start:long long=0;
+    for i in range(0,n+1) {
+        if i==n || text[i]==44 {
+            let member=odi_trim_ows(substr(text,start,i));
+            start=i+1;
+            if len(member)==0 {
+                return Result<Vector<OdBaggageMember>,
+                    int>.err(4203);
+            }
+            let properties="";
+            let semi=pyi_find(member,";",0);
+            if semi>=0 {
+                properties=odi_trim_ows(substr(member,
+                    semi+1,(long long)len(member)));
+                member=odi_trim_ows(
+                    substr(member,0,semi));
+            }
+            let eq=pyi_find(member,"=",0);
+            if eq<=0 {
+                return Result<Vector<OdBaggageMember>,
+                    int>.err(4203);
+            }
+            let key=odi_trim_ows(substr(member,0,eq));
+            let raw=odi_trim_ows(substr(member,eq+1,
+                (long long)len(member)));
+            if !odi_token_valid(key) {
+                return Result<Vector<OdBaggageMember>,
+                    int>.err(4203);
+            }
+            let decoded=odi_percent_decode_strict(raw);
+            if decoded.is_err() {
+                return Result<Vector<OdBaggageMember>,
+                    int>.err(4203);
+            }
+            let value=decoded.take();
+            out.push(OdBaggageMember(key,
+                value.to_string(),properties));
+            if out.length()>180 {
+                return Result<Vector<OdBaggageMember>,
+                    int>.err(4203);
+            }
+        }
+    }
+    return Result<Vector<OdBaggageMember>,int>.ok(
+        move out);
+}
+function od_baggage_encode(
+        members:Vector<OdBaggageMember>):String {
+    let out=String();
+    for i in range(0,members.length()) {
+        if i>0 {out.append(",");}
+        let member=members.at(i);
+        out.append(member.key);
+        out.append("=");
+        out.append_owned(odi_percent_encode_baggage(
+            member.value));
+        if len(member.properties)>0 {
+            out.append(";");
+            out.append(member.properties);
+        }
+    }
+    return move out;
+}
+
+// ---- sampling ----
+// Kinds mirror OTEL_TRACES_SAMPLER names.
+function od_sampler_always_on():long long {return 0;}
+function od_sampler_always_off():long long {return 1;}
+function od_sampler_trace_id_ratio():long long {
+    return 2;
+}
+function od_sampler_parent_based_always_on()
+        :long long {return 3;}
+function od_sampler_parent_based_always_off()
+        :long long {return 4;}
+function od_sampler_parent_based_ratio():long long {
+    return 5;
+}
+function od_sampler_name(kind:long long):string {
+    if kind==0 {return "always_on";}
+    if kind==1 {return "always_off";}
+    if kind==2 {return "traceidratio";}
+    if kind==3 {return "parentbased_always_on";}
+    if kind==4 {return "parentbased_always_off";}
+    if kind==5 {return "parentbased_traceidratio";}
+    return "";
+}
+class OdSamplerConfig {
+    public let kind:long long;
+    public let ratio_ppm:long long;
+    public constructor(kind:long long,
+                       ratio_ppm:long long) {
+        self.kind=kind;
+        self.ratio_ppm=ratio_ppm;
+    }
+    public const function clone():OdSamplerConfig {
+        return OdSamplerConfig(self.kind,self.ratio_ppm);
+    }
+    public const function description():String {
+        let out=String.from(od_sampler_name(self.kind));
+        if self.kind==2 || self.kind==5 {
+            out.append("{");
+            out.append_i64(self.ratio_ppm/1000000);
+            out.append(".");
+            let frac=self.ratio_ppm%1000000;
+            let digits=String();
+            digits.append_i64(frac+1000000);
+            out.append_owned(digits.substring(1,7));
+            out.append("}");
+        }
+        return move out;
+    }
+}
+// Parse OTEL_TRACES_SAMPLER + OTEL_TRACES_SAMPLER_ARG
+// (ratio as decimal 0..1, converted to exact ppm;
+// more than 6 fractional digits is rejected rather
+// than silently rounded).
+function od_parse_sampler_config(name:string,
+        arg_text:string):Result<OdSamplerConfig,int> {
+    let kind:long long=-1;
+    for candidate in range(0,6) {
+        if name==od_sampler_name(candidate) {
+            kind=candidate;
+        }
+    }
+    if kind<0 {
+        return Result<OdSamplerConfig,int>.err(4204);
+    }
+    if kind!=2 && kind!=5 {
+        return Result<OdSamplerConfig,int>.ok(
+            OdSamplerConfig(kind,1000000));
+    }
+    if len(arg_text)==0 {
+        return Result<OdSamplerConfig,int>.ok(
+            OdSamplerConfig(kind,1000000));
+    }
+    let dot=pyi_find(arg_text,".",0);
+    let whole_text=arg_text;
+    let frac_text="";
+    if dot>=0 {
+        whole_text=substr(arg_text,0,dot);
+        frac_text=substr(arg_text,dot+1,(long long)len(arg_text));
+    }
+    if len(frac_text)>6 {
+        return Result<OdSamplerConfig,int>.err(4204);
+    }
+    let whole:long long=0;
+    if len(whole_text)>0 {
+        let parsed=pyi_parse_i64(whole_text);
+        if parsed.is_err() {
+            return Result<OdSamplerConfig,int>.err(4204);
+        }
+        whole=parsed.unwrap();
+    }
+    if whole<0 || whole>1 {
+        return Result<OdSamplerConfig,int>.err(4204);
+    }
+    let frac:long long=0;
+    let scale:long long=100000;
+    for i in range(0,(long long)len(frac_text)) {
+        let b=frac_text[i];
+        if b<48 || b>57 {
+            return Result<OdSamplerConfig,int>.err(4204);
+        }
+        frac=frac+((long long)b-48)*scale;
+        scale=scale/10;
+    }
+    let ppm=whole*1000000+frac;
+    if ppm>1000000 {
+        return Result<OdSamplerConfig,int>.err(4204);
+    }
+    return Result<OdSamplerConfig,int>.ok(
+        OdSamplerConfig(kind,ppm));
+}
+// Deterministic ratio decision on the high 32 bits of
+// the trace id: sampled iff hi32 * 1e6 < ppm * 2^32.
+// Exact integer arithmetic, monotonic in ppm, same
+// trace id always decides the same way. Granularity
+// is 2^-32, labelled.
+function od_ratio_sampled_ppm(trace_id:string,
+                              ppm:long long):bool {
+    if ppm<=0 {return false;}
+    if ppm>=1000000 {return true;}
+    if !odi_valid_id(trace_id,32) {return false;}
+    let hi:unsigned long long=0;
+    for i in range(0,8) {
+        hi=hi*16+(unsigned long long)odi_hex_value(
+            trace_id[i]);
+    }
+    let left=hi*1000000;
+    let right=(unsigned long long)ppm*4294967296;
+    return left<right;
+}
+function od_sampler_decide(config:OdSamplerConfig,
+        trace_id:string,has_parent:bool,
+        parent_sampled:bool):bool {
+    if config.kind==0 {return true;}
+    if config.kind==1 {return false;}
+    if config.kind==2 {
+        return od_ratio_sampled_ppm(trace_id,
+                                    config.ratio_ppm);
+    }
+    if has_parent {return parent_sampled;}
+    if config.kind==3 {return true;}
+    if config.kind==4 {return false;}
+    return od_ratio_sampled_ppm(trace_id,
+                                config.ratio_ppm);
+}
+
+// ---- env config ----
+// Signal-specific endpoint wins; the generic endpoint
+// gets /v1/<signal> appended (OTLP/HTTP convention),
+// a specific endpoint is used verbatim.
+function od_otlp_signal_endpoint(generic:string,
+        specific:string,signal:string):String {
+    if len(specific)>0 {
+        return String.from(specific);
+    }
+    let out=String.from(generic);
+    while out.length()>0
+            && out.byte_at(out.length()-1)==47 {
+        out.truncate(out.length()-1);
+    }
+    out.append("/v1/");
+    out.append(signal);
+    return move out;
+}
+// "k=v,k2=v2" with percent-decoded values
+// (OTEL_EXPORTER_OTLP_HEADERS /
+// OTEL_RESOURCE_ATTRIBUTES shape).
+function od_parse_env_pairs(text:string)
+        :Result<Vector<OdKv>,int> {
+    let out=Vector<OdKv>();
+    if len(odi_trim_ows(text))==0 {
+        return Result<Vector<OdKv>,int>.ok(move out);
+    }
+    let n=(long long)len(text);
+    let start:long long=0;
+    for i in range(0,n+1) {
+        if i==n || text[i]==44 {
+            let member=odi_trim_ows(substr(text,start,i));
+            start=i+1;
+            if len(member)==0 {
+                return Result<Vector<OdKv>,int>.err(4207);
+            }
+            let eq=pyi_find(member,"=",0);
+            if eq<=0 {
+                return Result<Vector<OdKv>,int>.err(4207);
+            }
+            let key=odi_trim_ows(substr(member,0,eq));
+            let raw=odi_trim_ows(substr(member,eq+1,
+                (long long)len(member)));
+            let decoded=odi_percent_decode_strict(raw);
+            if decoded.is_err() {
+                return Result<Vector<OdKv>,int>.err(4207);
+            }
+            let value=decoded.take();
+            out.push(OdKv(key,value.to_string()));
+        }
+    }
+    return Result<Vector<OdKv>,int>.ok(move out);
+}

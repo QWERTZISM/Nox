@@ -1,0 +1,105 @@
+# `std/iter.nx`
+
+Import: `import "std/iter.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 46 top-level, 50 methods.
+
+- `function iter_reversed` — `function iter_reversed<T>(items:Vector<T>):Vector<T> {`
+- `class VecIter` — `class VecIter<T> {`
+- `class RangeIter` — `class RangeIter {`
+- `class CountIter` — `class CountIter {`
+- `class RepeatIter` — `class RepeatIter<T> {`
+- `class OnceIter` — `class OnceIter<T> {`
+- `class EmptyIter` — `class EmptyIter<T> {`
+- `class FnIter` — `class FnIter<T,F> {`
+- `class ByteIter` — `class ByteIter {`
+- `class MapIter` — `class MapIter<T,U,I,F> {`
+- `class FilterMapIter` — `class FilterMapIter<T,U,I,F> {`
+- `class FilterIter` — `class FilterIter<T,I,F> {`
+- `class FlatMapIter` — `class FlatMapIter<T,U,I,F,J> {`
+- `class TakeIter` — `class TakeIter<T,I> {`
+- `class SkipIter` — `class SkipIter<T,I> {`
+- `class EnumerateIter` — `class EnumerateIter<T,I> {`
+- `class ZipIter` — `class ZipIter<A,B,IA,IB> {`
+- `class ChainIter` — `class ChainIter<T,IA,IB> {`
+- `class TakeWhileIter` — `class TakeWhileIter<T,I,F> {`
+- `class SkipWhileIter` — `class SkipWhileIter<T,I,F> {`
+- `class StepByIter` — `class StepByIter<T,I> {`
+- `class InspectIter` — `class InspectIter<T,I,F> {`
+- `class CycleIter` — `class CycleIter<T,I> {`
+- `function iter_collect` — `function iter_collect<T,I>(it:I):Vector<T> {`
+- `function iter_count` — `function iter_count<T,I>(it:I):long long {`
+- `function iter_fold` — `function iter_fold<T,A,I,F>(it:I,init:A,f:F):A {`
+- `function iter_for_each` — `function iter_for_each<T,I,F>(it:I,f:F):void {`
+- `function iter_find` — `function iter_find<T,I,F>(it:I,pred:F):Option<T> {`
+- `function iter_position` — `function iter_position<T,I,F>(it:I,pred:F):Option<long long> {`
+- `function iter_any` — `function iter_any<T,I,F>(it:I,pred:F):bool {`
+- `function iter_all` — `function iter_all<T,I,F>(it:I,pred:F):bool {`
+- `function iter_nth` — `function iter_nth<T,I>(it:I,index:long long):Option<T> {`
+- `function iter_last` — `function iter_last<T,I>(it:I):Option<T> {`
+- `function iter_sum_i64` — `function iter_sum_i64<I>(it:I):long long {`
+- `function iter_min_i64` — `function iter_min_i64<I>(it:I):Option<long long> {`
+- `function iter_max_i64` — `function iter_max_i64<I>(it:I):Option<long long> {`
+- `function iter_collect_result` — `function iter_collect_result<U,E,I>(it:I) :Result<Vector<U>,E> {`
+- `class Iter` — `class Iter<T,S> {`
+- `function iter_vector` — `function iter_vector<T>(items:Vector<T>):Iter<T,VecIter<T>> {`
+- `function iter_range` — `function iter_range(start:long long,stop:long long, step:long long):Iter<long long,RangeIter> {`
+- `function iter_counter` — `function iter_counter(start:long long,step:long long) :Iter<long long,CountIter> {`
+- `function iter_repeat` — `function iter_repeat<T>(value:T,count:long long) :Iter<T,RepeatIter<T>> {`
+- `function iter_once` — `function iter_once<T>(value:T):Iter<T,OnceIter<T>> {`
+- `function iter_empty` — `function iter_empty<T>():Iter<T,EmptyIter<T>> {`
+- `function iter_fn` — `function iter_fn<T,F>(f:F):Iter<T,FnIter<T,F>> {`
+- `function iter_bytes` — `function iter_bytes(text:String):Iter<long long,ByteIter> {`
+
+## Methods
+
+- `next():Option<T>`
+- `remaining():long long`
+- `next():Option<long long>`
+- `next():Option<long long>`
+- `next():Option<T>`
+- `next():Option<T>`
+- `next():Option<T>`
+- `next():Option<T>`
+- `next():Option<long long>`
+- `next():Option<U>`
+- `next():Option<U>`
+- `next():Option<T>`
+- `next():Option<U>`
+- `next():Option<T>`
+- `next():Option<T>`
+- `next():Option<Tuple2<long long,T>>`
+- `next():Option<Tuple2<A,B>>`
+- `next():Option<T>`
+- `next():Option<T>`
+- `next():Option<T>`
+- `next():Option<T>`
+- `next():Option<T>`
+- `next():Option<T>`
+- `next():Option<T>`
+- `unwrap_inner():Option<S>`
+- `map<U,F>(f:F):Iter<U,MapIter<T,U,S,F>>`
+- `filter_map<U,F>(f:F) :Iter<U,FilterMapIter<T,U,S,F>>`
+- `filter<F>(pred:F) :Iter<T,FilterIter<T,S,F>>`
+- `flat_map<U,F,J>(f:F) :Iter<U,FlatMapIter<T,U,S,F,J>>`
+- `take<U>(count:long long) :Iter<U,TakeIter<U,S>>`
+- `skip<U>(count:long long) :Iter<U,SkipIter<U,S>>`
+- `enumerate<U>(start:long long) :Iter<Tuple2<long long,U>,EnumerateIter<U,S>>`
+- `zip<U,J>(other:Iter<U,J>) :Iter<Tuple2<T,U>,ZipIter<T,U,S,J>>`
+- `chain<J>(other:Iter<T,J>) :Iter<T,ChainIter<T,S,J>>`
+- `take_while<F>(pred:F) :Iter<T,TakeWhileIter<T,S,F>>`
+- `skip_while<F>(pred:F) :Iter<T,SkipWhileIter<T,S,F>>`
+- `step_by<U>(step:long long) :Iter<U,StepByIter<U,S>>`
+- `inspect<F>(f:F) :Iter<T,InspectIter<T,S,F>>`
+- `cycle<U>():Iter<U,CycleIter<U,S>>`
+- `collect():Vector<T>`
+- `count():long long`
+- `fold<A,F>(init:A,f:F):A`
+- `for_each<F>(f:F):void`
+- `find<F>(pred:F):Option<T>`
+- `position<F>(pred:F):Option<long long>`
+- `any<F>(pred:F):bool`
+- `all<F>(pred:F):bool`
+- `nth(index:long long):Option<T>`
+- `last():Option<T>`
+- `collect_result<U,E>() :Result<Vector<U>,E>`

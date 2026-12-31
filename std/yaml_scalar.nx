@@ -1,0 +1,771 @@
+// SPDX-License-Identifier: MIT
+// YAML scalar/flow layer (split from std/yaml.nx
+// for the 1,200-line file cap; import
+// "std/yaml.nx" for the full surface): plain,
+// block and quoted scalars plus flow collections,
+// over the shared YliState in std/yaml_core.nx.
+// YliScalar is internal; the block parser in
+// std/yaml_parse.nx drives it.
+import "yaml_core.nx";
+class YliScalar {
+    public let state:YliState;
+    public constructor() { self.state=YliState(); }
+    public function flow_incomplete(text:String):bool {
+        let depth:long long=0;
+        let quote:long long=0;
+        let i:long long=0;
+        while i<text.length() {
+            let b=text.byte_at(i);
+            if quote==34 {
+                if b==92 {i=i+2;continue;}
+                if b==34 {quote=0;}
+                i=i+1;continue;
+            }
+            if quote==39 {
+                if b==39 {
+                    if i+1<text.length()
+                            && text.byte_at(i+1)==39 {
+                        i=i+2;continue;
+                    }
+                    quote=0;
+                }
+                i=i+1;continue;
+            }
+            if b==34 || b==39 {quote=(long long)b;}
+            if b==91 || b==123 {depth=depth+1;}
+            if b==93 || b==125 {depth=depth-1;}
+            i=i+1;
+        }
+        return depth>0 || quote!=0;
+    }
+    public function quote_closed(text:String):bool {
+        if text.length()==0 {return true;}
+        let quote=text.byte_at(0);
+        let i:long long=1;
+        while i<text.length() {
+            let b=text.byte_at(i);
+            if quote==34 && b==92 {i=i+2;continue;}
+            if b==quote {
+                if quote==39 && i+1<text.length()
+                        && text.byte_at(i+1)==39 {
+                    i=i+2;continue;
+                }
+                return true;
+            }
+            i=i+1;
+        }
+        return false;
+    }
+    public function parse_plain_block(body:String,
+            line:long long,col:long long,
+            parent_ind:long long):Result<PyJsonValue,int> {
+        let first=body.byte_at(0);
+        if first==44 || first==93 || first==125
+                || first==35 || first==37 || first==64
+                || first==96 {
+            let code=self.state.fail(1,line,col,
+                "plain scalar starts with a reserved indicator");
+            return self.state.errv(code);
+        }
+        if yl_starts(body.clone(),"- ")
+                || yl_starts(body.clone(),"? ")
+                || yl_starts(body.clone(),": ")
+                || body.equals_text("---")
+                || body.equals_text("...") {
+            let code=self.state.fail(1,line,col,
+                "plain scalar starts with an indicator");
+            return self.state.errv(code);
+        }
+        if body.find(": ")>=0
+                || body.byte_at(body.length()-1)==58 {
+            let code=self.state.fail(1,line,col,
+                "mapping value inside a plain scalar");
+            return self.state.errv(code);
+        }
+        let text=body.clone();
+        // Multiline plain folding: more-indented lines
+        // continue the scalar; blank lines become
+        // newlines. A mapping-looking continuation is
+        // an error, matching YAML.
+        while parent_ind<1000000 {
+            let after=self.state.significant(self.state.pos);
+            if after<0 {break;}
+            let after_ind=self.state.line_indent(after);
+            if after_ind<=parent_ind {break;}
+            let after_content=self.state.line_content(after);
+            if self.state.doc_marker(after_content.clone())!=0 {
+                break;
+            }
+            if yl_find_key_colon(after_content.clone())>=0 {
+                let code=self.state.fail(1,after+1,after_ind+1,
+                    "mapping value inside a plain scalar");
+                return self.state.errv(code);
+            }
+            let blanks=after-self.state.pos;
+            if blanks==0 {
+                text.append(" ");
+            }else {
+                text.append_repeat("\n",blanks);
+            }
+            text.append_owned(yl_trim(
+                after_content.clone()));
+            self.state.pos=after+1;
+        }
+        return Result<PyJsonValue,int>.ok(
+            yl_resolve_plain(move text));
+    }
+    public function parse_block_scalar(header:String,
+            parent_ind:long long,line:long long,
+            col:long long):Result<PyJsonValue,int> {
+        let folded=header.byte_at(0)==62;
+        let chomp:long long=0; // 0 clip, 1 strip, 2 keep
+        let explicit_ind:long long=-1;
+        let seen_sign=false;
+        let i:long long=1;
+        while i<header.length() {
+            let b=header.byte_at(i);
+            if b==32 || b==9 {break;}
+            if b==43 || b==45 {
+                if seen_sign {
+                    let code=self.state.fail(1,line,col+i,
+                        "bad block scalar header");
+                    return self.state.errv(code);
+                }
+                seen_sign=true;
+                if b==43 {chomp=2;}
+                else {chomp=1;}
+            }else {
+                if b>=49 && b<=57 && explicit_ind<0 {
+                    explicit_ind=(long long)b-48;
+                }else {
+                    let code=self.state.fail(1,line,col+i,
+                        "bad block scalar header");
+                    return self.state.errv(code);
+                }
+            }
+            i=i+1;
+        }
+        let rest=yl_trim(header.substring(i,
+                                          header.length()));
+        if rest.length()>0 {
+            let code=self.state.fail(1,line,col+i,
+                "trailing characters in block scalar header");
+            return self.state.errv(code);
+        }
+        let content_ind:long long=-1;
+        if explicit_ind>0 {
+            content_ind=parent_ind+explicit_ind;
+        }
+        let collected=Vector<string>();
+        let saw_content=false;
+        while self.state.pos<self.state.starts.length() {
+            let raw=self.state.line_raw(self.state.pos);
+            let trimmed=yl_trim(raw.clone());
+            if trimmed.length()==0 {
+                collected.push("");
+                self.state.pos=self.state.pos+1;
+                continue;
+            }
+            let ind=yl_indent(raw.clone());
+            if ind<0 {
+                let code=self.state.fail(6,self.state.pos+1,1,
+                    "tab character in indentation");
+                return self.state.errv(code);
+            }
+            if content_ind<0 {
+                if ind<=parent_ind {break;}
+                content_ind=ind;
+            }
+            if ind<content_ind {
+                if ind>parent_ind {
+                    let code=self.state.fail(1,self.state.pos+1,ind+1,
+                        "block scalar line is under-indented");
+                    return self.state.errv(code);
+                }
+                break;
+            }
+            let body=raw.substring(content_ind,
+                                   raw.length());
+            collected.push(body.to_string());
+            saw_content=true;
+            self.state.pos=self.state.pos+1;
+        }
+        if !saw_content {
+            if chomp==2 {
+                let out=String();
+                out.append_repeat("\n",collected.length());
+                return Result<PyJsonValue,int>.ok(
+                    json_string(move out));
+            }
+            return Result<PyJsonValue,int>.ok(
+                json_string(String()));
+        }
+        let out=String();
+        if !folded {
+            for index in range(0,collected.length()) {
+                if index>0 {out.append("\n");}
+                out.append(collected.at(index));
+            }
+            out.append("\n");
+        }else {
+            // Folded: single breaks between content lines
+            // become spaces, a run of blank lines becomes
+            // that many line breaks, more-indented lines
+            // keep their breaks.
+            let blank_run:long long=0;
+            let seen_content=false;
+            let prev_more=false;
+            for index in range(0,collected.length()) {
+                let current=collected.at(index);
+                if (long long)len(current)==0 {
+                    blank_run=blank_run+1;
+                    continue;
+                }
+                let cur_more=current[0]==32;
+                if !seen_content {
+                    out.append_repeat("\n",blank_run);
+                    seen_content=true;
+                }else {
+                    if blank_run>0 {
+                        out.append_repeat("\n",blank_run);
+                    }else {
+                        if prev_more || cur_more {
+                            out.append("\n");
+                        }else {
+                            out.append(" ");
+                        }
+                    }
+                }
+                out.append(current);
+                blank_run=0;
+                prev_more=cur_more;
+            }
+            out.append("\n");
+            out.append_repeat("\n",blank_run);
+        }
+        if chomp==1 {
+            while out.length()>0
+                    && out.byte_at(out.length()-1)==10 {
+                out.truncate(out.length()-1);
+            }
+        }
+        if chomp==0 {
+            while out.length()>1
+                    && out.byte_at(out.length()-1)==10
+                    && out.byte_at(out.length()-2)==10 {
+                out.truncate(out.length()-1);
+            }
+        }
+        return Result<PyJsonValue,int>.ok(
+            json_string(move out));
+    }
+    // Quoted scalar starting at text[start]; sets q_end
+    // just past the closing quote. Raw newlines fold.
+    public function parse_quoted(text:String,
+            start:long long,line:long long,
+            col:long long):Result<PyJsonValue,int> {
+        let quote=text.byte_at(start);
+        let out=String();
+        let n=text.length();
+        let i=start+1;
+        while i<n {
+            let b=text.byte_at(i);
+            if b==quote {
+                if quote==39 && i+1<n
+                        && text.byte_at(i+1)==39 {
+                    out.append_byte(39);
+                    i=i+2;
+                    continue;
+                }
+                self.state.q_end=i+1;
+                return Result<PyJsonValue,int>.ok(
+                    json_string(move out));
+            }
+            if b==10 {
+                let breaks:long long=0;
+                let j=i;
+                while j<n {
+                    if text.byte_at(j)==10 {
+                        breaks=breaks+1;
+                        j=j+1;
+                        while j<n
+                                && (text.byte_at(j)==32
+                                    || text.byte_at(j)==9) {
+                            j=j+1;
+                        }
+                    }else {
+                        break;
+                    }
+                }
+                if j>=n {break;}
+                if text.byte_at(j)!=quote {
+                    while out.length()>0 {
+                        let last=out.byte_at(
+                            out.length()-1);
+                        if last!=32 && last!=9 {break;}
+                        out.truncate(out.length()-1);
+                    }
+                    if breaks==1 {out.append(" ");}
+                    else {
+                        out.append_repeat("\n",breaks-1);
+                    }
+                }
+                i=j;
+                continue;
+            }
+            if quote==34 && b==92 {
+                i=i+1;
+                if i>=n {break;}
+                let e=text.byte_at(i);
+                if e==10 {
+                    i=i+1;
+                    while i<n && (text.byte_at(i)==32
+                            || text.byte_at(i)==9) {
+                        i=i+1;
+                    }
+                    continue;
+                }
+                let simple:long long=-1;
+                if e==48 {simple=0;}
+                if e==97 {simple=7;}
+                if e==98 {simple=8;}
+                if e==116 {simple=9;}
+                if e==110 {simple=10;}
+                if e==118 {simple=11;}
+                if e==102 {simple=12;}
+                if e==114 {simple=13;}
+                if e==101 {simple=27;}
+                if e==32 {simple=32;}
+                if e==34 {simple=34;}
+                if e==47 {simple=47;}
+                if e==92 {simple=92;}
+                if e==78 {simple=133;}
+                if e==95 {simple=160;}
+                if e==76 {simple=8232;}
+                if e==80 {simple=8233;}
+                if simple>=0 {
+                    let old_out=out.take();
+                    out.append_owned(yl_append_utf8(
+                        move old_out,simple));
+                    i=i+1;
+                    continue;
+                }
+                if e==120 || e==117 || e==85 {
+                    let digits:long long=2;
+                    if e==117 {digits=4;}
+                    if e==85 {digits=8;}
+                    if i+digits>=n+1 {
+                        let code=self.state.fail(7,line,col+i,
+                            "truncated hex escape");
+                        return self.state.errv(code);
+                    }
+                    let cp:long long=0;
+                    let valid=true;
+                    for d in range(1,digits+1) {
+                        let hv=yl_hex_digit(
+                            text.byte_at(i+d));
+                        if hv<0 {valid=false;}
+                        else {cp=cp*16+hv;}
+                    }
+                    if !valid {
+                        let code=self.state.fail(7,line,col+i,
+                            "bad hex escape");
+                        return self.state.errv(code);
+                    }
+                    i=i+digits+1;
+                    if cp>=55296 && cp<=56319 {
+                        // High surrogate: a \uDC00-\uDFFF
+                        // escape must follow.
+                        if i+5<n && text.byte_at(i)==92
+                                && text.byte_at(i+1)==117 {
+                            let low:long long=0;
+                            let low_valid=true;
+                            for d in range(2,6) {
+                                let hv=yl_hex_digit(
+                                    text.byte_at(i+d));
+                                if hv<0 {low_valid=false;}
+                                else {low=low*16+hv;}
+                            }
+                            if low_valid && low>=56320
+                                    && low<=57343 {
+                                cp=65536+(cp-55296)*1024
+                                    +(low-56320);
+                                i=i+6;
+                            }else {
+                                let code=self.state.fail(7,line,
+                                    col+i,
+                                    "lone surrogate in quoted scalar");
+                                return self.state.errv(code);
+                            }
+                        }else {
+                            let code=self.state.fail(7,line,col+i,
+                                "lone surrogate in quoted scalar");
+                            return self.state.errv(code);
+                        }
+                    }
+                    if cp>=56320 && cp<=57343 {
+                        let code=self.state.fail(7,line,col+i,
+                            "lone surrogate in quoted scalar");
+                        return self.state.errv(code);
+                    }
+                    if cp>1114111 {
+                        let code=self.state.fail(7,line,col+i,
+                            "escape above U+10FFFF");
+                        return self.state.errv(code);
+                    }
+                    let old_out2=out.take();
+                    out.append_owned(yl_append_utf8(
+                        move old_out2,cp));
+                    continue;
+                }
+                let code=self.state.fail(7,line,col+i,
+                    "unknown escape in double-quoted scalar");
+                return self.state.errv(code);
+            }
+            out.append_byte(b);
+            i=i+1;
+        }
+        let code=self.state.fail(7,line,col,
+            "unterminated quoted scalar");
+        return self.state.errv(code);
+    }
+    public function flow_advance_to(target:long long):void {
+        while self.state.f_pos<target {
+            if self.state.f_text.byte_at(self.state.f_pos)==10 {
+                self.state.f_line=self.state.f_line+1;
+                self.state.f_col=1;
+            }else {
+                self.state.f_col=self.state.f_col+1;
+            }
+            self.state.f_pos=self.state.f_pos+1;
+        }
+    }
+    public function flow_skip():void {
+        while self.state.f_pos<self.state.f_text.length() {
+            let b=self.state.f_text.byte_at(self.state.f_pos);
+            if b==32 || b==9 || b==10 || b==13 {
+                self.flow_advance_to(self.state.f_pos+1);
+                continue;
+            }
+            if b==35 {
+                while self.state.f_pos<self.state.f_text.length()
+                        && self.state.f_text.byte_at(self.state.f_pos)
+                            !=10 {
+                    self.flow_advance_to(self.state.f_pos+1);
+                }
+                continue;
+            }
+            break;
+        }
+    }
+    public function flow_peek():long long {
+        if self.state.f_pos>=self.state.f_text.length() {return -1;}
+        return (long long)self.state.f_text.byte_at(self.state.f_pos);
+    }
+    public function parse_flow_text(text:String,
+            line:long long,col:long long)
+            :Result<PyJsonValue,int> {
+        self.state.f_text.clear();
+        self.state.f_text.append_owned(move text);
+        self.state.f_pos=0;
+        self.state.f_line=line;
+        self.state.f_col=col;
+        let value=self.flow_node();
+        if value.is_err() {return move value;}
+        self.flow_skip();
+        if self.state.f_pos<self.state.f_text.length() {
+            let code=self.state.fail(1,self.state.f_line,self.state.f_col,
+                "trailing characters after flow node");
+            return self.state.errv(code);
+        }
+        return move value;
+    }
+    public function flow_token():String {
+        let start=self.state.f_pos;
+        while self.state.f_pos<self.state.f_text.length() {
+            let b=self.state.f_text.byte_at(self.state.f_pos);
+            if b==32 || b==9 || b==10 || b==13 || b==44
+                    || b==93 || b==125 || b==58 {
+                break;
+            }
+            self.flow_advance_to(self.state.f_pos+1);
+        }
+        return self.state.f_text.substring(start,self.state.f_pos);
+    }
+    public function flow_node():Result<PyJsonValue,int> {
+        self.flow_skip();
+        let peek=self.flow_peek();
+        if peek<0 {
+            let code=self.state.fail(1,self.state.f_line,self.state.f_col,
+                "unexpected end of flow node");
+            return self.state.errv(code);
+        }
+        let line=self.state.f_line;
+        let col=self.state.f_col;
+        if peek==38 || peek==33 {
+            // Anchor/tag prefix, then the node itself.
+            let header=String();
+            while true {
+                self.flow_skip();
+                let p=self.flow_peek();
+                if p!=38 && p!=33 {break;}
+                if header.length()>0 {header.append(" ");}
+                if p==33 && self.state.f_pos+1
+                        <self.state.f_text.length()
+                        && self.state.f_text.byte_at(
+                            self.state.f_pos+1)==60 {
+                    let start=self.state.f_pos;
+                    while self.state.f_pos<self.state.f_text.length()
+                            && self.state.f_text.byte_at(
+                                self.state.f_pos)!=62 {
+                        self.flow_advance_to(self.state.f_pos+1);
+                    }
+                    if self.state.f_pos<self.state.f_text.length() {
+                        self.flow_advance_to(self.state.f_pos+1);
+                    }
+                    let token=self.state.f_text.substring(
+                        start,self.state.f_pos);
+                    header.append_owned(move token);
+                }else {
+                    let token=self.flow_token();
+                    header.append_owned(move token);
+                }
+            }
+            let inner=self.flow_node();
+            if inner.is_err() {return move inner;}
+            return self.state.apply_prefixes(move header,
+                inner.take(),"",line,col);
+        }
+        if peek==42 {
+            self.flow_advance_to(self.state.f_pos+1);
+            let name=self.flow_token();
+            return self.state.expand_alias(move name,line,col);
+        }
+        if peek==91 {return self.flow_sequence();}
+        if peek==123 {return self.flow_mapping();}
+        if peek==34 || peek==39 {
+            let parsed=self.parse_quoted(self.state.f_text.clone(),
+                self.state.f_pos,line,col);
+            if parsed.is_err() {return move parsed;}
+            self.flow_advance_to(self.state.q_end);
+            return move parsed;
+        }
+        return self.flow_plain();
+    }
+    public function flow_plain():Result<PyJsonValue,int> {
+        let line=self.state.f_line;
+        let col=self.state.f_col;
+        let out=String();
+        let first=true;
+        while self.state.f_pos<self.state.f_text.length() {
+            let b=self.state.f_text.byte_at(self.state.f_pos);
+            if b==44 || b==93 || b==125 {break;}
+            if b==58 {
+                let next:long long=-1;
+                if self.state.f_pos+1<self.state.f_text.length() {
+                    next=(long long)self.state.f_text.byte_at(
+                        self.state.f_pos+1);
+                }
+                if next<0 || next==32 || next==9
+                        || next==44 || next==93
+                        || next==125 || next==10 {
+                    break;
+                }
+            }
+            if b==35 && out.length()>0
+                    && out.byte_at(out.length()-1)==32 {
+                break;
+            }
+            if b==10 {
+                // Fold line breaks inside flow plain
+                // scalars to a single space.
+                self.flow_skip();
+                let p=self.flow_peek();
+                if p==44 || p==93 || p==125 || p<0 {
+                    break;
+                }
+                if out.length()>0
+                        && out.byte_at(out.length()-1)!=32 {
+                    out.append(" ");
+                }
+                continue;
+            }
+            if first && (b==44 || b==91 || b==123
+                    || b==35 || b==64 || b==96) {
+                let code=self.state.fail(1,line,col,
+                    "plain scalar starts with a reserved indicator");
+                return self.state.errv(code);
+            }
+            first=false;
+            out.append_byte(b);
+            self.flow_advance_to(self.state.f_pos+1);
+        }
+        let text=yl_trim(move out);
+        if text.length()==0 {
+            let code=self.state.fail(1,line,col,
+                "empty flow scalar");
+            return self.state.errv(code);
+        }
+        return Result<PyJsonValue,int>.ok(
+            yl_resolve_plain(move text));
+    }
+    public function flow_sequence():Result<PyJsonValue,int> {
+        self.state.depth=self.state.depth+1;
+        if self.state.depth>128 {
+            let code=self.state.fail(9,self.state.f_line,self.state.f_col,
+                "nesting deeper than 128");
+            return self.state.errv(code);
+        }
+        self.flow_advance_to(self.state.f_pos+1); // [
+        let arr=json_array();
+        self.flow_skip();
+        if self.flow_peek()==93 {
+            self.flow_advance_to(self.state.f_pos+1);
+            self.state.depth=self.state.depth-1;
+            return Result<PyJsonValue,int>.ok(move arr);
+        }
+        while true {
+            let entry=self.flow_node();
+            if entry.is_err() {return move entry;}
+            let value=Option<PyJsonValue>();
+            value.replace(entry.take());
+            self.flow_skip();
+            let peek_value=value.take();
+            let peek_kind=peek_value.kind;
+            value.replace(move peek_value);
+            if self.flow_peek()==58
+                    && peek_kind!=5 && peek_kind!=6 {
+                // Single-pair mapping entry: [key: value]
+                self.flow_advance_to(self.state.f_pos+1);
+                self.flow_skip();
+                let pair_value=Option<PyJsonValue>();
+                pair_value.replace(json_null());
+                let p=self.flow_peek();
+                if p!=44 && p!=93 && p>=0 {
+                    let parsed=self.flow_node();
+                    if parsed.is_err() {return move parsed;}
+                    pair_value.replace(parsed.take());
+                }
+                let pair=json_object();
+                let key_string=yl_key_text(value.take());
+                pair.put(move key_string,pair_value.take());
+                value.replace(move pair);
+            }
+            arr.append(value.take());
+            self.flow_skip();
+            let p=self.flow_peek();
+            if p==44 {
+                self.flow_advance_to(self.state.f_pos+1);
+                self.flow_skip();
+                if self.flow_peek()==93 {
+                    self.flow_advance_to(self.state.f_pos+1);
+                    break;
+                }
+                continue;
+            }
+            if p==93 {
+                self.flow_advance_to(self.state.f_pos+1);
+                break;
+            }
+            let code=self.state.fail(1,self.state.f_line,self.state.f_col,
+                "expected ',' or ']' in flow sequence");
+            return self.state.errv(code);
+        }
+        self.state.depth=self.state.depth-1;
+        return Result<PyJsonValue,int>.ok(move arr);
+    }
+    public function flow_mapping():Result<PyJsonValue,int> {
+        self.state.depth=self.state.depth+1;
+        if self.state.depth>128 {
+            let code=self.state.fail(9,self.state.f_line,self.state.f_col,
+                "nesting deeper than 128");
+            return self.state.errv(code);
+        }
+        self.flow_advance_to(self.state.f_pos+1); // {
+        let obj=Option<PyJsonValue>();
+        obj.replace(json_object());
+        let explicit=Vector<string>();
+        self.flow_skip();
+        if self.flow_peek()==125 {
+            self.flow_advance_to(self.state.f_pos+1);
+            self.state.depth=self.state.depth-1;
+            return Result<PyJsonValue,int>.ok(obj.take());
+        }
+        while true {
+            let key_line=self.state.f_line;
+            let key_col=self.state.f_col;
+            let key=self.flow_node();
+            if key.is_err() {return move key;}
+            let key_value=key.take();
+            if key_value.kind==5 || key_value.kind==6 {
+                let code=self.state.fail(1,key_line,key_col,
+                    "complex (collection) keys are not supported");
+                return self.state.errv(code);
+            }
+            self.flow_skip();
+            let value=Option<PyJsonValue>();
+            value.replace(json_null());
+            if self.flow_peek()==58 {
+                self.flow_advance_to(self.state.f_pos+1);
+                self.flow_skip();
+                let p=self.flow_peek();
+                if p!=44 && p!=125 && p>=0 {
+                    let parsed=self.flow_node();
+                    if parsed.is_err() {return move parsed;}
+                    value.replace(parsed.take());
+                }
+            }
+            let key_string=yl_key_text(key_value.clone());
+            let is_merge=key_value.kind==4
+                && key_string.equals_text("<<");
+            if is_merge {
+                let merged=self.state.merge_insert(obj.take(),
+                    value.take(),key_line,key_col);
+                if merged.is_err() {return move merged;}
+                obj.replace(merged.take());
+            }else {
+                let duplicate=false;
+                for i in range(0,explicit.length()) {
+                    if explicit.at(i)
+                            ==key_string.to_string() {
+                        duplicate=true;
+                    }
+                }
+                if duplicate && !self.state.dup_last_wins {
+                    let msg=String.from("duplicate key '");
+                    msg.append_owned(key_string.clone());
+                    msg.append("'");
+                    let code=self.state.fail(2,key_line,key_col,
+                                       msg.to_string());
+                    return self.state.errv(code);
+                }
+                if !duplicate {
+                    explicit.push(key_string.to_string());
+                }
+                let current=obj.take();
+                current.put(key_string.clone(),value.take());
+                obj.replace(move current);
+            }
+            self.flow_skip();
+            let p=self.flow_peek();
+            if p==44 {
+                self.flow_advance_to(self.state.f_pos+1);
+                self.flow_skip();
+                if self.flow_peek()==125 {
+                    self.flow_advance_to(self.state.f_pos+1);
+                    break;
+                }
+                continue;
+            }
+            if p==125 {
+                self.flow_advance_to(self.state.f_pos+1);
+                break;
+            }
+            let code=self.state.fail(1,self.state.f_line,self.state.f_col,
+                "expected ',' or '}' in flow mapping");
+            return self.state.errv(code);
+        }
+        self.state.depth=self.state.depth-1;
+        return Result<PyJsonValue,int>.ok(obj.take());
+    }
+}

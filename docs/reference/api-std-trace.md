@@ -1,0 +1,96 @@
+# `std/trace.nx`
+
+Import: `import "std/trace.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 51 top-level, 36 methods.
+
+- `function trace_KIND_INTERNAL` — `function trace_KIND_INTERNAL():long long {return 1;}`
+- `function trace_KIND_SERVER` — `function trace_KIND_SERVER():long long {return 2;}`
+- `function trace_KIND_CLIENT` — `function trace_KIND_CLIENT():long long {return 3;}`
+- `function trace_KIND_PRODUCER` — `function trace_KIND_PRODUCER():long long {return 4;}`
+- `function trace_KIND_CONSUMER` — `function trace_KIND_CONSUMER():long long {return 5;}`
+- `function trace_STATUS_UNSET` — `function trace_STATUS_UNSET():long long {return 0;}`
+- `function trace_STATUS_OK` — `function trace_STATUS_OK():long long {return 1;}`
+- `function trace_STATUS_ERROR` — `function trace_STATUS_ERROR():long long {return 2;}`
+- `function trace_SAMPLER_ALWAYS_ON` — `function trace_SAMPLER_ALWAYS_ON():long long {return 0;}`
+- `function trace_SAMPLER_ALWAYS_OFF` — `function trace_SAMPLER_ALWAYS_OFF():long long {return 1;}`
+- `function trace_SAMPLER_PARENT_BASED` — `function trace_SAMPLER_PARENT_BASED():long long {return 2;}`
+- `function trace_SAMPLER_TRACE_ID_RATIO` — `function trace_SAMPLER_TRACE_ID_RATIO():long long {return 3;}`
+- `class TraceSpan` — `class TraceSpan {`
+- `function tracei_put` — `function tracei_put(text:string):String {`
+- `function tracei_put_int` — `function tracei_put_int(value:long long):String {`
+- `function tracei_span_encode` — `function tracei_span_encode(span:TraceSpan):String {`
+- `function tracei_bool_int` — `function tracei_bool_int(value:bool):long long {`
+- `function tracei_span_decode` — `function tracei_span_decode(encoded:string, start_at:long long):TraceSpan {`
+- `function tracei_spans_decode` — `function tracei_spans_decode(encoded:string):Vector<TraceSpan> {`
+- `function tracei_spans_encode` — `function tracei_spans_encode(spans:Vector<TraceSpan>):string {`
+- `class TraceGlobal` — `class TraceGlobal {`
+- `function tracei_atomic_add` — `function tracei_atomic_add(addr:long long, delta:long long):long long {`
+- `function tracei_atomic_store` — `function tracei_atomic_store(addr:long long,value:long long):void {`
+- `function tracei_slot_addr` — `function tracei_slot_addr():long long {`
+- `function tracei_lock_addr` — `function tracei_lock_addr():long long {`
+- `function tracei_slot_load` — `function tracei_slot_load():long long {`
+- `function tracei_slot_store` — `function tracei_slot_store(value:long long):void {`
+- `function tracei_lock_id` — `function tracei_lock_id():long long {`
+- `function tracei_lock_reset` — `function tracei_lock_reset():void {`
+- `function tracei_lock` — `function tracei_lock():void {`
+- `function tracei_unlock` — `function tracei_unlock():void {`
+- `function tracei_box_new` — `function tracei_box_new(value:TraceGlobal):long long {`
+- `function tracei_global_take` — `function tracei_global_take():TraceGlobal {`
+- `function tracei_global_put` — `function tracei_global_put(value:TraceGlobal):void {`
+- `function trace_shutdown_global` — `function trace_shutdown_global():void {`
+- `function tracei_provider_queue` — `function tracei_provider_queue(span:TraceSpan):bool {`
+- `class Tracer` — `class Tracer {`
+- `class TracerProvider` — `class TracerProvider {`
+- `function trace_new_provider` — `function trace_new_provider( service_name:string):TracerProvider {`
+- `function trace_set_default_provider` — `function trace_set_default_provider( provider:TracerProvider):void {`
+- `function trace_default_provider` — `function trace_default_provider():TracerProvider {`
+- `function trace_has_default_provider` — `function trace_has_default_provider():bool {`
+- `function tracei_hex64` — `function tracei_hex64(state:long long):String {`
+- `function tracei_next_id` — `function tracei_next_id(seed:long long,counter:long long, bytes:long long):string {`
+- `function tracei_ratio_sampled` — `function tracei_ratio_sampled(trace_id:string, ratio:double):bool {`
+- `function tracei_start_span` — `function tracei_start_span(tracer:Tracer,name:string, kind:long long,parent:TraceSpanContext, has_parent:bool,baggage:TraceBaggage):TraceSpan {`
+- `function trace_context_with_span` — `function trace_context_with_span(ctx:Context, span:TraceSpan):Context {`
+- `function trace_context_with_span_context` — `function trace_context_with_span_context(ctx:Context, context:TraceSpanContext, baggage:TraceBaggage):Context {`
+- `function trace_span_context_from_context` — `function trace_span_context_from_context( ctx:Context):Option<TraceSpanContext> {`
+- `function trace_baggage_from_context` — `function trace_baggage_from_context(ctx:Context):TraceBaggage {`
+- `function trace_carrier_from_context` — `function trace_carrier_from_context(ctx:Context):TraceCarrier {`
+
+## Methods
+
+- `clone():TraceSpan`
+- `context():TraceSpanContext`
+- `is_recording():bool`
+- `set_attribute(attr:TraceAttr):void`
+- `set_attributes( attrs:Vector<TraceAttr>):void`
+- `add_event(name:string, attrs:Vector<TraceAttr>):void`
+- `add_event_at(name:string,at_ns:long long, attrs:Vector<TraceAttr>):void`
+- `add_link(context:TraceSpanContext, attrs:Vector<TraceAttr>):void`
+- `set_status(code:long long, message:string):void`
+- `record_error(message:string, error_type:string):void`
+- `update_name(name:string):void`
+- `end():bool`
+- `end_at(at_ns:long long):bool`
+- `attributes():Vector<TraceAttr>`
+- `baggage():TraceBaggage`
+- `clone():Tracer`
+- `start(name:string):TraceSpan`
+- `start_kind(name:string, kind:long long):TraceSpan`
+- `start_child(name:string,kind:long long, parent:TraceSpanContext):TraceSpan`
+- `start_extracted(name:string, kind:long long, extracted:TraceExtracted):TraceSpan`
+- `start_ctx(name:string,kind:long long, ctx:Context):TraceSpan`
+- `clone():TracerProvider`
+- `tracer(name:string, version:string):Tracer`
+- `set_sampler(kind:long long, ratio:double):void`
+- `set_max_queue(max_queue:long long):void`
+- `set_limits(attrs:long long, events:long long,links:long long):void`
+- `set_id_seed(seed:long long):void`
+- `set_resource_attribute( attr:TraceAttr):void`
+- `service_name():string`
+- `resource_attributes( ):Vector<TraceAttr>`
+- `queued_count():long long`
+- `dropped_count():long long`
+- `drain_spans():Vector<TraceSpan>`
+- `requeue_spans( spans:Vector<TraceSpan>):long long`
+- `force_flush():long long`
+- `shutdown():long long`

@@ -1,0 +1,740 @@
+// SPDX-License-Identifier: MIT
+import "string.nx";
+import "outcome.nx";
+import "ansi_utf8.nx";
+import "ansi_width.nx";
+
+// Facade: re-exports (by transitive import)
+// std/ansi_utf8.nx, std/ansi_width.nx, split out for the
+// 1,200-line file cap. API unchanged.
+
+// ANSI escape sequences (item 13 tranche C, terminal
+// stack ansi -> terminal -> vt -> tui; clean-room Nox
+// design, Blood not executed or copied). There was no
+// ansi/terminal/vt/tui module in the tree before this
+// tranche. This module is pure sequence construction
+// and text measurement: it writes nothing and reads
+// no terminal. std/terminal.nx owns the cell model,
+// diff encoder, input parser and raw mode;
+// std/vt.nx is the emulator; std/tui.nx the widgets.
+//
+// Colors are encoded in one long long so cells and
+// styles stay copyable scalars:
+//   0            terminal default
+//   1..16        ANSI 16 colors 0..15 (SGR 30-37,
+//                90-97 foreground; 40-47, 100-107 bg)
+//   17..272      256-palette index 0..255
+//                (SGR 38;5;n / 48;5;n)
+//   273..        truecolor, value-273 = r<<16|g<<8|b
+//                (SGR 38;2;r;g;b / 48;2;r;g;b)
+// Constructors are must-use Result err 22 on an
+// out-of-range component; nothing is clamped
+// silently. Cursor/erase builders clamp coordinates
+// to >= 1 (a 0 or negative count is a no-op empty
+// string, labelled at each builder) because those
+// are layout arithmetic, not user data.
+//
+// Width: ansi_char_width range tables are generated
+// from Unicode 15.0 data (combining class / Mn / Me
+// plus listed format controls and Hangul Jamo
+// 1160-11FF as zero width; EastAsianWidth W/F as
+// width 2). Regenerate, do not hand-edit the ranges.
+// Combining marks, variation selectors, ZWJ/ZWNJ/
+// ZWSP and Hangul Jamo medial vowels/jongseong are
+// width 0; CJK/fullwidth/emoji ranges are width 2;
+// everything else printable is width 1, controls 0.
+// Persian/Arabic codepoints are width 1 each and
+// Arabic vowel marks (064B-065F, 0670, 06D6-06ED
+// subsets) width 0, so e.g. a 4-letter Persian word
+// measures 4 -- but that is a codepoint count, NOT
+// shaped text: ligatures, joining, bidi reordering
+// and presentation forms are not modelled here or
+// anywhere in the stack (labelled remainder, see
+// std/vt.nx). Emoji ZWJ sequences measure as the
+// sum of their parts. Ambiguous-width characters
+// measure 1 (the common non-CJK terminal default).
+//
+// OSC 8 hyperlinks and OSC 52 clipboard are
+// emitted, labelled: support is terminal-dependent,
+// OSC 52 in particular is disabled by default in
+// several terminals and this module never emits the
+// OSC 52 query form (reading the clipboard back is
+// a security-sensitive operation left to callers).
+// Title/hyperlink payloads are sanitized: bytes
+// below 0x20 and DEL are dropped so a payload can
+// never break out of its OSC sequence.
+//
+// Unsafe/FFI: none. 0 externs, 0 unsafe blocks.
+
+// ---- attribute attr_bits (AnsiStyle.attrs) ----
+function ansi_attr_bold():long long {return 1;}
+function ansi_attr_dim():long long {return 2;}
+function ansi_attr_italic():long long {return 4;}
+function ansi_attr_underline():long long {return 8;}
+function ansi_attr_blink():long long {return 16;}
+function ansi_attr_reverse():long long {return 32;}
+function ansi_attr_hidden():long long {return 64;}
+function ansi_attr_strike():long long {return 128;}
+
+// ---- color encoding (see header) ----
+function ansi_color_default():long long {return 0;}
+function ansi_color_ansi16(n:long long)
+        :Result<long long,int> {
+    if n<0 || n>15 {
+        return Result<long long,int>.err(22);
+    }
+    return Result<long long,int>.ok(1+n);
+}
+function ansi_color_indexed(n:long long)
+        :Result<long long,int> {
+    if n<0 || n>255 {
+        return Result<long long,int>.err(22);
+    }
+    return Result<long long,int>.ok(17+n);
+}
+function ansi_color_rgb(r:long long,g:long long,
+        b:long long):Result<long long,int> {
+    if r<0 || r>255 || g<0 || g>255 || b<0 || b>255 {
+        return Result<long long,int>.err(22);
+    }
+    return Result<long long,int>.ok(273+r*65536+g*256+b);
+}
+// 0 default, 1 ansi16, 2 indexed, 3 rgb, -1 invalid.
+function ansi_color_kind(color:long long):long long {
+    if color==0 {return 0;}
+    if color>=1 && color<=16 {return 1;}
+    if color>=17 && color<=272 {return 2;}
+    if color>=273 && color<=273+16777215 {return 3;}
+    return -1;
+}
+function ansi_color_valid(color:long long):bool {
+    return ansi_color_kind(color)>=0;
+}
+// ansi16/indexed: the palette number. rgb: r<<16|g<<8|b.
+// default/invalid: -1.
+function ansi_color_value(color:long long):long long {
+    let kind=ansi_color_kind(color);
+    if kind==1 {return color-1;}
+    if kind==2 {return color-17;}
+    if kind==3 {return color-273;}
+    return -1;
+}
+
+class AnsiStyle {
+    public let fg:long long;
+    public let bg:long long;
+    public let attrs:long long;
+    public constructor(fg:long long,bg:long long,
+            attrs:long long) {
+        self.fg=fg;
+        self.bg=bg;
+        self.attrs=attrs;
+    }
+    public const function clone():AnsiStyle {
+        return AnsiStyle(self.fg,self.bg,self.attrs);
+    }
+    public const function is_default():bool {
+        return self.fg==0 && self.bg==0 && self.attrs==0;
+    }
+    public const function equals(other:AnsiStyle):bool {
+        return self.fg==other.fg && self.bg==other.bg
+            && self.attrs==other.attrs;
+    }
+    public const function with_fg(fg:long long):AnsiStyle {
+        return AnsiStyle(fg,self.bg,self.attrs);
+    }
+    public const function with_bg(bg:long long):AnsiStyle {
+        return AnsiStyle(self.fg,bg,self.attrs);
+    }
+    public const function with_attrs(attrs:long long)
+            :AnsiStyle {
+        return AnsiStyle(self.fg,self.bg,attrs);
+    }
+    public const function add_attr(bit:long long)
+            :AnsiStyle {
+        return AnsiStyle(self.fg,self.bg,
+            self.attrs|bit);
+    }
+    public const function remove_attr(bit:long long)
+            :AnsiStyle {
+        return AnsiStyle(self.fg,self.bg,
+            self.attrs&~bit);
+    }
+}
+function ansi_style_default():AnsiStyle {
+    return AnsiStyle(0,0,0);
+}
+
+// ---- sequence building helpers ----
+function ansii_esc():String {
+    let out=String();
+    out.append_byte(27);
+    return move out;
+}
+function ansii_csi(final:string):String {
+    let out=ansii_esc();
+    out.append("[");
+    out.append(final);
+    return move out;
+}
+function ansii_csi_num(n:long long,final:string):String {
+    let out=ansii_esc();
+    out.append("[");
+    out.append_i64(n);
+    out.append(final);
+    return move out;
+}
+function ansii_csi_num2(a:long long,b:long long,
+        final:string):String {
+    let out=ansii_esc();
+    out.append("[");
+    out.append_i64(a);
+    out.append(";");
+    out.append_i64(b);
+    out.append(final);
+    return move out;
+}
+function ansii_max1(n:long long):long long {
+    if n<1 {return 1;}
+    return n;
+}
+
+// SGR parameter list for a style, e.g. "1;38;5;196".
+// The default style is "0". An invalid color value
+// (never produced by the constructors) is emitted
+// as the default-color parameter 39/49 rather than
+// as garbage digits; ansi_color_valid checks first.
+function ansi_sgr_params(style:AnsiStyle):String {
+    if style.is_default() {
+        return String.from("0");
+    }
+    let out=String();
+    let first=true;
+    let attr_bits=Vector<long long>();
+    attr_bits.push(1); attr_bits.push(2); attr_bits.push(4);
+    attr_bits.push(8); attr_bits.push(16); attr_bits.push(32);
+    attr_bits.push(64); attr_bits.push(128);
+    let codes=Vector<long long>();
+    codes.push(1); codes.push(2); codes.push(3);
+    codes.push(4); codes.push(5); codes.push(7);
+    codes.push(8); codes.push(9);
+    for i in range(0,8) {
+        let bit_set=style.attrs&attr_bits.at(i);
+        if bit_set!=0 {
+            if !first {out.append(";");}
+            first=false;
+            out.append_i64(codes.at(i));
+        }
+    }
+    let fg=ansii_color_params(style.fg,true);
+    if fg.length()>0 {
+        if !first {out.append(";");}
+        first=false;
+        out.append_owned(move fg);
+    }else {let dropped_fg=move fg;}
+    let bg=ansii_color_params(style.bg,false);
+    if bg.length()>0 {
+        if !first {out.append(";");}
+        first=false;
+        out.append_owned(move bg);
+    }else {let dropped_bg=move bg;}
+    if out.length()==0 {out.append("0");}
+    return move out;
+}
+function ansii_color_params(color:long long,
+        foreground:bool):String {
+    let out=String();
+    let kind=ansi_color_kind(color);
+    if kind==0 {return move out;}
+    if kind<0 {
+        if foreground {out.append("39");}
+        else {out.append("49");}
+        return move out;
+    }
+    let value=ansi_color_value(color);
+    if kind==1 {
+        if value<8 {
+            if foreground {out.append_i64(30+value);}
+            else {out.append_i64(40+value);}
+        }else {
+            if foreground {out.append_i64(90+value-8);}
+            else {out.append_i64(100+value-8);}
+        }
+        return move out;
+    }
+    if foreground {out.append("38");}
+    else {out.append("48");}
+    if kind==2 {
+        out.append(";5;");
+        out.append_i64(value);
+        return move out;
+    }
+    out.append(";2;");
+    out.append_i64(value/65536);
+    out.append(";");
+    out.append_i64((value/256)%256);
+    out.append(";");
+    out.append_i64(value%256);
+    return move out;
+}
+// ESC [ params m. The default style is ESC[0m.
+function ansi_sgr(style:AnsiStyle):String {
+    let out=ansii_esc();
+    out.append("[");
+    let params=ansi_sgr_params(style);
+    out.append_owned(move params);
+    out.append("m");
+    return move out;
+}
+function ansi_reset():String {
+    return ansii_csi("0m");
+}
+// style + text + reset. Consumes text.
+function ansi_wrap(text:String,style:AnsiStyle):String {
+    let out=ansi_sgr(style);
+    out.append_owned(move text);
+    let reset=ansi_reset();
+    out.append_owned(move reset);
+    return move out;
+}
+function ansi_wrap_text(text:string,style:AnsiStyle)
+        :String {
+    return ansi_wrap(String.from(text),style);
+}
+
+// ---- cursor ----
+function ansi_cursor_to(row:long long,col:long long)
+        :String {
+    return ansii_csi_num2(ansii_max1(row),
+        ansii_max1(col),"H");
+}
+function ansi_cursor_up(n:long long):String {
+    if n<1 {return String();}
+    return ansii_csi_num(n,"A");
+}
+function ansi_cursor_down(n:long long):String {
+    if n<1 {return String();}
+    return ansii_csi_num(n,"B");
+}
+function ansi_cursor_forward(n:long long):String {
+    if n<1 {return String();}
+    return ansii_csi_num(n,"C");
+}
+function ansi_cursor_back(n:long long):String {
+    if n<1 {return String();}
+    return ansii_csi_num(n,"D");
+}
+function ansi_cursor_next_line(n:long long):String {
+    if n<1 {return String();}
+    return ansii_csi_num(n,"E");
+}
+function ansi_cursor_prev_line(n:long long):String {
+    if n<1 {return String();}
+    return ansii_csi_num(n,"F");
+}
+function ansi_cursor_column(col:long long):String {
+    return ansii_csi_num(ansii_max1(col),"G");
+}
+function ansi_cursor_row(row:long long):String {
+    return ansii_csi_num(ansii_max1(row),"d");
+}
+function ansi_cursor_home():String {
+    return ansii_csi("H");
+}
+function ansi_save_cursor():String {
+    let out=ansii_esc();
+    out.append("7");
+    return move out;
+}
+function ansi_restore_cursor():String {
+    let out=ansii_esc();
+    out.append("8");
+    return move out;
+}
+function ansi_save_cursor_sco():String {
+    return ansii_csi("s");
+}
+function ansi_restore_cursor_sco():String {
+    return ansii_csi("u");
+}
+function ansi_cursor_hide():String {
+    return ansii_csi("?25l");
+}
+function ansi_cursor_show():String {
+    return ansii_csi("?25h");
+}
+// DECSCUSR shape 0..6 (0/1 blinking block, 2 steady
+// block, 3/4 underline, 5/6 bar). Err 22 outside.
+function ansi_cursor_shape(shape:long long)
+        :Result<String,int> {
+    if shape<0 || shape>6 {
+        return Result<String,int>.err(22);
+    }
+    let out=ansii_esc();
+    out.append("[");
+    out.append_i64(shape);
+    out.append(" q");
+    return Result<String,int>.ok(move out);
+}
+
+// ---- erase / scroll / insert-delete ----
+function ansi_erase_display(mode:long long)
+        :Result<String,int> {
+    if mode<0 || mode>3 {
+        return Result<String,int>.err(22);
+    }
+    return Result<String,int>.ok(
+        ansii_csi_num(mode,"J"));
+}
+function ansi_erase_line(mode:long long)
+        :Result<String,int> {
+    if mode<0 || mode>2 {
+        return Result<String,int>.err(22);
+    }
+    return Result<String,int>.ok(
+        ansii_csi_num(mode,"K"));
+}
+function ansi_clear_screen():String {
+    let out=ansii_csi("2J");
+    let home=ansi_cursor_home();
+    out.append_owned(move home);
+    return move out;
+}
+function ansi_scroll_up(n:long long):String {
+    if n<1 {return String();}
+    return ansii_csi_num(n,"S");
+}
+function ansi_scroll_down(n:long long):String {
+    if n<1 {return String();}
+    return ansii_csi_num(n,"T");
+}
+function ansi_insert_lines(n:long long):String {
+    if n<1 {return String();}
+    return ansii_csi_num(n,"L");
+}
+function ansi_delete_lines(n:long long):String {
+    if n<1 {return String();}
+    return ansii_csi_num(n,"M");
+}
+function ansi_insert_chars(n:long long):String {
+    if n<1 {return String();}
+    return ansii_csi_num(n,"@");
+}
+function ansi_delete_chars(n:long long):String {
+    if n<1 {return String();}
+    return ansii_csi_num(n,"P");
+}
+function ansi_erase_chars(n:long long):String {
+    if n<1 {return String();}
+    return ansii_csi_num(n,"X");
+}
+// Scroll region rows top..bottom (1-based, clamped).
+function ansi_scroll_region(top:long long,
+        bottom:long long):String {
+    return ansii_csi_num2(ansii_max1(top),
+        ansii_max1(bottom),"r");
+}
+function ansi_scroll_region_reset():String {
+    return ansii_csi("r");
+}
+
+// ---- modes ----
+function ansii_private_mode(code:long long,on:bool)
+        :String {
+    let out=ansii_esc();
+    out.append("[?");
+    out.append_i64(code);
+    if on {out.append("h");}
+    else {out.append("l");}
+    return move out;
+}
+function ansi_alt_screen_enter():String {
+    return ansii_private_mode(1049,true);
+}
+function ansi_alt_screen_leave():String {
+    return ansii_private_mode(1049,false);
+}
+function ansi_bracketed_paste(on:bool):String {
+    return ansii_private_mode(2004,on);
+}
+// SGR mouse reporting: normal tracking (1000) +
+// button-event tracking (1002) + SGR encoding
+// (1006), the combination std/terminal.nx parses.
+function ansi_mouse_sgr(on:bool):String {
+    let out=ansii_private_mode(1000,on);
+    let mid=ansii_private_mode(1002,on);
+    out.append_owned(move mid);
+    let last=ansii_private_mode(1006,on);
+    out.append_owned(move last);
+    return move out;
+}
+function ansi_focus_events(on:bool):String {
+    return ansii_private_mode(1004,on);
+}
+function ansi_app_cursor_keys(on:bool):String {
+    return ansii_private_mode(1,on);
+}
+function ansi_autowrap(on:bool):String {
+    return ansii_private_mode(7,on);
+}
+function ansi_origin_mode(on:bool):String {
+    return ansii_private_mode(6,on);
+}
+function ansi_insert_mode(on:bool):String {
+    if on {return ansii_csi("4h");}
+    return ansii_csi("4l");
+}
+
+// ---- OSC: title, hyperlink (8), clipboard (52) ----
+// Drop bytes that could terminate or escape the OSC
+// payload (C0 controls incl. ESC/BEL, and DEL).
+function ansii_osc_sanitize(payload:String):String {
+    let out=String();
+    for i in range(0,payload.length()) {
+        let b=payload.byte_at(i);
+        if b>=32 && b!=127 {out.append_byte(b);}
+    }
+    return move out;
+}
+function ansii_osc(code:long long,payload:String)
+        :String {
+    let out=ansii_esc();
+    out.append("]");
+    out.append_i64(code);
+    out.append(";");
+    let clean=ansii_osc_sanitize(move payload);
+    out.append_owned(move clean);
+    out.append_byte(7);
+    return move out;
+}
+// OSC 0: icon name + window title.
+function ansi_osc_title(title:String):String {
+    return ansii_osc(0,move title);
+}
+function ansi_osc_title_text(title:string):String {
+    return ansi_osc_title(String.from(title));
+}
+// OSC 8 hyperlink open/close. Terminal support
+// varies (labelled); unsupported terminals ignore
+// the sequence and show the link text plainly.
+function ansi_hyperlink_open(uri:String):String {
+    let payload=String.from(";");
+    payload.append_owned(move uri);
+    return ansii_osc(8,move payload);
+}
+function ansi_hyperlink_open_id(id:String,uri:String)
+        :String {
+    let payload=String.from("id=");
+    let clean_id=ansii_osc_sanitize(move id);
+    // '=' ':' ';' would corrupt the parameter list.
+    let safe=String();
+    for i in range(0,clean_id.length()) {
+        let b=clean_id.byte_at(i);
+        if b!=61 && b!=58 && b!=59 {
+            safe.append_byte(b);
+        }
+    }
+    payload.append_owned(move safe);
+    payload.append(";");
+    payload.append_owned(move uri);
+    return ansii_osc(8,move payload);
+}
+function ansi_hyperlink_close():String {
+    return ansii_osc(8,String.from(";"));
+}
+function ansi_hyperlink(text:String,uri:String):String {
+    let out=ansi_hyperlink_open(move uri);
+    out.append_owned(move text);
+    let close=ansi_hyperlink_close();
+    out.append_owned(move close);
+    return move out;
+}
+function ansii_base64(data:String):String {
+    let alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let out=String();
+    let n=data.length();
+    let i:long long=0;
+    while i<n {
+        let b0=(long long)data.byte_at(i);
+        let b1:long long=0;
+        let b2:long long=0;
+        if i+1<n {b1=(long long)data.byte_at(i+1);}
+        if i+2<n {b2=(long long)data.byte_at(i+2);}
+        out.append_byte((unsigned char)alphabet[
+            (int)(b0/4)]);
+        out.append_byte((unsigned char)alphabet[
+            (int)((b0%4)*16+b1/16)]);
+        if i+1<n {
+            out.append_byte((unsigned char)alphabet[
+                (int)((b1%16)*4+b2/64)]);
+        }else {out.append("=");}
+        if i+2<n {
+            out.append_byte((unsigned char)alphabet[
+                (int)(b2%64)]);
+        }else {out.append("=");}
+        i=i+3;
+    }
+    return move out;
+}
+// OSC 52 set clipboard (selection "c"). Labelled:
+// many terminals disable this by default; there is
+// deliberately no query/read form (see header).
+function ansi_osc52_copy(text:String):String {
+    let payload=String.from("c;");
+    let encoded=ansii_base64(move text);
+    payload.append_owned(move encoded);
+    return ansii_osc(52,move payload);
+}
+
+// ---- stripping escape sequences ----
+// Scanner over owned text: byte access, UTF-8
+// decode and escape-sequence length without
+// copying the buffer per step.
+class AnsiTextScanner {
+    private let data:String;
+    public constructor(data:String) {
+        self.data=move data;
+    }
+    public const function length():long long {
+        return self.data.length();
+    }
+    public const function byte_at(i:long long)
+            :unsigned char {
+        return self.data.byte_at(i);
+    }
+    public const function slice(lo:long long,
+            hi:long long):String {
+        return self.data.substring(lo,hi);
+    }
+    public const function decode_at(at:long long)
+            :AnsiDecode {
+        let reader=AnsiUtf8Reader(self.data.clone());
+        return reader.decode_at(at);
+    }
+    // Length in bytes of the escape sequence
+    // starting at `at` (byte_at(at) is ESC), or 1
+    // for a lone ESC at end of input. CSI: ESC [
+    // params/intermediates final 40-7E. OSC/DCS/
+    // SOS/PM/APC: string until BEL (OSC only) or
+    // ST (ESC \); an unterminated string consumes
+    // the rest. Other ESC sequences: intermediates
+    // 20-2F then one final 30-7E.
+    public const function escape_len(at:long long)
+            :long long {
+        let n=self.data.length();
+        if at+1>=n {return 1;}
+        let b=(long long)self.data.byte_at(at+1);
+        if b==91 {
+            let i=at+2;
+            while i<n {
+                let c=(long long)self.data.byte_at(i);
+                i=i+1;
+                if c>=64 && c<=126 {return i-at;}
+            }
+            return n-at;
+        }
+        if b==93 || b==80 || b==88 || b==94 || b==95 {
+            let i=at+2;
+            while i<n {
+                let c=(long long)self.data.byte_at(i);
+                if b==93 && c==7 {return i+1-at;}
+                if c==27 && i+1<n
+                        && self.data.byte_at(i+1)==92 {
+                    return i+2-at;
+                }
+                i=i+1;
+            }
+            return n-at;
+        }
+        let i=at+1;
+        while i<n {
+            let c=(long long)self.data.byte_at(i);
+            if c>=32 && c<=47 {i=i+1;}
+            else {return i+1-at;}
+        }
+        return n-at;
+    }
+}
+function ansi_contains_escape(text:String):bool {
+    for i in range(0,text.length()) {
+        if text.byte_at(i)==27 {return true;}
+    }
+    return false;
+}
+// Remove escape sequences and C0 controls except
+// tab and newline; DEL is removed. Printable bytes
+// (including UTF-8, valid or not) pass through.
+function ansi_strip(text:String):String {
+    let scan=AnsiTextScanner(move text);
+    let out=String();
+    let n=scan.length();
+    let i:long long=0;
+    while i<n {
+        let b=scan.byte_at(i);
+        if b==27 {
+            i=i+scan.escape_len(i);
+        }else {
+            if b==9 || b==10 || (b>=32 && b!=127) {
+                out.append_byte(b);
+            }
+            i=i+1;
+        }
+    }
+    return move out;
+}
+function ansi_strip_text(text:string):String {
+    return ansi_strip(String.from(text));
+}
+// Truncate styled text to a display width: escape
+// sequences are copied verbatim at zero width,
+// printable text is cut by ansi_char_width, and if
+// anything was cut after an SGR sequence a reset
+// is appended so color cannot bleed past the cut.
+function ansi_truncate_styled(text:String,
+        max_width:long long):String {
+    let scan=AnsiTextScanner(move text);
+    let out=String();
+    if max_width<=0 {return move out;}
+    let n=scan.length();
+    let i:long long=0;
+    let used:long long=0;
+    let saw_sgr=false;
+    let cut=false;
+    while i<n {
+        let b=(long long)scan.byte_at(i);
+        if b==27 {
+            let seq_len=scan.escape_len(i);
+            if seq_len>=3 && scan.byte_at(i+1)==91
+                    && scan.byte_at(i+seq_len-1)==109 {
+                saw_sgr=true;
+            }
+            let raw=scan.slice(i,i+seq_len);
+            out.append_owned(move raw);
+            i=i+seq_len;
+        }else {
+            if b<32 || b==127 {
+                i=i+1;
+            }else {
+            let decoded=scan.decode_at(i);
+            let width:long long=1;
+            if decoded.status==0 {
+                width=ansi_char_width(decoded.cp);
+            }
+            if used+width>max_width {
+                cut=true;
+                i=n;
+            }else {
+                let raw=scan.slice(i,decoded.next);
+                out.append_owned(move raw);
+                used=used+width;
+                i=decoded.next;
+            }
+            }
+        }
+    }
+    if cut && saw_sgr {
+        let reset=ansi_reset();
+        out.append_owned(move reset);
+    }
+    return move out;
+}

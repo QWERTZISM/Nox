@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: MIT
+import "option.nx";
+
+// This cursor snapshots the length and holds no pointer into the collection.
+struct IndexIterator {
+    position:long long;
+    stop:long long;
+    const function has_next():bool {return self.position<self.stop;}
+    function next():long long {
+        if !self.has_next() {return -1;}
+        let i=self.position;
+        self.position=i+1;
+        return i;
+    }
+}
+
+// BorrowedView is a borrowed index-range view over an owner
+// (Vector, String, TempArena): it holds no pointer and owns
+// nothing, only the half-open range [lo,hi) plus an owner epoch.
+// Every access goes back through the live owner, which
+// re-validates the range against its current length before
+// touching storage, so a view can never dangle and a forged or
+// stale range traps instead of reading out of bounds. Vector and
+// String views are live views (epoch 0, unchecked): they observe
+// later element mutation, and shrinking the owner below hi makes
+// the view stale (next access traps). TempArena views carry the
+// arena epoch; rewind/reset bump it, so a pre-rewind view traps
+// rather than silently reading recycled bytes. A view is a plain
+// copyable struct: copying it copies the range, not the data.
+// There is still no lifetime parameter tying a view to its owner
+// at compile time; safety rests on owner-side re-validation at
+// every access, not on the view being well-formed.
+struct BorrowedView {
+    lo:long long;
+    hi:long long;
+    generation:long long;
+    const function length():long long {return self.hi-self.lo;}
+    const function is_empty():bool {return self.hi<=self.lo;}
+}
+
+// Elements may be move-only (a class with a destructor, another
+// Vector, ...): push/set transfer ownership in (set destroys the
+// replaced element), growth byte-copies elements without running
+// destructors, pop/swap_remove/remove transfer ownership out, and
+// clear/destruction destroy remaining elements in reverse index
+// order, exactly once each. at/get copy the element out and are
+// therefore rejected for move-only T; there is no peek that copies.
+class Vector<T> {
+    private storage:T;
+    public constructor() {self.storage=empty_storage();}
+    public const function length():long long {return storage_count();}
+    public const function capacity():long long {return storage_capacity();}
+    public const function is_empty():bool {return storage_count()==0;}
+    public const function indices():IndexIterator {return IndexIterator(0,storage_count());}
+    public const function at(i:long long):T {return storage_get(i);}
+    public const function get(i:long long):Option<T> {
+        if i<0 || i>=storage_count() {return none<T>();}
+        return some<T>(storage_get(i));
+    }
+    public function set(i:long long,value:T):void {storage_set(i,move value);}
+    public function push(value:T):void {storage_push(move value);}
+    public function reserve(total:long long):void {storage_reserve(total);}
+    public function pop():T {return storage_pop();}
+    public function try_pop():Option<T> {
+        if self.is_empty() {return none<T>();}
+        return some<T>(storage_pop());
+    }
+    // Removal transfers the element out; the caller owns it exactly
+    // once. swap_remove fills the hole with the last element, remove
+    // shifts later elements down. Neither destroys the taken element.
+    public function swap_remove(i:long long):T {return storage_remove(i);}
+    public function remove(i:long long):T {return storage_shift_remove(i);}
+    public function reverse():void {
+        let n=storage_count();
+        for i in range(0,n/2) {storage_swap(i,n-i-1);}
+    }
+    public function clear():void {storage_clear();}
+    // Bulk fill (item 15): append count copies of value
+    // after one reserve, so the push loop never grows.
+    // Scalar-sized T only (see the sizeof guard in the
+    // body): non-scalar T traps before writing. Negative
+    // count
+    // traps. This is the sieve shape (reserve + 30M
+    // push(0)) as one call: v.fill((unsigned char)0,n)
+    // or v.resize(n,(unsigned char)0) on an empty vector.
+    public function fill(value:T,count:long long):void {
+        if count<0 {panic("Vector.fill count negative");}
+        if count==0 {return;}
+        // Scalar-sized T only: the generic body cannot
+        // copy value per element (validated as move-only
+        // T), and duplicating an element through
+        // storage_get would shallow-copy an owning
+        // descriptor for move-only T. The frontend
+        // copy-out guard keys on at/get/clone call sites
+        // outside Vector, so it does not protect a fill
+        // body, and select_type(value,...) itself copies
+        // value, which breaks Vector<String> instantiation
+        // even when fill is never called. So: descriptors
+        // wider than a scalar word (String/Vector/class
+        // records) trap here before any element is
+        // written. The frontend copy-out guard
+        // (bootstrap/frontend_expr.nx copy_out_resource)
+        // lists fill|resize|fill_range, so move-only T of
+        // any size is rejected at compile time at the call
+        // site; this sizeof trap is the in-body backstop.
+        // Tradeoff: resize/fill_range on move-only T are
+        // rejected even for shrink-only/empty calls.
+        if sizeof(T)>8 {
+            panic("Vector.fill requires scalar T");
+        }
+        self.reserve(storage_count()+count);
+        let start=storage_count();
+        storage_push(move value);
+        // Doubling copy of the filled region (the
+        // String.resize shape): sequential storage_get
+        // sources, so LLVM can widen the copy; a repeated
+        // storage_get(start) per element measured 5-7x
+        // slower than the plain push loop it replaces.
+        let added:long long=1;
+        while added<count {
+            let take=added;
+            if take>count-added {take=count-added;}
+            for i in range(0,take) {
+                storage_push(storage_get(start+i));
+            }
+            added=added+take;
+        }
+    }
+    // Set length to exactly n: shrinking pops (destroying
+    // each removed element exactly once), growing fills
+    // with copies of value after one reserve. Negative n
+    // traps. Growing needs scalar T, as fill does;
+    // shrinking works for any T.
+    public function resize(n:long long,value:T):void {
+        if n<0 {panic("Vector.resize size negative");}
+        while storage_count()>n {
+            let _dropped=storage_pop();
+        }
+        let need=n-storage_count();
+        if need<0 {need=0;}
+        self.fill(move value,need);
+    }
+    // Overwrite [lo,hi) with copies of value; bounds trap
+    // like set(). Scalar T, as fill (empty range is a
+    // no-op for any T).
+    public function fill_range(lo:long long,hi:long long,
+            value:T):void {
+        if lo<0 || hi<lo || hi>storage_count() {
+            panic("Vector.fill_range out of bounds");
+        }
+        if lo==hi {return;}
+        if sizeof(T)>8 {
+            panic("Vector.fill_range requires scalar T");
+        }
+        storage_set(lo,move value);
+        for i in range(lo+1,hi) {
+            let copy=self.at(lo);
+            storage_set(i,move copy);
+        }
+    }
+    // Explicit copy for copyable T (0.62); rejected for move-only T
+    // through at(), like the other copy-out accessors.
+    public const function clone():Vector<T> {
+        let out=Vector<T>();
+        out.reserve(storage_count());
+        for i in range(0,storage_count()) {out.push(storage_get(i));}
+        return move out;
+    }
+    // ---- Python-style list methods (0.76) ----
+    // append/extend/insert/pop(index)/index/count/sort/copy use
+    // Python names and semantics where the existing API allows:
+    // push/pop()/remove(index)/reverse/clear/clone keep their
+    // meanings, so value removal is remove_value (Python remove
+    // would collide with remove(index) at the same arity).
+    // extend_bytes(text,n) is likewise a frontend builtin method
+    // (0.86, Vector<unsigned char> only): bulk memcpy append.
+    // extend_from(source,lo,hi) (0.113, Vector<unsigned char>
+    // only): bulk memmove append of source[lo:hi] where source
+    // is a live String binding borrowed for the call (not
+    // consumed or retained); bounds trap like substring.
+    // index/count/remove_value/sort/sort_descending are frontend
+    // builtin methods (lowered only when called, in
+    // bootstrap/frontend_print.nx): their bodies cannot live in
+    // this generic class because method bodies are validated for
+    // every instantiation, including move-only element types
+    // where element comparison is invalid. index returns -1 when
+    // absent and remove_value returns bool instead of raising
+    // ValueError; pop(index) traps out of range like Python
+    // IndexError. They require a copyable, comparable T.
+    public function append(value:T):void {storage_push(move value);}
+    public function extend(other:Vector<T>):void {
+        self.reserve(storage_count()+other.length());
+        // 0.120: reverse+pop, linear instead of remove(0)
+        // tail shifts; element order preserved.
+        other.reverse();
+        while other.length()>0 {
+            let item=other.pop();
+            storage_push(move item);
+        }
+    }
+    public function insert(index:long long,value:T):void {
+        let at=index;
+        if at<0 {at=at+storage_count();}
+        if at<0 {at=0;}
+        if at>storage_count() {at=storage_count();}
+        storage_push(move value);
+        let i=storage_count()-1;
+        while i>at {
+            storage_swap(i,i-1);
+            i=i-1;
+        }
+    }
+    public function pop(index:long long):T {
+        let at=index;
+        if at<0 {at=at+storage_count();}
+        return storage_shift_remove(at);
+    }
+    public const function copy():Vector<T> {return self.clone();}
+
+    // ---- Borrowed views (0.122) ----
+    // view(lo,hi) names a subrange without copying it; the
+    // receiver is borrowed for every view access, so passing a
+    // view to a helper never consumes the Vector (unlike a
+    // Vector<T> parameter). The copy-out operations are arity
+    // overloads of at/get/clone on purpose: the frontend
+    // move-only copy-out guard is keyed on those names, so
+    // at(view,i)/get(view,i)/clone(view) are rejected for
+    // move-only T exactly like at(i)/get(i)/clone(), instead
+    // of shallow-copying element descriptors. The bounds
+    // check per element remains (storage_get); what is saved
+    // is the whole-collection clone and the consumption.
+    // clone(view) is the explicit copy of just the subrange.
+    private const function check_view(view:BorrowedView):void {
+        if view.lo<0 || view.hi<view.lo ||
+            view.hi>storage_count() {
+            panic("borrowed view out of range");
+        }
+    }
+    public const function view(lo:long long,hi:long long)
+            :BorrowedView {
+        let out=BorrowedView(lo,hi,0);
+        self.check_view(out);
+        return out;
+    }
+    public const function view_all():BorrowedView {
+        return BorrowedView(0,storage_count(),0);
+    }
+    public const function view_length(view:BorrowedView)
+            :long long {
+        self.check_view(view);
+        return view.hi-view.lo;
+    }
+    public const function at(view:BorrowedView,i:long long):T {
+        self.check_view(view);
+        if i<0 || i>=view.hi-view.lo {
+            panic("borrowed view index out of range");
+        }
+        return storage_get(view.lo+i);
+    }
+    public const function get(view:BorrowedView,i:long long)
+            :Option<T> {
+        self.check_view(view);
+        if i<0 || i>=view.hi-view.lo {return none<T>();}
+        return some<T>(storage_get(view.lo+i));
+    }
+    // Subview of a view, relative to the view start.
+    public const function view_slice(view:BorrowedView,
+            lo:long long,hi:long long):BorrowedView {
+        self.check_view(view);
+        if lo<0 || hi<lo || hi>view.hi-view.lo {
+            panic("borrowed view slice out of range");
+        }
+        return BorrowedView(view.lo+lo,view.lo+hi,0);
+    }
+    public const function view_indices(view:BorrowedView)
+            :IndexIterator {
+        self.check_view(view);
+        return IndexIterator(0,view.hi-view.lo);
+    }
+    public const function clone(view:BorrowedView)
+            :Vector<T> {
+        self.check_view(view);
+        let out=Vector<T>();
+        out.reserve(view.hi-view.lo);
+        for i in range(view.lo,view.hi) {
+            out.push(storage_get(i));
+        }
+        return move out;
+    }
+    public function view_set(view:BorrowedView,i:long long,
+            value:T):void {
+        self.check_view(view);
+        if i<0 || i>=view.hi-view.lo {
+            panic("borrowed view index out of range");
+        }
+        storage_set(view.lo+i,move value);
+    }
+    public function view_reverse(view:BorrowedView):void {
+        self.check_view(view);
+        let n=view.hi-view.lo;
+        for i in range(0,n/2) {
+            storage_swap(view.lo+i,view.hi-i-1);
+        }
+    }
+
+}

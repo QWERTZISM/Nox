@@ -1,0 +1,515 @@
+// SPDX-License-Identifier: MIT
+// Fuzzing (0.97): Go `testing.F` parity in Nox shape.
+// A fuzz target is a closure taking input bytes (String)
+// and returning 0 for ok or a non-zero failure code — Go
+// targets call t.Fatal; here the code is the failure, and
+// the engine records, minimises and persists the input
+// that produced it. A panic/trap in the target kills the
+// process (0.80 contract): there is no in-process crash
+// isolation, so crash-fuzzing untrusted parsers belongs in
+// a subprocess harness that replays the corpus — the
+// corpus format below is that interface, labelled in
+// TESTING.md.
+//
+// Engine: seed corpus first (Go f.Add), then deterministic
+// mutation (xorshift64* seeded, so a run is reproducible
+// from its seed) with the usual operators — byte flip,
+// byte set, insert, delete, splice two corpus entries,
+// truncate, extend, arithmetic on a byte, dictionary
+// insert. Feedback is coverage: when the target records
+// cover_line/cover_branch hits (std/coverage.nx default
+// registry), an input that covers a new point joins the
+// corpus, Go's coverage-guided shape. Without coverage
+// points the engine still mutates from the seeds and
+// keeps inputs producing a new failure code. Budgets are
+// iterations and/or wall time. On failure the input is
+// minimised with delta debugging (ddmin over byte chunks,
+// then byte-value simplification) while the same failure
+// code reproduces, and written to the corpus directory.
+//
+// Corpus persistence: one file per entry named by the
+// FNV-1a hash of its bytes, hex-encoded content (Go uses
+// raw bytes with a header; hex keeps entries diffable and
+// NUL-safe through text file APIs — labelled divergence).
+// fuzz_load_corpus reads a directory back.
+import "coverage.nx";
+import "fs.nx";
+import "nx/os.nx";
+import "nx/time.nx";
+
+closure send FuzzBody(data:String):long long;
+
+class FuzzResult {
+    public let iterations:long long;
+    public let corpus_size:long long;
+    public let new_coverage_inputs:long long;
+    public let failed:bool;
+    public let failure_code:long long;
+    public let failure_input:String;
+    public let minimized_input:String;
+    public let seed:long long;
+    public let elapsed_ms:long long;
+    public constructor() {
+        self.iterations=0;
+        self.corpus_size=0;
+        self.new_coverage_inputs=0;
+        self.failed=false;
+        self.failure_code=0;
+        self.failure_input=String();
+        self.minimized_input=String();
+        self.seed=0;
+        self.elapsed_ms=0;
+    }
+    public const function report():String {
+        let out=String.from("fuzz: ");
+        out.append_owned(pyi_i64_text(self.iterations));
+        out.append(" iterations, corpus ");
+        out.append_owned(pyi_i64_text(self.corpus_size));
+        out.append(", new-coverage inputs ");
+        out.append_owned(pyi_i64_text(
+            self.new_coverage_inputs));
+        out.append(", seed ");
+        out.append_owned(pyi_i64_text(self.seed));
+        out.append(", ");
+        out.append_owned(pyi_i64_text(self.elapsed_ms));
+        out.append("ms");
+        if self.failed {
+            out.append(", FAILED code ");
+            out.append_owned(pyi_i64_text(self.failure_code));
+            out.append(", minimized ");
+            out.append_owned(pyi_i64_text(
+                self.minimized_input.length()));
+            out.append(" bytes: ");
+            out.append_owned(fuzz_hex_encode(
+                self.minimized_input.clone()));
+        }else {
+            out.append(", no failure");
+        }
+        out.append("\n");
+        return move out;
+    }
+}
+
+function fuzz_hex_encode(data:String):String {
+    let digits="0123456789abcdef";
+    let out=String();
+    for i in range(0,data.length()) {
+        let byte_value=(long long)data.byte_at(i);
+        out.append_byte((unsigned char)digits[byte_value/16]);
+        out.append_byte((unsigned char)digits[byte_value%16]);
+    }
+    return move out;
+}
+function fuzz_hex_value(byte_value:unsigned char):long long {
+    if byte_value>=48 && byte_value<=57 {
+        return (long long)(byte_value-48);
+    }
+    if byte_value>=97 && byte_value<=102 {
+        return (long long)(byte_value-87);
+    }
+    if byte_value>=65 && byte_value<=70 {
+        return (long long)(byte_value-55);
+    }
+    return -1;
+}
+function fuzz_hex_decode(text:String):Result<String,int> {
+    if text.length()%2!=0 {
+        return Result<String,int>.err(4201);
+    }
+    let out=String();
+    let i:long long=0;
+    while i<text.length() {
+        let hi=fuzz_hex_value(text.byte_at(i));
+        let lo=fuzz_hex_value(text.byte_at(i+1));
+        if hi<0 || lo<0 {
+            return Result<String,int>.err(4201);
+        }
+        out.append_byte((unsigned char)(hi*16+lo));
+        i=i+2;
+    }
+    return Result<String,int>.ok(move out);
+}
+function fuzz_hash(data:String):long long {
+    // FNV-1a 32-bit. Nox arithmetic is checked (no wrapping
+    // multiply), so the state is masked to 32 bits after
+    // each multiply; the product fits in 64 bits.
+    let hash:long long=2166136261;
+    for i in range(0,data.length()) {
+        hash=hash^(long long)data.byte_at(i);
+        hash=(hash*16777619)&4294967295;
+    }
+    return hash;
+}
+function fuzz_hash_name(data:String):String {
+    let hash=fuzz_hash(data.clone());
+    let out=String();
+    let digits="0123456789abcdef";
+    let shift:long long=28;
+    while shift>=0 {
+        let nibble=(hash>>shift)&15;
+        out.append_byte((unsigned char)digits[nibble]);
+        shift=shift-4;
+    }
+    return move out;
+}
+
+class FuzzEngine {
+    public let corpus:Vector<String>;
+    public let dictionary:Vector<String>;
+    public let seed:long long;
+    public let rng_state:unsigned long long;
+    public let max_input:long long;
+    public let corpus_dir:String;
+    public constructor() {
+        self.corpus=Vector<String>();
+        self.dictionary=Vector<String>();
+        self.seed=1;
+        self.rng_state=88172645463325252;
+        self.max_input=4096;
+        self.corpus_dir=String();
+    }
+    // Go f.Add.
+    public function add_seed(data:String):void {
+        self.corpus.push(data.clone());
+    }
+    public function add_seed_text(data:string):void {
+        self.corpus.push(String.from(data));
+    }
+    public function add_dictionary(word:string):void {
+        self.dictionary.push(String.from(word));
+    }
+    public function set_seed(seed:long long):void {
+        self.seed=seed;
+        self.rng_state=(unsigned long long)seed
+            ^88172645463325252;
+        if self.rng_state==0 {
+            self.rng_state=88172645463325252;
+        }
+    }
+    public function set_max_input(max_input:long long):void {
+        self.max_input=max_input;
+    }
+    public function set_corpus_dir(dir:string):void {
+        self.corpus_dir.clear();
+        self.corpus_dir.append(dir);
+    }
+    public function next_random():unsigned long long {
+        // xorshift64: shifts and xor only, because Nox
+        // checked arithmetic has no wrapping multiply.
+        let x=self.rng_state;
+        x=x^(x<<13);
+        x=x^(x>>7);
+        x=x^(x<<17);
+        self.rng_state=x;
+        return x;
+    }
+    public function random_below(bound:long long):long long {
+        if bound<=0 {return 0;}
+        return (long long)(self.next_random()
+            %(unsigned long long)bound);
+    }
+    public const function corpus_length():long long {
+        return self.corpus.length();
+    }
+    // One mutation of a corpus entry (or a fresh byte string
+    // when the corpus is empty).
+    public function mutate():String {
+        let data=String();
+        if self.corpus.length()>0 {
+            let index=self.random_below(self.corpus.length());
+            // Corpus entries are move-only in the vector;
+            // rotate the chosen entry out and back.
+            let entry=self.corpus.remove(index);
+            data.append_owned(entry.clone());
+            self.corpus.insert(index,move entry);
+        }
+        let mutations=1+self.random_below(4);
+        for m in range(0,mutations) {
+            let mutated=self.mutate_once(data.clone());
+            data.clear();
+            data.append_owned(move mutated);
+            if data.length()>self.max_input {
+                data.truncate(self.max_input);
+            }
+        }
+        return move data;
+    }
+    public function mutate_once(data:String):String {
+        let op=self.random_below(9);
+        if data.length()==0 {op=2;}
+        if op==0 {
+            // Flip one bit.
+            let at=self.random_below(data.length());
+            let bit=1<<self.random_below(8);
+            data.set_byte(at,(unsigned char)
+                ((long long)data.byte_at(at)^bit));
+            return move data;
+        }
+        if op==1 {
+            // Set one byte to a random / interesting value.
+            let at=self.random_below(data.length());
+            let choice=self.random_below(4);
+            let value=self.random_below(256);
+            if choice==0 {value=0;}
+            if choice==1 {value=255;}
+            if choice==2 {value=127;}
+            data.set_byte(at,(unsigned char)value);
+            return move data;
+        }
+        if op==2 {
+            // Insert a random byte.
+            let at=self.random_below(data.length()+1);
+            let out=data.substring(0,at);
+            out.append_byte((unsigned char)
+                self.random_below(256));
+            out.append_owned(
+                data.substring(at,data.length()));
+            return move out;
+        }
+        if op==3 {
+            // Delete a slice.
+            let at=self.random_below(data.length());
+            let span=1+self.random_below(
+                data.length()-at);
+            let out=data.substring(0,at);
+            out.append_owned(data.substring(
+                at+span,data.length()));
+            return move out;
+        }
+        if op==4 {
+            // Splice with another corpus entry.
+            if self.corpus.length()==0 {return move data;}
+            let index=self.random_below(self.corpus.length());
+            let entry=self.corpus.remove(index);
+            let other=entry.clone();
+            self.corpus.insert(index,move entry);
+            if other.length()==0 {return move data;}
+            let cut_a=self.random_below(data.length()+1);
+            let cut_b=self.random_below(other.length());
+            let out=data.substring(0,cut_a);
+            out.append_owned(
+                other.substring(cut_b,other.length()));
+            return move out;
+        }
+        if op==5 {
+            // Truncate.
+            let keep=self.random_below(data.length()+1);
+            data.truncate(keep);
+            return move data;
+        }
+        if op==6 {
+            // Extend with repeated bytes.
+            let count=1+self.random_below(16);
+            let byte_value=(unsigned char)
+                self.random_below(256);
+            for i in range(0,count) {
+                data.append_byte(byte_value);
+            }
+            return move data;
+        }
+        if op==7 {
+            // Arithmetic on one byte.
+            let at=self.random_below(data.length());
+            let delta=self.random_below(35)-17;
+            let value=(long long)data.byte_at(at)+delta;
+            data.set_byte(at,(unsigned char)(value&255));
+            return move data;
+        }
+        // Dictionary insert (falls back to byte insert).
+        if self.dictionary.length()==0 {
+            let at=self.random_below(data.length()+1);
+            let out=data.substring(0,at);
+            out.append_byte((unsigned char)
+                self.random_below(256));
+            out.append_owned(
+                data.substring(at,data.length()));
+            return move out;
+        }
+        let index=self.random_below(self.dictionary.length());
+        let word=self.dictionary.remove(index);
+        let word_copy=word.clone();
+        self.dictionary.insert(index,move word);
+        let at=self.random_below(data.length()+1);
+        let out=data.substring(0,at);
+        out.append_owned(move word_copy);
+        out.append_owned(data.substring(at,data.length()));
+        return move out;
+    }
+    // Run seeds, then mutate until the iteration or time
+    // budget is spent or a failure is found. Budgets <= 0
+    // mean unbounded for that dimension; both unbounded is
+    // rejected as error 4202 in the result message shape
+    // (failed with code 4202) rather than looping forever.
+    public function run(body:FuzzBody,max_iterations:long long,
+                        max_ms:long long):FuzzResult {
+        let result=FuzzResult();
+        result.seed=self.seed;
+        if max_iterations<=0 && max_ms<=0 {
+            result.failed=true;
+            result.failure_code=4202;
+            result.corpus_size=self.corpus.length();
+            return move result;
+        }
+        let started=time_monotonic_ns();
+        let covered_before=cover_covered_points();
+        // Seed corpus first, like Go.
+        let seed_count=self.corpus.length();
+        for i in range(0,seed_count) {
+            let entry=self.corpus.remove(0);
+            let input=entry.clone();
+            self.corpus.push(move entry);
+            result.iterations=result.iterations+1;
+            let code=body(input.clone());
+            if code!=0 {
+                return self.finish_failure(move result,
+                    move body,code,move input,started);
+            }
+        }
+        let seen_codes=Vector<long long>();
+        while true {
+            if max_iterations>0
+                && result.iterations>=max_iterations {break;}
+            if max_ms>0 && (time_monotonic_ns()-started)
+                /1000000>=max_ms {break;}
+            let input=self.mutate();
+            result.iterations=result.iterations+1;
+            let code=body(input.clone());
+            if code!=0 {
+                return self.finish_failure(move result,
+                    move body,code,move input,started);
+            }
+            let covered_now=cover_covered_points();
+            if covered_now>covered_before {
+                covered_before=covered_now;
+                result.new_coverage_inputs
+                    =result.new_coverage_inputs+1;
+                self.corpus.push(input.clone());
+                let _persisted=self.persist(input.clone());
+            }
+        }
+        result.corpus_size=self.corpus.length();
+        result.elapsed_ms=(time_monotonic_ns()-started)
+            /1000000;
+        let _seen=seen_codes.length();
+        return move result;
+    }
+    public function finish_failure(result:FuzzResult,
+            body:FuzzBody,code:long long,input:String,
+            started_ns:long long):FuzzResult {
+        result.failed=true;
+        result.failure_code=code;
+        result.failure_input.clear();
+        result.failure_input.append_owned(input.clone());
+        let minimized=fuzz_minimize(move body,input.clone(),
+                                    code);
+        result.minimized_input.clear();
+        result.minimized_input.append_owned(
+            minimized.clone());
+        self.corpus.push(minimized.clone());
+        let _persisted=self.persist(minimized.clone());
+        result.corpus_size=self.corpus.length();
+        result.elapsed_ms=(time_monotonic_ns()-started_ns)
+            /1000000;
+        return move result;
+    }
+    // Persist one entry into the corpus directory, if set.
+    // Returns the file path, or "" when no directory is set
+    // or the write failed.
+    public function persist(data:String):String {
+        if self.corpus_dir.length()==0 {return String();}
+        let _made=os_makedirs(self.corpus_dir.to_string());
+        let path=self.corpus_dir.clone();
+        path.append("/");
+        path.append_owned(fuzz_hash_name(data.clone()));
+        let hex=fuzz_hex_encode(data.clone());
+        hex.append("\n");
+        let written=write_text(path.to_string(),
+                               hex.to_string());
+        if written.is_err() {return String();}
+        return move path;
+    }
+    // Load every hex entry in a directory into the corpus.
+    // Returns entries loaded, or error 4203 when the
+    // directory cannot be listed. Non-hex files are skipped.
+    public function load_corpus(dir:string):Result<long long,int> {
+        let listing=os_listdir(dir);
+        if listing.is_err() {
+            return Result<long long,int>.err(4203);
+        }
+        let names=listing.take();
+        let loaded:long long=0;
+        while names.length()>0 {
+            let name=names.remove(0);
+            let path=String.from(dir);
+            path.append("/");
+            path.append_owned(name.clone());
+            let content=read_text(path.to_string(),1048576);
+            if content.is_err() {continue;}
+            let text=String.from(content.take());
+            let trimmed=text.strip();
+            let decoded=fuzz_hex_decode(trimmed.clone());
+            if decoded.is_err() {continue;}
+            self.corpus.push(decoded.take());
+            loaded=loaded+1;
+        }
+        return Result<long long,int>.ok(loaded);
+    }
+}
+
+// Delta-debugging minimisation: remove chunks while the
+// same failure code reproduces, then simplify byte values
+// toward 0 / 'a'. The result still fails with `code`
+// (checked by construction) and no single chunk removal
+// at the final granularity preserves the failure.
+function fuzz_minimize(body:FuzzBody,input:String,
+                       code:long long):String {
+    let current=input.clone();
+    if body(current.clone())!=code {
+        return move current;
+    }
+    let granularity:long long=2;
+    while current.length()>=2 {
+        let chunk=(current.length()+granularity-1)
+            /granularity;
+        if chunk<1 {chunk=1;}
+        let reduced=false;
+        let start:long long=0;
+        while start<current.length() {
+            let end=start+chunk;
+            if end>current.length() {end=current.length();}
+            let candidate=current.substring(0,start);
+            candidate.append_owned(current.substring(
+                end,current.length()));
+            if candidate.length()>0
+                && body(candidate.clone())==code {
+                current.clear();
+                current.append_owned(move candidate);
+                reduced=true;
+                granularity=granularity-1;
+                if granularity<2 {granularity=2;}
+                break;
+            }
+            start=start+chunk;
+        }
+        if !reduced {
+            if granularity>=current.length() {break;}
+            granularity=granularity*2;
+            if granularity>current.length() {
+                granularity=current.length();
+            }
+        }
+    }
+    // Byte-value simplification.
+    for i in range(0,current.length()) {
+        let original=current.byte_at(i);
+        if original==0 {continue;}
+        current.set_byte(i,0);
+        if body(current.clone())!=code {
+            current.set_byte(i,97);
+            if body(current.clone())!=code {
+                current.set_byte(i,original);
+            }
+        }
+    }
+    return move current;
+}

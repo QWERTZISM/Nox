@@ -1,0 +1,94 @@
+# `std/slog.nx`
+
+Import: `import "std/slog.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 38 top-level, 47 methods.
+
+- `class SlogRecord` — `class SlogRecord {`
+- `class SlogHandler` — `class SlogHandler {`
+- `function slog_text_handler` — `function slog_text_handler(level:long long):SlogHandler {`
+- `function slog_json_handler` — `function slog_json_handler(level:long long):SlogHandler {`
+- `function slog_discard_handler` — `function slog_discard_handler():SlogHandler {`
+- `function slog_memory_handler` — `function slog_memory_handler(json:bool, level:long long):SlogHandler {`
+- `function slog_file_handler` — `function slog_file_handler(json:bool,level:long long, filename:string):SlogHandler {`
+- `class SlogLogger` — `class SlogLogger {`
+- `class SlogMultiLogger` — `class SlogMultiLogger {`
+- `function slog_new` — `function slog_new(handler:SlogHandler):SlogLogger {`
+- `class SlogGlobal` — `class SlogGlobal {`
+- `function slogi_atomic_add` — `function slogi_atomic_add(addr:long long, delta:long long):long long {`
+- `function slogi_atomic_store` — `function slogi_atomic_store(addr:long long,value:long long):void {`
+- `function slogi_slot_addr` — `function slogi_slot_addr():long long {`
+- `function slogi_lock_addr` — `function slogi_lock_addr():long long {`
+- `function slogi_slot_load` — `function slogi_slot_load():long long {`
+- `function slogi_slot_store` — `function slogi_slot_store(value:long long):void {`
+- `function slogi_lock_id` — `function slogi_lock_id():long long {`
+- `function slogi_lock_reset` — `function slogi_lock_reset():void {`
+- `function slogi_lock` — `function slogi_lock():void {`
+- `function slogi_unlock` — `function slogi_unlock():void {`
+- `function slogi_box_new` — `function slogi_box_new(value:SlogGlobal):long long {`
+- `function slogi_global_take` — `function slogi_global_take():SlogGlobal {`
+- `function slogi_global_put` — `function slogi_global_put(value:SlogGlobal):void {`
+- `function slogi_level_var_read` — `function slogi_level_var_read(id:long long, fallback:long long):long long {`
+- `function slogi_level_var_new` — `function slogi_level_var_new(initial:long long):long long {`
+- `class SlogLevelVar` — `class SlogLevelVar {`
+- `function slog_handler_with_level_var` — `function slog_handler_with_level_var(handler:SlogHandler, level_var:SlogLevelVar):SlogHandler {`
+- `function slog_shutdown_global` — `function slog_shutdown_global():void {`
+- `function slog_default` — `function slog_default():SlogLogger {`
+- `function slog_set_default` — `function slog_set_default(logger:SlogLogger):void {`
+- `function slog_log` — `function slog_log(level:long long,message:string, attrs:Vector<SlogAttr>):void {`
+- `function slog_debug` — `function slog_debug(message:string):void {`
+- `function slog_info` — `function slog_info(message:string):void {`
+- `function slog_warn` — `function slog_warn(message:string):void {`
+- `function slog_error` — `function slog_error(message:string):void {`
+- `function slog_info_attrs` — `function slog_info_attrs(message:string, attrs:Vector<SlogAttr>):void {`
+- `function slog_error_attrs` — `function slog_error_attrs(message:string, attrs:Vector<SlogAttr>):void {`
+
+## Methods
+
+- `clone():SlogRecord`
+- `add(attr:SlogAttr):void`
+- `set_source(function_name:string, file:string,line:long long):void`
+- `clone():SlogHandler`
+- `groups():Vector<string>`
+- `min_level():long long`
+- `enabled(level:long long):bool`
+- `with_level_var_id( level_var_id:long long):SlogHandler`
+- `with_add_source():SlogHandler`
+- `with_attrs( attrs:Vector<SlogAttr>):SlogHandler`
+- `with_group(name:string):SlogHandler`
+- `with_replace(from_key:string, to_key:string):SlogHandler`
+- `output():String`
+- `clear_output():void`
+- `replaced_key(key:string):string`
+- `is_json():bool`
+- `format(record:SlogRecord):String`
+- `format_json(record:SlogRecord):String`
+- `json_attr_list( attrs:Vector<SlogAttr>):String`
+- `json_attr(attr:SlogAttr):String`
+- `format_text(record:SlogRecord):String`
+- `text_attr(attr:SlogAttr, prefix:string):String`
+- `handle(record:SlogRecord):Result<long long,int>`
+- `clone():SlogLogger`
+- `enabled(level:long long):bool`
+- `with_attrs( attrs:Vector<SlogAttr>):SlogLogger`
+- `with_group(name:string):SlogLogger`
+- `log_record(record:SlogRecord):Result<long long,int>`
+- `log(level:long long,message:string, attrs:Vector<SlogAttr>):Result<long long,int>`
+- `log_ctx(ctx:Context,level:long long, message:string, attrs:Vector<SlogAttr>):Result<long long,int>`
+- `debug(message:string):void`
+- `info(message:string):void`
+- `warn(message:string):void`
+- `error(message:string):void`
+- `debug_attrs(message:string, attrs:Vector<SlogAttr>):void`
+- `info_attrs(message:string, attrs:Vector<SlogAttr>):void`
+- `warn_attrs(message:string, attrs:Vector<SlogAttr>):void`
+- `error_attrs(message:string, attrs:Vector<SlogAttr>):void`
+- `info_attr(message:string, attr:SlogAttr):void`
+- `error_attr(message:string, attr:SlogAttr):void`
+- `enabled(level:long long):bool`
+- `log(level:long long,message:string, attrs:Vector<SlogAttr>):Result<long long,int>`
+- `info_attrs(message:string, attrs:Vector<SlogAttr>):void`
+- `error_attrs(message:string, attrs:Vector<SlogAttr>):void`
+- `clone():SlogLevelVar`
+- `level():long long`
+- `set(level:long long):void`

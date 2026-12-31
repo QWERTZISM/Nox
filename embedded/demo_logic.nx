@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MIT
+// Item 19 (embedded), workstream B: target-independent demo
+// firmware logic. See EMBEDDED-SUBSET.md for the exact
+// no-allocation subset this file is written in.
+//
+// This file has no imports and touches no hardware. It calls
+// exactly seven HAL functions, provided by hal_host.nx (host
+// mock MMIO, for the differential test) or hal_mmio.nx
+// (tiny-MCU register profile):
+//
+//   hal_gpio_write(pin:uint32_t, value:uint32_t):void
+//   hal_uart_putc(byte:uint32_t):void
+//   hal_uart_text(text:string):void
+//   hal_timer_start(period:uint32_t):void
+//   hal_timer_ack():void
+//   hal_tick_increment():void
+//   hal_tick_read():uint32_t
+//
+// The tick counter lives in the HAL so the target HAL can
+// make ISR increment / main-loop read atomic inside
+// `unsafe`, keeping this logic file safe and portable.
+//
+// No allocation, no print, no string indexing or len() (both
+// are hosted-only and rejected by --freestanding), no float,
+// no recursion: the number formatter is iterative with a
+// fixed 10-digit stack buffer.
+
+static let demo_last_seen:uint32_t=0;
+
+// LED on pin 5 of the tiny-MCU profile (see hal_mmio.nx).
+function demo_led_pin():uint32_t { return (uint32_t)5; }
+
+// GPIO output pattern indexed by tick count: 1,0,1,1 repeating.
+function demo_pattern(tick:uint32_t):uint32_t {
+    let pattern:uint32_t[4]=[(uint32_t)1,(uint32_t)0,
+                              (uint32_t)1,(uint32_t)1];
+    return pattern[(int)(tick % (uint32_t)4)];
+}
+
+// Iterative unsigned decimal output over UART. Bounded work:
+// at most 10 digits, fixed stack buffer, no recursion (the
+// demo kernel's recursive print_u64 is deliberately not copied;
+// recursion is banned by the embedded subset).
+function demo_uart_u32(value:uint32_t):void {
+    if value == (uint32_t)0 {
+        hal_uart_putc((uint32_t)48);
+        return;
+    }
+    let digits:uint32_t[10]=[(uint32_t)0,(uint32_t)0,(uint32_t)0,
+        (uint32_t)0,(uint32_t)0,(uint32_t)0,(uint32_t)0,
+        (uint32_t)0,(uint32_t)0,(uint32_t)0];
+    let count:int=0;
+    let rest:uint32_t=value;
+    while rest > (uint32_t)0 {
+        digits[count]=(uint32_t)48 + (rest % (uint32_t)10);
+        rest=rest / (uint32_t)10;
+        count=count + 1;
+    }
+    while count > 0 {
+        count=count - 1;
+        hal_uart_putc(digits[count]);
+    }
+}
+
+function demo_init():void {
+    demo_last_seen=(uint32_t)0;
+    hal_timer_start((uint32_t)1000);
+    hal_gpio_write(demo_led_pin(),(uint32_t)0);
+    hal_uart_text("Nox-EMB ready\n");
+}
+
+// Timer interrupt handler body. On a real MCU this ordinary
+// function is called from an asm vector trampoline (the
+// projects/nix-kernel pattern); `interrupt function` exists
+// only for freestanding x86_64 today (see demo_isr_x86.nx).
+// ISR rules from the subset: increment + acknowledge only.
+// No UART polling, no allocation, no float, no division, and
+// nothing that can panic: the HAL tick increment wraps
+// (wrapping_add) instead of trapping at 2^32-1.
+function demo_timer_isr():void {
+    hal_tick_increment();
+    hal_timer_ack();
+}
+
+// One main-loop step. Returns 1 when a new tick was observed
+// (GPIO pattern advanced, tick reported on UART), else 0.
+// Ticks that arrive faster than the loop runs coalesce: the
+// step observes the latest count, it does not replay missed
+// ticks. Equality comparison only, so the 2^32 tick wrap is
+// handled except for the exact full-wrap alias (a step that
+// sleeps for exactly 2^32 ticks sees no change).
+function demo_step():uint32_t {
+    let now:uint32_t=hal_tick_read();
+    if now == demo_last_seen {
+        return (uint32_t)0;
+    }
+    demo_last_seen=now;
+    hal_gpio_write(demo_led_pin(),demo_pattern(now));
+    hal_uart_text("tick=");
+    demo_uart_u32(now);
+    hal_uart_text("\n");
+    return (uint32_t)1;
+}

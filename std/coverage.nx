@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: MIT
+// Coverage (0.97): line and branch coverage registry in the
+// shape of Go's cover profile, without compiler
+// instrumentation. Go gets coverage from `go test
+// -coverprofile`, where the compiler rewrites every block;
+// Nox has no such rewrite yet, so coverage points are
+// explicit: cover_line(file, line) and
+// cover_branch(file, line, arm) calls placed by hand (or by
+// a generator) record hits in a registry, and the report
+// renders per-file and total line/branch percentages plus
+// the uncovered points. The denominator is what was
+// registered: cover_register_line/branch declare points
+// that exist even if never hit, and tools/coverage.py
+// (nx cover) scans .nx sources to enumerate executable
+// lines and branch arms, then merges a profile written by
+// cover_write_profile to compute coverage against the
+// source, not just against registered points. That split
+// is labelled in TESTING.md: no claim of compiler
+// instrumentation, and a point nobody registered or
+// scanned for is invisible.
+//
+// Profile format (cover_profile_text): first line
+// "mode: count", then one line per point:
+//   file:line.1,line.2 1 count          (line point)
+//   file:line.1,line.2 1 count #branch:arm
+// The first form is Go coverprofile syntax (block start/end
+// line.column, statement count, execution count) so Go
+// cover tooling can parse the line points; branch points
+// carry the trailing #branch marker Go does not have.
+import "fs.nx";
+import "nx/seam.nx";
+import "nx/time.nx";
+
+function cover_KIND_LINE():long long {return 0;}
+function cover_KIND_BRANCH():long long {return 1;}
+
+class CoverRegistry {
+    public let files:Vector<string>;
+    public let lines:Vector<long long>;
+    public let kinds:Vector<long long>;
+    public let arms:Vector<string>;
+    public let counts:Vector<long long>;
+    public constructor() {
+        self.files=Vector<string>();
+        self.lines=Vector<long long>();
+        self.kinds=Vector<long long>();
+        self.arms=Vector<string>();
+        self.counts=Vector<long long>();
+    }
+    public const function find(file:string,line:long long,
+            kind:long long,arm:string):long long {
+        for i in range(0,self.files.length()) {
+            if self.files.at(i)==file
+                && self.lines.at(i)==line
+                && self.kinds.at(i)==kind
+                && self.arms.at(i)==arm {return i;}
+        }
+        return -1;
+    }
+    // Declare a point without recording a hit. Returns the
+    // point index; re-registering is a no-op.
+    public function register(file:string,line:long long,
+            kind:long long,arm:string):long long {
+        let existing=self.find(file,line,kind,arm);
+        if existing>=0 {return existing;}
+        self.files.push(file);
+        self.lines.push(line);
+        self.kinds.push(kind);
+        self.arms.push(arm);
+        self.counts.push(0);
+        return self.files.length()-1;
+    }
+    public function register_line(file:string,
+                                  line:long long):long long {
+        return self.register(file,line,cover_KIND_LINE(),"");
+    }
+    public function register_branch(file:string,line:long long,
+                                    arm:string):long long {
+        return self.register(file,line,cover_KIND_BRANCH(),arm);
+    }
+    // Record one execution; unregistered points register
+    // themselves, so a hit-only program still reports.
+    public function hit(file:string,line:long long,
+            kind:long long,arm:string):void {
+        let index=self.register(file,line,kind,arm);
+        self.counts.set(index,self.counts.at(index)+1);
+    }
+    public function hit_line(file:string,line:long long):void {
+        self.hit(file,line,cover_KIND_LINE(),"");
+    }
+    public function hit_branch(file:string,line:long long,
+                               arm:string):void {
+        self.hit(file,line,cover_KIND_BRANCH(),arm);
+    }
+    public const function point_count():long long {
+        return self.files.length();
+    }
+    public const function covered_count(kind:long long):long long {
+        let total:long long=0;
+        for i in range(0,self.files.length()) {
+            if self.kinds.at(i)==kind && self.counts.at(i)>0 {
+                total=total+1;
+            }
+        }
+        return total;
+    }
+    public const function total_count(kind:long long):long long {
+        let total:long long=0;
+        for i in range(0,self.files.length()) {
+            if self.kinds.at(i)==kind {total=total+1;}
+        }
+        return total;
+    }
+    // Percentage with one decimal, Go cover style. An empty
+    // denominator reports 100.0 (nothing to cover), never a
+    // fabricated partial number.
+    public const function percent(kind:long long):double {
+        let total=self.total_count(kind);
+        if total==0 {return 100.0;}
+        return (double)self.covered_count(kind)*100.0
+            /(double)total;
+    }
+    public const function line_percent():double {
+        return self.percent(cover_KIND_LINE());
+    }
+    public const function branch_percent():double {
+        return self.percent(cover_KIND_BRANCH());
+    }
+    public function reset():void {
+        for i in range(0,self.counts.length()) {
+            self.counts.set(i,0);
+        }
+    }
+    public function clear():void {
+        self.files.clear();
+        self.lines.clear();
+        self.kinds.clear();
+        self.arms.clear();
+        self.counts.clear();
+    }
+    // Merge another registry (parallel workers, subprocess
+    // profiles): counts add, new points register.
+    public function merge(other:CoverRegistry):void {
+        for i in range(0,other.files.length()) {
+            let index=self.register(other.files.at(i),
+                other.lines.at(i),other.kinds.at(i),
+                other.arms.at(i));
+            self.counts.set(index,
+                self.counts.at(index)+other.counts.at(i));
+        }
+    }
+    public const function clone():CoverRegistry {
+        let copy=CoverRegistry();
+        copy.files.extend(self.files.clone());
+        copy.lines.extend(self.lines.clone());
+        copy.kinds.extend(self.kinds.clone());
+        copy.arms.extend(self.arms.clone());
+        copy.counts.extend(self.counts.clone());
+        return move copy;
+    }
+    // Go coverprofile text (see header). Points are emitted
+    // in registration order.
+    public const function profile_text():String {
+        let out=String.from("mode: count\n");
+        for i in range(0,self.files.length()) {
+            out.append(self.files.at(i));
+            out.append(":");
+            out.append_owned(pyi_i64_text(self.lines.at(i)));
+            out.append(".1,");
+            out.append_owned(pyi_i64_text(self.lines.at(i)));
+            out.append(".2 1 ");
+            out.append_owned(pyi_i64_text(self.counts.at(i)));
+            if self.kinds.at(i)==cover_KIND_BRANCH() {
+                out.append(" #branch:");
+                out.append(self.arms.at(i));
+            }
+            out.append("\n");
+        }
+        return move out;
+    }
+    // Human report: per-file line/branch percentages, then
+    // totals, then every uncovered point. Files appear in
+    // first-registration order.
+    public const function report():String {
+        let out=String();
+        let seen=Vector<string>();
+        for i in range(0,self.files.length()) {
+            let file=self.files.at(i);
+            let known=false;
+            for j in range(0,seen.length()) {
+                if seen.at(j)==file {known=true;}
+            }
+            if !known {seen.push(file);}
+        }
+        for f in range(0,seen.length()) {
+            let file=seen.at(f);
+            let line_hit:long long=0;
+            let line_total:long long=0;
+            let branch_hit:long long=0;
+            let branch_total:long long=0;
+            for i in range(0,self.files.length()) {
+                if self.files.at(i)!=file {continue;}
+                if self.kinds.at(i)==cover_KIND_LINE() {
+                    line_total=line_total+1;
+                    if self.counts.at(i)>0 {
+                        line_hit=line_hit+1;
+                    }
+                }else {
+                    branch_total=branch_total+1;
+                    if self.counts.at(i)>0 {
+                        branch_hit=branch_hit+1;
+                    }
+                }
+            }
+            out.append(file);
+            out.append(": lines ");
+            out.append_owned(cover_percent_text(
+                line_hit,line_total));
+            out.append(" (");
+            out.append_owned(pyi_i64_text(line_hit));
+            out.append("/");
+            out.append_owned(pyi_i64_text(line_total));
+            out.append(") branches ");
+            out.append_owned(cover_percent_text(
+                branch_hit,branch_total));
+            out.append(" (");
+            out.append_owned(pyi_i64_text(branch_hit));
+            out.append("/");
+            out.append_owned(pyi_i64_text(branch_total));
+            out.append(")\n");
+        }
+        out.append("total: lines ");
+        out.append_owned(cover_percent_text(
+            self.covered_count(cover_KIND_LINE()),
+            self.total_count(cover_KIND_LINE())));
+        out.append(" branches ");
+        out.append_owned(cover_percent_text(
+            self.covered_count(cover_KIND_BRANCH()),
+            self.total_count(cover_KIND_BRANCH())));
+        out.append("\n");
+        let uncovered:long long=0;
+        for i in range(0,self.files.length()) {
+            if self.counts.at(i)>0 {continue;}
+            uncovered=uncovered+1;
+            out.append("uncovered ");
+            out.append(self.files.at(i));
+            out.append(":");
+            out.append_owned(pyi_i64_text(self.lines.at(i)));
+            if self.kinds.at(i)==cover_KIND_BRANCH() {
+                out.append(" branch ");
+                out.append(self.arms.at(i));
+            }
+            out.append("\n");
+        }
+        if uncovered==0 {
+            out.append("uncovered: none\n");
+        }
+        return move out;
+    }
+}
+
+function cover_percent_text(hit:long long,
+                            total:long long):String {
+    if total<=0 {return String.from("100.0%");}
+    // Item 28-D: clamp to 0..100% (hit>total printed
+    // 125.0%, negative hit printed -25.0%).
+    let clamped=hit;
+    if clamped<0 {clamped=0;}
+    if clamped>total {clamped=total;}
+    let scaled=clamped*1000/total;
+    let out=pyi_i64_text(scaled/10);
+    out.append(".");
+    out.append_owned(pyi_i64_text(scaled%10));
+    out.append("%");
+    return move out;
+}
+
+// ---- process default registry (lock-guarded seam box) ----
+class CoverGlobal {
+    public let registry:CoverRegistry;
+    public constructor() {
+        self.registry=CoverRegistry();
+    }
+}
+static let cover_global_slot:long long=0;
+static let cover_global_lock:long long=0;
+function coveri_atomic_add(addr:long long,
+                           delta:long long):long long {
+    // Item 28-G: safe-callable; only this module's own
+    // slot/lock globals may be atomically modified.
+    if addr!=coveri_slot_addr()
+            && addr!=coveri_lock_addr() {
+        panic("global substrate address corrupted");
+    }
+    unsafe {return nx2_atomic_add_addr(addr,delta);}
+}
+function coveri_atomic_store(addr:long long,
+                             value:long long):void {
+    let old=coveri_atomic_add(addr,0);
+    let _done=coveri_atomic_add(addr,value-old);
+}
+function coveri_slot_addr():long long {
+    let addr:long long=0;
+    unsafe {addr=(long long)addr_of(cover_global_slot);}
+    return addr;
+}
+function coveri_lock_addr():long long {
+    let addr:long long=0;
+    unsafe {addr=(long long)addr_of(cover_global_lock);}
+    return addr;
+}
+function coveri_slot_load():long long {
+    return coveri_atomic_add(coveri_slot_addr(),0);
+}
+function coveri_slot_store(value:long long):void {
+    coveri_atomic_store(coveri_slot_addr(),value);
+}
+function coveri_lock_id():long long {
+    let addr=coveri_lock_addr();
+    while true {
+        let state=coveri_atomic_add(addr,0);
+        if state>=2 {return state-2;}
+        if state==0 {
+            let old=coveri_atomic_add(addr,1);
+            if old==0 {
+                let id:int=0;
+                unsafe {id=nx2_lock_new(1);}
+                coveri_atomic_store(addr,(long long)id+2);
+                return (long long)id;
+            }
+        }
+    }
+    return -1;
+}
+function coveri_lock():void {
+    unsafe {
+        let _r=nx2_lock_acquire((int)coveri_lock_id(),-1);
+    }
+}
+function coveri_unlock():void {
+    unsafe {
+        let _r=nx2_lock_release((int)coveri_lock_id());
+    }
+}
+function coveri_box_new(value:CoverGlobal):long long {
+    let box=Option<CoverGlobal>();
+    box.replace(move value);
+    let slot:long long=0;
+    unsafe {
+        let addr=(long long)addr_of(box);
+        slot=nx2_word_read(addr,0);
+        let _a=nx2_word_write(addr,0,0);
+        let _b=nx2_word_write(addr,8,0);
+        let _c=nx2_word_write(addr,16,0);
+    }
+    return slot;
+}
+function coveri_global_take():CoverGlobal {
+    if coveri_slot_load()==0 {
+        coveri_slot_store(coveri_box_new(CoverGlobal()));
+    }
+    let box=Option<CoverGlobal>();
+    unsafe {
+        let addr=(long long)addr_of(box);
+        let _a=nx2_word_write(addr,0,coveri_slot_load());
+        let _b=nx2_word_write(addr,8,1);
+        let _c=nx2_word_write(addr,16,1);
+    }
+    coveri_slot_store(0);
+    return box.take();
+}
+function coveri_global_put(value:CoverGlobal):void {
+    coveri_slot_store(coveri_box_new(move value));
+}
+function cover_shutdown_global():void {
+    if coveri_slot_load()==0 {return;}
+    coveri_lock();
+    let global=coveri_global_take();
+    drop(global);
+    coveri_unlock();
+    let addr=coveri_lock_addr();
+    let state=coveri_atomic_add(addr,0);
+    if state>=2 {
+        unsafe {let _r=nx2_lock_free((int)(state-2));}
+    }
+    coveri_atomic_store(addr,0);
+}
+
+// Default-registry surface: the calls instrumented code
+// makes. Thread-safe through the global lock.
+function cover_register_line(file:string,line:long long):void {
+    coveri_lock();
+    let global=coveri_global_take();
+    let _index=global.registry.register_line(file,line);
+    coveri_global_put(move global);
+    coveri_unlock();
+}
+function cover_register_branch(file:string,line:long long,
+                               arm:string):void {
+    coveri_lock();
+    let global=coveri_global_take();
+    let _index=global.registry.register_branch(file,line,arm);
+    coveri_global_put(move global);
+    coveri_unlock();
+}
+function cover_line(file:string,line:long long):void {
+    coveri_lock();
+    let global=coveri_global_take();
+    global.registry.hit_line(file,line);
+    coveri_global_put(move global);
+    coveri_unlock();
+}
+function cover_branch(file:string,line:long long,
+                      arm:string):void {
+    coveri_lock();
+    let global=coveri_global_take();
+    global.registry.hit_branch(file,line,arm);
+    coveri_global_put(move global);
+    coveri_unlock();
+}
+function cover_snapshot():CoverRegistry {
+    coveri_lock();
+    let global=coveri_global_take();
+    let copy=global.registry.clone();
+    coveri_global_put(move global);
+    coveri_unlock();
+    return move copy;
+}
+function cover_covered_points():long long {
+    let snapshot=cover_snapshot();
+    return snapshot.covered_count(cover_KIND_LINE())
+        +snapshot.covered_count(cover_KIND_BRANCH());
+}
+function cover_report():String {
+    let snapshot=cover_snapshot();
+    return snapshot.report();
+}
+function cover_profile_text():String {
+    let snapshot=cover_snapshot();
+    return snapshot.profile_text();
+}
+function cover_reset():void {
+    coveri_lock();
+    let global=coveri_global_take();
+    global.registry.reset();
+    coveri_global_put(move global);
+    coveri_unlock();
+}
+// Write the default registry as a cover profile for
+// tools/coverage.py (nx cover) to merge against sources.
+function cover_write_profile(path:string):Result<long long,int> {
+    let text=cover_profile_text();
+    return write_text(path,text.to_string());
+}

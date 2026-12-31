@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: MIT
+// Nui conversation/AI (0.66 phase 4): chat bubbles, composer,
+// comments, reasoning/tool-call cards, agent plan, sources and
+// citations, voice recorder/notes/session (drawn UI only; audio
+// capture/playback is a platform remainder, labelled in NUI.md).
+// Layer of the pure-Nox Nui port (design reference:
+// yappologistic/CUI, MIT; reimplemented in Nox, no CUI C code).
+// See NUI.md and STYLE.md. Interface: extends NuiChrome.
+import "chrome.nx";
+
+class NuiConversation extends NuiChrome {
+    public constructor(w:int,h:int,scale:double) {
+        super(w,h,scale);
+    }
+
+    // Word-wrap helper: split text into lines of at most
+    // max_chars, preserving explicit newlines.
+    protected function wrap_lines(text:string,
+            max_chars:int):Vector<string> {
+        let out=Vector<string>();
+        let count=nui_count_lines(text);
+        for li in range(0,(long long)count) {
+            let line=nui_get_line(text,(int)li);
+            let n=(long long)len(line);
+            if n==0 {out.push("");}
+            let start:long long=0;
+            while start<n {
+                let take=(long long)max_chars;
+                if start+take>=n {
+                    out.push(substr(line,start,n));
+                    start=n;
+                } else {
+                    let cut=start+take;
+                    while cut>start
+                        && text_byte(line,cut,n)!=32 {
+                        cut=cut-1;
+                    }
+                    if cut==start {cut=start+take;}
+                    out.push(substr(line,start,cut));
+                    start=cut+1;
+                }
+            }
+        }
+        return move out;
+    }
+    protected function wrapped_height(text:string,width:double,
+            size:double):double {
+        let chars=(int)(width/(size*0.52));
+        if chars<8 {chars=8;}
+        let lines=self.wrap_lines(text,chars);
+        return (double)lines.length()*size*1.45;
+    }
+    protected function draw_wrapped(x:double,y:double,text:string,
+            width:double,size:double,color:int):void {
+        let chars=(int)(width/(size*0.52));
+        if chars<8 {chars=8;}
+        let lines=self.wrap_lines(text,chars);
+        for i in range(0,lines.length()) {
+            self.text_at(x,y+(double)i*size*1.45+size,lines.at(i),
+                size,color);
+        }
+    }
+
+    // Chat bubble: mine right-aligned accent, theirs left surface.
+    public function chat_bubble(name:string,text:string,mine:bool,
+            time_text:string):void {
+        let total=self.remaining_width();
+        let max_w=total*0.72;
+        let text_h=self.wrapped_height(text,max_w-24.0,14.0);
+        let h=text_h+44.0;
+        let rect=self.alloc_rect(-1.0,h);
+        let bw=max_w;
+        let bx=rect.x;
+        if mine {bx=rect.x+rect.w-bw;}
+        let bg=self.theme.surface_sunken;
+        let fg=self.theme.text;
+        if mine {bg=self.theme.accent; fg=self.theme.accent_text;}
+        self.rshadow(bx,rect.y,bw,h,14.0,self.theme.shadow);
+        self.rrect(bx,rect.y,bw,h,14.0,bg);
+        let meta_color=self.theme.text_secondary;
+        if mine {meta_color=nui_with_alpha(fg,190);}
+        self.text_at(bx+12.0,rect.y+20.0,name,12.0,meta_color);
+        let tw=self.text_w(time_text,11.0);
+        self.text_at(bx+bw-tw-12.0,rect.y+20.0,time_text,11.0,
+            meta_color);
+        self.draw_wrapped(bx+12.0,rect.y+26.0,text,bw-24.0,14.0,fg);
+    }
+
+    // Chat message row: avatar, name + time, wrapped body.
+    public function chat_message(name:string,text:string,
+            time_text:string):void {
+        let total=self.remaining_width();
+        let text_h=self.wrapped_height(text,total-64.0,14.0);
+        let h=text_h+30.0;
+        let rect=self.alloc_rect(-1.0,h);
+        self.avatar_at(name,rect.x+18.0,rect.y+18.0,18.0);
+        self.text_at(rect.x+48.0,rect.y+16.0,name,13.0,
+            self.theme.text);
+        let nw=self.text_w(name,13.0);
+        self.text_at(rect.x+54.0+nw,rect.y+16.0,time_text,11.0,
+            self.theme.text_secondary);
+        self.draw_wrapped(rect.x+48.0,rect.y+22.0,text,
+            total-64.0,14.0,self.theme.text);
+    }
+
+    // Composer: text field + send button. Submitted on send
+    // click or Enter while the field is focused; text clears on
+    // submit (returned text is the submitted message).
+    public function composer(id_label:string,value:string,
+            placeholder:string):NuiTextResult {
+        let total=self.remaining_width();
+        let submitted=false;
+        let sent_text=value;
+        self.row_begin(8.0);
+        let edited=self.text_field_w(id_label,placeholder,value,
+            total-96.0);
+        let text=edited.to_string();
+        if self.button_primary("Send") {submitted=true;}
+        self.row_end();
+        if self.input.key==nui_key_enter && len(text)>0 {
+            submitted=true;
+        }
+        if submitted {
+            sent_text=text;
+            return NuiTextResult(sent_text,true);
+        }
+        return NuiTextResult(text,false);
+    }
+
+    // Comment row with like button; returns true on like click.
+    public function comment(name:string,text:string,
+            time_text:string,likes:int):bool {
+        let id=self.next_id(name);
+        let total=self.remaining_width();
+        let text_h=self.wrapped_height(text,total-64.0,13.0);
+        let h=text_h+52.0;
+        let rect=self.alloc_rect(-1.0,h);
+        self.avatar_at(name,rect.x+16.0,rect.y+16.0,16.0);
+        self.text_at(rect.x+44.0,rect.y+15.0,name,13.0,
+            self.theme.text);
+        let nw=self.text_w(name,13.0);
+        self.text_at(rect.x+50.0+nw,rect.y+15.0,time_text,11.0,
+            self.theme.text_secondary);
+        self.draw_wrapped(rect.x+44.0,rect.y+20.0,text,
+            total-64.0,13.0,self.theme.text);
+        let like=NuiRect(rect.x+44.0,rect.y+h-24.0,84.0,20.0);
+        self.draw_icon(nui_icon_star,like.x,like.y+1.0,14.0,
+            self.theme.text_secondary);
+        let likes_s=nui_format_double((double)likes,0);
+        self.text_at(like.x+20.0,like.y+14.0,
+            join2(likes_s.to_string()," likes"),12.0,
+            self.theme.text_secondary);
+        return self.clicked(id^31,like);
+    }
+
+    // Reasoning card: collapsible thinking trace. Returns open.
+    public function reasoning_card(title:string,body:string,
+            open:bool):bool {
+        let id=self.next_id(title);
+        let total=self.remaining_width();
+        let body_h=0.0;
+        if open {body_h=self.wrapped_height(body,total-32.0,13.0);}
+        let rect=self.alloc_rect(-1.0,40.0+body_h);
+        self.rrect(rect.x,rect.y,rect.w,rect.h,10.0,
+            nui_with_alpha(self.theme.accent,18));
+        self.rborder(rect.x,rect.y,rect.w,rect.h,10.0,1.0,
+            nui_with_alpha(self.theme.accent,90));
+        let head=NuiRect(rect.x,rect.y,rect.w,40.0);
+        let result=open;
+        if self.clicked(id,head) {result=!result;}
+        let icon=nui_icon_chevron_right;
+        if result {icon=nui_icon_chevron_down;}
+        self.draw_icon(icon,rect.x+12.0,rect.y+11.0,18.0,
+            self.theme.accent);
+        self.text_at(rect.x+38.0,rect.y+25.0,title,13.0,
+            self.theme.text);
+        if result {
+            self.draw_wrapped(rect.x+16.0,rect.y+42.0,body,
+                total-32.0,13.0,self.theme.text_secondary);
+        }
+        return result;
+    }
+
+    // Tool-call card: name, arguments, result, status chip
+    // (0 running, 1 ok, 2 error).
+    public function tool_call_card(name:string,args:string,
+            result_text:string,status:int):void {
+        let total=self.remaining_width();
+        let args_h=self.wrapped_height(args,total-32.0,12.0);
+        let res_h=0.0;
+        if len(result_text)>0 {
+            res_h=self.wrapped_height(result_text,total-32.0,12.0);
+        }
+        let rect=self.alloc_rect(-1.0,44.0+args_h+res_h);
+        self.panel(rect);
+        self.draw_icon(nui_icon_settings,rect.x+12.0,rect.y+12.0,
+            18.0,self.theme.text_secondary);
+        self.text_at(rect.x+38.0,rect.y+26.0,name,14.0,
+            self.theme.text);
+        let chip="running";
+        let chip_color=self.theme.warning;
+        if status==1 {chip="done"; chip_color=self.theme.success;}
+        if status==2 {chip="error"; chip_color=self.theme.danger;}
+        let cw=self.text_w(chip,11.0)+18.0;
+        let chip_rect=NuiRect(rect.x+rect.w-cw-12.0,rect.y+10.0,
+            cw,22.0);
+        self.rrect(chip_rect.x,chip_rect.y,chip_rect.w,chip_rect.h,
+            11.0,nui_with_alpha(chip_color,36));
+        self.text_at(chip_rect.x+9.0,chip_rect.y+15.0,chip,11.0,
+            chip_color);
+        self.draw_wrapped(rect.x+16.0,rect.y+36.0,args,total-32.0,
+            12.0,self.theme.text_secondary);
+        if len(result_text)>0 {
+            self.draw_wrapped(rect.x+16.0,rect.y+36.0+args_h,
+                result_text,total-32.0,12.0,self.theme.text);
+        }
+    }
+
+    // Agent plan: checklist steps, first done_count checked,
+    // next step highlighted as active.
+    public function agent_plan(steps_text:string,
+            done_count:int):void {
+        let steps=nui_split_options(steps_text);
+        let rect=self.alloc_rect(-1.0,
+            (double)steps.length()*34.0+16.0);
+        self.panel(rect);
+        for i in range(0,steps.length()) {
+            let y=rect.y+10.0+(double)i*34.0;
+            let done=(int)i<done_count;
+            let active=(int)i==done_count;
+            let ring_color=self.theme.border;
+            if done {ring_color=self.theme.success;}
+            if active {ring_color=self.theme.accent;}
+            self.ring(rect.x+24.0,y+12.0,9.0,2.0,ring_color);
+            if done {
+                self.draw_icon(nui_icon_check,rect.x+17.0,y+5.0,
+                    14.0,self.theme.success);
+            }
+            if active {
+                self.circle(rect.x+24.0,y+12.0,4.0,self.theme.accent);
+            }
+            let color=self.theme.text_secondary;
+            if active || done {color=self.theme.text;}
+            self.text_at(rect.x+44.0,y+17.0,steps.at(i),13.0,color);
+        }
+    }
+
+    // Sources list: "title\turl" rows; returns clicked index.
+    public function source_list(sources_text:string):int {
+        let lines=nui_split_options(sources_text);
+        let id=self.next_id("source-list");
+        let rect=self.alloc_rect(-1.0,
+            (double)lines.length()*40.0+12.0);
+        self.panel(rect);
+        let result:int=-1;
+        for i in range(0,lines.length()) {
+            let cells=nui_split_tab(lines.at(i));
+            let title=lines.at(i);
+            let url="";
+            if cells.length()>0 {title=cells.at(0);}
+            if cells.length()>1 {url=cells.at(1);}
+            let row=NuiRect(rect.x+6.0,rect.y+6.0+(double)i*40.0,
+                rect.w-12.0,38.0);
+            if self.hovered(row) {
+                self.rrect(row.x,row.y,row.w,row.h,8.0,
+                    self.theme.surface_sunken);
+            }
+            if self.clicked(id^(900+(int)i),row) {result=(int)i;}
+            let num=nui_format_double((double)(i+1),0);
+            self.circle(row.x+16.0,row.y+19.0,11.0,
+                nui_with_alpha(self.theme.accent,40));
+            let nw=self.text_w(num.to_string(),11.0);
+            self.text_at(row.x+16.0-nw/2.0,row.y+23.0,
+                num.to_string(),11.0,self.theme.accent);
+            self.text_at(row.x+36.0,row.y+17.0,title,13.0,
+                self.theme.text);
+            self.text_at(row.x+36.0,row.y+33.0,url,11.0,
+                self.theme.text_secondary);
+        }
+        return result;
+    }
+
+    // Citation chip: [n] label; returns true on click.
+    public function citation_chip(index:int,label:string):bool {
+        let id=self.next_id(label);
+        let num=nui_format_double((double)index,0);
+        let shown=join2(join2("[",num.to_string()),
+            join2("] ",label));
+        let w=self.text_w(shown,12.0)+20.0;
+        let rect=self.alloc_rect(w,26.0);
+        let was_clicked=self.clicked(id,rect);
+        let bg=nui_with_alpha(self.theme.accent,28);
+        if self.hovered(rect) {
+            bg=nui_with_alpha(self.theme.accent,52);
+        }
+        self.rrect(rect.x,rect.y,rect.w,rect.h,13.0,bg);
+        self.text_at(rect.x+10.0,rect.y+17.0,shown,12.0,
+            self.theme.accent);
+        return was_clicked;
+    }
+
+    // Voice recorder (drawn UI): record toggle + waveform bars
+    // animated from frame time while recording. No audio capture
+    // (platform remainder). Returns new recording state.
+    public function voice_recorder(recording:bool,
+            seconds:double):bool {
+        let id=self.next_id("voice-recorder");
+        let rect=self.alloc_rect(-1.0,56.0);
+        self.panel(rect);
+        let btn=NuiRect(rect.x+12.0,rect.y+10.0,36.0,36.0);
+        let result=recording;
+        if self.clicked(id,btn) {result=!result;}
+        let btn_color=self.theme.danger;
+        self.circle(btn.x+18.0,btn.y+18.0,17.0,
+            nui_with_alpha(btn_color,36));
+        if result {
+            self.rrect(btn.x+12.0,btn.y+12.0,12.0,12.0,3.0,
+                btn_color);
+        } else {
+            self.circle(btn.x+18.0,btn.y+18.0,8.0,btn_color);
+        }
+        let bars=28;
+        let wave_x=rect.x+64.0;
+        let wave_w=rect.w-150.0;
+        for i in range(0,(long long)bars) {
+            let phase=(double)i*0.7+self.time*6.0;
+            let amp=0.25+0.55*nui_abs_d(nui_sin(phase));
+            if !result {amp=0.18;}
+            let bh=amp*30.0;
+            let bx=wave_x+(double)i*(wave_w/(double)bars);
+            let color=self.theme.border;
+            if result {color=self.theme.accent;}
+            self.rrect(bx,rect.y+28.0-bh/2.0,3.0,bh,1.5,color);
+        }
+        let mins=(int)(seconds/60.0);
+        let secs=(int)seconds-mins*60;
+        let mins_s=nui_format_double((double)mins,0);
+        let secs_s=nui_format_double((double)secs,0);
+        let clock=join2(join2(mins_s.to_string(),":"),
+            secs_s.to_string());
+        if secs<10 {
+            clock=join2(join2(mins_s.to_string(),":0"),
+                secs_s.to_string());
+        }
+        let cw=self.text_w(clock,13.0);
+        self.text_at(rect.x+rect.w-cw-16.0,rect.y+33.0,clock,13.0,
+            self.theme.text);
+        return result;
+    }
+
+    // Voice note: play/pause toggle + progress waveform.
+    // Returns new playing state (playback is app/platform).
+    public function voice_note(duration:double,progress:double,
+            playing:bool):bool {
+        let id=self.next_id("voice-note");
+        let rect=self.alloc_rect(-1.0,48.0);
+        self.rrect(rect.x,rect.y,rect.w,rect.h,12.0,
+            self.theme.surface_sunken);
+        let btn=NuiRect(rect.x+8.0,rect.y+8.0,32.0,32.0);
+        let result=playing;
+        if self.clicked(id,btn) {result=!result;}
+        self.circle(btn.x+16.0,btn.y+16.0,15.0,self.theme.accent);
+        if result {
+            self.rrect(btn.x+11.0,btn.y+10.0,4.0,12.0,1.0,
+                self.theme.accent_text);
+            self.rrect(btn.x+18.0,btn.y+10.0,4.0,12.0,1.0,
+                self.theme.accent_text);
+        } else {
+            self.seg(btn.x+12.0,btn.y+10.0,btn.x+12.0,btn.y+22.0,
+                3.0,self.theme.accent_text);
+            self.seg(btn.x+12.0,btn.y+10.0,btn.x+23.0,btn.y+16.0,
+                3.0,self.theme.accent_text);
+            self.seg(btn.x+12.0,btn.y+22.0,btn.x+23.0,btn.y+16.0,
+                3.0,self.theme.accent_text);
+        }
+        let bars=24;
+        let wave_x=rect.x+54.0;
+        let wave_w=rect.w-140.0;
+        for i in range(0,(long long)bars) {
+            let frac=(double)i/(double)bars;
+            let amp=0.3+0.6*nui_abs_d(nui_sin((double)i*1.3));
+            let bh=amp*24.0;
+            let bx=wave_x+frac*wave_w;
+            let color=self.theme.border;
+            if frac<=progress {color=self.theme.accent;}
+            self.rrect(bx,rect.y+24.0-bh/2.0,3.0,bh,1.5,color);
+        }
+        let dur_s=nui_format_double(duration,0);
+        let shown=join2(dur_s.to_string(),"s");
+        let dw=self.text_w(shown,12.0);
+        self.text_at(rect.x+rect.w-dw-14.0,rect.y+29.0,shown,12.0,
+            self.theme.text_secondary);
+        return result;
+    }
+
+    // Voice session: participant avatars + mute toggle.
+    // Returns new muted state.
+    public function voice_session(names_text:string,
+            muted:bool):bool {
+        let id=self.next_id("voice-session");
+        let names=nui_split_options(names_text);
+        let rect=self.alloc_rect(-1.0,64.0);
+        self.panel(rect);
+        for i in range(0,names.length()) {
+            let cx=rect.x+36.0+(double)i*52.0;
+            self.avatar_at(names.at(i),cx,rect.y+28.0,20.0);
+            let label=names.at(i);
+            let lw=self.text_w(label,11.0);
+            self.text_at(cx-lw/2.0,rect.y+58.0,label,11.0,
+                self.theme.text_secondary);
+            if i==0 && muted {
+                self.seg(cx-14.0,rect.y+42.0,cx+14.0,rect.y+14.0,
+                    2.5,self.theme.danger);
+            }
+        }
+        let btn=NuiRect(rect.x+rect.w-104.0,rect.y+16.0,88.0,32.0);
+        let result=muted;
+        if self.clicked(id,btn) {result=!result;}
+        let bg=self.theme.surface_sunken;
+        let fg=self.theme.text;
+        if result {bg=self.theme.danger; fg=nui_rgb(255,255,255);}
+        self.rrect(btn.x,btn.y,btn.w,btn.h,8.0,bg);
+        let label="Mute";
+        if result {label="Unmute";}
+        let lw2=self.text_w(label,13.0);
+        self.text_at(btn.x+(btn.w-lw2)/2.0,btn.y+21.0,label,13.0,fg);
+        return result;
+    }
+}

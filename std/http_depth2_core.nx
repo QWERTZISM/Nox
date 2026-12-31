@@ -1,0 +1,838 @@
+// SPDX-License-Identifier: MIT
+import "nx/common2.nx";
+
+// HttpDepth2: strict HTTP/1.1 message completeness
+// (item 13 tranche C, http depth row; clean-room Nox
+// design, Blood not executed or copied). Import
+// "std/http_depth2.nx".
+//
+// Why a new module instead of extending the existing
+// ones, labelled exactly. The Python-named layer
+// (std/nx/http_common.nx, http_client.nx,
+// http_server.nx) mirrors http.client/http.server
+// leniency: read_head() unfolds obsolete line folding
+// into the previous value, trims header names (so
+// "Name : value" parses), accepts bare-LF line ends,
+// and pyi2_http_is_chunked() substring-matches
+// "chunked" anywhere in Transfer-Encoding, with no
+// CL+TE conflict check on the client path.
+// std/web/http_parse.nx is strict but server-shaped:
+// it parses requests into a WebContext, answers with
+// negative HTTP statuses, and has no response parser,
+// serializer, cookie jar, redirect, range or
+// conditional logic. urllib_request.nx follows
+// redirects but exposes no decision surface and has
+// no cookies at all. This module is the strict,
+// symmetric layer over none of that code: parse and
+// serialize both directions from complete buffers,
+// with the anti-smuggling rules as errors, plus the
+// client-side state machines (redirects, cookies,
+// content-encoding, ranges, conditionals) as pure
+// decision functions a caller drives. It does no
+// socket I/O itself; pair it with any transport.
+//
+// Strictness contract (RFC 9110/9112 unless labelled):
+//   * Line ends are CRLF only. A bare LF or bare CR
+//     anywhere in the head (or chunk framing) is err
+//     1003, never repaired. Header folding (a line
+//     starting SP/HTAB) is rejected, not unfolded.
+//   * Start lines: request method is a token, target
+//     is non-empty visible ASCII with no spaces or
+//     controls, version is exactly HTTP/1.0 or
+//     HTTP/1.1; response version likewise, status is
+//     exactly three digits 100..599, reason may carry
+//     HTAB and obs-text (128..255) but no other
+//     controls and no DEL.
+//   * Header names are tokens (space before the
+//     colon is smuggling and rejected); values are
+//     OWS-trimmed and may carry HTAB and obs-text;
+//     other controls (incl. NUL) and DEL are err
+//     1003. Duplicate headers are preserved in order
+//     in PyHeaders (get = first, get_all = all).
+//   * Framing: Content-Length must be digits only;
+//     duplicates (including the comma-joined form)
+//     must all be numerically identical or err 1003.
+//     Transfer-Encoding present together with
+//     Content-Length is always err 1003 (CL.TE/TE.CL
+//     smuggling), whatever either says. The only
+//     supported transfer coding is a single final
+//     "chunked" (parameters on chunked, other codings
+//     such as gzip TE, and repeated chunked are err
+//     1003, labelled unsupported rather than silently
+//     passed through undecoded).
+//   * Chunked bodies: hex size (extensions validated
+//     as ;token[=token|quoted-string] with optional
+//     BWS), data followed by exact CRLF, trailers
+//     parsed with the same header rules; framing or
+//     routing trailer fields (Content-Length,
+//     Transfer-Encoding, Trailer, Host) are rejected.
+//   * Caps: head 64 KiB, 100 header fields, 8 KiB
+//     per line, body 64 MiB by default (the
+//     http_common limits); *_limits forms take caller
+//     caps. Oversize is err 27, never truncation.
+//   * Incomplete input is err 11 (need more bytes),
+//     distinct from err 1003 (invalid however much
+//     more arrives): a buffer that is a valid prefix
+//     of some message returns 11, so pipelining and
+//     incremental readers can tell wait from reject.
+//     Response bodies with neither CL nor TE are
+//     close-framed: the parser consumes the rest of
+//     the buffer as body, so pass it only at EOF for
+//     that framing (framing field says "close" and
+//     keep_alive is false). 1xx, 204, 304 and
+//     responses to HEAD have no body whatever the
+//     headers claim; CL on those is still validated
+//     for syntax/conflicts but does not frame bytes.
+//     CONNECT 2xx is treated the same (tunnel bytes
+//     are the leftover). 101 likewise.
+//   * Serializers validate everything they emit:
+//     CRLF (or any control/DEL) in a header value,
+//     method, target or reason is err 22, so header
+//     injection through this API is impossible.
+//     Callers must not supply Content-Length or
+//     Transfer-Encoding themselves (err 22); framing
+//     is chosen by the chunked flag and computed
+//     from the body, so the two can never disagree.
+//
+// Cookies are an RFC 6265/6265bis subset, labelled:
+// Set-Cookie parse (Domain/Path/Expires/Max-Age with
+// Max-Age precedence, Secure, HttpOnly, SameSite,
+// __Secure-/__Host- prefix rules, default-path and
+// domain-match validation against the request host,
+// first duplicate attribute wins, unknown attributes
+// ignored), a jar with replace-by-(name,domain,path),
+// expiry purge and RFC path/domain/secure send
+// matching (longer paths first). Not claimed: public
+// suffix list (a Domain=co.uk style supercookie is
+// only stopped by the domain-match rule), cookie
+// partitioning (CHIPS), SameSite enforcement beyond
+// storing/validating the attribute (the caller knows
+// the site context), and IDNA/punycode (hosts compare
+// as ASCII, case-insensitively).
+//
+// Content-encoding: gzip and deflate (zlib format,
+// RFC 9110 naming) via the existing labelled seams
+// (std/nx/gzip.nx pure-Nox framing over the zlib
+// host seam; std/nx/zlib.nx). Identity passes
+// through. Brotli/zstd are not negotiated here even
+// though std/compress.nx can code them (labelled
+// remainder). Decode is output-capped (err 2).
+//
+// Errors (must-use Result<_,int> throughout):
+//   11 need more bytes (incomplete prefix)
+//   22 invalid argument / serializer validation /
+//      cookie or range syntax / bad URL
+//   27 size cap exceeded (head, line, count, body)
+//   1  content-coding data error (from gzip/zlib)
+//   2  content-coding output cap exceeded
+//   416 range syntactically valid but unsatisfiable
+//   1003 protocol error (strict parse rejection)
+//   1007 no acceptable content-encoding
+// Ownership: parameters are owned (clone to keep);
+// messages own their headers/body/trailers.
+// Not thread-safe; share via std/sync.nx.
+
+function hdi_drop_headers(headers:PyHeaders):void {
+    headers.clear();
+}
+function hdi_drop_string(text:String):void {
+    text.clear();
+}
+function hd_max_head_bytes():long long {return 65536;}
+function hd_max_headers():long long {return 100;}
+function hd_max_line_bytes():long long {return 8192;}
+function hd_max_body_bytes():long long {return 67108864;}
+
+// ---- byte-class helpers (internal, hdi_ prefix) ----
+
+function hdi_is_tchar(b:unsigned char):bool {
+    if pyi_is_alnum(b) {return true;}
+    return b==33 || b==35 || b==36 || b==37 || b==38
+        || b==39 || b==42 || b==43 || b==45 || b==46
+        || b==94 || b==95 || b==96 || b==124 || b==126;
+}
+function hdi_is_token(text:String):bool {
+    if text.length()==0 {return false;}
+    for i in range(0,text.length()) {
+        if !hdi_is_tchar(text.byte_at(i)) {return false;}
+    }
+    return true;
+}
+// Field value bytes: HTAB, SP..~, obs-text.
+function hdi_is_field_byte(b:unsigned char):bool {
+    return b==9 || (b>=32 && b!=127);
+}
+// Ok(0) or err 22. This is the header-injection gate:
+// no CR, LF, other controls or DEL can reach the wire
+// in a name or value; obs-text and HTAB are allowed,
+// matching the parser.
+function hdi_validate_header(name:String,value:String)
+        :Result<long long,int> {
+    if !hdi_is_token(name.clone()) {
+        return Result<long long,int>.err(22);
+    }
+    for i in range(0,value.length()) {
+        if !hdi_is_field_byte(value.byte_at(i)) {
+            return Result<long long,int>.err(22);
+        }
+    }
+    // Leading/trailing OWS would not round-trip; the
+    // serializer writes "Name: value" verbatim, so a
+    // padded value is the caller's bug, not smuggling.
+    // It is accepted and preserved after the one SP.
+    return Result<long long,int>.ok(0);
+}
+function hdi_lower(text:String):String {
+    let out=String();
+    for i in range(0,text.length()) {
+        out.append_byte(pyi_lower_byte(text.byte_at(i)));
+    }
+    return move out;
+}
+function hdi_eq_ci(text:String,word:string):bool {
+    if text.length()!=(long long)len(word) {return false;}
+    for i in range(0,text.length()) {
+        if pyi_lower_byte(text.byte_at(i))
+                !=pyi_lower_byte(word[i]) {return false;}
+    }
+    return true;
+}
+// Trim SP/HTAB both ends (OWS).
+function hdi_trim_ows(text:String):String {
+    let lo:long long=0;
+    let hi=text.length();
+    while lo<hi && (text.byte_at(lo)==32
+            || text.byte_at(lo)==9) {lo=lo+1;}
+    while hi>lo && (text.byte_at(hi-1)==32
+            || text.byte_at(hi-1)==9) {hi=hi-1;}
+    return text.substring(lo,hi);
+}
+// Split on a byte, preserving empty fields.
+function hdi_split(text:String,delim:unsigned char)
+        :Vector<String> {
+    let out=Vector<String>();
+    let begin:long long=0;
+    for i in range(0,text.length()) {
+        if text.byte_at(i)==delim {
+            out.push(text.substring(begin,i));
+            begin=i+1;
+        }
+    }
+    out.push(text.substring(begin,text.length()));
+    return move out;
+}
+// Digits-only unsigned parse; -1 invalid, -2 overflow.
+function hdi_parse_uint(text:String):long long {
+    if text.length()==0 {return -1;}
+    let value:long long=0;
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if b<48 || b>57 {return -1;}
+        if value>922337203685477580 {return -2;}
+        value=value*10+((long long)b-48);
+    }
+    return value;
+}
+// Hex parse for chunk sizes; -1 invalid, -2 overflow.
+function hdi_parse_hex(text:String):long long {
+    if text.length()==0 || text.length()>16 {
+        return -1;
+    }
+    let value:long long=0;
+    for i in range(0,text.length()) {
+        let digit=pyi_hex_value(text.byte_at(i));
+        if digit<0 {return -1;}
+        if value>576460752303423487 {return -2;}
+        value=value*16+digit;
+    }
+    return value;
+}
+function hdi_hex_lower(value:unsigned long long,
+        digits:long long):String {
+    let out=String();
+    let shift=(digits-1)*4;
+    while shift>=0 {
+        let nib=(long long)((value>>(unsigned long long)shift) & 15);
+        if nib<10 {out.append_byte((unsigned char)(48+nib));}
+        else {out.append_byte((unsigned char)(87+nib));}
+        shift=shift-4;
+    }
+    return move out;
+}
+
+// ---- message ----
+
+class HttpMessage {
+    public let is_request:bool;
+    public let method:String;   // request only
+    public let target:String;   // request only
+    public let status:long long;  // response only
+    public let reason:String;   // response only
+    public let version:String;  // "HTTP/1.0"|"HTTP/1.1"
+    public let headers:PyHeaders;
+    public let body:String;
+    public let trailers:PyHeaders;
+    public let consumed:long long;
+    // "content-length"|"chunked"|"none"|"close"
+    public let framing:String;
+    public let keep_alive:bool;
+    public constructor(is_request:bool,method:String,
+            target:String,status:long long,reason:String,
+            version:String,headers:PyHeaders,body:String,
+            trailers:PyHeaders,consumed:long long,
+            framing:String,keep_alive:bool) {
+        self.is_request=is_request;
+        self.method=move method;
+        self.target=move target;
+        self.status=status;
+        self.reason=move reason;
+        self.version=move version;
+        self.headers=move headers;
+        self.body=move body;
+        self.trailers=move trailers;
+        self.consumed=consumed;
+        self.framing=move framing;
+        self.keep_alive=keep_alive;
+    }
+    public const function header(name:string)
+            :Option<String> {
+        return self.headers.get(name);
+    }
+    // Unconsumed tail of the buffer this was parsed
+    // from (pipelined next message / tunnel bytes).
+    public const function leftover(data:String):String {
+        if self.consumed>=data.length() {return String();}
+        return data.substring(self.consumed,data.length());
+    }
+}
+
+// Scan for the CRLFCRLF head terminator, validating
+// line ends on the way. Returns head length including
+// the final CRLFCRLF, or a negative error code
+// (-11 incomplete, -1003 bare CR/LF, -27 over cap).
+function hdi_scan_head(data:String,lo:long long,
+        max_head:long long):long long {
+    let i=lo;
+    while i<data.length() {
+        if i-lo>max_head {return -27;}
+        let b=data.byte_at(i);
+        if b==13 {
+            if i+1>=data.length() {return -11;}
+            if data.byte_at(i+1)!=10 {return -1003;}
+            // CRLF CRLF ends the head. Also a head that
+            // is just CRLF (empty start line) is left to
+            // the start-line parser to reject.
+            if i+3<data.length()
+                    && data.byte_at(i+2)==13
+                    && data.byte_at(i+3)==10 {
+                if i+4-lo>max_head {return -27;}
+                return i+4-lo;
+            }
+            if i+2>=data.length() {return -11;}
+            i=i+2;
+        }else {
+            if b==10 {return -1003;}
+            i=i+1;
+        }
+    }
+    if data.length()-lo>max_head {return -27;}
+    return -11;
+}
+
+// Parse header lines in data[lo..hi) where hi is the
+// start of the final empty line's CRLF (so the range
+// ends with CRLF, or is empty). Returns err code via
+// Result. Folding, bad names/values, overlong lines
+// and too many fields are rejected here.
+function hdi_parse_headers(data:String,lo:long long,
+        hi:long long):Result<PyHeaders,int> {
+    let headers=PyHeaders();
+    let pos=lo;
+    while pos<hi {
+        let eol=data.find("\r\n",pos,hi+2);
+        if eol<0 || eol>hi {
+            return Result<PyHeaders,int>.err(1003);
+        }
+        if eol-pos>hd_max_line_bytes() {
+            return Result<PyHeaders,int>.err(27);
+        }
+        if headers.length()>=hd_max_headers() {
+            return Result<PyHeaders,int>.err(27);
+        }
+        let first=data.byte_at(pos);
+        if first==32 || first==9 {
+            // Obsolete folding: reject, never unfold.
+            return Result<PyHeaders,int>.err(1003);
+        }
+        let colon=data.find_byte_range(58,pos,eol);
+        if colon<=pos {
+            return Result<PyHeaders,int>.err(1003);
+        }
+        for i in range(pos,colon) {
+            if !hdi_is_tchar(data.byte_at(i)) {
+                return Result<PyHeaders,int>.err(1003);
+            }
+        }
+        let val_lo=colon+1;
+        let val_hi=eol;
+        while val_lo<val_hi
+                && (data.byte_at(val_lo)==32
+                    || data.byte_at(val_lo)==9) {
+            val_lo=val_lo+1;
+        }
+        while val_hi>val_lo
+                && (data.byte_at(val_hi-1)==32
+                    || data.byte_at(val_hi-1)==9) {
+            val_hi=val_hi-1;
+        }
+        for i in range(val_lo,val_hi) {
+            if !hdi_is_field_byte(data.byte_at(i)) {
+                return Result<PyHeaders,int>.err(1003);
+            }
+        }
+        headers.add_range(data.clone(),pos,colon,
+                          val_lo,val_hi);
+        pos=eol+2;
+    }
+    return Result<PyHeaders,int>.ok(move headers);
+}
+
+// Validate framing headers. On success returns the
+// framing kind and (for content-length) the length;
+// encoded as framing string + length via two Results
+// would be clumsy, so length rides in a small class.
+class HdiFraming {
+    public let kind:String;
+    public let length:long long;
+    public constructor(kind:String,length:long long) {
+        self.kind=move kind;
+        self.length=length;
+    }
+}
+function hdi_framing(headers:PyHeaders)
+        :Result<HdiFraming,int> {
+    let cl_values=headers.get_all("Content-Length");
+    let te_values=headers.get_all("Transfer-Encoding");
+    let has_cl=cl_values.length()>0;
+    let has_te=te_values.length()>0;
+    if has_cl && has_te {
+        return Result<HdiFraming,int>.err(1003);
+    }
+    if has_te {
+        // Every coding across all TE fields, in order.
+        let codings=Vector<String>();
+        while te_values.length()>0 {
+            let value=te_values.remove(0);
+            let parts=hdi_split(move value,44);
+            while parts.length()>0 {
+                let part=hdi_trim_ows(parts.remove(0));
+                if part.length()==0 {
+                    return Result<HdiFraming,int>.err(1003);
+                }
+                codings.push(move part);
+            }
+        }
+        if codings.length()!=1 {
+            // Other codings (gzip TE, repeated chunked,
+            // chunked-not-final) are unsupported here.
+            return Result<HdiFraming,int>.err(1003);
+        }
+        let only=codings.remove(0);
+        if !hdi_eq_ci(move only,"chunked") {
+            return Result<HdiFraming,int>.err(1003);
+        }
+        return Result<HdiFraming,int>.ok(
+            HdiFraming(String.from("chunked"),-1));
+    }
+    if has_cl {
+        let agreed:long long=-1;
+        while cl_values.length()>0 {
+            let value=cl_values.remove(0);
+            let parts=hdi_split(move value,44);
+            while parts.length()>0 {
+                let part=hdi_trim_ows(parts.remove(0));
+                let parsed=hdi_parse_uint(part.clone());
+                if parsed==-2 {
+                    return Result<HdiFraming,int>.err(27);
+                }
+                if parsed<0 {
+                    return Result<HdiFraming,int>.err(1003);
+                }
+                if agreed<0 {agreed=parsed;}
+                else {
+                    if parsed!=agreed {
+                        return Result<HdiFraming,int>
+                            .err(1003);
+                    }
+                }
+            }
+        }
+        return Result<HdiFraming,int>.ok(HdiFraming(
+            String.from("content-length"),agreed));
+    }
+    return Result<HdiFraming,int>.ok(
+        HdiFraming(String.from("none"),0));
+}
+
+// Connection header tokens, lowercased.
+function hdi_connection_tokens(headers:PyHeaders)
+        :Vector<String> {
+    let out=Vector<String>();
+    let values=headers.get_all("Connection");
+    while values.length()>0 {
+        let parts=hdi_split(values.remove(0),44);
+        while parts.length()>0 {
+            let part=hdi_trim_ows(parts.remove(0));
+            if part.length()>0 {
+                out.push(hdi_lower(move part));
+            }else {
+                let dropped=move part;
+            }
+        }
+    }
+    return move out;
+}
+function hd_keep_alive(version:string,headers:PyHeaders,
+        framing:string):bool {
+    if framing=="close" {return false;}
+    let tokens=hdi_connection_tokens(headers.clone());
+    let saw_close=false;
+    let saw_keep=false;
+    while tokens.length()>0 {
+        let token=tokens.remove(0);
+        if token.equals_text("close") {saw_close=true;}
+        if token.equals_text("keep-alive") {
+            saw_keep=true;
+        }
+    }
+    if saw_close {return false;}
+    if version=="HTTP/1.0" {return saw_keep;}
+    return true;
+}
+
+class HttpPipelineDecision {
+    public let keep_alive:bool;
+    public let can_pipeline:bool;
+    // 0 reusable, 1 Connection: close / 1.0 default,
+    // 2 close-framed body, 3 upgrade/tunnel response
+    public let reason_code:long long;
+    public constructor(keep_alive:bool,
+            can_pipeline:bool,reason_code:long long) {
+        self.keep_alive=keep_alive;
+        self.can_pipeline=can_pipeline;
+        self.reason_code=reason_code;
+    }
+}
+function hd_pipeline_decision(msg:HttpMessage)
+        :HttpPipelineDecision {
+    if msg.framing.equals_text("close") {
+        return HttpPipelineDecision(false,false,2);
+    }
+    if !msg.is_request && msg.status==101 {
+        return HttpPipelineDecision(false,false,3);
+    }
+    if !msg.keep_alive {
+        return HttpPipelineDecision(false,false,1);
+    }
+    // Pipelining needs HTTP/1.1 framing certainty;
+    // 1.0 keep-alive is sequential reuse only.
+    let pipe=msg.version.equals_text("HTTP/1.1");
+    return HttpPipelineDecision(true,pipe,0);
+}
+
+// ---- chunked transfer coding ----
+
+class HttpChunked {
+    public let body:String;
+    public let trailers:PyHeaders;
+    public let consumed:long long;
+    // "name" or "name=value" per chunk extension,
+    // in wire order (quotes stripped from values).
+    public let extensions:Vector<String>;
+    public constructor(body:String,trailers:PyHeaders,
+            consumed:long long,
+            extensions:Vector<String>) {
+        self.body=move body;
+        self.trailers=move trailers;
+        self.consumed=consumed;
+        self.extensions=move extensions;
+    }
+}
+
+// Validate one chunk-extension list (the part after
+// the size, starting with ';' or empty) and collect
+// "name[=value]" strings. BWS around ';' and '=' is
+// allowed; quoted-string values support quoted-pair.
+function hdi_chunk_extensions(text:String)
+        :Result<Vector<String>,int> {
+    let out=Vector<String>();
+    let pos:long long=0;
+    while pos<text.length() {
+        while pos<text.length()
+                && (text.byte_at(pos)==32
+                    || text.byte_at(pos)==9) {
+            pos=pos+1;
+        }
+        if pos>=text.length()
+                || text.byte_at(pos)!=59 {
+            return Result<Vector<String>,int>.err(1003);
+        }
+        pos=pos+1;
+        while pos<text.length()
+                && (text.byte_at(pos)==32
+                    || text.byte_at(pos)==9) {
+            pos=pos+1;
+        }
+        let name_lo=pos;
+        while pos<text.length()
+                && hdi_is_tchar(text.byte_at(pos)) {
+            pos=pos+1;
+        }
+        if pos==name_lo {
+            return Result<Vector<String>,int>.err(1003);
+        }
+        let entry=text.substring(name_lo,pos);
+        let save=pos;
+        while pos<text.length()
+                && (text.byte_at(pos)==32
+                    || text.byte_at(pos)==9) {
+            pos=pos+1;
+        }
+        if pos<text.length() && text.byte_at(pos)==61 {
+            pos=pos+1;
+            while pos<text.length()
+                    && (text.byte_at(pos)==32
+                        || text.byte_at(pos)==9) {
+                pos=pos+1;
+            }
+            entry.append("=");
+            if pos<text.length()
+                    && text.byte_at(pos)==34 {
+                pos=pos+1;
+                let closed=false;
+                while pos<text.length() {
+                    let b=text.byte_at(pos);
+                    if b==92 {
+                        if pos+1>=text.length()
+                                || !hdi_is_field_byte(
+                                    text.byte_at(pos+1)) {
+                            return Result<Vector<String>,
+                                int>.err(1003);
+                        }
+                        entry.append_byte(
+                            text.byte_at(pos+1));
+                        pos=pos+2;
+                    }else {
+                        if b==34 {
+                            closed=true;
+                            pos=pos+1;
+                            break;
+                        }
+                        if !hdi_is_field_byte(b) {
+                            return Result<Vector<String>,
+                                int>.err(1003);
+                        }
+                        entry.append_byte(b);
+                        pos=pos+1;
+                    }
+                }
+                if !closed {
+                    return Result<Vector<String>,int>
+                        .err(1003);
+                }
+            }else {
+                let val_lo=pos;
+                while pos<text.length()
+                        && hdi_is_tchar(
+                            text.byte_at(pos)) {
+                    pos=pos+1;
+                }
+                if pos==val_lo {
+                    return Result<Vector<String>,int>
+                        .err(1003);
+                }
+                entry.append_owned(
+                    text.substring(val_lo,pos));
+            }
+        }else {
+            pos=save;
+        }
+        out.push(move entry);
+    }
+    return Result<Vector<String>,int>.ok(move out);
+}
+
+function hd_chunk_decode(data:String,max_body:long long)
+        :Result<HttpChunked,int> {
+    let body=String();
+    let extensions=Vector<String>();
+    let pos:long long=0;
+    while true {
+        // Size line, CRLF-terminated, bare LF rejected.
+        let eol=data.find("\r\n",pos);
+        if eol<0 {
+            // A bare LF before any CRLF is invalid now,
+            // not incomplete.
+            let lf=data.find_byte_from(10,pos);
+            if lf>=0 {
+                return Result<HttpChunked,int>.err(1003);
+            }
+            if data.length()-pos>hd_max_line_bytes() {
+                return Result<HttpChunked,int>.err(27);
+            }
+            return Result<HttpChunked,int>.err(11);
+        }
+        if eol-pos>hd_max_line_bytes() {
+            return Result<HttpChunked,int>.err(27);
+        }
+        let line=data.substring(pos,eol);
+        let semi=line.find_byte(59);
+        let size_text=line.clone();
+        if semi>=0 {
+            size_text.clear();
+            size_text.append_owned(line.substring(0,semi));
+            let ext_r=hdi_chunk_extensions(
+                line.substring(semi,line.length()));
+            if ext_r.is_err() {
+                return Result<HttpChunked,int>.err(
+                    ext_r.unwrap_err());
+            }
+            let found=ext_r.take();
+            while found.length()>0 {
+                extensions.push(found.remove(0));
+            }
+        }
+        // No BWS is allowed before the size digits or
+        // between digits and ';' beyond the extension
+        // grammar above (which starts at ';'): trailing
+        // spaces in size_text fail the hex parse.
+        let size=hdi_parse_hex(size_text.clone());
+        if size==-2 {
+            return Result<HttpChunked,int>.err(27);
+        }
+        if size<0 {
+            return Result<HttpChunked,int>.err(1003);
+        }
+        pos=eol+2;
+        if size==0 {
+            // Trailers: header lines then empty line.
+            if pos+2>data.length() {
+                return Result<HttpChunked,int>.err(11);
+            }
+            if data.byte_at(pos)==13
+                    && data.byte_at(pos+1)==10 {
+                return Result<HttpChunked,int>.ok(
+                    HttpChunked(move body,PyHeaders(),
+                        pos+2,move extensions));
+            }
+            if data.byte_at(pos)==10 {
+                return Result<HttpChunked,int>.err(1003);
+            }
+            let head=hdi_scan_head(data.clone(),pos,
+                                   hd_max_head_bytes());
+            if head==-11 {
+                return Result<HttpChunked,int>.err(11);
+            }
+            if head<0 {
+                return Result<HttpChunked,int>.err((int)(-head));
+            }
+            let trailer_hi=pos+head-4;
+            let trailers=PyHeaders();
+            if head>4 {
+                let parsed=hdi_parse_headers(
+                    data.clone(),pos,trailer_hi);
+                if parsed.is_err() {
+                    return Result<HttpChunked,int>.err(
+                        parsed.unwrap_err());
+                }
+                trailers.assign_from(parsed.take());
+                for i in range(0,trailers.length()) {
+                    let name=trailers.name_at(i);
+                    if pyi_ascii_ieq(name,"Content-Length")
+                        || pyi_ascii_ieq(name,
+                            "Transfer-Encoding")
+                        || pyi_ascii_ieq(name,"Trailer")
+                        || pyi_ascii_ieq(name,"Host") {
+                        return Result<HttpChunked,int>
+                            .err(1003);
+                    }
+                }
+            }
+            return Result<HttpChunked,int>.ok(HttpChunked(
+                move body,move trailers,pos+head,
+                move extensions));
+        }
+        if size>max_body-body.length() {
+            return Result<HttpChunked,int>.err(27);
+        }
+        if data.length()<pos+size+2 {
+            return Result<HttpChunked,int>.err(11);
+        }
+        if data.byte_at(pos+size)!=13
+                || data.byte_at(pos+size+1)!=10 {
+            return Result<HttpChunked,int>.err(1003);
+        }
+        body.append_from(data,pos,pos+size);
+        pos=pos+size+2;
+    }
+    return Result<HttpChunked,int>.err(1003);
+}
+
+// Encode body as chunks of at most chunk_size bytes
+// (<=0 means one chunk), then trailers. Trailer
+// names/values are validated like header fields and
+// framing trailers are err 22.
+function hd_chunk_encode(body:String,
+        chunk_size:long long,
+        trailers:PyHeaders):Result<String,int> {
+    for i in range(0,trailers.length()) {
+        let name=trailers.name_at(i);
+        if pyi_ascii_ieq(name,"Content-Length")
+            || pyi_ascii_ieq(name,"Transfer-Encoding")
+            || pyi_ascii_ieq(name,"Trailer")
+            || pyi_ascii_ieq(name,"Host") {
+            return Result<String,int>.err(22);
+        }
+        let valid=hdi_validate_header(
+            String.from(name),
+            String.from(trailers.value_at(i)));
+        if valid.is_err() {
+            return Result<String,int>.err(
+                valid.unwrap_err());
+        }
+    }
+    let out=String();
+    let step=chunk_size;
+    if step<=0 {step=body.length();}
+    let pos:long long=0;
+    while pos<body.length() {
+        let n=step;
+        if n>body.length()-pos {n=body.length()-pos;}
+        let digits=String();
+        let rest=n;
+        if rest==0 {digits.append("0");}
+        while rest>0 {
+            let nib=rest%16;
+            let ch=String();
+            if nib<10 {
+                ch.append_byte((unsigned char)(48+nib));
+            }else {
+                ch.append_byte((unsigned char)(87+nib));
+            }
+            ch.append_owned(digits.clone());
+            digits.clear();
+            digits.append_owned(move ch);
+            rest=rest/16;
+        }
+        out.append_owned(move digits);
+        out.append("\r\n");
+        out.append_from(body,pos,pos+n);
+        out.append("\r\n");
+        pos=pos+n;
+    }
+    out.append("0\r\n");
+    out.append_owned(trailers.to_text());
+    out.append("\r\n");
+    return Result<String,int>.ok(move out);
+}
+

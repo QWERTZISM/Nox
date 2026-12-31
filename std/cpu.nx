@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MIT
+// Runtime CPU feature detection (item 15, group A).
+//
+// Safe API: cpu_features() returns a CpuFeatures struct,
+// cpu_has_*() are one-feature shortcuts, cpu_feature_mask()
+// is the same answer as documented bits, cpu_is_x86_64()
+// separates "not x86" from "x86 without the feature".
+// Detection runs once and is cached in a static; later
+// calls are a mask test. The cache write is a benign race
+// by design: concurrent first calls compute the identical
+// mask and store the identical value (no lock is taken;
+// a torn read can only observe the old -1 sentinel or the
+// final mask on the supported targets, and -1 re-runs the
+// identical probe).
+//
+// How it works: two unsafe blocks in this file, counted
+// here so the audit surface is exact -- (1) cpuid via
+// asm_void_x86 with a memory output buffer, (2) xgetbv
+// via asm_void_x86, executed only when CPUID reports
+// OSXSAVE (xgetbv faults without it). No externs. The
+// _x86 asm form emits nothing on non-x86-64 targets and
+// leaves the zeroed register buffer untouched, so every
+// feature is false there: fallback, never a miscompile.
+// This module is frontend-only (asm_void_x86 /
+// target_is_x86_64 are frontend forms, SEMANTICS S9); the
+// C seed rejects it, like other frontend-only surfaces.
+// Importers that must build with the seed must not import
+// std/cpu.nx.
+//
+// AVX honesty: cpu_has_avx() is true only when the CPU
+// reports AVX *and* OSXSAVE *and* XCR0[2:1] == 0b11, i.e.
+// the OS actually saves xmm+ymm state. AVX2 and FMA are
+// gated on usable AVX the same way, because their VEX
+// encodings need that state. Nothing here enables wider
+// code generation: the generic target stays x86-64/SSE2,
+// and a true answer only licenses a caller to take its
+// own runtime-detected path.
+struct CpuFeatures {
+    sse2:bool; sse3:bool; ssse3:bool; sse41:bool;
+    sse42:bool; popcnt:bool; aes:bool; pclmulqdq:bool;
+    avx:bool; avx2:bool; fma:bool; bmi1:bool; bmi2:bool;
+    sha_ni:bool; os_ymm:bool;
+}
+struct CpuidRegs { a:int; b:int; c:int; d:int; }
+// Mask bits for cpu_feature_mask(), stable by position.
+static let cpu_cache_mask:long long=-1;
+function cpui_bit(reg:int,bit:int):bool {
+    return ((reg>>bit)&1)==1;
+}
+function cpui_regs(leaf:int,sub:int):CpuidRegs {
+    let out:int[4]=[0,0,0,0];
+    // One slice memory operand per register: displacement
+    // forms on a memory operand are rejected by the
+    // frontend (LLVM optimizer contract, see
+    // bootstrap/frontend_cinterop.nx).
+    let o0=slice(out,0,1);let o1=slice(out,1,2);
+    let o2=slice(out,2,3);let o3=slice(out,3,4);
+    unsafe {
+        asm_void_x86(
+            "cpuid; movl %eax, $0; movl %ebx, $1; movl %ecx, $2; movl %edx, $3",
+            "=m,=m,=m,=m,{eax},{ecx}",
+            "ebx,ecx,edx,cc,memory",o0,o1,o2,o3,leaf,sub);
+    }
+    return CpuidRegs(out[0],out[1],out[2],out[3]);
+}
+function cpui_xcr0_low():int {
+    // Guarded here, not only in the probe (item 26):
+    // xgetbv faults without OSXSAVE, so a direct call
+    // must check first and report 0 (no OS ymm state)
+    // instead. Non-x86 targets likewise return 0.
+    if !target_is_x86_64() {return 0;}
+    let leaf1=cpui_regs(1,0);
+    if !cpui_bit(leaf1.c,27) {return 0;}
+    let out:int[2]=[0,0];
+    let o0=slice(out,0,1);let o1=slice(out,1,2);
+    unsafe {
+        asm_void_x86(
+            "xgetbv; movl %eax, $0; movl %edx, $1",
+            "=m,=m,{ecx}","eax,ecx,edx,cc,memory",o0,o1,0);
+    }
+    return out[0];
+}
+function cpui_probe():long long {
+    if !target_is_x86_64() {return 0;}
+    let leaf0=cpui_regs(0,0);
+    let max_leaf=leaf0.a;
+    if max_leaf<1 {return 0;}
+    let leaf1=cpui_regs(1,0);
+    let mask:long long=0;
+    // bit: 0 sse2, 1 sse3, 2 ssse3, 3 sse41, 4 sse42,
+    // 5 popcnt, 6 aes, 7 pclmulqdq, 8 avx, 9 avx2,
+    // 10 fma, 11 bmi1, 12 bmi2, 13 sha_ni, 14 os_ymm
+    if cpui_bit(leaf1.d,26) {mask=mask|1;}
+    if cpui_bit(leaf1.c,0) {mask=mask|2;}
+    if cpui_bit(leaf1.c,9) {mask=mask|4;}
+    if cpui_bit(leaf1.c,19) {mask=mask|8;}
+    if cpui_bit(leaf1.c,20) {mask=mask|16;}
+    if cpui_bit(leaf1.c,23) {mask=mask|32;}
+    if cpui_bit(leaf1.c,25) {mask=mask|64;}
+    if cpui_bit(leaf1.c,1) {mask=mask|128;}
+    let osxsave=cpui_bit(leaf1.c,27);
+    let avx_cpu=cpui_bit(leaf1.c,28);
+    let os_ymm=false;
+    if osxsave {
+        let xcr0=cpui_xcr0_low();
+        os_ymm=(xcr0&6)==6;
+    }
+    if os_ymm {mask=mask|16384;}
+    let avx=avx_cpu && os_ymm;
+    if avx {mask=mask|256;}
+    if avx && cpui_bit(leaf1.c,12) {mask=mask|1024;}
+    if max_leaf>=7 {
+        let leaf7=cpui_regs(7,0);
+        if avx && cpui_bit(leaf7.b,5) {mask=mask|512;}
+        if cpui_bit(leaf7.b,3) {mask=mask|2048;}
+        if cpui_bit(leaf7.b,8) {mask=mask|4096;}
+        if cpui_bit(leaf7.b,29) {mask=mask|8192;}
+    }
+    return mask;
+}
+function cpu_feature_mask():long long {
+    // Atomic cache access (item28-B, --strict-threads).
+    unsafe {
+        let cache=&cpu_cache_mask;
+        let value=atomic_load(cache,acquire);
+        if value<0 {
+            value=cpui_probe();
+            atomic_store(cache,value,release);
+        }
+        return value;
+    }
+}
+function cpu_is_x86_64():bool {return target_is_x86_64();}
+function cpui_has(bit:long long):bool {
+    return ((cpu_feature_mask()>>bit)&1)==1;
+}
+function cpu_has_sse2():bool {return cpui_has(0);}
+function cpu_has_sse3():bool {return cpui_has(1);}
+function cpu_has_ssse3():bool {return cpui_has(2);}
+function cpu_has_sse41():bool {return cpui_has(3);}
+function cpu_has_sse42():bool {return cpui_has(4);}
+function cpu_has_popcnt():bool {return cpui_has(5);}
+function cpu_has_aes():bool {return cpui_has(6);}
+function cpu_has_pclmulqdq():bool {return cpui_has(7);}
+function cpu_has_avx():bool {return cpui_has(8);}
+function cpu_has_avx2():bool {return cpui_has(9);}
+function cpu_has_fma():bool {return cpui_has(10);}
+function cpu_has_bmi1():bool {return cpui_has(11);}
+function cpu_has_bmi2():bool {return cpui_has(12);}
+function cpu_has_sha_ni():bool {return cpui_has(13);}
+function cpu_has_os_ymm():bool {return cpui_has(14);}
+function cpu_features():CpuFeatures {
+    return CpuFeatures(
+        cpu_has_sse2(),cpu_has_sse3(),cpu_has_ssse3(),
+        cpu_has_sse41(),cpu_has_sse42(),cpu_has_popcnt(),
+        cpu_has_aes(),cpu_has_pclmulqdq(),cpu_has_avx(),
+        cpu_has_avx2(),cpu_has_fma(),cpu_has_bmi1(),
+        cpu_has_bmi2(),cpu_has_sha_ni(),cpu_has_os_ymm());
+}

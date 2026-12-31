@@ -1,0 +1,1092 @@
+// SPDX-License-Identifier: MIT
+// Timezone database (item 13, Blood time rows: std time and
+// pkg time were "UTC/fixed-offset only, no tz database").
+// A TZif reader (RFC 8536, versions 1/2/3/4) plus POSIX TZ
+// footer evaluation, giving UTC<->local conversion with
+// DST transitions, offsets, abbreviations and is_dst for
+// named zones such as Asia/Tehran.
+//
+// Where the data comes from (design, labelled): the zone
+// files are read AT RUNTIME from the system tzdata
+// (/usr/share/zoneinfo, then /usr/share/lib/zoneinfo, then
+// /etc/zoneinfo) -- the same database Python zoneinfo and
+// libc use, so rules stay current with the OS and nothing
+// is copied into this tree. The system database is about
+// 2.2 MB / 454 files on the reference host; embedding it
+// would add that to every binary that imports this module
+// and freeze the rules at build time, so it is NOT
+// embedded. Everything works offline: no network, only
+// local files. When no system file exists (bare container,
+// Windows, freestanding), a small EMBEDDED FALLBACK subset
+// answers for a few fixed-offset zones only (UTC, Etc/UTC,
+// GMT, Asia/Tehran +03:30, Asia/Kathmandu +05:45); those
+// are current-rule fixed offsets with NO historical or
+// DST rules, and TzZone.source says so (2 = embedded
+// fallback) so callers can tell. Any other zone with no
+// system file is an honest err 2, never a guessed offset.
+// tz_load_from(name, root) reads under a caller-chosen
+// root (tests, bundled tzdata); root "" means embedded
+// fallback only. TZDIR is not consulted (labelled).
+//
+// Semantics:
+// - Epochs are POSIX seconds (leap seconds are parsed and
+//   counted in TzZone.leap_count but not applied; a
+//   leap-second/Tai scale is remainder, as in Python
+//   zoneinfo). Before the first transition the first
+//   non-DST type is used (RFC 8536 reader guidance; the
+//   LMT type in practice). After the last transition the
+//   POSIX TZ footer governs, including Mm.w.d / Jn / n
+//   DST rules, southern-hemisphere wrap, and transition
+//   times outside 0..24h (TZif v3). Without a footer the
+//   last type persists.
+// - Gap/overlap policy for local->UTC is explicit:
+//   zone.local_to_utc(..., fold) follows Python zoneinfo:
+//   in an overlap fold=0 is the earlier (pre-transition,
+//   usually DST) instant and fold=1 the later; in a gap
+//   fold=0 uses the offset from before the transition and
+//   fold=1 the offset after it. zone.local_classify reports
+//   0 unique / 1 gap (nonexistent) / 2 overlap (ambiguous)
+//   so callers can reject instead: zone.local_to_utc_strict
+//   returns err 1 for gap and overlap alike.
+// - Zone names are validated before any file access:
+//   relative, no ".." or "." or empty components, no
+//   leading/trailing slash, characters [A-Za-z0-9._+-]
+//   plus '/' separators. Path traversal is rejected with
+//   err 22, never sanitised into a different zone.
+// - Errors are must-use Result err codes: 2 zone not
+//   found, 22 invalid name / malformed TZif / bad
+//   argument, 27 zone file over the 4 MiB cap, 1 invalid
+//   or (strict) nonexistent/ambiguous local time. A
+//   malformed file is rejected whole; no partial zone.
+// - Local years are validated 1..9999 (matching
+//   std/nx/datetime.nx). UTC->local accepts any epoch the
+//   civil conversion can represent.
+//
+// Remainder, labelled: no embedded full database (see
+// above), no TZDIR, no leap-second scale, no
+// tzname-from-environment (TZ env parsing), abbreviations
+// are the file's bytes (not localised), and the embedded
+// fallback has no DST/history. std/nx/datetime.nx is not
+// modified by this tranche; wiring PyDateTime to TzZone
+// is coordinator integration.
+import "string.nx";
+import "outcome.nx";
+import "vector.nx";
+import "nx/time.nx";
+import "nx/io.nx";
+
+
+// One local-time type in effect at an instant. abbrev_off
+// is a byte offset into the zone's abbreviation blob;
+// use zone.abbrev(info) for the text.
+struct TzInfo {
+    offset:long long;
+    is_dst:bool;
+    abbrev_off:long long;
+}
+struct TzLocal {
+    year:long long; month:long long; day:long long;
+    hour:long long; minute:long long; second:long long;
+    weekday:long long; yearday:long long;
+    offset:long long; is_dst:bool; abbrev_off:long long;
+}
+struct TzTransition {
+    at:long long;
+    offset:long long; is_dst:bool; abbrev_off:long long;
+}
+
+struct TzRulePair { start_at:long long; end_at:long long; }
+struct TzCandidates {
+    count:long long; min_utc:long long; max_utc:long long;
+}
+class TzZone {
+    public let name:String;
+    // 0 parsed bytes, 1 system file, 2 embedded fallback,
+    // 3 caller-built fixed zone.
+    public let source:long long;
+    public let version:long long;
+    public let leap_count:long long;
+    public let trans_at:Vector<long long>;
+    public let trans_type:Vector<long long>;
+    public let type_offset:Vector<long long>;
+    public let type_is_dst:Vector<long long>;
+    public let type_abbrev:Vector<long long>;
+    public let chars:String;
+    public let default_type:long long;
+    // POSIX footer rule (has_footer false = none). Rule
+    // forms: 0 = Mm.w.d, 1 = Jn, 2 = zero-based day n.
+    public let has_footer:bool;
+    public let footer_has_dst:bool;
+    public let footer_std_offset:long long;
+    public let footer_dst_offset:long long;
+    public let footer_std_abbrev:long long;
+    public let footer_dst_abbrev:long long;
+    public let start_form:long long;
+    public let start_month:long long;
+    public let start_week:long long;
+    public let start_weekday:long long;
+    public let start_day:long long;
+    public let start_time:long long;
+    public let end_form:long long;
+    public let end_month:long long;
+    public let end_week:long long;
+    public let end_weekday:long long;
+    public let end_day:long long;
+    public let end_time:long long;
+    public constructor(zone_name:String) {
+        self.name=move zone_name;
+        self.source=0;
+        self.version=0;
+        self.leap_count=0;
+        self.trans_at=Vector<long long>();
+        self.trans_type=Vector<long long>();
+        self.type_offset=Vector<long long>();
+        self.type_is_dst=Vector<long long>();
+        self.type_abbrev=Vector<long long>();
+        self.chars=String();
+        self.default_type=0;
+        self.has_footer=false;
+        self.footer_has_dst=false;
+        self.footer_std_offset=0;
+        self.footer_dst_offset=0;
+        self.footer_std_abbrev=0;
+        self.footer_dst_abbrev=0;
+        self.start_form=0;self.start_month=1;
+        self.start_week=1;self.start_weekday=0;
+        self.start_day=0;self.start_time=7200;
+        self.end_form=0;self.end_month=1;
+        self.end_week=1;self.end_weekday=0;
+        self.end_day=0;self.end_time=7200;
+    }
+    public const function transition_count():long long {
+        return self.trans_at.length();
+    }
+    public const function type_count():long long {
+        return self.type_offset.length();
+    }
+    public const function abbrev(info:TzInfo):String {
+        return self.abbrev_at(info.abbrev_off);
+    }
+    public const function abbrev_at(off:long long):String {
+        let out=String();
+        let i=off;
+        while i>=0 && i<self.chars.length()
+                && self.chars.byte_at(i)!=0 {
+            out.append_byte(self.chars.byte_at(i));
+            i=i+1;
+        }
+        return move out;
+    }
+    public const function type_info(index:long long):TzInfo {
+        return TzInfo(self.type_offset.at(index),
+            self.type_is_dst.at(index)!=0,
+            self.type_abbrev.at(index));
+    }
+    // Explicit transition i (footer-generated ones are
+    // reached through next_transition past the table).
+    public const function transition_at(index:long long)
+            :Result<TzTransition,int> {
+        if index<0 || index>=self.trans_at.length() {
+            return Result<TzTransition,int>.err(22);
+        }
+        let info=self.type_info(self.trans_type.at(index));
+        return Result<TzTransition,int>.ok(TzTransition(
+            self.trans_at.at(index),info.offset,info.is_dst,
+            info.abbrev_off));
+    }
+// UTC instants of the footer DST start/end in one year.
+// The start rule's wall time is in standard time, the end
+// rule's in DST (POSIX), hence the different offsets.
+public const function footer_pair(year:long long)
+        :TzRulePair {
+    let start_days=tz_rule_days(year,self.start_form,
+        self.start_month,self.start_week,self.start_weekday,
+        self.start_day);
+    let end_days=tz_rule_days(year,self.end_form,
+        self.end_month,self.end_week,self.end_weekday,
+        self.end_day);
+    return TzRulePair(
+        start_days*86400+self.start_time
+            -self.footer_std_offset,
+        end_days*86400+self.end_time
+            -self.footer_dst_offset);
+}
+public const function footer_std_info():TzInfo {
+    return TzInfo(self.footer_std_offset,false,
+        self.footer_std_abbrev);
+}
+public const function footer_dst_info():TzInfo {
+    return TzInfo(self.footer_dst_offset,true,
+        self.footer_dst_abbrev);
+}
+public const function footer_info_at(epoch:long long)
+        :TzInfo {
+    if !self.footer_has_dst {
+        return self.footer_std_info();
+    }
+    let days=tz_floor_div(epoch,86400);
+    let civil=pyi_civil_from_days(days);
+    let found=false;
+    let best_at:long long=0;
+    let best_dst=false;
+    let future_found=false;
+    let future_at:long long=0;
+    let future_dst=false;
+    for year in range(civil.year-1,civil.year+2) {
+        let pair=self.footer_pair(year);
+        for k in range(0,2) {
+            let at=pair.start_at;
+            let is_dst=true;
+            if k==1 {at=pair.end_at;is_dst=false;}
+            if at<=epoch {
+                if !found || at>best_at {
+                    found=true;best_at=at;best_dst=is_dst;
+                }
+            }else {
+                if !future_found || at<future_at {
+                    future_found=true;future_at=at;
+                    future_dst=is_dst;
+                }
+            }
+        }
+    }
+    if found {
+        if best_dst {return self.footer_dst_info();}
+        return self.footer_std_info();
+    }
+    // Before every generated transition: opposite state
+    // of the earliest one.
+    if future_found && future_dst {
+        return self.footer_std_info();
+    }
+    return self.footer_dst_info();
+}
+// ---- UTC -> local ---------------------------------------
+// Index of the last explicit transition at or before
+// epoch, or -1. Binary search over the transition table.
+public const function trans_index(epoch:long long)
+        :long long {
+    let lo:long long=0;
+    let hi=self.trans_at.length();
+    while lo<hi {
+        let mid=(lo+hi)/2;
+        if self.trans_at.at(mid)<=epoch {lo=mid+1;}
+        else {hi=mid;}
+    }
+    return lo-1;
+}
+public const function info_at(epoch:long long):TzInfo {
+    let count=self.trans_at.length();
+    if count==0 {
+        if self.has_footer {
+            return self.footer_info_at(epoch);
+        }
+        return self.type_info(self.default_type);
+    }
+    if epoch>self.trans_at.at(count-1) && self.has_footer {
+        return self.footer_info_at(epoch);
+    }
+    let index=self.trans_index(epoch);
+    if index<0 {
+        return self.type_info(self.default_type);
+    }
+    return self.type_info(self.trans_type.at(index));
+}
+public const function offset_at(epoch:long long)
+        :long long {
+    let info=self.info_at(epoch);
+    return info.offset;
+}
+public const function is_dst_at(epoch:long long):bool {
+    let info=self.info_at(epoch);
+    return info.is_dst;
+}
+public const function abbrev_at_epoch(epoch:long long):String {
+    return self.abbrev(self.info_at(epoch));
+}
+public const function utc_to_local(epoch:long long)
+        :TzLocal {
+    let info=self.info_at(epoch);
+    let t=time_gmtime(epoch+info.offset);
+    return TzLocal(t.year,t.month,t.day,t.hour,t.minute,
+        t.second,t.weekday,t.yearday,info.offset,info.is_dst,
+        info.abbrev_off);
+}
+// Next transition strictly after epoch, explicit or
+// footer-generated; none for a fixed self.
+public const function next_transition(epoch:long long)
+        :Option<TzTransition> {
+    let index=self.trans_index(epoch)+1;
+    if index<self.trans_at.length() {
+        let found=self.transition_at(index);
+        return some<TzTransition>(found.unwrap());
+    }
+    if !self.has_footer || !self.footer_has_dst {
+        return none<TzTransition>();
+    }
+    let days=tz_floor_div(epoch,86400);
+    let civil=pyi_civil_from_days(days);
+    let found=false;
+    let best_at:long long=0;
+    let best_dst=false;
+    for year in range(civil.year-1,civil.year+3) {
+        let pair=self.footer_pair(year);
+        for k in range(0,2) {
+            let at=pair.start_at;
+            let is_dst=true;
+            if k==1 {at=pair.end_at;is_dst=false;}
+            if at>epoch && (!found || at<best_at) {
+                found=true;best_at=at;best_dst=is_dst;
+            }
+        }
+    }
+    if !found {return none<TzTransition>();}
+    let info=self.footer_std_info();
+    if best_dst {info=self.footer_dst_info();}
+    return some<TzTransition>(TzTransition(best_at,
+        info.offset,info.is_dst,info.abbrev_off));
+}
+// Every distinct offset the zone can take, tried against
+// the naive local time: a candidate UTC instant is real
+// only if the zone actually has that offset there. Zero
+// real candidates = gap, two = overlap.
+public const function local_candidates(naive:long long)
+        :TzCandidates {
+    let offsets=Vector<long long>();
+    for i in range(0,self.type_offset.length()) {
+        let offset=self.type_offset.at(i);
+        let seen=false;
+        for j in range(0,offsets.length()) {
+            if offsets.at(j)==offset {seen=true;}
+        }
+        if !seen {offsets.push(offset);}
+    }
+    if self.has_footer {
+        let extra=Vector<long long>();
+        extra.push(self.footer_std_offset);
+        if self.footer_has_dst {
+            extra.push(self.footer_dst_offset);
+        }
+        for i in range(0,extra.length()) {
+            let offset=extra.at(i);
+            let seen=false;
+            for j in range(0,offsets.length()) {
+                if offsets.at(j)==offset {seen=true;}
+            }
+            if !seen {offsets.push(offset);}
+        }
+    }
+    let count:long long=0;
+    let min_utc:long long=0;
+    let max_utc:long long=0;
+    for i in range(0,offsets.length()) {
+        let offset=offsets.at(i);
+        let utc=naive-offset;
+        let info=self.info_at(utc);
+        if info.offset==offset {
+            if count==0 || utc<min_utc {min_utc=utc;}
+            if count==0 || utc>max_utc {max_utc=utc;}
+            count=count+1;
+        }
+    }
+    return TzCandidates(count,min_utc,max_utc);
+}
+// 0 unique, 1 gap (nonexistent), 2 overlap (ambiguous).
+public const function local_classify(year:long long,
+        month:long long,day:long long,hour:long long,
+        minute:long long,second:long long)
+        :Result<long long,int> {
+    let naive_r=tz_local_naive(year,month,day,hour,minute,
+        second);
+    if naive_r.is_err() {
+        return Result<long long,int>.err(naive_r.unwrap_err());
+    }
+    let cand=self.local_candidates(naive_r.unwrap());
+    if cand.count==0 {return Result<long long,int>.ok(1);}
+    if cand.count>=2 {return Result<long long,int>.ok(2);}
+    return Result<long long,int>.ok(0);
+}
+// Python fold semantics (see header). fold must be 0 or 1.
+public const function local_to_utc(year:long long,
+        month:long long,day:long long,hour:long long,
+        minute:long long,second:long long,fold:long long)
+        :Result<long long,int> {
+    if fold!=0 && fold!=1 {
+        return Result<long long,int>.err(22);
+    }
+    let naive_r=tz_local_naive(year,month,day,hour,minute,
+        second);
+    if naive_r.is_err() {
+        return Result<long long,int>.err(naive_r.unwrap_err());
+    }
+    let naive=naive_r.unwrap();
+    let cand=self.local_candidates(naive);
+    if cand.count>=1 {
+        if fold==0 {
+            return Result<long long,int>.ok(cand.min_utc);
+        }
+        return Result<long long,int>.ok(cand.max_utc);
+    }
+    // Gap: find the forward transition whose skipped local
+    // interval contains the naive time. fold=0 uses the
+    // offset from before it, fold=1 the offset after it.
+    for i in range(0,self.trans_at.length()) {
+        let at=self.trans_at.at(i);
+        let after=self.type_info(self.trans_type.at(i));
+        let before=self.type_info(self.default_type);
+        if i>0 {
+            before=self.type_info(self.trans_type.at(i-1));
+        }
+        if after.offset>before.offset
+                && naive>=at+before.offset
+                && naive<at+after.offset {
+            if fold==0 {
+                return Result<long long,int>.ok(
+                    naive-before.offset);
+            }
+            return Result<long long,int>.ok(
+                naive-after.offset);
+        }
+    }
+    if self.has_footer && self.footer_has_dst {
+        for year in range(year-1,year+2) {
+            let pair=self.footer_pair(year);
+            // Start: std -> dst. End: dst -> std (a gap
+            // only if dst offset is the smaller one, the
+            // negative-DST case).
+            for k in range(0,2) {
+                let at=pair.start_at;
+                let before=self.footer_std_offset;
+                let after=self.footer_dst_offset;
+                if k==1 {
+                    at=pair.end_at;
+                    before=self.footer_dst_offset;
+                    after=self.footer_std_offset;
+                }
+                if after>before && naive>=at+before
+                        && naive<at+after {
+                    if fold==0 {
+                        return Result<long long,int>.ok(
+                            naive-before);
+                    }
+                    return Result<long long,int>.ok(
+                        naive-after);
+                }
+            }
+        }
+    }
+    return Result<long long,int>.err(1);
+}
+// Reject gap and overlap instead of picking a fold.
+public const function local_to_utc_strict(year:long long,
+        month:long long,day:long long,hour:long long,
+        minute:long long,second:long long)
+        :Result<long long,int> {
+    let kind=self.local_classify(year,month,day,hour,
+        minute,second);
+    if kind.is_err() {
+        return Result<long long,int>.err(kind.unwrap_err());
+    }
+    if kind.unwrap()!=0 {
+        return Result<long long,int>.err(1);
+    }
+    return self.local_to_utc(year,month,day,hour,minute,
+        second,0);
+}
+public function add_abbrev(text:String):long long {
+    let off=self.chars.length();
+    self.chars.append_owned(move text);
+    self.chars.append_byte(0);
+    return off;
+}
+// Parse footer text into the self. Returns false on any
+// malformation; the caller then rejects the whole file
+// (a footer we cannot read must not silently freeze the
+// zone at its last explicit type).
+public function parse_footer(footer:String):bool {
+    let cur=TzCursor(move footer);
+    let std_name=cur.parse_name();
+    if cur.failed {return false;}
+    let std_posix=cur.parse_hms(24);
+    if cur.failed {return false;}
+    self.has_footer=true;
+    self.footer_std_offset=0-std_posix;
+    self.footer_std_abbrev=
+        self.add_abbrev(move std_name);
+    self.footer_has_dst=false;
+    self.footer_dst_offset=self.footer_std_offset;
+    self.footer_dst_abbrev=self.footer_std_abbrev;
+    if cur.peek()<0 {return true;}
+    let dst_name=cur.parse_name();
+    if cur.failed {return false;}
+    self.footer_has_dst=true;
+    self.footer_dst_abbrev=
+        self.add_abbrev(move dst_name);
+    // Default DST offset: one hour ahead of standard.
+    self.footer_dst_offset=self.footer_std_offset+3600;
+    let c=cur.peek();
+    if c==45 || c==43 || (c>=48 && c<=57) {
+        let dst_posix=cur.parse_hms(24);
+        if cur.failed {return false;}
+        self.footer_dst_offset=0-dst_posix;
+    }
+    if cur.peek()<0 {
+        // DST named without rules: POSIX leaves the rules
+        // implementation-defined; use the current US rules
+        // (labelled) rather than never applying DST. zic
+        // footers always carry explicit rules.
+        self.start_form=0;self.start_month=3;
+        self.start_week=2;self.start_weekday=0;
+        self.start_time=7200;
+        self.end_form=0;self.end_month=11;
+        self.end_week=1;self.end_weekday=0;
+        self.end_time=7200;
+        return true;
+    }
+    if cur.peek()!=44 {return false;}
+    cur.pos=cur.pos+1;
+    let start=cur.parse_rule();
+    if cur.failed || cur.peek()!=44 {return false;}
+    cur.pos=cur.pos+1;
+    let end=cur.parse_rule();
+    if cur.failed || cur.peek()>=0 {return false;}
+    self.start_form=start.at(0);self.start_month=start.at(1);
+    self.start_week=start.at(2);
+    self.start_weekday=start.at(3);
+    self.start_day=start.at(4);self.start_time=start.at(5);
+    self.end_form=end.at(0);self.end_month=end.at(1);
+    self.end_week=end.at(2);self.end_weekday=end.at(3);
+    self.end_day=end.at(4);self.end_time=end.at(5);
+    return true;
+}
+}
+
+// ---- zone name validation -------------------------------
+function tz_name_valid(name:string):bool {
+    let n=(long long)len(name);
+    if n==0 || n>255 {return false;}
+    if name[0]==47 || name[n-1]==47 {return false;}
+    let comp_start:long long=0;
+    for i in range(0,n+1) {
+        if i==n || name[i]==47 {
+            let comp_len=i-comp_start;
+            if comp_len==0 {return false;}
+            // "." and ".." and any dot-led component.
+            if name[comp_start]==46 {return false;}
+            comp_start=i+1;
+        }else {
+            let c=name[i];
+            let ok=(c>=65 && c<=90) || (c>=97 && c<=122)
+                || (c>=48 && c<=57) || c==95 || c==45
+                || c==43 || c==46;
+            if !ok {return false;}
+        }
+    }
+    return true;
+}
+
+// ---- big-endian readers over the file bytes -------------
+// A holder class because String parameters are move-only:
+// const methods borrow the bytes for the whole parse.
+struct TzHeader {
+    isutcnt:long long; isstdcnt:long long;
+    leapcnt:long long; timecnt:long long;
+    typecnt:long long; charcnt:long long;
+}
+class TzReader {
+    public let data:String;
+    public constructor(d:String) {self.data=move d;}
+    public const function length():long long {
+        return self.data.length();
+    }
+    public const function byte_at(off:long long):long long {
+        return (long long)self.data.byte_at(off);
+    }
+    public const function substring(lo:long long,
+            hi:long long):String {
+        return self.data.substring(lo,hi);
+    }
+    public const function u32(off:long long):long long {
+        let v:long long=0;
+        for i in range(0,4) {
+            v=v*256+(long long)self.data.byte_at(off+i);
+        }
+        return v;
+    }
+    public const function i32(off:long long):long long {
+        let v=self.u32(off);
+        if v>=2147483648 {v=v-4294967296;}
+        return v;
+    }
+    public const function i64(off:long long):long long {
+        return self.i32(off)*4294967296+self.u32(off+4);
+    }
+    public const function header(off:long long):TzHeader {
+        return TzHeader(self.u32(off+20),self.u32(off+24),
+            self.u32(off+28),self.u32(off+32),
+            self.u32(off+36),self.u32(off+40));
+    }
+}
+function tz_block_size(h:TzHeader,wide:bool):long long {
+    let tsize:long long=4;
+    let lsize:long long=8;
+    if wide {tsize=8;lsize=12;}
+    return h.timecnt*tsize+h.timecnt+h.typecnt*6+h.charcnt
+        +h.leapcnt*lsize+h.isstdcnt+h.isutcnt;
+}
+function tz_header_sane(h:TzHeader):bool {
+    if h.typecnt<1 || h.typecnt>256 {return false;}
+    if h.charcnt<1 || h.charcnt>4096 {return false;}
+    if h.timecnt>100000 {return false;}
+    if h.leapcnt>1000 {return false;}
+    if h.isstdcnt>h.typecnt || h.isutcnt>h.typecnt {
+        return false;
+    }
+    return true;
+}
+
+// ---- POSIX TZ footer parsing ----------------------------
+// Grammar: std offset [dst [offset] [,start[/time],end
+// [/time]]] where offset is what you ADD to local time to
+// get UTC (EST5 = UTC-5, <+0330>-3:30 = UTC+3:30) and a
+// rule is Mm.w.d, Jn (1..365, Feb 29 never counted) or n
+// (0..365, Feb 29 counted). Times default to 02:00:00 and
+// may be signed / outside 0..24 in TZif v3 footers.
+class TzCursor {
+    public let text:String;
+    public let pos:long long;
+    public let failed:bool;
+    public constructor(t:String) {
+        self.text=move t;self.pos=0;self.failed=false;
+    }
+    public const function peek():long long {
+        if self.pos>=self.text.length() {return -1;}
+        return (long long)self.text.byte_at(self.pos);
+    }
+    public function parse_name():String {
+        let out=String();
+        if self.peek()==60 {
+            self.pos=self.pos+1;
+            while self.peek()>=0 && self.peek()!=62 {
+                out.append_byte(
+                    (unsigned char)self.peek());
+                self.pos=self.pos+1;
+            }
+            if self.peek()!=62 || out.length()==0 {
+                self.failed=true;
+            }else {self.pos=self.pos+1;}
+            return move out;
+        }
+        while self.peek()>=0 {
+            let c=self.peek();
+            let alpha=(c>=65 && c<=90) || (c>=97 && c<=122);
+            if !alpha {break;}
+            out.append_byte((unsigned char)c);
+            self.pos=self.pos+1;
+        }
+        if out.length()<3 {self.failed=true;}
+        return move out;
+    }
+    public function parse_uint():long long {
+        let v:long long=0;
+        let digits:long long=0;
+        while self.peek()>=48 && self.peek()<=57 {
+            v=v*10+(self.peek()-48);
+            if v>1000000 {self.failed=true;}
+            digits=digits+1;
+            self.pos=self.pos+1;
+        }
+        if digits==0 {self.failed=true;}
+        return v;
+    }
+    // [+-]hh[:mm[:ss]] as signed seconds (POSIX offset
+    // sign convention preserved; caller negates for UTC
+    // offset). max_hours bounds the hour field.
+    public function parse_hms(max_hours:long long):long long {
+        let sign:long long=1;
+        if self.peek()==45 {sign=-1;self.pos=self.pos+1;}
+        else {if self.peek()==43 {self.pos=self.pos+1;}}
+        let hh=self.parse_uint();
+        if hh>max_hours {self.failed=true;}
+        let mm:long long=0;
+        let ss:long long=0;
+        if self.peek()==58 {
+            self.pos=self.pos+1;
+            mm=self.parse_uint();
+            if mm>59 {self.failed=true;}
+            if self.peek()==58 {
+                self.pos=self.pos+1;
+                ss=self.parse_uint();
+                if ss>59 {self.failed=true;}
+            }
+        }
+        return sign*(hh*3600+mm*60+ss);
+    }
+    // One DST rule into (form, month, week, weekday, day,
+    // time) written through the returned vector of 6.
+    public function parse_rule():Vector<long long> {
+        let out=Vector<long long>();
+        let form:long long=2;
+        let month:long long=1;
+        let week:long long=1;
+        let weekday:long long=0;
+        let day:long long=0;
+        if self.peek()==77 {
+            form=0;
+            self.pos=self.pos+1;
+            month=self.parse_uint();
+            if self.peek()!=46 {self.failed=true;}
+            self.pos=self.pos+1;
+            week=self.parse_uint();
+            if self.peek()!=46 {self.failed=true;}
+            self.pos=self.pos+1;
+            weekday=self.parse_uint();
+            if month<1 || month>12 || week<1 || week>5
+                    || weekday>6 {
+                self.failed=true;
+            }
+        }else {if self.peek()==74 {
+            form=1;
+            self.pos=self.pos+1;
+            day=self.parse_uint();
+            if day<1 || day>365 {self.failed=true;}
+        }else {
+            form=2;
+            day=self.parse_uint();
+            if day>365 {self.failed=true;}
+        }}
+        let at:long long=7200;
+        if self.peek()==47 {
+            self.pos=self.pos+1;
+            at=self.parse_hms(167);
+        }
+        out.push(form);out.push(month);out.push(week);
+        out.push(weekday);out.push(day);out.push(at);
+        return move out;
+    }
+}
+
+// ---- TZif parsing ---------------------------------------
+function tz_parse(name:string,data:String)
+        :Result<TzZone,int> {
+    let reader=TzReader(move data);
+    let n=reader.length();
+    if n<44 {return Result<TzZone,int>.err(22);}
+    if reader.byte_at(0)!=84 || reader.byte_at(1)!=90
+            || reader.byte_at(2)!=105 || reader.byte_at(3)!=102 {
+        return Result<TzZone,int>.err(22);
+    }
+    let version_byte=reader.byte_at(4);
+    let version:long long=1;
+    if version_byte==50 {version=2;}
+    else {if version_byte==51 {version=3;}
+    else {if version_byte==52 {version=4;}
+    else {if version_byte!=0 {
+        return Result<TzZone,int>.err(22);
+    }}}}
+    let h1=reader.header(0);
+    if !tz_header_sane(h1) {
+        return Result<TzZone,int>.err(22);
+    }
+    let off:long long=0;
+    let h=h1;
+    let wide=false;
+    if version>=2 {
+        // Skip the v1 block; the 64-bit block follows.
+        off=44+tz_block_size(h1,false);
+        if off+44>n {return Result<TzZone,int>.err(22);}
+        if reader.byte_at(off)!=84 || reader.byte_at(off+1)!=90
+                || reader.byte_at(off+2)!=105
+                || reader.byte_at(off+3)!=102 {
+            return Result<TzZone,int>.err(22);
+        }
+        h=reader.header(off);
+        if !tz_header_sane(h) {
+            return Result<TzZone,int>.err(22);
+        }
+        wide=true;
+    }
+    let body=off+44;
+    let block_end=body+tz_block_size(h,wide);
+    if block_end>n {return Result<TzZone,int>.err(22);}
+    let zone=TzZone(String.from(name));
+    zone.version=version;
+    zone.leap_count=h.leapcnt;
+    let tsize:long long=4;
+    if wide {tsize=8;}
+    let previous:long long=0;
+    for i in range(0,h.timecnt) {
+        let at:long long=0;
+        if wide {at=reader.i64(body+i*8);}
+        else {at=reader.i32(body+i*4);}
+        if i>0 && at<=previous {
+            return Result<TzZone,int>.err(22);
+        }
+        previous=at;
+        zone.trans_at.push(at);
+    }
+    let type_index_base=body+h.timecnt*tsize;
+    for i in range(0,h.timecnt) {
+        let idx=reader.byte_at(type_index_base+i);
+        if idx>=h.typecnt {
+            return Result<TzZone,int>.err(22);
+        }
+        zone.trans_type.push(idx);
+    }
+    let ttinfo_base=type_index_base+h.timecnt;
+    for i in range(0,h.typecnt) {
+        let base=ttinfo_base+i*6;
+        let offset=reader.i32(base);
+        let is_dst=reader.byte_at(base+4);
+        let abbrev=reader.byte_at(base+5);
+        if offset<-86400 || offset>86400 { 
+            return Result<TzZone,int>.err(22);
+        }
+        if is_dst>1 || abbrev>=h.charcnt {
+            return Result<TzZone,int>.err(22);
+        }
+        zone.type_offset.push(offset);
+        zone.type_is_dst.push(is_dst);
+        zone.type_abbrev.push(abbrev);
+    }
+    let chars_base=ttinfo_base+h.typecnt*6;
+    for i in range(0,h.charcnt) {
+        zone.chars.append_byte((unsigned char)reader.byte_at(chars_base+i));
+    }
+    // Pre-first-transition type: first non-DST type, else
+    // type 0 (RFC 8536 reader guidance).
+    zone.default_type=0;
+    for i in range(0,h.typecnt) {
+        if zone.type_is_dst.at(i)==0 {
+            zone.default_type=i;
+            break;
+        }
+    }
+    // Footer: "\n<TZ>\n" after the second block (v2+).
+    if version>=2 && block_end<n {
+        if reader.byte_at(block_end)!=10 {
+            return Result<TzZone,int>.err(22);
+        }
+        let start=block_end+1;
+        let stop=start;
+        while stop<n && reader.byte_at(stop)!=10 {
+            stop=stop+1;
+        }
+        if stop>=n {return Result<TzZone,int>.err(22);}
+        if stop>start {
+            let footer=reader.substring(start,stop);
+            if !zone.parse_footer(move footer) {
+                return Result<TzZone,int>.err(22);
+            }
+        }
+        // Trailing bytes after the footer newline are
+        // rejected: they are not part of the format.
+        if stop+1!=n {return Result<TzZone,int>.err(22);}
+    }
+    if version==1 && block_end!=n {
+        return Result<TzZone,int>.err(22);
+    }
+    return Result<TzZone,int>.ok(move zone);
+}
+
+// ---- footer rule evaluation -----------------------------
+function tz_floor_div(a:long long,b:long long):long long {
+    let q=a/b;
+    if a%b!=0 && ((a<0) != (b<0)) {q=q-1;}
+    return q;
+}
+// Days since 1970-01-01 of a rule date in a given year.
+function tz_rule_days(year:long long,form:long long,
+        month:long long,week:long long,weekday:long long,
+        day:long long):long long {
+    if form==1 {
+        // Jn: Feb 29 is never counted.
+        let days=pyi_days_from_civil(year,1,1)+day-1;
+        if pyi_is_leap(year) && day>59 {days=days+1;}
+        return days;
+    }
+    if form==2 {
+        // Zero-based day of year, Feb 29 counted.
+        return pyi_days_from_civil(year,1,1)+day;
+    }
+    // Mm.w.d, weekday Sunday=0; week 5 = last.
+    let first=pyi_days_from_civil(year,month,1);
+    let first_wd=(first+4)%7;
+    if first_wd<0 {first_wd=first_wd+7;}
+    let delta=(weekday-first_wd+7)%7;
+    let days=first+delta+(week-1)*7;
+    if week==5 {
+        let next_month=month+1;
+        let next_year=year;
+        if next_month>12 {next_month=1;next_year=year+1;}
+        if days>=pyi_days_from_civil(next_year,next_month,1) {
+            days=days-7;
+        }
+    }
+    return days;
+}
+
+// "+03:30", "-04:00", "+03:25:44" (seconds when needed).
+function tz_format_offset(offset:long long):String {
+    let out=String();
+    let v=offset;
+    if v<0 {out.append("-");v=0-v;}
+    else {out.append("+");}
+    out.append_owned(pyi_pad2(v/3600));
+    out.append(":");
+    out.append_owned(pyi_pad2((v%3600)/60));
+    if v%60!=0 {
+        out.append(":");
+        out.append_owned(pyi_pad2(v%60));
+    }
+    return move out;
+}
+
+// ---- local -> UTC, gap/overlap policy -------------------
+function tz_local_naive(year:long long,month:long long,
+        day:long long,hour:long long,minute:long long,
+        second:long long):Result<long long,int> {
+    if year<1 || year>9999 || month<1 || month>12
+            || day<1 || day>pyi_days_in_month(year,month)
+            || hour<0 || hour>23 || minute<0 || minute>59
+            || second<0 || second>59 {
+        return Result<long long,int>.err(1);
+    }
+    let days=pyi_days_from_civil(year,month,day);
+    return Result<long long,int>.ok(days*86400+hour*3600
+        +minute*60+second);
+}
+
+// ---- loading: system files, embedded fallback -----------
+
+function tz_file_cap():long long {return 4194304;}
+function tz_read_file(path:string):Result<String,int> {
+    let size:long long=0;
+    unsafe {size=nx_py_stat(path,0);}
+    if size<0 {return Result<String,int>.err(2);}
+    if size>tz_file_cap() {
+        return Result<String,int>.err(27);
+    }
+    let out=String();
+    out.reserve(size+1);
+    let n:long long=0;
+    unsafe {
+        n=nx2_fs_read(path,size,(long long)addr_of(out));
+    }
+    if n<0 {return Result<String,int>.err((int)(0-n));}
+    return Result<String,int>.ok(move out);
+}
+// Caller-built fixed-offset zone (source 3): one type, no
+// transitions, no DST, for every instant.
+function tz_fixed(name:string,offset:long long,
+        abbrev:String,is_dst:bool):TzZone {
+    let zone=TzZone(String.from(name));
+    zone.source=3;
+    zone.type_offset.push(offset);
+    let dst:long long=0;
+    if is_dst {dst=1;}
+    zone.type_is_dst.push(dst);
+    zone.type_abbrev.push(
+        zone.add_abbrev(move abbrev));
+    zone.default_type=0;
+    return move zone;
+}
+// Embedded fallback subset (source 2): fixed current-rule
+// offsets only, NO historical/DST rules -- see header.
+// Deliberately small; a zone that needs DST is an honest
+// err 2 without system tzdata, not a wrong fixed offset.
+function tz_embedded(name:string):Option<TzZone> {
+    if name=="UTC" || name=="Etc/UTC" || name=="GMT"
+            || name=="Etc/GMT" {
+        let zone=tz_fixed(name,0,String.from("UTC"),false);
+        zone.source=2;
+        return some<TzZone>(move zone);
+    }
+    if name=="Asia/Tehran" {
+        let zone=tz_fixed(name,12600,
+            String.from("+0330"),false);
+        zone.source=2;
+        return some<TzZone>(move zone);
+    }
+    if name=="Asia/Kathmandu" {
+        let zone=tz_fixed(name,20700,
+            String.from("+0545"),false);
+        zone.source=2;
+        return some<TzZone>(move zone);
+    }
+    return none<TzZone>();
+}
+function tz_embedded_names():Vector<string> {
+    let out=Vector<string>();
+    out.push("UTC");
+    out.push("Etc/UTC");
+    out.push("GMT");
+    out.push("Etc/GMT");
+    out.push("Asia/Tehran");
+    out.push("Asia/Kathmandu");
+    return move out;
+}
+// One root, no fallback. err 2 = absent under this root;
+// a present but malformed/unreadable file propagates its
+// own error so a corrupt database is never masked by the
+// embedded subset.
+function tz_try_root(name:string,root:string)
+        :Result<TzZone,int> {
+    let path=String.from(root);
+    if path.length()>0
+            && path.byte_at(path.length()-1)!=47 {
+        path.append("/");
+    }
+    path.append(name);
+    let data_r=tz_read_file(path.to_string());
+    if data_r.is_err() {
+        return Result<TzZone,int>.err(data_r.unwrap_err());
+    }
+    let zone_r=tz_parse(name,data_r.take());
+    if zone_r.is_err() {
+        return Result<TzZone,int>.err(zone_r.unwrap_err());
+    }
+    let zone=zone_r.take();
+    zone.source=1;
+    return Result<TzZone,int>.ok(move zone);
+}
+// Load under a caller-chosen root ("" = embedded only),
+// falling back to the embedded subset when absent.
+function tz_load_from(name:string,root:string)
+        :Result<TzZone,int> {
+    if !tz_name_valid(name) {
+        return Result<TzZone,int>.err(22);
+    }
+    if len(root)>0 {
+        let loaded=tz_try_root(name,root);
+        if loaded.is_ok() {return move loaded;}
+        if loaded.unwrap_err()!=2 {return move loaded;}
+    }
+    let embedded=tz_embedded(name);
+    if embedded.is_some() {
+        return Result<TzZone,int>.ok(embedded.take());
+    }
+    return Result<TzZone,int>.err(2);
+}
+// Load from the system tzdata (first root that has the
+// zone), then the embedded fallback subset. Offline:
+// local files only. TZDIR is not consulted (labelled).
+function tz_load(name:string):Result<TzZone,int> {
+    if !tz_name_valid(name) {
+        return Result<TzZone,int>.err(22);
+    }
+    let roots=Vector<string>();
+    roots.push("/usr/share/zoneinfo");
+    roots.push("/usr/share/lib/zoneinfo");
+    roots.push("/etc/zoneinfo");
+    for i in range(0,roots.length()) {
+        let loaded=tz_try_root(name,roots.at(i));
+        if loaded.is_ok() {return move loaded;}
+        if loaded.unwrap_err()!=2 {return move loaded;}
+    }
+    let embedded=tz_embedded(name);
+    if embedded.is_some() {
+        return Result<TzZone,int>.ok(embedded.take());
+    }
+    return Result<TzZone,int>.err(2);
+}

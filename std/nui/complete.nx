@@ -1,0 +1,854 @@
+// SPDX-License-Identifier: MIT
+// Nui completion layer 1 (0.71): file dialogs, editable grid,
+// editor find/replace/minimap/multi-cursor, zoomable charts,
+// kanban/node editing. Pure Nox; design reference
+// yappologistic/CUI (MIT), reimplemented, no CUI C code.
+// See NUI.md and STYLE.md. Interface: extends NuiCreative.
+import "creative.nx";
+
+// ---- pure helpers (testable without a frame) ----
+
+// Split on a single separator byte (path segments, cursor lists).
+function nui_split_char(text:string,sep:int):Vector<string> {
+    let out=Vector<string>();
+    let n=(long long)len(text);
+    let start:long long=0;
+    for i in range(0,n) {
+        if (int)text_byte(text,i,n)==sep {
+            out.push(substr(text,start,i));
+            start=i+1;
+        }
+    }
+    out.push(substr(text,start,n));
+    return move out;
+}
+// Count non-overlapping occurrences of needle in text.
+function nui_count_occurrences(text:string,needle:string):int {
+    let n=(long long)len(text);
+    let m=(long long)len(needle);
+    if m==0 || m>n {return 0;}
+    let count:int=0;
+    let i:long long=0;
+    while i+m<=n {
+        let ok=true;
+        for k in range(0,m) {
+            if text_byte(text,i+k,n)!=text_byte(needle,k,m) {ok=false;}
+        }
+        if ok {count=count+1; i=i+m;}
+        else {i=i+1;}
+    }
+    return count;
+}
+// Replace every occurrence; returns owned String.
+function nui_replace_all(text:string,needle:string,repl:string):String {
+    let out=String();
+    let n=(long long)len(text);
+    let m=(long long)len(needle);
+    if m==0 {out.append(text); return move out;}
+    let i:long long=0;
+    while i<n {
+        let ok=false;
+        if i+m<=n {
+            ok=true;
+            for k in range(0,m) {
+                if text_byte(text,i+k,n)!=text_byte(needle,k,m) {ok=false;}
+            }
+        }
+        if ok {out.append(repl); i=i+m;}
+        else {
+            out.append_byte((unsigned char)text_byte(text,i,n));
+            i=i+1;
+        }
+    }
+    return move out;
+}
+// Insert one byte at every cursor offset (comma-separated,
+// ascending); offsets shift as earlier inserts land.
+function nui_multi_insert(text:string,cursors:string,code:int):String {
+    let out=String.from(text);
+    let parts=nui_split_char(cursors,44);
+    let shift:long long=0;
+    for p in range(0,parts.length()) {
+        let at=(long long)nui_parse_int(parts.at(p))+shift;
+        if at<0 {at=0;}
+        if at>out.length() {at=out.length();}
+        let cur=out.to_string();
+        let next=String();
+        next.append(substr(cur,0,at));
+        if code>0 && code<128 {
+            next.append_byte((unsigned char)code);
+            shift=shift+1;
+        }
+        next.append(substr(cur,at,(long long)len(cur)));
+        out.clear(); out.append(next.to_string());
+    }
+    return move out;
+}
+function nui_parse_int(text:string):int {
+    let n=(long long)len(text);
+    let v:int=0;
+    let neg=false;
+    for i in range(0,n) {
+        let b=(int)text_byte(text,i,n);
+        if b==45 && i==0 {neg=true;}
+        else { if b>=48 && b<=57 {v=v*10+(b-48);} }
+    }
+    if neg {return -v;}
+    return v;
+}
+// File extension (lowercase, no dot) or "".
+function nui_file_ext(name:string):string {
+    let n=(long long)len(name);
+    let dot:long long=-1;
+    for i in range(0,n) {
+        if text_byte(name,i,n)==46 {dot=i;}
+        if text_byte(name,i,n)==47 {dot=-1;}
+    }
+    if dot<0 || dot==n-1 {return "";}
+    return substr(name,dot+1,n);
+}
+function nui_is_dir_entry(name:string):bool {
+    let n=(long long)len(name);
+    return n>0 && text_byte(name,n-1,n)==47;
+}
+
+class NuiComplete extends NuiCreative {
+    protected let dlg_confirmed:bool;
+    protected let grid_sel_state:String;
+    protected let find_nav_value:int;
+    protected let multi_cursor_state:String;
+    public constructor(w:int,h:int,scale:double) {
+        super(w,h,scale);
+        self.dlg_confirmed=false;
+        self.grid_sel_state=String();
+        self.find_nav_value=0;
+        self.multi_cursor_state=String();
+    }
+
+    // ---- shared drawing helpers for this layer ----
+    protected function panel_t(rect:NuiRect,title:string):void {
+        self.rshadow(rect.x,rect.y,rect.w,rect.h,12.0,self.theme.shadow);
+        self.rrect(rect.x,rect.y,rect.w,rect.h,12.0,self.theme.surface);
+        self.rborder(rect.x,rect.y,rect.w,rect.h,12.0,1.0,self.theme.border);
+        if len(title)>0 {
+            self.text_at(rect.x+14.0,rect.y+22.0,title,13.0,self.theme.text);
+        }
+    }
+    protected function chip_at(x:double,y:double,label:string,
+            selected:bool):bool {
+        let w=self.text_w(label,12.0)+22.0;
+        let rect=NuiRect(x,y,w,26.0);
+        let bg=self.theme.surface_sunken;
+        let fg=self.theme.text;
+        if selected {bg=self.theme.accent; fg=self.theme.accent_text;}
+        else { if self.hovered(rect) {bg=self.theme.track;} }
+        self.rrect(x,y,w,26.0,13.0,bg);
+        self.text_at(x+11.0,y+17.0,label,12.0,fg);
+        return self.hovered(rect) && self.input.mouse_pressed;
+    }
+    protected function small_btn(x:double,y:double,w:double,
+            label:string,primary:bool):bool {
+        let rect=NuiRect(x,y,w,30.0);
+        let bg=self.theme.surface_sunken;
+        let fg=self.theme.text;
+        if primary {bg=self.theme.accent; fg=self.theme.accent_text;}
+        else { if self.hovered(rect) {bg=self.theme.track;} }
+        self.rrect(x,y,w,30.0,8.0,bg);
+        if !primary {
+            self.rborder(x,y,w,30.0,8.0,1.0,self.theme.border);
+        }
+        let tw=self.text_w(label,12.5);
+        self.text_at(x+(w-tw)/2.0,y+19.0,label,12.5,fg);
+        return self.hovered(rect) && self.input.mouse_pressed;
+    }
+
+    // ---- file dialogs ----
+    // Entries are newline-separated names; folders end with "/".
+    // The app lists the directory (std/nx os_listdir) and passes
+    // entries each frame; returns selected index, and
+    // file_dialog_confirmed() is true on the confirm frame.
+    // kind: 0 open, 1 save (filename typed in save_name state),
+    // 2 folder picker (files dimmed, only folders selectable).
+    public function file_dialog_confirmed():bool {
+        return self.dlg_confirmed;
+    }
+    public function file_dialog(title:string,path:string,
+            entries:string,selected:int,kind:int):int {
+        let id=self.next_id(title);
+        let focused=self.focusable(id);
+        let rect=self.alloc_rect(-1.0,300.0);
+        self.dlg_confirmed=false;
+        self.panel_t(rect,title);
+        // Breadcrumb path segments.
+        let segs=nui_split_char(path,47);
+        let bx=rect.x+14.0;
+        for i in range(0,segs.length()) {
+            let seg=segs.at(i);
+            if len(seg)>0 {
+                self.text_at(bx,rect.y+44.0,seg,12.0,self.theme.accent);
+                bx=bx+self.text_w(seg,12.0)+6.0;
+                self.text_at(bx,rect.y+44.0,"/",12.0,
+                    self.theme.text_secondary);
+                bx=bx+12.0;
+            }
+        }
+        let items=nui_split_options(entries);
+        let result=selected;
+        let list_y=rect.y+58.0;
+        let row_h=28.0;
+        let visible=(int)((rect.h-118.0)/row_h);
+        let slot=self.p3_slot(id);
+        let scroll=(int)self.p3_a.at(slot);
+        if self.hovered(NuiRect(rect.x,list_y,rect.w,rect.h-118.0))
+                && self.input.scroll!=0.0 {
+            scroll=scroll+(int)self.input.scroll;
+        }
+        if scroll<0 {scroll=0;}
+        let max_scroll=(int)items.length()-visible;
+        if max_scroll<0 {max_scroll=0;}
+        if scroll>max_scroll {scroll=max_scroll;}
+        self.p3_a.set(slot,(double)scroll);
+        for v in range(0,visible) {
+            let idx=scroll+(int)v;
+            if idx>=(int)items.length() {break;}
+            let name=items.at((long long)idx);
+            let ry=list_y+(double)v*row_h;
+            let row=NuiRect(rect.x+10.0,ry,rect.w-20.0,row_h-2.0);
+            let is_dir=nui_is_dir_entry(name);
+            if idx==result {
+                self.rrect(row.x,row.y,row.w,row.h,7.0,
+                    nui_with_alpha(self.theme.accent,36));
+            } else { if self.hovered(row) {
+                self.rrect(row.x,row.y,row.w,row.h,7.0,
+                    self.theme.surface_sunken);
+            } }
+            let icon=nui_icon_folder;
+            if !is_dir {icon=nui_icon_info;}
+            let icol=self.theme.accent;
+            if kind==2 && !is_dir {icol=self.theme.text_disabled;}
+            self.draw_icon(icon,row.x+8.0,row.y+5.0,16.0,icol);
+            let fg=self.theme.text;
+            if kind==2 && !is_dir {fg=self.theme.text_disabled;}
+            self.text_at(row.x+32.0,ry+18.0,name,12.5,fg);
+            if !is_dir && kind!=2 {
+                let ext=nui_file_ext(name);
+                if len(ext)>0 {
+                    let ew=self.text_w(ext,11.0);
+                    self.text_at(row.x+row.w-ew-10.0,ry+18.0,ext,11.0,
+                        self.theme.text_secondary);
+                }
+            }
+            if self.hovered(row) && self.input.mouse_pressed {
+                if kind!=2 || is_dir {
+                    if idx==result {self.dlg_confirmed=true;}
+                    result=idx;
+                }
+            }
+        }
+        if focused && self.input.key==nui_key_down
+                && result+1<(int)items.length() {result=result+1;}
+        if focused && self.input.key==nui_key_up && result>0 {
+            result=result-1;
+        }
+        if focused && self.input.key==nui_key_enter {
+            self.dlg_confirmed=true;
+        }
+        let by=rect.y+rect.h-44.0;
+        let verb="Open";
+        if kind==1 {verb="Save";}
+        if kind==2 {verb="Choose folder";}
+        if self.small_btn(rect.x+rect.w-110.0,by,96.0,verb,true) {
+            self.dlg_confirmed=true;
+        }
+        if self.small_btn(rect.x+rect.w-216.0,by,96.0,"Cancel",false) {
+            result=-1;
+            self.dlg_confirmed=true;
+        }
+        return result;
+    }
+    public function file_dialog_open(title:string,path:string,
+            entries:string,selected:int):int {
+        return self.file_dialog(title,path,entries,selected,0);
+    }
+    public function folder_picker(title:string,path:string,
+            entries:string,selected:int):int {
+        return self.file_dialog(title,path,entries,selected,2);
+    }
+    // Save dialog: filename is app state edited by typing while
+    // the dialog has focus; returns the possibly edited name.
+    public function file_dialog_save(title:string,path:string,
+            entries:string,filename:string):String {
+        let sel=self.file_dialog(title,path,entries,-1,1);
+        let result=String.from(filename);
+        if sel>=0 {
+            let items=nui_split_options(entries);
+            if (long long)sel<items.length() {
+                let name=items.at((long long)sel);
+                if !nui_is_dir_entry(name) {
+                    result.clear(); result.append(name);
+                }
+            }
+        }
+        if self.input.text_code>=32 && self.input.text_code<127 {
+            result.append_byte((unsigned char)self.input.text_code);
+        }
+        if self.input.key==nui_key_backspace && result.length()>0 {
+            result.truncate(result.length()-1);
+        }
+        return move result;
+    }
+    // Recent files list with pin toggles encoded as '1'/'0' state.
+    public function recent_files(title:string,paths:string,
+            pinned:string):String {
+        let id=self.next_id(title);
+        let items=nui_split_options(paths);
+        let rows=(int)items.length();
+        if rows>6 {rows=6;}
+        let rect=self.alloc_rect(-1.0,44.0+(double)rows*30.0);
+        self.panel_t(rect,title);
+        let state=String.from(pinned);
+        while state.length()<(long long)items.length() {
+            state.append("0");
+        }
+        for i in range(0,rows) {
+            let ry=rect.y+38.0+(double)i*30.0;
+            let name=items.at((long long)i);
+            self.draw_icon(nui_icon_info,rect.x+14.0,ry+4.0,15.0,
+                self.theme.text_secondary);
+            self.text_at(rect.x+36.0,ry+16.0,name,12.5,self.theme.text);
+            let is_pinned=state.to_string();
+            let on=false;
+            if (long long)i<(long long)len(is_pinned) {
+                on=text_byte(is_pinned,(long long)i,
+                    (long long)len(is_pinned))==49;
+            }
+            let label="Pin";
+            if on {label="Pinned";}
+            if self.chip_at(rect.x+rect.w-86.0,ry,label,on) {
+                let cur=state.to_string();
+                let next=String();
+                next.append(substr(cur,0,(long long)i));
+                if on {next.append("0");}
+                else {next.append("1");}
+                next.append(substr(cur,(long long)i+1,
+                    (long long)len(cur)));
+                state.clear(); state.append(next.to_string());
+            }
+        }
+        return move state;
+    }
+
+    // ---- editable grid: multi-select, pinning, cell editing ----
+    // Rows: newline-separated, tab-separated cells. Selection
+    // state is one '1'/'0' char per row (app-owned). The first
+    // `pinned` columns stay frozen while the rest scroll
+    // horizontally with the wheel over the header. Click selects
+    // (Shift toggles multi-select); typing replaces the selected
+    // row's first editable cell text via the returned rows.
+    // Returns updated rows; selection via grid_selection().
+    public function grid_selection():String {
+        return self.grid_sel_state.clone();
+    }
+    public function grid_editor(headers:string,rows:string,
+            selection:string,pinned:int,height:double):String {
+        let id=self.next_id("grid-editor");
+        let focused=self.focusable(id);
+        let slot=self.p3_slot(id);
+        let rect=self.alloc_rect(-1.0,height);
+        self.panel_t(rect,"");
+        let cols=nui_split_tab(headers);
+        let ncol=(int)cols.length();
+        if ncol<1 {ncol=1;}
+        let lines=nui_split_options(rows);
+        let nrow=(int)lines.length();
+        if len(rows)==0 {nrow=0;}
+        let sel=String.from(selection);
+        while sel.length()<(long long)nrow {sel.append("0");}
+        let col_w=(rect.w-24.0)/(double)ncol;
+        if col_w<90.0 {col_w=90.0;}
+        let hscroll=self.p3_b.at(slot);
+        let header=NuiRect(rect.x,rect.y,rect.w,34.0);
+        if self.hovered(header) && self.input.scroll!=0.0 {
+            hscroll=hscroll+self.input.scroll*24.0;
+            if hscroll<0.0 {hscroll=0.0;}
+            let max_h=col_w*(double)ncol-(rect.w-24.0);
+            if max_h<0.0 {max_h=0.0;}
+            if hscroll>max_h {hscroll=max_h;}
+            self.p3_b.set(slot,hscroll);
+        }
+        // Header with pin markers.
+        for c in range(0,ncol) {
+            let cx=rect.x+12.0+(double)c*col_w;
+            if (int)c>=pinned {cx=cx-hscroll;}
+            if cx+col_w<rect.x+12.0+(double)pinned*col_w && (int)c>=pinned {
+                continue;
+            }
+            if cx>rect.x+rect.w-12.0 {continue;}
+            let label=cols.at((long long)c);
+            if (int)c<pinned {
+                self.draw_icon(nui_icon_check,cx,rect.y+10.0,13.0,
+                    self.theme.accent);
+                self.text_at(cx+18.0,rect.y+22.0,label,12.5,
+                    self.theme.text);
+            } else {
+                self.text_at(cx,rect.y+22.0,label,12.5,
+                    self.theme.text_secondary);
+            }
+        }
+        self.seg(rect.x+12.0,rect.y+34.0,rect.x+rect.w-12.0,
+            rect.y+34.0,1.0,self.theme.border);
+        let row_h=30.0;
+        let visible=(int)((height-46.0)/row_h);
+        let scroll=(int)self.p3_a.at(slot);
+        let body=NuiRect(rect.x,rect.y+36.0,rect.w,height-36.0);
+        if self.hovered(body) && self.input.scroll!=0.0
+                && !self.hovered(header) {
+            scroll=scroll+(int)self.input.scroll;
+        }
+        if scroll<0 {scroll=0;}
+        let max_s=nrow-visible;
+        if max_s<0 {max_s=0;}
+        if scroll>max_s {scroll=max_s;}
+        self.p3_a.set(slot,(double)scroll);
+        let edit_row=self.p3_i.at(slot);
+        for v in range(0,visible) {
+            let r=scroll+(int)v;
+            if r>=nrow {break;}
+            let ry=rect.y+38.0+(double)v*row_h;
+            let row_rect=NuiRect(rect.x+8.0,ry,rect.w-16.0,row_h-3.0);
+            let sel_text=sel.to_string();
+            let is_sel=(long long)r<(long long)len(sel_text)
+                && text_byte(sel_text,(long long)r,
+                    (long long)len(sel_text))==49;
+            if is_sel {
+                self.rrect(row_rect.x,row_rect.y,row_rect.w,row_rect.h,
+                    7.0,nui_with_alpha(self.theme.accent,34));
+            } else { if self.hovered(row_rect) {
+                self.rrect(row_rect.x,row_rect.y,row_rect.w,row_rect.h,
+                    7.0,self.theme.surface_sunken);
+            } }
+            // Checkbox for multi-select.
+            let box=NuiRect(rect.x+14.0,ry+6.0,16.0,16.0);
+            self.rborder(box.x,box.y,16.0,16.0,4.0,1.5,
+                self.theme.border);
+            if is_sel {
+                self.rrect(box.x,box.y,16.0,16.0,4.0,self.theme.accent);
+                self.draw_icon(nui_icon_check,box.x+2.0,box.y+2.0,
+                    12.0,self.theme.accent_text);
+            }
+            let cells=nui_split_tab(lines.at((long long)r));
+            for c in range(0,ncol) {
+                let cx=rect.x+40.0+(double)c*col_w;
+                if (int)c>=pinned {cx=cx-hscroll;}
+                if (int)c>=pinned
+                        && cx<rect.x+40.0+(double)pinned*col_w {
+                    continue;
+                }
+                if cx>rect.x+rect.w-16.0 {continue;}
+                let cell="";
+                if (long long)c<cells.length() {
+                    cell=cells.at((long long)c);
+                }
+                let fg=self.theme.text;
+                if (int)c<pinned {fg=self.theme.accent;}
+                self.text_at(cx,ry+19.0,cell,12.5,fg);
+            }
+            if self.hovered(row_rect) && self.input.mouse_pressed {
+                let cur=sel.to_string();
+                let next=String();
+                if self.input.shift {
+                    next.append(substr(cur,0,(long long)r));
+                    if is_sel {next.append("0");}
+                    else {next.append("1");}
+                    next.append(substr(cur,(long long)r+1,
+                        (long long)len(cur)));
+                } else {
+                    for k in range(0,nrow) {
+                        if (int)k==r {next.append("1");}
+                        else {next.append("0");}
+                    }
+                }
+                sel.clear(); sel.append(next.to_string());
+                edit_row=r;
+                self.p3_i.set(slot,r);
+                self.focus_id=id;
+            }
+        }
+        self.grid_sel_state.clear(); self.grid_sel_state.append(sel.to_string());
+        // Typing edits the edit row's last cell (append/backspace).
+        let result=String.from(rows);
+        if focused && edit_row>=0 && edit_row<nrow {
+            let code=self.input.text_code;
+            let back=self.input.key==nui_key_backspace;
+            if (code>=32 && code<127) || back {
+                let out=String();
+                for r in range(0,nrow) {
+                    if r>0 {out.append("\n");}
+                    let line=lines.at((long long)r);
+                    if (int)r==edit_row {
+                        if back {
+                            if len(line)>0 {
+                                out.append(substr(line,0,
+                                    (long long)len(line)-1));
+                            }
+                        } else {
+                            out.append(line);
+                            out.append_byte((unsigned char)code);
+                        }
+                    } else {out.append(line);}
+                }
+                result.clear(); result.append(out.to_string());
+            }
+        }
+        return move result;
+    }
+    // Column chooser: toggle visibility flags '1'/'0' per column.
+    public function column_chooser(columns:string,
+            visible:string):String {
+        let cols=nui_split_options(columns);
+        let rect=self.alloc_rect(-1.0,64.0);
+        self.panel_t(rect,"Columns");
+        let state=String.from(visible);
+        while state.length()<cols.length() {state.append("1");}
+        let x=rect.x+14.0;
+        for i in range(0,cols.length()) {
+            let cur=state.to_string();
+            let on=text_byte(cur,i,(long long)len(cur))==49;
+            let label=cols.at(i);
+            if self.chip_at(x,rect.y+32.0,label,on) {
+                let next=String();
+                next.append(substr(cur,0,i));
+                if on {next.append("0");}
+                else {next.append("1");}
+                next.append(substr(cur,i+1,(long long)len(cur)));
+                state.clear(); state.append(next.to_string());
+            }
+            x=x+self.text_w(label,12.0)+30.0;
+            if x>rect.x+rect.w-90.0 {break;}
+        }
+        return move state;
+    }
+    // Filter bar: query text + clear + result count.
+    public function filter_bar(query:string,count:int):String {
+        let rect=self.alloc_rect(-1.0,48.0);
+        self.panel_t(rect,"");
+        self.draw_icon(nui_icon_search,rect.x+14.0,rect.y+16.0,16.0,
+            self.theme.text_secondary);
+        let result=String.from(query);
+        let shown=query;
+        if len(shown)==0 {shown="Filter...";}
+        let fg=self.theme.text;
+        if len(query)==0 {fg=self.theme.text_disabled;}
+        self.text_at(rect.x+40.0,rect.y+30.0,shown,13.0,fg);
+        let label=nui_number_string((long long)count);
+        let lt=label.to_string();
+        let suffix=join2(lt," results");
+        self.text_at(rect.x+rect.w-self.text_w(suffix,12.0)-70.0,
+            rect.y+30.0,suffix,12.0,self.theme.text_secondary);
+        if len(query)>0
+                && self.chip_at(rect.x+rect.w-58.0,rect.y+11.0,
+                    "Clear",false) {
+            result.clear();
+        }
+        if self.input.text_code>=32 && self.input.text_code<127 {
+            result.append_byte((unsigned char)self.input.text_code);
+        }
+        if self.input.key==nui_key_backspace && result.length()>0 {
+            result.truncate(result.length()-1);
+        }
+        return move result;
+    }
+    // Bulk action bar shown when rows are selected; returns the
+    // clicked action index or -1.
+    public function bulk_action_bar(selected_count:int,
+            actions:string):int {
+        let rect=self.alloc_rect(-1.0,48.0);
+        self.rrect(rect.x,rect.y,rect.w,rect.h,10.0,self.theme.accent);
+        let n=nui_number_string((long long)selected_count);
+        let label=join2(n.to_string()," selected");
+        self.text_at(rect.x+16.0,rect.y+30.0,label,13.0,
+            self.theme.accent_text);
+        let items=nui_split_options(actions);
+        let x=rect.x+150.0;
+        let result:int=-1;
+        for i in range(0,items.length()) {
+            let item=items.at(i);
+            let w=self.text_w(item,12.5)+24.0;
+            let btn=NuiRect(x,rect.y+9.0,w,30.0);
+            self.rrect(x,rect.y+9.0,w,30.0,8.0,
+                nui_with_alpha(self.theme.accent_text,40));
+            self.text_at(x+12.0,rect.y+29.0,item,12.5,
+                self.theme.accent_text);
+            if self.hovered(btn) && self.input.mouse_pressed {
+                result=(int)i;
+            }
+            x=x+w+10.0;
+        }
+        return result;
+    }
+    // Export menu chips; returns clicked format index or -1.
+    public function export_menu(formats:string):int {
+        let rect=self.alloc_rect(-1.0,64.0);
+        self.panel_t(rect,"Export");
+        let items=nui_split_options(formats);
+        let x=rect.x+14.0;
+        let result:int=-1;
+        for i in range(0,items.length()) {
+            let item=items.at(i);
+            if self.chip_at(x,rect.y+32.0,item,false) {
+                result=(int)i;
+            }
+            x=x+self.text_w(item,12.0)+30.0;
+        }
+        return result;
+    }
+    // Row detail drawer: label/value pairs (tab-separated lines).
+    public function row_detail(title:string,pairs:string):bool {
+        let lines=nui_split_options(pairs);
+        let rect=self.alloc_rect(-1.0,52.0+(double)lines.length()*28.0);
+        self.panel_t(rect,title);
+        let close=false;
+        if self.chip_at(rect.x+rect.w-64.0,rect.y+10.0,"Close",false) {
+            close=true;
+        }
+        for i in range(0,lines.length()) {
+            let cells=nui_split_tab(lines.at(i));
+            let ry=rect.y+48.0+(double)i*28.0;
+            if cells.length()>0 {
+                self.text_at(rect.x+14.0,ry,cells.at(0),12.5,
+                    self.theme.text_secondary);
+            }
+            if cells.length()>1 {
+                self.text_at(rect.x+180.0,ry,cells.at(1),12.5,
+                    self.theme.text);
+            }
+        }
+        return close;
+    }
+
+    // ---- editor completion ----
+    // Find bar: query edited by typing, match count, prev/next.
+    // Returns query; find_nav() gives -1/0/+1 for the frame.
+    public function find_nav():int {return self.find_nav_value;}
+    public function find_bar(text:string,query:string):String {
+        let rect=self.alloc_rect(-1.0,48.0);
+        self.panel_t(rect,"");
+        self.find_nav_value=0;
+        self.draw_icon(nui_icon_search,rect.x+14.0,rect.y+16.0,16.0,
+            self.theme.text_secondary);
+        let result=String.from(query);
+        let shown=query;
+        if len(shown)==0 {shown="Find...";}
+        self.text_at(rect.x+40.0,rect.y+30.0,shown,13.0,self.theme.text);
+        let matches=nui_count_occurrences(text,query);
+        let m=nui_number_string((long long)matches);
+        let label=join2(m.to_string()," matches");
+        self.text_at(rect.x+rect.w-240.0,rect.y+30.0,label,12.0,
+            self.theme.text_secondary);
+        if self.chip_at(rect.x+rect.w-150.0,rect.y+11.0,"Prev",false) {
+            self.find_nav_value=-1;
+        }
+        if self.chip_at(rect.x+rect.w-92.0,rect.y+11.0,"Next",false) {
+            self.find_nav_value=1;
+        }
+        if self.input.text_code>=32 && self.input.text_code<127 {
+            result.append_byte((unsigned char)self.input.text_code);
+        }
+        if self.input.key==nui_key_backspace && result.length()>0 {
+            result.truncate(result.length()-1);
+        }
+        if self.input.key==nui_key_enter {self.find_nav_value=1;}
+        return move result;
+    }
+    // Replace bar: replacement text + Replace All; returns the
+    // possibly rewritten document text.
+    public function replace_bar(text:string,query:string,
+            replacement:string):String {
+        let rect=self.alloc_rect(-1.0,48.0);
+        self.panel_t(rect,"");
+        self.text_at(rect.x+14.0,rect.y+30.0,"Replace with",12.5,
+            self.theme.text_secondary);
+        let shown=replacement;
+        if len(shown)==0 {shown="(empty)";}
+        self.text_at(rect.x+110.0,rect.y+30.0,shown,13.0,self.theme.text);
+        let result=String.from(text);
+        if self.small_btn(rect.x+rect.w-130.0,rect.y+9.0,116.0,
+                "Replace all",true) {
+            result.clear(); result.append_owned(nui_replace_all(text,query,replacement));
+        }
+        return move result;
+    }
+    // Minimap: scaled line bars; click/drag returns scroll line.
+    public function editor_minimap(text:string,scroll_line:int,
+            visible_lines:int,height:double):int {
+        let rect=self.alloc_rect(180.0,height);
+        self.panel_t(rect,"");
+        let total=nui_count_lines(text);
+        if total<1 {total=1;}
+        let inner_h=height-16.0;
+        let line_h=inner_h/(double)total;
+        if line_h>4.0 {line_h=4.0;}
+        for i in range(0,total) {
+            let line=nui_get_line(text,(int)i);
+            let w=8.0+(double)len(line)*1.6;
+            if w>150.0 {w=150.0;}
+            let y=rect.y+8.0+(double)i*line_h;
+            if y>rect.y+height-8.0 {break;}
+            let color=self.theme.track;
+            if (int)i>=scroll_line && (int)i<scroll_line+visible_lines {
+                color=self.theme.accent;
+            }
+            self.rrect(rect.x+10.0,y,w,line_h*0.7,1.0,color);
+        }
+        let view_y=rect.y+8.0+(double)scroll_line*line_h;
+        let view_h=(double)visible_lines*line_h;
+        self.rborder(rect.x+6.0,view_y,168.0,view_h,4.0,1.5,
+            self.theme.accent);
+        let result=scroll_line;
+        if self.hovered(rect) && self.input.mouse_down {
+            let frac=(self.input.mouse_y-rect.y-8.0)/inner_h;
+            result=(int)(frac*(double)total);
+            if result<0 {result=0;}
+            if result>=total {result=total-1;}
+        }
+        return result;
+    }
+    // Multi-cursor editor surface: carets at comma-separated byte
+    // offsets; typing inserts at every caret (nui_multi_insert).
+    // Returns updated text; cursors via multi_cursors().
+    public function multi_cursors():String {
+        return self.multi_cursor_state.clone();
+    }
+    public function multi_cursor_editor(text:string,cursors:string,
+            height:double):String {
+        let id=self.next_id("multi-cursor");
+        let focused=self.focusable(id);
+        let rect=self.alloc_rect(-1.0,height);
+        self.rrect(rect.x,rect.y,rect.w,rect.h,10.0,
+            self.theme.surface_sunken);
+        self.rborder(rect.x,rect.y,rect.w,rect.h,10.0,1.0,
+            self.theme.border);
+        let total=nui_count_lines(text);
+        let shown=total;
+        let max_lines=(int)((height-20.0)/20.0);
+        if shown>max_lines {shown=max_lines;}
+        for i in range(0,shown) {
+            let line=nui_get_line(text,(int)i);
+            let num=nui_number_string((long long)(i+1));
+            self.text_at(rect.x+10.0,rect.y+26.0+(double)i*20.0,
+                num.to_string(),11.5,self.theme.text_disabled);
+            self.text_at(rect.x+44.0,rect.y+26.0+(double)i*20.0,
+                line,12.5,self.theme.text);
+        }
+        let parts=nui_split_char(cursors,44);
+        for p in range(0,parts.length()) {
+            let at=nui_parse_int(parts.at(p));
+            let line_idx=nui_line_of(text,at);
+            let line_start=nui_line_start(text,at);
+            let col=at-line_start;
+            let cx=rect.x+44.0+(double)col*7.0;
+            let cy=rect.y+12.0+(double)line_idx*20.0;
+            self.seg(cx,cy,cx,cy+16.0,2.0,self.theme.accent);
+            self.circle(cx,cy-2.0,3.0,self.theme.accent);
+        }
+        let result=String.from(text);
+        self.multi_cursor_state.clear(); self.multi_cursor_state.append(cursors);
+        if focused && self.input.text_code>=32
+                && self.input.text_code<127 {
+            result.clear(); result.append_owned(nui_multi_insert(text,cursors,self.input.text_code));
+            // Advance every cursor by one.
+            let next=String();
+            for p in range(0,parts.length()) {
+                if p>0 {next.append(",");}
+                let at=nui_parse_int(parts.at(p))+1+(int)p;
+                let s=nui_number_string((long long)at);
+                next.append(s.to_string());
+            }
+            self.multi_cursor_state.clear(); self.multi_cursor_state.append(next.to_string());
+        }
+        if self.hovered(rect) && self.input.mouse_pressed {
+            self.focus_id=id;
+        }
+        return move result;
+    }
+    // Outline view: symbols with kind tags (tab-separated).
+    public function outline_view(symbols:string,selected:int):int {
+        let lines=nui_split_options(symbols);
+        let rect=self.alloc_rect(-1.0,44.0+(double)lines.length()*28.0);
+        self.panel_t(rect,"Outline");
+        let result=selected;
+        for i in range(0,lines.length()) {
+            let cells=nui_split_tab(lines.at(i));
+            let ry=rect.y+38.0+(double)i*28.0;
+            let row=NuiRect(rect.x+10.0,ry,rect.w-20.0,26.0);
+            if (int)i==result {
+                self.rrect(row.x,row.y,row.w,row.h,7.0,
+                    nui_with_alpha(self.theme.accent,34));
+            }
+            if cells.length()>1 {
+                let kind=cells.at(1);
+                self.rrect(rect.x+14.0,ry+4.0,18.0,18.0,5.0,
+                    self.theme.accent);
+                self.text_at(rect.x+19.0,ry+17.0,
+                    substr(kind,0,1),11.0,self.theme.accent_text);
+            }
+            if cells.length()>0 {
+                self.text_at(rect.x+42.0,ry+18.0,cells.at(0),12.5,
+                    self.theme.text);
+            }
+            if self.hovered(row) && self.input.mouse_pressed {
+                result=(int)i;
+            }
+        }
+        return result;
+    }
+    // Problems panel: severity-tagged diagnostics list.
+    public function problems_panel(problems:string):int {
+        let lines=nui_split_options(problems);
+        let rect=self.alloc_rect(-1.0,44.0+(double)lines.length()*30.0);
+        self.panel_t(rect,"Problems");
+        let result:int=-1;
+        for i in range(0,lines.length()) {
+            let cells=nui_split_tab(lines.at(i));
+            let ry=rect.y+38.0+(double)i*30.0;
+            let sev="info";
+            if cells.length()>0 {sev=cells.at(0);}
+            let color=self.theme.accent;
+            if sev=="error" {color=self.theme.danger;}
+            if sev=="warning" {color=self.theme.warning;}
+            self.circle(rect.x+22.0,ry+12.0,7.0,color);
+            self.text_at(rect.x+19.0,ry+16.0,"!",11.0,
+                self.theme.accent_text);
+            if cells.length()>1 {
+                self.text_at(rect.x+40.0,ry+17.0,cells.at(1),12.5,
+                    self.theme.text);
+            }
+            if cells.length()>2 {
+                self.text_at(rect.x+rect.w-90.0,ry+17.0,cells.at(2),
+                    11.5,self.theme.text_secondary);
+            }
+            let row=NuiRect(rect.x+10.0,ry,rect.w-20.0,28.0);
+            if self.hovered(row) && self.input.mouse_pressed {
+                result=(int)i;
+            }
+        }
+        return result;
+    }
+    // Snippet picker chips; returns chosen index or -1.
+    public function snippet_picker(snippets:string):int {
+        let items=nui_split_options(snippets);
+        let rect=self.alloc_rect(-1.0,64.0);
+        self.panel_t(rect,"Snippets");
+        let x=rect.x+14.0;
+        let result:int=-1;
+        for i in range(0,items.length()) {
+            let item=items.at(i);
+            if self.chip_at(x,rect.y+32.0,item,false) {
+                result=(int)i;
+            }
+            x=x+self.text_w(item,12.0)+30.0;
+            if x>rect.x+rect.w-80.0 {break;}
+        }
+        return result;
+    }
+}

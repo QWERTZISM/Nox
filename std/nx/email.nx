@@ -1,0 +1,841 @@
+// SPDX-License-Identifier: MIT
+// Python email package subset (stdlib tier 3): RFC 5322 message
+// parse/serialize, MIME multipart splitting/building, base64
+// and quoted-printable body codecs, email.utils helpers.
+//
+// This is a MIME subset, labelled as such: headers are stored
+// as raw (name, value) string pairs in order with folding
+// unfolded to single spaces; there is no header registry, no
+// RFC 2047 encoded-word decoding/encoding, no address header
+// parsing beyond utils parseaddr/formataddr, no policy objects,
+// and no defect reporting. Parsing follows Python's leniency:
+// the first line that is not a valid header line (or a blank
+// line) starts the body, so malformed input yields a message
+// rather than an exception; Result err is reserved for the
+// 64 MiB size guard (err 1), unknown content-transfer-encoding
+// on decode (err 2) and multipart/boundary problems (err 3).
+// Serialization uses CRLF line endings and does not fold long
+// header values. Bodies are owned Strings and may hold
+// arbitrary bytes (including NUL) except in headers.
+import "common.nx";
+import "base64.nx";
+
+class PyEmailAddress {
+    private let name_text:String;
+    private let addr_text:String;
+    public constructor(name:string,addr:string) {
+        self.name_text=String.from(name);
+        self.addr_text=String.from(addr);
+    }
+    public const function name():String {
+        return self.name_text.clone();
+    }
+    public const function addr():String {
+        return self.addr_text.clone();
+    }
+}
+
+// Parameter lookup in a header value like
+// 'multipart/mixed; boundary="abc"; charset=utf-8'. Segments
+// split on ';' outside quotes; values may be quoted.
+function pyi_email_param(value:string,name:string):Option<String> {
+    let n=(long long)len(value);
+    let i:long long=0;
+    let first=true;
+    while i<=n {
+        let begin=i;
+        let quoted=false;
+        while i<n {
+            let b=value[i];
+            if b==34 {quoted=!quoted;}
+            if b==59 && !quoted {break;}
+            i=i+1;
+        }
+        let segment=substr(value,begin,i);
+        i=i+1;
+        if first {first=false;continue;}
+        let eq=pyi_find(segment,"=",0);
+        if eq<0 {continue;}
+        let key=pyi_ascii_lower(pyi_trim(substr(segment,0,eq)));
+        if key!=pyi_ascii_lower(name) {continue;}
+        let raw=pyi_trim(
+            substr(segment,eq+1,(long long)len(segment)));
+        if len(raw)>=2 && raw[0]==34
+            && raw[len(raw)-1]==34 {
+            let inner=substr(raw,1,(long long)len(raw)-1);
+            let out=String();
+            let k:long long=0;
+            while k<(long long)len(inner) {
+                if inner[k]==92 && k+1<(long long)len(inner) {
+                    k=k+1;
+                }
+                out.append_byte(inner[k]);
+                k=k+1;
+            }
+            return some<String>(move out);
+        }
+        return some<String>(String.from(raw));
+    }
+    return none<String>();
+}
+function pyi_email_main_value(value:string):string {
+    let semi=pyi_find(value,";",0);
+    if semi<0 {return pyi_trim(value);}
+    return pyi_trim(substr(value,0,semi));
+}
+
+class PyEmailMessage {
+    private let names:Vector<string>;
+    private let values:Vector<string>;
+    private let body:String;
+    public constructor() {
+        self.names=Vector<string>();
+        self.values=Vector<string>();
+        self.body=String();
+    }
+    public const function clone():PyEmailMessage {
+        let out=PyEmailMessage();
+        for i in range(0,self.names.length()) {
+            out.names.push(self.names.at(i));
+            out.values.push(self.values.at(i));
+        }
+        out.body.append_owned(self.body.clone());
+        return move out;
+    }
+    // Python msg[name] = value appends; add_header is that.
+    public function add_header(name:string,value:string):void {
+        self.names.push(name);
+        self.values.push(value);
+    }
+    // Replace every existing header of this name (Python
+    // replace_header replaces the first; with duplicates this
+    // is the documented divergence).
+    public function replace_header(name:string,value:string):void {
+        self.delete_header(name);
+        self.add_header(name,value);
+    }
+    public function delete_header(name:string):void {
+        let i:long long=0;
+        while i<self.names.length() {
+            if pyi_ascii_lower(self.names.at(i))
+                ==pyi_ascii_lower(name) {
+                self.names.remove(i);
+                self.values.remove(i);
+            }else {i=i+1;}
+        }
+    }
+    public const function get_header(name:string):Option<String> {
+        for i in range(0,self.names.length()) {
+            if pyi_ascii_lower(self.names.at(i))
+                ==pyi_ascii_lower(name) {
+                return some<String>(
+                    String.from(self.values.at(i)));
+            }
+        }
+        return none<String>();
+    }
+    public const function get_header_or(name:string,
+                                        fallback:string):String {
+        let value=self.get_header(name);
+        if value.is_none() {return String.from(fallback);}
+        return value.take();
+    }
+    public const function get_all_headers(name:string):Vector<String> {
+        let out=Vector<String>();
+        for i in range(0,self.names.length()) {
+            if pyi_ascii_lower(self.names.at(i))
+                ==pyi_ascii_lower(name) {
+                out.push(String.from(self.values.at(i)));
+            }
+        }
+        return move out;
+    }
+    // Internal: replace a value by index (header folding).
+    public function set_header_value_at(i:long long,
+                                        value:string):void {
+        if i>=0 && i<self.values.length() {
+            self.values.set(i,value);
+        }
+    }
+    public const function header_count():long long {
+        return self.names.length();
+    }
+    public const function header_name_at(i:long long):String {
+        if i<0 || i>=self.names.length() {
+            return String.from("");
+        }
+        return String.from(self.names.at(i));
+    }
+    public const function header_value_at(i:long long):String {
+        if i<0 || i>=self.values.length() {
+            return String.from("");
+        }
+        return String.from(self.values.at(i));
+    }
+    public function set_payload(data:String):void {
+        self.body.clear();
+        self.body.append_owned(move data);
+    }
+    public function set_payload_text(text:string):void {
+        self.set_payload(String.from(text));
+    }
+    public const function get_payload():String {
+        return self.body.clone();
+    }
+    public const function get_content_type():String {
+        let header=self.get_header("Content-Type");
+        if header.is_none() {
+            return String.from("text/plain");
+        }
+        let value=header.take();
+        let main=pyi_email_main_value(value.to_string());
+        if len(main)==0 {return String.from("text/plain");}
+        return String.from(pyi_ascii_lower(main));
+    }
+    public const function get_content_maintype():String {
+        let full=self.get_content_type();
+        let slash=full.find_byte(47);
+        if slash<0 {return move full;}
+        return full.substring(0,slash);
+    }
+    public const function get_content_subtype():String {
+        let full=self.get_content_type();
+        let slash=full.find_byte(47);
+        if slash<0 {return String.from("");}
+        return full.substring(slash+1,full.length());
+    }
+    // Parameter of Content-Type (boundary, charset, name, ...).
+    public const function get_param(name:string):Option<String> {
+        let header=self.get_header("Content-Type");
+        if header.is_none() {return none<String>();}
+        let value=header.take();
+        return pyi_email_param(value.to_string(),name);
+    }
+    public const function get_boundary():Option<String> {
+        return self.get_param("boundary");
+    }
+    public const function get_charset():Option<String> {
+        return self.get_param("charset");
+    }
+    public const function is_multipart():bool {
+        let maintype=self.get_content_maintype();
+        return maintype.equals_text("multipart");
+    }
+    public const function get_filename():Option<String> {
+        let disposition=self.get_header("Content-Disposition");
+        if disposition.is_some() {
+            let value=disposition.take();
+            let found=pyi_email_param(value.to_string(),"filename");
+            if found.is_some() {return move found;}
+        }
+        return self.get_param("name");
+    }
+    // Body decoded per Content-Transfer-Encoding. Unknown
+    // encodings are err 2 (Python would return the raw payload
+    // with a defect; we surface it instead).
+    public const function get_payload_decoded():Result<String,int> {
+        let header=self.get_header("Content-Transfer-Encoding");
+        let encoding="7bit";
+        if header.is_some() {
+            let value=header.take();
+            encoding=pyi_ascii_lower(
+                pyi_trim(value.to_string()));
+        }
+        if self.body.find_byte(0)>=0
+            && (encoding=="base64"
+                || encoding=="quoted-printable") {
+            return Result<String,int>.err(2);
+        }
+        if encoding=="base64" {
+            return email_base64_decode_body(
+                self.body.to_string());
+        }
+        if encoding=="quoted-printable" {
+            return email_quoted_printable_decode(
+                self.body.to_string());
+        }
+        if encoding=="7bit" || encoding=="8bit"
+            || encoding=="binary" || encoding=="" {
+            return Result<String,int>.ok(self.body.clone());
+        }
+        return Result<String,int>.err(2);
+    }
+    public function set_payload_base64(data:String):void {
+        self.replace_header("Content-Transfer-Encoding","base64");
+        self.set_payload(email_base64_encode_body(move data));
+    }
+    public function set_payload_quoted_printable(data:String):void {
+        self.replace_header("Content-Transfer-Encoding",
+                            "quoted-printable");
+        self.set_payload(
+            email_quoted_printable_encode(move data));
+    }
+    // Split a multipart body into part messages (one level;
+    // call again on a part to descend, or use walk()).
+    // Preamble and epilogue are ignored; a missing closing
+    // delimiter still yields the final part, as in Python.
+    public const function get_parts():Result<Vector<PyEmailMessage>,int> {
+        if !self.is_multipart() {
+            return Result<Vector<PyEmailMessage>,int>.err(3);
+        }
+        let boundary_opt=self.get_boundary();
+        if boundary_opt.is_none() {
+            return Result<Vector<PyEmailMessage>,int>.err(3);
+        }
+        let boundary_owned=boundary_opt.take();
+        let boundary=boundary_owned.to_string();
+        if len(boundary)==0 {
+            return Result<Vector<PyEmailMessage>,int>.err(3);
+        }
+        let parts=Vector<PyEmailMessage>();
+        let n=self.body.length();
+        let pos:long long=0;
+        let part_begin:long long=-1;
+        let saw_delimiter=false;
+        while pos<=n {
+            let line_end=pos;
+            while line_end<n && self.body.byte_at(line_end)!=10 {
+                line_end=line_end+1;
+            }
+            let content_end=line_end;
+            if content_end>pos
+                && self.body.byte_at(content_end-1)==13 {
+                content_end=content_end-1;
+            }
+            let line_owned=self.body.substring(pos,content_end);
+            let line="";
+            if line_owned.find_byte(0)<0 {
+                line=pyi_trim(line_owned.to_string());
+            }
+            let is_delim=false;
+            let is_close=false;
+            if pyi_starts_with(line,"--") {
+                let rest=substr(line,2,(long long)len(line));
+                if rest==boundary {is_delim=true;}
+                if pyi_starts_with(rest,boundary)
+                    && substr(rest,(long long)len(boundary),
+                              (long long)len(rest))=="--" {
+                    is_delim=true;
+                    is_close=true;
+                }
+            }
+            if is_delim {
+                saw_delimiter=true;
+                if part_begin>=0 {
+                    let segment_end=pos;
+                    // The CRLF before a delimiter is the
+                    // delimiter's, not the part's.
+                    if segment_end>part_begin
+                        && self.body.byte_at(segment_end-1)==10 {
+                        segment_end=segment_end-1;
+                        if segment_end>part_begin
+                            && self.body.byte_at(segment_end-1)==13 {
+                            segment_end=segment_end-1;
+                        }
+                    }
+                    let segment=self.body.substring(
+                        part_begin,segment_end);
+                    let parsed=email_message_from_string_owned(
+                        move segment);
+                    if parsed.is_err() {
+                        return Result<Vector<PyEmailMessage>,int>.err(
+                            parsed.unwrap_err());
+                    }
+                    parts.push(parsed.take());
+                }
+                if is_close {
+                    return Result<Vector<PyEmailMessage>,int>.ok(
+                        move parts);
+                }
+                part_begin=line_end+1;
+                if part_begin>n {part_begin=n;}
+            }
+            if line_end>=n {break;}
+            pos=line_end+1;
+        }
+        if !saw_delimiter {
+            return Result<Vector<PyEmailMessage>,int>.err(3);
+        }
+        if part_begin>=0 && part_begin<n {
+            let segment=self.body.substring(part_begin,n);
+            let parsed=email_message_from_string_owned(move segment);
+            if parsed.is_err() {
+                return Result<Vector<PyEmailMessage>,int>.err(
+                    parsed.unwrap_err());
+            }
+            parts.push(parsed.take());
+        }
+        return Result<Vector<PyEmailMessage>,int>.ok(move parts);
+    }
+    // Python msg.walk(): self, then parts depth-first. A part
+    // that fails to split is yielded as a leaf.
+    public const function walk():Vector<PyEmailMessage> {
+        return self.walk_depth(0);
+    }
+    private const function walk_depth(depth:long long):Vector<PyEmailMessage> {
+        let out=Vector<PyEmailMessage>();
+        out.push(self.clone());
+        if depth>=32 || !self.is_multipart() {
+            return move out;
+        }
+        let parts_result=self.get_parts();
+        if parts_result.is_err() {return move out;}
+        let parts=parts_result.take();
+        while parts.length()>0 {
+            let part=parts.remove(0);
+            let sub=part.walk_depth(depth+1);
+            while sub.length()>0 {out.push(sub.remove(0));}
+        }
+        return move out;
+    }
+    public const function to_string():String {
+        let out=String();
+        for i in range(0,self.names.length()) {
+            out.append(self.names.at(i));
+            out.append(": ");
+            out.append(self.values.at(i));
+            out.append("\r\n");
+        }
+        out.append("\r\n");
+        out.append_owned(self.body.clone());
+        return move out;
+    }
+}
+
+function email_message():PyEmailMessage {return PyEmailMessage();}
+
+function pyi_email_valid_header_name(text:string):bool {
+    let n=(long long)len(text);
+    if n==0 {return false;}
+    for i in range(0,n) {
+        let b=text[i];
+        if b<33 || b>126 || b==58 {return false;}
+    }
+    return true;
+}
+function email_message_from_string(text:string):Result<PyEmailMessage,int> {
+    return email_message_from_string_owned(String.from(text));
+}
+function email_message_from_string_owned(data:String):Result<PyEmailMessage,int> {
+    if data.length()>67108864 {
+        return Result<PyEmailMessage,int>.err(1);
+    }
+    let msg=PyEmailMessage();
+    let n=data.length();
+    let pos:long long=0;
+    let body_begin=n;
+    while pos<n {
+        let line_end=pos;
+        while line_end<n && data.byte_at(line_end)!=10 {
+            line_end=line_end+1;
+        }
+        let content_end=line_end;
+        if content_end>pos && data.byte_at(content_end-1)==13 {
+            content_end=content_end-1;
+        }
+        let next=line_end+1;
+        if next>n {next=n;}
+        if content_end==pos {
+            // Blank line: body follows.
+            body_begin=next;
+            break;
+        }
+        let first=data.byte_at(pos);
+        if (first==32 || first==9) && msg.header_count()>0 {
+            // Folded continuation: join with one space.
+            let line_owned=data.substring(pos,content_end);
+            let folded=pyi_trim(line_owned.to_string());
+            let last=msg.header_count()-1;
+            let old=msg.header_value_at(last);
+            let joined=String();
+            joined.append_owned(move old);
+            if joined.length()>0 && len(folded)>0 {
+                joined.append(" ");
+            }
+            joined.append(folded);
+            msg.set_header_value_at(last,joined.to_string());
+            pos=next;
+            continue;
+        }
+        // A header line is Name: value with a printable name
+        // and no NUL; anything else starts the body (Python).
+        let colon:long long=-1;
+        let has_nul=false;
+        for i in range(pos,content_end) {
+            let b=data.byte_at(i);
+            if b==0 {has_nul=true;}
+            if b==58 && colon<0 {colon=i;}
+        }
+        if has_nul || colon<=pos {
+            body_begin=pos;
+            break;
+        }
+        let name_owned=data.substring(pos,colon);
+        let name=name_owned.to_string();
+        if !pyi_email_valid_header_name(name) {
+            body_begin=pos;
+            break;
+        }
+        let value_owned=data.substring(colon+1,content_end);
+        msg.add_header(name,pyi_trim(value_owned.to_string()));
+        pos=next;
+        if pos>=n {body_begin=n;}
+    }
+    if body_begin<n {
+        msg.set_payload(data.substring(body_begin,n));
+    }
+    return Result<PyEmailMessage,int>.ok(move msg);
+}
+
+// ---- transfer encodings ----
+function email_base64_encode_body(data:String):String {
+    let encoded=base64_b64encode(move data);
+    let out=String();
+    let i:long long=0;
+    while i<encoded.length() {
+        let end=i+76;
+        if end>encoded.length() {end=encoded.length();}
+        out.append_owned(encoded.substring(i,end));
+        out.append("\r\n");
+        i=end;
+    }
+    return move out;
+}
+function email_base64_decode_body(text:string):Result<String,int> {
+    // base64_b64decode already discards non-alphabet bytes
+    // (newlines included), matching Python's validate=False.
+    let decoded=base64_b64decode(text);
+    if decoded.is_err() {return Result<String,int>.err(2);}
+    return move decoded;
+}
+function email_quoted_printable_decode(text:string):Result<String,int> {
+    let out=String();
+    let n=(long long)len(text);
+    let i:long long=0;
+    while i<n {
+        let b=text[i];
+        if b!=61 {out.append_byte(b);i=i+1;continue;}
+        // Soft line break.
+        if i+1<n && text[i+1]==10 {i=i+2;continue;}
+        if i+2<n && text[i+1]==13 && text[i+2]==10 {
+            i=i+3;
+            continue;
+        }
+        if i+2>=n {return Result<String,int>.err(2);}
+        let hi=pyi_hex_value(text[i+1]);
+        let lo=pyi_hex_value(text[i+2]);
+        if hi<0 || lo<0 {return Result<String,int>.err(2);}
+        out.append_byte((unsigned char)(hi*16+lo));
+        i=i+3;
+    }
+    return Result<String,int>.ok(move out);
+}
+function email_quoted_printable_encode(data:String):String {
+    // Printable ASCII literal except '='; space/tab literal
+    // unless trailing; everything else =XX; lines wrapped at
+    // 76 with soft breaks; LF/CRLF become CRLF.
+    let out=String();
+    let col:long long=0;
+    let n=data.length();
+    let i:long long=0;
+    while i<n {
+        let b=data.byte_at(i);
+        if b==13 || b==10 {
+            if b==13 && i+1<n && data.byte_at(i+1)==10 {
+                i=i+1;
+            }
+            out.append("\r\n");
+            col=0;
+            i=i+1;
+            continue;
+        }
+        let token=String();
+        let trailing_ws=(b==32 || b==9)
+            && (i+1>=n || data.byte_at(i+1)==10
+                || data.byte_at(i+1)==13);
+        if b>=33 && b<=126 && b!=61 {
+            token.append_byte(b);
+        }else {
+            if (b==32 || b==9) && !trailing_ws {
+                token.append_byte(b);
+            }else {
+                token.append_byte(61);
+                let hex=pyi_hex_upper((unsigned long long)b,2);
+                token.append_owned(move hex);
+            }
+        }
+        if col+token.length()>75 {
+            out.append("=\r\n");
+            col=0;
+            // A space that would now start a line is fine, but
+            // one left at the previous line end was encoded
+            // above only when trailing in the input; re-check
+            // is unnecessary for validity of the result.
+        }
+        col=col+token.length();
+        out.append_owned(move token);
+        i=i+1;
+    }
+    return move out;
+}
+
+// ---- building multipart ----
+function pyi_email_valid_boundary(boundary:string):bool {
+    let n=(long long)len(boundary);
+    if n==0 || n>70 {return false;}
+    if boundary[n-1]==32 {return false;}
+    for i in range(0,n) {
+        let b=boundary[i];
+        if pyi_is_alnum(b) {continue;}
+        if b==39 || b==40 || b==41 || b==43 || b==95
+            || b==44 || b==45 || b==46 || b==47 || b==58
+            || b==61 || b==63 || b==32 {continue;}
+        return false;
+    }
+    return true;
+}
+// Body text for a multipart message with the given boundary.
+function email_build_multipart_body(boundary:string,
+                                    parts:Vector<PyEmailMessage>):Result<String,int> {
+    if !pyi_email_valid_boundary(boundary) {
+        return Result<String,int>.err(3);
+    }
+    let out=String();
+    while parts.length()>0 {
+        let part=parts.remove(0);
+        out.append("--");
+        out.append(boundary);
+        out.append("\r\n");
+        let text=part.to_string();
+        out.append_owned(text.clone());
+        if text.length()<2
+            || text.byte_at(text.length()-2)!=13
+            || text.byte_at(text.length()-1)!=10 {
+            out.append("\r\n");
+        }
+    }
+    out.append("--");
+    out.append(boundary);
+    out.append("--\r\n");
+    return Result<String,int>.ok(move out);
+}
+function email_make_multipart(boundary:string,
+                              parts:Vector<PyEmailMessage>):Result<PyEmailMessage,int> {
+    let body=email_build_multipart_body(boundary,move parts);
+    if body.is_err() {
+        return Result<PyEmailMessage,int>.err(body.unwrap_err());
+    }
+    let msg=PyEmailMessage();
+    msg.add_header("MIME-Version","1.0");
+    let content_type=String.from("multipart/mixed; boundary=\"");
+    content_type.append(boundary);
+    content_type.append("\"");
+    msg.add_header("Content-Type",content_type.to_string());
+    msg.set_payload(body.take());
+    return Result<PyEmailMessage,int>.ok(move msg);
+}
+
+// ---- email.utils subset ----
+function email_utils_formataddr(name:string,addr:string):String {
+    if len(name)==0 {return String.from(addr);}
+    let needs_quote=false;
+    for i in range(0,(long long)len(name)) {
+        let b=name[i];
+        if b<32 || b>=127 || b==40 || b==41 || b==60 || b==62
+            || b==91 || b==93 || b==58 || b==59 || b==64
+            || b==92 || b==44 || b==46 || b==34 {
+            needs_quote=true;
+        }
+    }
+    let out=String();
+    if needs_quote {
+        out.append_byte(34);
+        for i in range(0,(long long)len(name)) {
+            let b=name[i];
+            if b==34 || b==92 {out.append_byte(92);}
+            out.append_byte(b);
+        }
+        out.append_byte(34);
+    }else {
+        out.append(name);
+    }
+    out.append(" <");
+    out.append(addr);
+    out.append(">");
+    return move out;
+}
+function email_utils_parseaddr(text:string):PyEmailAddress {
+    let n=(long long)len(text);
+    let lt=pyi_find(text,"<",0);
+    let gt=pyi_find(text,">",0);
+    if lt>=0 && gt>lt {
+        let addr=pyi_trim(substr(text,lt+1,gt));
+        let name=pyi_trim(substr(text,0,lt));
+        if len(name)>=2 && name[0]==34
+            && name[len(name)-1]==34 {
+            let inner=substr(name,1,(long long)len(name)-1);
+            let out=String();
+            let i:long long=0;
+            while i<(long long)len(inner) {
+                if inner[i]==92 && i+1<(long long)len(inner) {
+                    i=i+1;
+                }
+                out.append_byte(inner[i]);
+                i=i+1;
+            }
+            return PyEmailAddress(out.to_string(),addr);
+        }
+        return PyEmailAddress(name,addr);
+    }
+    // No angle brackets: the token containing '@' is the
+    // address, the rest (minus comments) is the name.
+    let cleaned=String();
+    let depth:long long=0;
+    for i in range(0,n) {
+        let b=text[i];
+        if b==40 {depth=depth+1;continue;}
+        if b==41 {
+            if depth>0 {depth=depth-1;}
+            continue;
+        }
+        if depth==0 {cleaned.append_byte(b);}
+    }
+    let flat=cleaned.to_string();
+    let words=pyi_email_split_words(flat);
+    let addr="";
+    let name=String();
+    for i in range(0,words.length()) {
+        let word=words.at(i);
+        if len(word)==0 {continue;}
+        if pyi_find(word,"@",0)>=0 && len(addr)==0 {
+            addr=word;
+        }else {
+            if name.length()>0 {name.append(" ");}
+            name.append(word);
+        }
+    }
+    return PyEmailAddress(name.to_string(),addr);
+}
+function pyi_email_split_words(text:string):Vector<string> {
+    let out=Vector<string>();
+    let n=(long long)len(text);
+    let begin:long long=0;
+    for i in range(0,n) {
+        if pyi_is_space(text[i]) {
+            out.push(substr(text,begin,i));
+            begin=i+1;
+        }
+    }
+    out.push(substr(text,begin,n));
+    return move out;
+}
+// Deterministic make_msgid: Python mixes time/pid/random; here
+// the caller supplies the unique part (idstring), so the same
+// inputs always give the same Message-ID. Characters that
+// cannot appear are dropped; empty parts get fixed defaults.
+function email_utils_make_msgid(idstring:string,
+                                domain:string):String {
+    let unique=String();
+    for i in range(0,(long long)len(idstring)) {
+        let b=idstring[i];
+        if pyi_is_alnum(b) || b==46 || b==45 || b==95 {
+            unique.append_byte(b);
+        }
+    }
+    if unique.length()==0 {unique.append("Nox");}
+    let host=pyi_trim(domain);
+    if len(host)==0 {host="localhost";}
+    let out=String.from("<");
+    out.append_owned(move unique);
+    out.append("@");
+    out.append(host);
+    out.append(">");
+    return move out;
+}
+function pyi_email_floor_div(a:long long,b:long long):long long {
+    let q=a/b;
+    if a%b!=0 && ((a<0)!=(b<0)) {q=q-1;}
+    return q;
+}
+function pyi_email_weekday_name(day:long long):string {
+    if day==0 {return "Sun";}
+    if day==1 {return "Mon";}
+    if day==2 {return "Tue";}
+    if day==3 {return "Wed";}
+    if day==4 {return "Thu";}
+    if day==5 {return "Fri";}
+    return "Sat";
+}
+function pyi_email_month_name(month:long long):string {
+    if month==1 {return "Jan";}
+    if month==2 {return "Feb";}
+    if month==3 {return "Mar";}
+    if month==4 {return "Apr";}
+    if month==5 {return "May";}
+    if month==6 {return "Jun";}
+    if month==7 {return "Jul";}
+    if month==8 {return "Aug";}
+    if month==9 {return "Sep";}
+    if month==10 {return "Oct";}
+    if month==11 {return "Nov";}
+    return "Dec";
+}
+function pyi_email_pad2(value:long long):String {
+    let out=String();
+    if value<10 {out.append("0");}
+    out.append_owned(pyi_i64_text(value));
+    return move out;
+}
+// RFC 5322 date for an epoch second at a fixed UTC offset:
+// "Thu, 01 Jan 1970 00:00:00 +0000". Python formatdate() with
+// no offset uses local time and prints -0000 for naive UTC;
+// here the offset is explicit, so 0 prints +0000.
+function email_utils_formatdate(epoch:long long,
+                                offset_minutes:long long):String {
+    let local=epoch+offset_minutes*60;
+    let days=pyi_email_floor_div(local,86400);
+    let secs=local-days*86400;
+    // Civil from days (Howard Hinnant's algorithm).
+    let z=days+719468;
+    let era=pyi_email_floor_div(z,146097);
+    let doe=z-era*146097;
+    let yoe=(doe-doe/1460+doe/36524-doe/146096)/365;
+    let year=yoe+era*400;
+    let doy=doe-(365*yoe+yoe/4-yoe/100);
+    let mp=(5*doy+2)/153;
+    let day=doy-(153*mp+2)/5+1;
+    let month=mp+3;
+    if mp>=10 {month=mp-9;}
+    if month<=2 {year=year+1;}
+    let weekday=(days+4)%7;
+    if weekday<0 {weekday=weekday+7;}
+    let out=String();
+    out.append(pyi_email_weekday_name(weekday));
+    out.append(", ");
+    out.append_owned(pyi_email_pad2(day));
+    out.append(" ");
+    out.append(pyi_email_month_name(month));
+    out.append(" ");
+    let year_text=pyi_i64_text(year);
+    if year_text.length()<4 {
+        out.append_repeat("0",4-year_text.length());
+    }
+    out.append_owned(move year_text);
+    out.append(" ");
+    out.append_owned(pyi_email_pad2(secs/3600));
+    out.append(":");
+    out.append_owned(pyi_email_pad2((secs%3600)/60));
+    out.append(":");
+    out.append_owned(pyi_email_pad2(secs%60));
+    out.append(" ");
+    if offset_minutes<0 {out.append("-");}
+    else {out.append("+");}
+    let magnitude=offset_minutes;
+    if magnitude<0 {magnitude=-magnitude;}
+    out.append_owned(pyi_email_pad2(magnitude/60));
+    out.append_owned(pyi_email_pad2(magnitude%60));
+    return move out;
+}
+function email_utils_formatdate_utc(epoch:long long):String {
+    return email_utils_formatdate(epoch,0);
+}

@@ -1,0 +1,844 @@
+// SPDX-License-Identifier: MIT
+import "regex_unicode_core.nx";
+
+// Unicode regex Pike VM: URegexMatch and the compiled
+// UnicodeRegex program with its thread-list
+// simulation, plus replacement expansion. Split from
+// std/regex_unicode.nx for the 1,200-line file cap;
+// import "std/regex_unicode.nx" for the full surface
+// (the design contract is documented there). This
+// file is not a standalone entry point, though
+// importing it directly also works.
+
+class URegexMatch {
+    private let text:String;
+    public let start:long long;
+    public let end:long long;
+    public let cp_start:long long;
+    public let cp_end:long long;
+    private let slots:Vector<long long>;
+    private let offsets:Vector<long long>;
+    // Group names as one '|'-joined blob (segment i
+    // is group i's name, empty when unnamed):
+    // Vector<String> elements are move-only and
+    // cannot be read in place.
+    private let names:String;
+    public constructor(text:String,start:long long,
+            end:long long,cp_start:long long,cp_end:long long,
+            slots:Vector<long long>,
+            offsets:Vector<long long>,
+            names:String) {
+        self.text=move text;
+        self.start=start;
+        self.end=end;
+        self.cp_start=cp_start;
+        self.cp_end=cp_end;
+        self.slots=move slots;
+        self.offsets=move offsets;
+        self.names=move names;
+    }
+    public const function clone():URegexMatch {
+        return URegexMatch(self.text.clone(),self.start,
+            self.end,self.cp_start,self.cp_end,
+            self.slots.clone(),self.offsets.clone(),
+            self.names.clone());
+    }
+    public const function group0():String {
+        return self.text.substring(self.start,self.end);
+    }
+    public const function group(i:long long):Option<String> {
+        if i<0 || i*2+1>=self.slots.length() {
+            return none<String>();
+        }
+        let lo=self.slots.at(i*2);
+        let hi=self.slots.at(i*2+1);
+        if lo<0 || hi<0 {return none<String>();}
+        return some<String>(self.text.substring(
+            self.offsets.at(lo),self.offsets.at(hi)));
+    }
+    // Byte-offset span, (-1,-1) when the group did not
+    // participate or i is out of range.
+    public const function span(i:long long):Vector<long long> {
+        let out=Vector<long long>();
+        if i<0 || i*2+1>=self.slots.length()
+                || self.slots.at(i*2)<0 {
+            out.push(-1);out.push(-1);
+            return move out;
+        }
+        out.push(self.offsets.at(self.slots.at(i*2)));
+        out.push(self.offsets.at(self.slots.at(i*2+1)));
+        return move out;
+    }
+    // Codepoint-offset span (Python re comparable).
+    public const function span_cp(i:long long)
+            :Vector<long long> {
+        let out=Vector<long long>();
+        if i<0 || i*2+1>=self.slots.length() {
+            out.push(-1);out.push(-1);
+            return move out;
+        }
+        out.push(self.slots.at(i*2));
+        out.push(self.slots.at(i*2+1));
+        return move out;
+    }
+    public const function group_index(name:string):long long {
+        return ure_blob_name_index(self.names.clone(),name);
+    }
+    public const function group_named(name:string)
+            :Option<String> {
+        let i=self.group_index(name);
+        if i<0 {return none<String>();}
+        return self.group(i);
+    }
+    public const function group_name(i:long long)
+            :Option<String> {
+        if i<0 {return none<String>();}
+        let segment=ure_blob_segment(self.names.clone(),i);
+        if segment.length()==0 {return none<String>();}
+        return some<String>(move segment);
+    }
+}
+
+// Instruction kinds: 0 char(argument=codepoint)
+// 1 any 2 class(argument=id) 3 split(nxt preferred,
+// alt other) 4 save(argument=slot) 5 bol 6 eol 7 bola
+// 8 eola 9 wordb(argument=negate) 10 match. Every
+// instruction also carries the flags in scope where it
+// was parsed (inline flag groups), so (?i) and friends
+// are per-instruction, not global.
+class UnicodeRegex {
+    private let prog_kind:Vector<long long>;
+    private let prog_arg:Vector<long long>;
+    private let prog_nxt:Vector<long long>;
+    private let prog_alt:Vector<long long>;
+    private let prog_flags:Vector<long long>;
+    private let class_off:Vector<long long>;
+    private let class_len:Vector<long long>;
+    private let class_neg:Vector<long long>;
+    private let range_lo:Vector<long long>;
+    private let range_hi:Vector<long long>;
+    private let flags:long long;
+    private let group_count:long long;
+    private let group_names:String;
+    private let start_pc:long long;
+    private let pattern_text:String;
+    private let tables:UreTables;
+    private let unknown_script:long long;
+    private let error:long long;
+    // Pike VM state (one search at a time per instance).
+    private let cur_cps:Vector<long long>;
+    private let list0_pc:Vector<long long>;
+    private let list0_slots:Vector<long long>;
+    private let list1_pc:Vector<long long>;
+    private let list1_slots:Vector<long long>;
+    private let visited:Vector<long long>;
+    private let scratch_pc:Vector<long long>;
+    private let scratch_slots:Vector<long long>;
+    private let scratch_cur:Vector<long long>;
+    private let gen_value:long long;
+    private let list_gen:long long;
+    public constructor(kind:Vector<long long>,
+            argument:Vector<long long>,nxt:Vector<long long>,
+            alt:Vector<long long>,pflags:Vector<long long>,
+            coff:Vector<long long>,clen:Vector<long long>,
+            cneg:Vector<long long>,rlo:Vector<long long>,
+            rhi:Vector<long long>,flags:long long,
+            groups:long long,names:String,start:long long,
+            pattern:String) {
+        self.prog_kind=move kind;
+        self.prog_arg=move argument;
+        self.prog_nxt=move nxt;
+        self.prog_alt=move alt;
+        self.prog_flags=move pflags;
+        self.class_off=move coff;
+        self.class_len=move clen;
+        self.class_neg=move cneg;
+        self.range_lo=move rlo;
+        self.range_hi=move rhi;
+        self.flags=flags;
+        self.group_count=groups;
+        self.group_names=move names;
+        self.start_pc=start;
+        self.pattern_text=move pattern;
+        self.tables=UreTables.create();
+        self.unknown_script=ure_name_index(
+            ure_script_names(),
+            String.from("Unknown"));
+        self.error=0;
+        self.cur_cps=Vector<long long>();
+        self.list0_pc=Vector<long long>();
+        self.list0_slots=Vector<long long>();
+        self.list1_pc=Vector<long long>();
+        self.list1_slots=Vector<long long>();
+        self.visited=Vector<long long>();
+        self.scratch_pc=Vector<long long>();
+        self.scratch_slots=Vector<long long>();
+        self.scratch_cur=Vector<long long>();
+        self.gen_value=0;
+        self.list_gen=0;
+    }
+    public const function groups():long long {
+        return self.group_count;
+    }
+    public const function program_size():long long {
+        return self.prog_kind.length();
+    }
+    public const function pattern():String {
+        return self.pattern_text.clone();
+    }
+    public const function last_error():long long {
+        return self.error;
+    }
+    public const function group_index(name:string):long long {
+        return ure_blob_name_index(self.group_names.clone(),
+            name);
+    }
+    public const function group_name(i:long long)
+            :Option<String> {
+        if i<0 {return none<String>();}
+        let segment=ure_blob_segment(
+            self.group_names.clone(),i);
+        if segment.length()==0 {return none<String>();}
+        return some<String>(move segment);
+    }
+    // One class item against one codepoint. Items with
+    // lo>=0 are literal ranges; lo<0 encodes a property
+    // item: code=-lo, type=code/10000 (1 category,
+    // 2 script, 3 derived, 4 perl class), id and negate
+    // packed below it (see UreCompiler.add_property).
+    private const function item_matches(lo:long long,
+            hi:long long,cp:long long):bool {
+        if lo>=0 {return cp>=lo && cp<=hi;}
+        let code=-lo;
+        let kind=code/10000;
+        let rest=code%10000;
+        let negate=rest%2;
+        let id=rest/2;
+        let matched=false;
+        if kind==1 {
+            // Category id 0..29, or 30+major (L M N P S Z C
+            // in that order).
+            let cat=self.tables.category_id(cp);
+            if id<30 {
+                matched=cat==id;
+            }else {
+                matched=ure_category_major(cat)==id-30;
+            }
+        }
+        if kind==2 {
+            let script=self.tables.script_id(cp);
+            if script<0 {script=self.unknown_script;}
+            matched=script==id;
+        }
+        if kind==3 {
+            matched=self.tables.in_prop(id+3,cp);
+        }
+        if kind==4 {
+            // Perl classes: 0 digit 1 word 2 space,
+            // 3/4/5 the ASCII variants.
+            if id<3 {
+                matched=self.tables.in_prop(id,cp);
+            }
+            if id==3 {matched=cp>=48 && cp<=57;}
+            if id==4 {
+                matched=(cp>=65 && cp<=90)
+                    || (cp>=97 && cp<=122)
+                    || (cp>=48 && cp<=57) || cp==95;
+            }
+            if id==5 {
+                matched=cp==32 || cp==9 || cp==10 || cp==13
+                    || cp==11 || cp==12;
+            }
+        }
+        if negate!=0 {return !matched;}
+        return matched;
+    }
+    private const function class_matches_one(id:long long,
+            cp:long long):bool {
+        let off=self.class_off.at(id);
+        let count=self.class_len.at(id);
+        for k in range(0,count) {
+            if self.item_matches(self.range_lo.at(off+k),
+                    self.range_hi.at(off+k),cp) {
+                return true;
+            }
+        }
+        return false;
+    }
+    private const function class_matches(id:long long,
+            cp:long long,flags:long long):bool {
+        let matched=self.class_matches_one(id,cp);
+        if !matched && (flags&2)!=0 {
+            // Simple-fold equivalence: the folded form and
+            // every codepoint folding to it are candidates.
+            let folded=self.tables.fold(cp);
+            if folded!=cp {
+                matched=self.class_matches_one(id,folded);
+            }
+            if !matched {
+                let members=self.tables.fold_members(folded);
+                for k in range(0,members.length()) {
+                    if members.at(k)==cp {continue;}
+                    if self.class_matches_one(id,
+                            members.at(k)) {
+                        matched=true;
+                        break;
+                    }
+                }
+            }
+        }
+        if self.class_neg.at(id)!=0 {return !matched;}
+        return matched;
+    }
+    private const function char_matches(want:long long,
+            cp:long long,flags:long long):bool {
+        if cp==want {return true;}
+        if (flags&2)!=0 {
+            return self.tables.fold(cp)
+                ==self.tables.fold(want);
+        }
+        return false;
+    }
+    private const function is_word_at(pos:long long,
+            flags:long long):bool {
+        if pos<0 || pos>=self.cur_cps.length() {
+            return false;
+        }
+        let cp=self.cur_cps.at(pos);
+        if (flags&256)!=0 {
+            return (cp>=65 && cp<=90) || (cp>=97 && cp<=122)
+                || (cp>=48 && cp<=57) || cp==95;
+        }
+        return self.tables.in_prop(1,cp);
+    }
+    private const function assert_holds(kind:long long,
+            argument:long long,flags:long long,
+            pos:long long):bool {
+        let n=self.cur_cps.length();
+        if kind==5 {
+            if pos==0 {return true;}
+            return (flags&8)!=0 && pos>0
+                && self.cur_cps.at(pos-1)==10;
+        }
+        if kind==6 {
+            if pos==n {return true;}
+            if pos<n && self.cur_cps.at(pos)==10 {
+                if pos+1==n {return true;}
+                return (flags&8)!=0;
+            }
+            return false;
+        }
+        if kind==7 {return pos==0;}
+        if kind==8 {return pos==n;}
+        // Python: neither \b nor \B matches the empty
+        // string (both sides absent); elsewhere \B is
+        // exactly not-\b.
+        if n==0 {return false;}
+        let before=self.is_word_at(pos-1,flags);
+        let after=self.is_word_at(pos,flags);
+        let is_boundary=before!=after;
+        if argument!=0 {is_boundary=!is_boundary;}
+        return is_boundary;
+    }
+    // Epsilon closure, iterative with an explicit stack,
+    // deduplicated by generation stamp: at most
+    // program_size threads per input position.
+    private function add_thread(list_id:long long,pc:long long,
+            pos:long long,slots:Vector<long long>):void {
+        let stride=(self.group_count+1)*2;
+        // Scratch stacks are reused across calls (this
+        // method is not reentrant): allocating them per
+        // thread step dominated catastrophic-pattern time.
+        self.scratch_pc.clear();
+        self.scratch_slots.clear();
+        self.scratch_cur.clear();
+        for k in range(0,stride) {self.scratch_cur.push(-1);}
+        self.scratch_pc.push(pc);
+        for k in range(0,stride) {
+            self.scratch_slots.push(slots.at(k));
+        }
+        while self.scratch_pc.length()>0 {
+            let cur_pc=self.scratch_pc.pop();
+            let k=stride-1;
+            while k>=0 {
+                self.scratch_cur.set(k,
+                    self.scratch_slots.pop());
+                k=k-1;
+            }
+            if self.visited.at(cur_pc)==self.gen_value {
+                continue;
+            }
+            self.visited.set(cur_pc,self.gen_value);
+            let kind=self.prog_kind.at(cur_pc);
+            let argument=self.prog_arg.at(cur_pc);
+            if kind==3 {
+                self.scratch_pc.push(self.prog_alt.at(cur_pc));
+                for j in range(0,stride) {
+                    self.scratch_slots.push(self.scratch_cur.at(j));
+                }
+                self.scratch_pc.push(self.prog_nxt.at(cur_pc));
+                for j in range(0,stride) {
+                    self.scratch_slots.push(self.scratch_cur.at(j));
+                }
+                continue;
+            }
+            if kind==4 {
+                self.scratch_cur.set(argument,pos);
+                self.scratch_pc.push(self.prog_nxt.at(cur_pc));
+                for j in range(0,stride) {
+                    self.scratch_slots.push(self.scratch_cur.at(j));
+                }
+                continue;
+            }
+            if kind>=5 && kind<=9 {
+                if self.assert_holds(kind,argument,
+                        self.prog_flags.at(cur_pc),pos) {
+                    self.scratch_pc.push(self.prog_nxt.at(cur_pc));
+                    for j in range(0,stride) {
+                        self.scratch_slots.push(self.scratch_cur.at(j));
+                    }
+                }
+                continue;
+            }
+            if list_id==0 {
+                self.list0_pc.push(cur_pc);
+                for j in range(0,stride) {
+                    self.list0_slots.push(self.scratch_cur.at(j));
+                }
+            }else {
+                self.list1_pc.push(cur_pc);
+                for j in range(0,stride) {
+                    self.list1_slots.push(self.scratch_cur.at(j));
+                }
+            }
+        }
+    }
+    // Core VM over pre-decoded input. anchored: 0 search,
+    // 1 match at start_cp, 2 fullmatch from start_cp to
+    // the end of the text. Slots are codepoint positions.
+    // forbid_empty: when >= 0, an empty match at exactly
+    // that codepoint position is rejected and the next
+    // priority thread is tried instead. This is the
+    // Python finditer advance rule: after an empty match
+    // at p, the next match may still be non-empty at p
+    // (findall("x*?","x") is ["","x",""]).
+    private function vm_run(text:String,
+            cps:Vector<long long>,offsets:Vector<long long>,
+            start_cp:long long,anchored:long long,
+            forbid_empty:long long)
+            :Option<URegexMatch> {
+        let n=cps.length();
+        self.cur_cps.clear();
+        for i in range(0,n) {self.cur_cps.push(cps.at(i));}
+        if self.visited.length()!=self.prog_kind.length() {
+            self.visited.clear();
+            for i in range(0,self.prog_kind.length()) {
+                self.visited.push(0);
+            }
+            self.gen_value=0;
+        }
+        if self.gen_value>1000000000 {
+            for i in range(0,self.visited.length()) {
+                self.visited.set(i,0);
+            }
+            self.gen_value=0;
+        }
+        let stride=(self.group_count+1)*2;
+        self.list0_pc.clear();
+        self.list0_slots.clear();
+        self.list1_pc.clear();
+        self.list1_slots.clear();
+        self.gen_value=self.gen_value+1;
+        self.list_gen=self.gen_value;
+        let current:long long=0;
+        let have_match=false;
+        let match_end:long long=-1;
+        let matched_slots=Vector<long long>();
+        for k in range(0,stride) {matched_slots.push(-1);}
+        let pos=start_cp;
+        while pos<=n {
+            if (anchored==0 && !have_match) || pos==start_cp {
+                self.gen_value=self.list_gen;
+                let slots=Vector<long long>();
+                for k in range(0,stride) {slots.push(-1);}
+                slots.set(0,pos);
+                self.add_thread(current,self.start_pc,pos,
+                    move slots);
+            }
+            let cur_count=self.list0_pc.length();
+            if current==1 {cur_count=self.list1_pc.length();}
+            if cur_count==0 && (have_match || anchored!=0) {
+                break;
+            }
+            let other=1-current;
+            if other==0 {
+                self.list0_pc.clear();
+                self.list0_slots.clear();
+            }else {
+                self.list1_pc.clear();
+                self.list1_slots.clear();
+            }
+            self.gen_value=self.list_gen+1;
+            let idx:long long=0;
+            while idx<cur_count {
+                let pc:long long=-1;
+                if current==0 {pc=self.list0_pc.at(idx);}
+                else {pc=self.list1_pc.at(idx);}
+                let slots=Vector<long long>();
+                for k in range(0,stride) {
+                    if current==0 {
+                        slots.push(
+                            self.list0_slots.at(idx*stride+k));
+                    }else {
+                        slots.push(
+                            self.list1_slots.at(idx*stride+k));
+                    }
+                }
+                idx=idx+1;
+                let kind=self.prog_kind.at(pc);
+                if kind==10 {
+                    if anchored==2 && pos!=n {continue;}
+                    if pos==forbid_empty
+                            && slots.at(0)==pos {
+                        continue;
+                    }
+                    for k in range(0,stride) {
+                        matched_slots.set(k,slots.at(k));
+                    }
+                    match_end=pos;
+                    have_match=true;
+                    break;
+                }
+                if pos>=n {continue;}
+                let cp=self.cur_cps.at(pos);
+                let flags=self.prog_flags.at(pc);
+                let ok=false;
+                if kind==0 {
+                    ok=self.char_matches(
+                        self.prog_arg.at(pc),cp,flags);
+                }
+                if kind==1 {
+                    ok=cp!=10 || (flags&16)!=0;
+                }
+                if kind==2 {
+                    ok=self.class_matches(
+                        self.prog_arg.at(pc),cp,flags);
+                }
+                if ok {
+                    self.add_thread(other,self.prog_nxt.at(pc),
+                        pos+1,slots.clone());
+                }
+            }
+            current=other;
+            self.list_gen=self.list_gen+1;
+            pos=pos+1;
+        }
+        if !have_match {return none<URegexMatch>();}
+        matched_slots.set(1,match_end);
+        let match_start=matched_slots.at(0);
+        return some<URegexMatch>(URegexMatch(move text,
+            offsets.at(match_start),offsets.at(match_end),
+            match_start,match_end,move matched_slots,
+            offsets.clone(),self.group_names.clone()));
+    }
+    // Decode + run; err 4 on invalid UTF-8 text or a
+    // start offset that is not a codepoint boundary.
+    private function run_checked(text:String,
+            byte_start:long long,anchored:long long)
+            :Result<Option<URegexMatch>,int> {
+        let decoded=ure_decode(text.clone());
+        if !decoded.ok {
+            self.error=4;
+            return Result<Option<URegexMatch>,int>.err(4);
+        }
+        let cps=decoded.cps.clone();
+        let offsets=decoded.offsets.clone();
+        let start_cp:long long=-1;
+        for i in range(0,offsets.length()) {
+            if offsets.at(i)==byte_start {start_cp=i;}
+        }
+        if start_cp<0 {
+            self.error=4;
+            return Result<Option<URegexMatch>,int>.err(4);
+        }
+        self.error=0;
+        return Result<Option<URegexMatch>,int>.ok(
+            self.vm_run(move text,cps.clone(),
+                offsets.clone(),start_cp,
+                anchored,-1));
+    }
+    public function search_checked(text:String)
+            :Result<Option<URegexMatch>,int> {
+        return self.run_checked(move text,0,0);
+    }
+    public function search_from(text:String,start:long long,
+            anchored:long long):Option<URegexMatch> {
+        let begin=start;
+        if begin<0 {begin=0;}
+        if begin>text.length() {
+            self.error=0;
+            return none<URegexMatch>();
+        }
+        let result=self.run_checked(move text,begin,anchored);
+        if result.is_err() {return none<URegexMatch>();}
+        return result.take();
+    }
+    public function search(text:String):Option<URegexMatch> {
+        return self.search_from(move text,0,0);
+    }
+    public function match_at(text:String)
+            :Option<URegexMatch> {
+        return self.search_from(move text,0,1);
+    }
+    public function fullmatch(text:String)
+            :Option<URegexMatch> {
+        return self.search_from(move text,0,2);
+    }
+    public function is_match(text:String):bool {
+        let found=self.search(move text);
+        return found.is_some();
+    }
+    // Python findall shape: one group (named or not)
+    // yields that group (empty when it did not
+    // participate); otherwise whole matches. More than
+    // one group yields whole matches, not tuples
+    // (labelled, same as regex_linear).
+    public function findall(text:String):Vector<String> {
+        let out=Vector<String>();
+        let decoded=ure_decode(text.clone());
+        if !decoded.ok {
+            self.error=4;
+            return move out;
+        }
+        let cps=decoded.cps.clone();
+        let offsets=decoded.offsets.clone();
+        self.error=0;
+        let pos:long long=0;
+        let forbid:long long=-1;
+        while pos<=cps.length() {
+            let found=self.vm_run(text.clone(),cps.clone(),
+                offsets.clone(),pos,0,forbid);
+            if found.is_none() {break;}
+            let m=found.take();
+            if self.group_count==1 {
+                let g=m.group(1);
+                if g.is_some() {out.push(g.take());}
+                else {out.push(String());}
+            }else {
+                out.push(m.group0());
+            }
+            if m.cp_end>m.cp_start {
+                pos=m.cp_end;
+                forbid=-1;
+            }else {
+                pos=m.cp_start;
+                forbid=m.cp_start;
+            }
+        }
+        return move out;
+    }
+    // Replacement template: \1..\9, \g<name>, \g<1>, \\,
+    // \n\r\t, plus the regex_linear $0..$9 / ${name} / $$
+    // forms. An unknown group expands to empty and sets
+    // last_error()==1 (labelled; Python raises).
+    public function sub(repl:string,text:String):String {
+        return self.sub_count(repl,move text,-1);
+    }
+    public function sub_count(repl:string,text:String,
+            count:long long):String {
+        let decoded=ure_decode(text.clone());
+        if !decoded.ok {
+            self.error=4;
+            return move text;
+        }
+        let cps=decoded.cps.clone();
+        let offsets=decoded.offsets.clone();
+        self.error=0;
+        let out=String();
+        let pos:long long=0;
+        let last:long long=0;
+        let forbid:long long=-1;
+        let done:long long=0;
+        while pos<=cps.length() {
+            if count>=0 && done>=count {break;}
+            let found=self.vm_run(text.clone(),cps.clone(),
+                offsets.clone(),pos,0,forbid);
+            if found.is_none() {break;}
+            let m=found.take();
+            out.append_owned(text.substring(
+                offsets.at(last),m.start));
+            let expanded=ure_expand(repl,m.clone());
+            if expanded.is_none() {self.error=1;}
+            else {out.append_owned(expanded.take());}
+            done=done+1;
+            last=m.cp_end;
+            if m.cp_end>m.cp_start {
+                pos=m.cp_end;
+                forbid=-1;
+            }else {
+                pos=m.cp_start;
+                forbid=m.cp_start;
+            }
+        }
+        out.append_owned(text.substring(
+            offsets.at(last),text.length()));
+        return move out;
+    }
+    // Python split shape: participating groups are
+    // included in the result; non-participating groups
+    // are omitted (Python inserts None -- labelled,
+    // same as regex_linear).
+    public function split(text:String):Vector<String> {
+        let out=Vector<String>();
+        let decoded=ure_decode(text.clone());
+        if !decoded.ok {
+            self.error=4;
+            out.push(move text);
+            return move out;
+        }
+        let cps=decoded.cps.clone();
+        let offsets=decoded.offsets.clone();
+        self.error=0;
+        let pos:long long=0;
+        let piece_start:long long=0;
+        let forbid:long long=-1;
+        while pos<=cps.length() {
+            let found=self.vm_run(text.clone(),cps.clone(),
+                offsets.clone(),pos,0,forbid);
+            if found.is_none() {break;}
+            let m=found.take();
+            out.push(text.substring(
+                offsets.at(piece_start),m.start));
+            for g in range(1,self.group_count+1) {
+                let part=m.group(g);
+                if part.is_some() {out.push(part.take());}
+            }
+            piece_start=m.cp_end;
+            if m.cp_end>m.cp_start {
+                pos=m.cp_end;
+                forbid=-1;
+            }else {
+                pos=m.cp_start;
+                forbid=m.cp_start;
+            }
+        }
+        out.push(text.substring(offsets.at(piece_start),
+            text.length()));
+        return move out;
+    }
+}
+
+function ure_expand(repl:string,m:URegexMatch)
+        :Option<String> {
+    let out=String();
+    let n=(long long)len(repl);
+    let i:long long=0;
+    let bad=false;
+    while i<n {
+        let c=(long long)repl[i];
+        if c==36 && i+1<n {
+            let d=(long long)repl[i+1];
+            if d==36 {
+                out.append_byte(36);
+                i=i+2;
+                continue;
+            }
+            if d>=48 && d<=57 {
+                let g=m.group(d-48);
+                if g.is_some() {out.append_owned(g.take());}
+                else {bad=true;}
+                i=i+2;
+                continue;
+            }
+            if (d>=65 && d<=90) || (d>=97 && d<=122)
+                    || d==95 {
+                let j=i+1;
+                let name=String();
+                while j<n {
+                    let b=(long long)repl[j];
+                    let word=(b>=65 && b<=90)
+                        || (b>=97 && b<=122)
+                        || (b>=48 && b<=57) || b==95;
+                    if !word {break;}
+                    name.append_byte(repl[j]);
+                    j=j+1;
+                }
+                let g=m.group_named(name.to_string());
+                if g.is_some() {out.append_owned(g.take());}
+                else {bad=true;}
+                i=j;
+                continue;
+            }
+            if d==123 {
+                let j=i+2;
+                let name=String();
+                while j<n && repl[j]!=125 {
+                    name.append_byte(repl[j]);
+                    j=j+1;
+                }
+                if j<n {
+                    let g=m.group_named(name.to_string());
+                    if g.is_some() {
+                        out.append_owned(g.take());
+                    }else {bad=true;}
+                    i=j+1;
+                    continue;
+                }
+            }
+        }
+        if c==92 && i+1<n {
+            let d=(long long)repl[i+1];
+            if d>=49 && d<=57 {
+                let g=m.group(d-48);
+                if g.is_some() {out.append_owned(g.take());}
+                else {bad=true;}
+                i=i+2;
+                continue;
+            }
+            if d==103 && i+2<n && repl[i+2]==60 {
+                let j=i+3;
+                let name=String();
+                while j<n && repl[j]!=62 {
+                    name.append_byte(repl[j]);
+                    j=j+1;
+                }
+                if j<n {
+                    // \g<1> numeric form.
+                    let numeric=true;
+                    let value:long long=0;
+                    if name.length()==0 {numeric=false;}
+                    for k in range(0,name.length()) {
+                        let b=(long long)name.byte_at(k);
+                        if b<48 || b>57 {numeric=false;}
+                        else {value=value*10+(b-48);}
+                    }
+                    if numeric {
+                        let g=m.group(value);
+                        if g.is_some() {
+                            out.append_owned(g.take());
+                        }else {bad=true;}
+                    }else {
+                        let g=m.group_named(name.to_string());
+                        if g.is_some() {
+                            out.append_owned(g.take());
+                        }else {bad=true;}
+                    }
+                    i=j+1;
+                    continue;
+                }
+            }
+            if d==92 {out.append_byte(92);i=i+2;continue;}
+            if d==110 {out.append_byte(10);i=i+2;continue;}
+            if d==114 {out.append_byte(13);i=i+2;continue;}
+            if d==116 {out.append_byte(9);i=i+2;continue;}
+            bad=true;
+            out.append_byte(repl[i+1]);
+            i=i+2;
+            continue;
+        }
+        out.append_byte(repl[i]);
+        i=i+1;
+    }
+    if bad {return none<String>();}
+    return some<String>(move out);
+}

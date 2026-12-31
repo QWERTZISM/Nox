@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: MIT
+// X25519 key agreement (RFC 7748), pure Nox (0.112 crypto
+// depth). Montgomery ladder over p = 2^255-19 with mask
+// conditional swaps, fixed 255 iterations. Contributory
+// behaviour: an all-zero shared secret (small-order peer
+// public key) is rejected with err 2, never returned.
+// Errors: err 1 invalid key length, err 2 all-zero secret,
+// err 5 RNG unavailable.
+import "../string.nx";
+import "../vector.nx";
+import "../outcome.nx";
+import "bignum.nx";
+import "crypto_rng.nx";
+import "ct.nx";
+import "der.nx";
+
+function x25519_prime():Vector<long long> {
+    let r=bn_from_hex(
+        "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed");
+    if r.is_err() {return bn_zero();}
+    return r.take();
+}
+function x25519_clamp(scalar:String):String {
+    let out=scalar.clone();
+    if out.length()==32 {
+        out.set_byte(0,out.byte_at(0)&248);
+        out.set_byte(31,(out.byte_at(31)&127)|64);
+    }
+    return move out;
+}
+function xi_le_to_bn(data:String):Vector<long long> {
+    let out=bn_zero();
+    let i=data.length()-1;
+    while i>=0 {
+        let next=bn_add_small(bn_mul_small(out.clone(),256),
+            (long long)data.byte_at(i));
+        out.clear();out.extend(move next);
+        i=i-1;
+    }
+    return move out;
+}
+function xi_bn_to_le(value:Vector<long long>,width:long long)
+        :String {
+    let out=String();
+    let cur=value.clone();
+    for i in range(0,width) {
+        out.append_byte((unsigned char)
+            bn_mod_small(cur.clone(),256));
+        let next=bn_div_small(cur.clone(),256);
+        cur.clear();cur.extend(move next);
+    }
+    return move out;
+}
+function x25519(private_key:String,peer_public:String)
+        :Result<String,int> {
+    if private_key.length()!=32 || peer_public.length()!=32 {
+        return Result<String,int>.err(1);
+    }
+    let ctx_r=bn_mont_new(x25519_prime());
+    if ctx_r.is_err() {return Result<String,int>.err(1);}
+    let ctx=ctx_r.take();
+    let clamped=x25519_clamp(private_key.clone());
+    let k=xi_le_to_bn(move clamped);
+    let u_bytes=peer_public.clone();
+    u_bytes.set_byte(31,u_bytes.byte_at(31)&127);
+    let u_plain=xi_le_to_bn(move u_bytes);
+    // x1 = u, x2 = 1, z2 = 0, x3 = u, z3 = 1 (Montgomery form)
+    let x1=ctx.to_mont(u_plain.clone());
+    let x2=ctx.one.clone();
+    let z2=bn_zero();
+    let x3=x1.clone();
+    let z3=ctx.one.clone();
+    let a24=ctx.to_mont(bn_from_long(121665));
+    let swap:long long=0;
+    let t=254;
+    while t>=0 {
+        let k_t:long long=0;
+        if bn_test_bit(k.clone(),t) {k_t=1;}
+        swap=swap^k_t;
+        // Conditional swap (x2,x3) and (z2,z3) by mask.
+        let mask:long long=0;
+        if swap==1 {mask=67108863;}
+        let nx2=ctx.select(mask,x3.clone(),x2.clone());
+        let nx3=ctx.select(mask,x2.clone(),x3.clone());
+        x2.clear();x2.extend(move nx2);
+        x3.clear();x3.extend(move nx3);
+        let nz2=ctx.select(mask,z3.clone(),z2.clone());
+        let nz3=ctx.select(mask,z2.clone(),z3.clone());
+        z2.clear();z2.extend(move nz2);
+        z3.clear();z3.extend(move nz3);
+        // Ladder step (RFC 7748 section 5).
+        let a=ctx.add(x2.clone(),z2.clone());
+        let aa=ctx.sqr(a.clone());
+        let b=ctx.sub(x2.clone(),z2.clone());
+        let bb=ctx.sqr(b.clone());
+        let e=ctx.sub(aa.clone(),bb.clone());
+        let c=ctx.add(x3.clone(),z3.clone());
+        let d=ctx.sub(x3.clone(),z3.clone());
+        let da=ctx.mul(d.clone(),a.clone());
+        let cb=ctx.mul(c.clone(),b.clone());
+        let da_cb_add=ctx.add(da.clone(),cb.clone());
+        let da_cb_sub=ctx.sub(da.clone(),cb.clone());
+        let nx3b=ctx.sqr(da_cb_add.clone());
+        let z3_tmp=ctx.sqr(da_cb_sub.clone());
+        let nz3b=ctx.mul(x1.clone(),z3_tmp.clone());
+        let nx2b=ctx.mul(aa.clone(),bb.clone());
+        let e_a24=ctx.mul(a24.clone(),e.clone());
+        let aa_e=ctx.add(aa.clone(),e_a24.clone());
+        let nz2b=ctx.mul(e.clone(),aa_e.clone());
+        x2.clear();x2.extend(move nx2b);
+        z2.clear();z2.extend(move nz2b);
+        x3.clear();x3.extend(move nx3b);
+        z3.clear();z3.extend(move nz3b);
+        swap=k_t;
+        t=t-1;
+    }
+    let mask:long long=0;
+    if swap==1 {mask=67108863;}
+    let fx2=ctx.select(mask,x3.clone(),x2.clone());
+    let fz2=ctx.select(mask,z3.clone(),z2.clone());
+    let zinv=ctx.inv(fz2.clone());
+    let result_m=ctx.mul(move fx2,move zinv);
+    let result=ctx.from_mont(move result_m);
+    let encoded=xi_bn_to_le(result.clone(),32);
+    if ct_is_zero_bit(encoded.clone())==1 {
+        return Result<String,int>.err(2);
+    }
+    return Result<String,int>.ok(move encoded);
+}
+function x25519_basepoint():String {
+    let out=String();
+    out.append_byte(9);
+    for i in range(0,31) {out.append_byte(0);}
+    return move out;
+}
+function x25519_public_from_private(private_key:String)
+        :Result<String,int> {
+    return x25519(move private_key,x25519_basepoint());
+}
+class X25519KeyPair {
+    public let private_key:String;
+    public let public_key:String;
+    public constructor(private_key:String,public_key:String) {
+        self.private_key=move private_key;
+        self.public_key=move public_key;
+    }
+    public function wipe():void {
+        for i in range(0,self.private_key.length()) {
+            self.private_key.set_byte(i,0);
+        }
+        self.private_key.clear();
+    }
+}
+function x25519_generate_with_random(random:String)
+        :Result<X25519KeyPair,int> {
+    if random.length()!=32 {
+        return Result<X25519KeyPair,int>.err(1);
+    }
+    let pub_r=x25519_public_from_private(random.clone());
+    if pub_r.is_err() {return Result<X25519KeyPair,int>.err(1);}
+    return Result<X25519KeyPair,int>.ok(
+        X25519KeyPair(move random,pub_r.take()));
+}
+function x25519_generate():Result<X25519KeyPair,int> {
+    let rb=crypto_random_bytes(32);
+    if rb.is_err() {return Result<X25519KeyPair,int>.err(5);}
+    return x25519_generate_with_random(rb.take());
+}
+function x25519_spki_der(public_key:String):Result<String,int> {
+    if public_key.length()!=32 {
+        return Result<String,int>.err(1);
+    }
+    let oid_r=der_oid("1.3.101.110");
+    if oid_r.is_err() {return Result<String,int>.err(1);}
+    let alg=der_sequence(oid_r.take());
+    let body=String();
+    body.append_owned(move alg);
+    body.append_owned(der_bit_string(move public_key));
+    return Result<String,int>.ok(der_sequence(move body));
+}
+function x25519_pkcs8_der(private_key:String)
+        :Result<String,int> {
+    if private_key.length()!=32 {
+        return Result<String,int>.err(1);
+    }
+    let oid_r=der_oid("1.3.101.110");
+    if oid_r.is_err() {return Result<String,int>.err(1);}
+    let alg=der_sequence(oid_r.take());
+    let body=String();
+    body.append_owned(der_integer_long(0));
+    body.append_owned(move alg);
+    body.append_owned(der_octet_string(
+        der_octet_string(move private_key)));
+    return Result<String,int>.ok(der_sequence(move body));
+}

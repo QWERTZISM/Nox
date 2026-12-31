@@ -1,0 +1,987 @@
+// SPDX-License-Identifier: MIT
+// Nui completion layer 2 (0.71): interactive charts and
+// planning completion. Pure Nox; design reference
+// yappologistic/CUI (MIT), reimplemented, no CUI C code.
+// See NUI.md and STYLE.md. Interface: extends NuiComplete.
+import "complete.nx";
+
+class NuiComplete2 extends NuiComplete {
+    protected let kanban_add_flag:bool;
+    public constructor(w:int,h:int,scale:double) {
+        super(w,h,scale);
+        self.kanban_add_flag=false;
+    }
+    // ---- interactive charts ----
+    // Zoomable line chart: wheel zooms around center, drag pans,
+    // hover shows crosshair + value tooltip, Reset chip restores.
+    // View state (zoom,pan) is internal per-widget.
+    public function zoomable_chart(title:string,values:string,
+            height:double):double {
+        let id=self.next_id(title);
+        let slot=self.p3_slot(id);
+        let rect=self.alloc_rect(-1.0,height);
+        self.panel_t(rect,title);
+        let vals=nui_parse_values(values);
+        let n=(int)vals.length();
+        let zoom=self.p3_a.at(slot);
+        if zoom<1.0 {zoom=1.0;}
+        let pan=self.p3_b.at(slot);
+        let plot=NuiRect(rect.x+44.0,rect.y+40.0,rect.w-64.0,
+            height-76.0);
+        if self.hovered(plot) && self.input.scroll!=0.0 {
+            zoom=zoom*(1.0-self.input.scroll*0.12);
+            if zoom<1.0 {zoom=1.0;}
+            if zoom>12.0 {zoom=12.0;}
+            self.p3_a.set(slot,zoom);
+        }
+        if self.hovered(plot) && self.input.mouse_pressed {
+            self.active_id=id;
+            self.p3_c.set(slot,self.input.mouse_x);
+            self.p3_d.set(slot,pan);
+        }
+        if self.active_id==id && self.input.mouse_down {
+            let dx=self.input.mouse_x-self.p3_c.at(slot);
+            pan=self.p3_d.at(slot)-dx/plot.w;
+            if pan<0.0 {pan=0.0;}
+            let max_pan=1.0-1.0/zoom;
+            if pan>max_pan {pan=max_pan;}
+            self.p3_b.set(slot,pan);
+        }
+        if self.chip_at(rect.x+rect.w-76.0,rect.y+8.0,"Reset",false) {
+            zoom=1.0; pan=0.0;
+            self.p3_a.set(slot,1.0);
+            self.p3_b.set(slot,0.0);
+        }
+        let lo=nui_values_min(values);
+        let hi=nui_values_max(values);
+        if hi<=lo {hi=lo+1.0;}
+        for g in range(0,4) {
+            let gy=plot.y+plot.h*(double)g/3.0;
+            self.seg(plot.x,gy,plot.x+plot.w,gy,1.0,self.theme.border);
+            let gv=hi-(hi-lo)*(double)g/3.0;
+            let label=nui_format_double(gv,0);
+            self.text_at(rect.x+8.0,gy+4.0,label.to_string(),11.0,
+                self.theme.text_secondary);
+        }
+        let start=pan*(double)(n-1);
+        let span=(double)(n-1)/zoom;
+        let prev_x=0.0;
+        let prev_y=0.0;
+        let have_prev=false;
+        for i in range(0,n) {
+            let fx=((double)i-start)/span;
+            if fx<-0.05 || fx>1.05 {have_prev=false; continue;}
+            let px=plot.x+fx*plot.w;
+            let py=plot.y+plot.h
+                -(vals.at((long long)i)-lo)/(hi-lo)*plot.h;
+            if have_prev {
+                self.seg(prev_x,prev_y,px,py,2.5,self.theme.accent);
+            }
+            self.circle(px,py,3.0,self.theme.accent);
+            prev_x=px; prev_y=py; have_prev=true;
+        }
+        // Crosshair on hover.
+        if self.hovered(plot) && n>1 {
+            let fx=(self.input.mouse_x-plot.x)/plot.w;
+            let idx=(int)(start+fx*span+0.5);
+            if idx<0 {idx=0;}
+            if idx>=n {idx=n-1;}
+            let px=plot.x+((double)idx-start)/span*plot.w;
+            let py=plot.y+plot.h
+                -(vals.at((long long)idx)-lo)/(hi-lo)*plot.h;
+            self.seg(px,plot.y,px,plot.y+plot.h,1.0,
+                self.theme.text_disabled);
+            self.seg(plot.x,py,plot.x+plot.w,py,1.0,
+                self.theme.text_disabled);
+            self.circle(px,py,5.0,self.theme.accent);
+            let v=nui_format_double(vals.at((long long)idx),1);
+            let label=v.to_string();
+            let tw=self.text_w(label,12.0)+16.0;
+            self.rrect(px+10.0,py-28.0,tw,24.0,7.0,self.theme.text);
+            self.text_at(px+18.0,py-12.0,label,12.0,
+                self.theme.background);
+        }
+        let z=nui_format_double(zoom,1);
+        let zl=join2(z.to_string(),"x zoom");
+        self.text_at(rect.x+14.0,rect.y+height-12.0,zl,11.5,
+            self.theme.text_secondary);
+        return zoom;
+    }
+    // Interactive candlesticks: hover highlights + OHLC readout.
+    // Data lines: open,high,low,close per line.
+    public function candlestick_interactive(title:string,data:string,
+            height:double):int {
+        let rect=self.alloc_rect(-1.0,height);
+        self.panel_t(rect,title);
+        let lines=nui_split_options(data);
+        let n=(int)lines.length();
+        let plot=NuiRect(rect.x+44.0,rect.y+40.0,rect.w-64.0,
+            height-80.0);
+        let lo=1000000000.0;
+        let hi=-1000000000.0;
+        for i in range(0,n) {
+            let v=nui_parse_values(lines.at((long long)i));
+            if v.length()>=4 {
+                if v.at(2)<lo {lo=v.at(2);}
+                if v.at(1)>hi {hi=v.at(1);}
+            }
+        }
+        if hi<=lo {hi=lo+1.0;}
+        let slot_w=plot.w/(double)n;
+        let hover:int=-1;
+        for i in range(0,n) {
+            let v=nui_parse_values(lines.at((long long)i));
+            if v.length()<4 {continue;}
+            let cx=plot.x+slot_w*((double)i+0.5);
+            let up=v.at(3)>=v.at(0);
+            let color=self.theme.danger;
+            if up {color=self.theme.success;}
+            let y_hi=plot.y+plot.h-(v.at(1)-lo)/(hi-lo)*plot.h;
+            let y_lo=plot.y+plot.h-(v.at(2)-lo)/(hi-lo)*plot.h;
+            let y_o=plot.y+plot.h-(v.at(0)-lo)/(hi-lo)*plot.h;
+            let y_c=plot.y+plot.h-(v.at(3)-lo)/(hi-lo)*plot.h;
+            let top=y_o;
+            if y_c<top {top=y_c;}
+            let bot=y_o;
+            if y_c>bot {bot=y_c;}
+            if bot-top<2.0 {bot=top+2.0;}
+            let bw=slot_w*0.55;
+            let hit=NuiRect(plot.x+slot_w*(double)i,plot.y,slot_w,
+                plot.h);
+            if self.hovered(hit) {
+                hover=(int)i;
+                self.rrect(hit.x,hit.y,hit.w,hit.h,4.0,
+                    nui_with_alpha(self.theme.accent,26));
+            }
+            self.seg(cx,y_hi,cx,y_lo,1.5,color);
+            self.rrect(cx-bw/2.0,top,bw,bot-top,2.0,color);
+        }
+        if hover>=0 {
+            let v=nui_parse_values(lines.at((long long)hover));
+            let o=nui_format_double(v.at(0),1);
+            let h=nui_format_double(v.at(1),1);
+            let l=nui_format_double(v.at(2),1);
+            let c=nui_format_double(v.at(3),1);
+            let label=join2("O ",o.to_string());
+            label=join2(label,"  H ");
+            label=join2(label,h.to_string());
+            label=join2(label,"  L ");
+            label=join2(label,l.to_string());
+            label=join2(label,"  C ");
+            label=join2(label,c.to_string());
+            self.text_at(rect.x+14.0,rect.y+height-12.0,label,12.0,
+                self.theme.text);
+        }
+        return hover;
+    }
+    // Box plot from five-number summaries (min,q1,med,q3,max).
+    public function box_plot(title:string,data:string,
+            height:double):void {
+        let rect=self.alloc_rect(-1.0,height);
+        self.panel_t(rect,title);
+        let lines=nui_split_options(data);
+        let plot=NuiRect(rect.x+44.0,rect.y+40.0,rect.w-64.0,
+            height-70.0);
+        let lo=1000000000.0;
+        let hi=-1000000000.0;
+        for i in range(0,lines.length()) {
+            let v=nui_parse_values(lines.at(i));
+            if v.length()>=5 {
+                if v.at(0)<lo {lo=v.at(0);}
+                if v.at(4)>hi {hi=v.at(4);}
+            }
+        }
+        if hi<=lo {hi=lo+1.0;}
+        let slot_w=plot.w/(double)lines.length();
+        for i in range(0,lines.length()) {
+            let v=nui_parse_values(lines.at(i));
+            if v.length()<5 {continue;}
+            let cx=plot.x+slot_w*((double)i+0.5);
+            let bw=slot_w*0.5;
+            let ys=Vector<double>();
+            for k in range(0,5) {
+                ys.push(plot.y+plot.h-(v.at(k)-lo)/(hi-lo)*plot.h);
+            }
+            self.seg(cx,ys.at(4),cx,ys.at(0),1.5,
+                self.theme.text_secondary);
+            self.seg(cx-bw/2.0,ys.at(4),cx+bw/2.0,ys.at(4),1.5,
+                self.theme.text_secondary);
+            self.seg(cx-bw/2.0,ys.at(0),cx+bw/2.0,ys.at(0),1.5,
+                self.theme.text_secondary);
+            self.rrect(cx-bw/2.0,ys.at(3),bw,ys.at(1)-ys.at(3),4.0,
+                nui_with_alpha(self.theme.accent,70));
+            self.rborder(cx-bw/2.0,ys.at(3),bw,ys.at(1)-ys.at(3),4.0,
+                1.5,self.theme.accent);
+            self.seg(cx-bw/2.0,ys.at(2),cx+bw/2.0,ys.at(2),2.5,
+                self.theme.accent);
+        }
+    }
+    // Bullet chart: value bar against target tick and ranges.
+    public function bullet_chart(label:string,value:double,
+            target:double,max_v:double):void {
+        let rect=self.alloc_rect(-1.0,52.0);
+        self.text_at(rect.x,rect.y+16.0,label,12.5,self.theme.text);
+        let track=NuiRect(rect.x,rect.y+24.0,rect.w,16.0);
+        self.rrect(track.x,track.y,track.w*0.6,16.0,4.0,
+            self.theme.track);
+        self.rrect(track.x+track.w*0.6,track.y,track.w*0.25,16.0,4.0,
+            nui_with_alpha(self.theme.track,140));
+        let frac=value/max_v;
+        if frac>1.0 {frac=1.0;}
+        self.rrect(track.x,track.y+4.0,track.w*frac,8.0,4.0,
+            self.theme.accent);
+        let tx=track.x+track.w*(target/max_v);
+        self.seg(tx,track.y-3.0,tx,track.y+19.0,3.0,self.theme.text);
+        let v=nui_format_double(value,0);
+        self.text_at(rect.x+rect.w-self.text_w(v.to_string(),12.0),
+            rect.y+16.0,v.to_string(),12.0,self.theme.text_secondary);
+    }
+    // Waterfall chart: signed deltas from a running total.
+    public function waterfall_chart(title:string,values:string,
+            height:double):void {
+        let rect=self.alloc_rect(-1.0,height);
+        self.panel_t(rect,title);
+        let vals=nui_parse_values(values);
+        let n=(int)vals.length();
+        let plot=NuiRect(rect.x+44.0,rect.y+40.0,rect.w-64.0,
+            height-70.0);
+        let run=0.0;
+        let lo=0.0;
+        let hi=0.0;
+        for i in range(0,n) {
+            run=run+vals.at((long long)i);
+            if run<lo {lo=run;}
+            if run>hi {hi=run;}
+        }
+        if hi<=lo {hi=lo+1.0;}
+        let zero_y=plot.y+plot.h-(0.0-lo)/(hi-lo)*plot.h;
+        self.seg(plot.x,zero_y,plot.x+plot.w,zero_y,1.0,
+            self.theme.border);
+        let slot_w=plot.w/(double)n;
+        run=0.0;
+        for i in range(0,n) {
+            let prev=run;
+            run=run+vals.at((long long)i);
+            let y0=plot.y+plot.h-(prev-lo)/(hi-lo)*plot.h;
+            let y1=plot.y+plot.h-(run-lo)/(hi-lo)*plot.h;
+            let top=y0;
+            if y1<top {top=y1;}
+            let bot=y0;
+            if y1>bot {bot=y1;}
+            if bot-top<2.0 {bot=top+2.0;}
+            let color=self.theme.success;
+            if vals.at((long long)i)<0.0 {color=self.theme.danger;}
+            let bx=plot.x+slot_w*(double)i+4.0;
+            self.rrect(bx,top,slot_w-8.0,bot-top,3.0,color);
+            if (int)i+1<n {
+                self.seg(bx+slot_w-8.0,y1,bx+slot_w,y1,1.0,
+                    self.theme.text_disabled);
+            }
+        }
+    }
+    // Legend with toggleable series; returns visibility flags.
+    public function chart_legend(labels:string,
+            visible:string):String {
+        let items=nui_split_options(labels);
+        let rect=self.alloc_rect(-1.0,40.0);
+        let state=String.from(visible);
+        while state.length()<items.length() {state.append("1");}
+        let x=rect.x;
+        for i in range(0,items.length()) {
+            let cur=state.to_string();
+            let on=text_byte(cur,i,(long long)len(cur))==49;
+            let label=items.at(i);
+            let w=self.text_w(label,12.0)+34.0;
+            let hit=NuiRect(x,rect.y+4.0,w,28.0);
+            let color=nui_chart_color((int)i);
+            if !on {color=self.theme.text_disabled;}
+            self.rrect(x+4.0,rect.y+12.0,14.0,10.0,3.0,color);
+            let fg=self.theme.text;
+            if !on {fg=self.theme.text_disabled;}
+            self.text_at(x+24.0,rect.y+24.0,label,12.0,fg);
+            if self.hovered(hit) && self.input.mouse_pressed {
+                let next=String();
+                next.append(substr(cur,0,i));
+                if on {next.append("0");}
+                else {next.append("1");}
+                next.append(substr(cur,i+1,(long long)len(cur)));
+                state.clear(); state.append(next.to_string());
+            }
+            x=x+w+12.0;
+        }
+        return move state;
+    }
+
+    // ---- planning completion ----
+    // Kanban card detail: labels, checklist toggles, close.
+    // Checklist lines are plain text; state is '1'/'0' per item.
+    public function kanban_card_detail(title:string,labels:string,
+            checklist:string,state:string):String {
+        let items=nui_split_options(checklist);
+        let rect=self.alloc_rect(-1.0,120.0+(double)items.length()*32.0);
+        self.panel_t(rect,title);
+        let chips=nui_split_options(labels);
+        let x=rect.x+14.0;
+        for i in range(0,chips.length()) {
+            let chip=chips.at(i);
+            self.chip_at(x,rect.y+34.0,chip,true);
+            x=x+self.text_w(chip,12.0)+30.0;
+        }
+        let flags=String.from(state);
+        while flags.length()<items.length() {flags.append("0");}
+        let done:int=0;
+        for i in range(0,items.length()) {
+            let ry=rect.y+76.0+(double)i*32.0;
+            let cur=flags.to_string();
+            let on=text_byte(cur,i,(long long)len(cur))==49;
+            if on {done=done+1;}
+            let box=NuiRect(rect.x+14.0,ry,18.0,18.0);
+            self.rborder(box.x,box.y,18.0,18.0,5.0,1.5,
+                self.theme.border);
+            if on {
+                self.rrect(box.x,box.y,18.0,18.0,5.0,self.theme.success);
+                self.draw_icon(nui_icon_check,box.x+3.0,box.y+3.0,
+                    12.0,self.theme.accent_text);
+            }
+            let fg=self.theme.text;
+            if on {fg=self.theme.text_disabled;}
+            self.text_at(rect.x+42.0,ry+14.0,items.at(i),12.5,fg);
+            let row=NuiRect(rect.x+10.0,ry-4.0,rect.w-20.0,28.0);
+            if self.hovered(row) && self.input.mouse_pressed {
+                let next=String();
+                next.append(substr(cur,0,i));
+                if on {next.append("0");}
+                else {next.append("1");}
+                next.append(substr(cur,i+1,(long long)len(cur)));
+                flags.clear(); flags.append(next.to_string());
+            }
+        }
+        let d=nui_number_string((long long)done);
+        let t=nui_number_string((long long)items.length());
+        let label=join2(d.to_string(),"/");
+        label=join2(label,t.to_string());
+        label=join2(label," done");
+        self.text_at(rect.x+rect.w-self.text_w(label,12.0)-14.0,
+            rect.y+22.0,label,12.0,self.theme.text_secondary);
+        return move flags;
+    }
+    // Add-card composer for a kanban column; returns draft text,
+    // kanban_add_submitted() true on Enter/Add.
+    public function kanban_add_submitted():bool {
+        return self.kanban_add_flag;
+    }
+    public function kanban_add_card(column:string,draft:string):String {
+        let rect=self.alloc_rect(-1.0,52.0);
+        self.panel_t(rect,"");
+        self.kanban_add_flag=false;
+        self.draw_icon(nui_icon_plus,rect.x+14.0,rect.y+18.0,15.0,
+            self.theme.text_secondary);
+        let result=String.from(draft);
+        let shown=draft;
+        if len(shown)==0 {shown=join2("Add card to ",column);}
+        let fg=self.theme.text;
+        if len(draft)==0 {fg=self.theme.text_disabled;}
+        self.text_at(rect.x+38.0,rect.y+32.0,shown,12.5,fg);
+        if self.small_btn(rect.x+rect.w-76.0,rect.y+11.0,62.0,
+                "Add",true) {
+            self.kanban_add_flag=true;
+        }
+        if self.input.text_code>=32 && self.input.text_code<127 {
+            result.append_byte((unsigned char)self.input.text_code);
+        }
+        if self.input.key==nui_key_backspace && result.length()>0 {
+            result.truncate(result.length()-1);
+        }
+        if self.input.key==nui_key_enter && result.length()>0 {
+            self.kanban_add_flag=true;
+        }
+        return move result;
+    }
+    // Node editor with ports: drag from an output port to an
+    // input port to create an edge; wheel zooms, drag empty
+    // canvas pans. Nodes: "title|x|y" lines ('|' separated).
+    // Edges state: "from,to;from,to" app-owned, returned updated.
+    public function node_editor_ports(nodes:string,edges:string,
+            height:double):String {
+        let id=self.next_id("node-ports");
+        let slot=self.p3_slot(id);
+        let rect=self.alloc_rect(-1.0,height);
+        self.rrect(rect.x,rect.y,rect.w,rect.h,12.0,
+            self.theme.surface_sunken);
+        self.rborder(rect.x,rect.y,rect.w,rect.h,12.0,1.0,
+            self.theme.border);
+        // Dot grid.
+        let gx=rect.x+16.0;
+        while gx<rect.x+rect.w-8.0 {
+            let gy=rect.y+16.0;
+            while gy<rect.y+rect.h-8.0 {
+                self.circle(gx,gy,1.4,self.theme.border);
+                gy=gy+24.0;
+            }
+            gx=gx+24.0;
+        }
+        let zoom=self.p3_a.at(slot);
+        if zoom<0.4 {zoom=1.0;}
+        if self.hovered(rect) && self.input.scroll!=0.0 {
+            zoom=zoom*(1.0-self.input.scroll*0.1);
+            if zoom<0.4 {zoom=0.4;}
+            if zoom>2.5 {zoom=2.5;}
+            self.p3_a.set(slot,zoom);
+        }
+        let pan_x=self.p3_b.at(slot);
+        let pan_y=self.p3_c.at(slot);
+        let lines=nui_split_options(nodes);
+        let n=(int)lines.length();
+        let node_w=150.0*zoom;
+        let node_h=64.0*zoom;
+        // Edges first (bezier approximated by segments).
+        let edge_list=nui_split_char(edges,59);
+        for e in range(0,edge_list.length()) {
+            let pair=nui_split_char(edge_list.at(e),44);
+            if pair.length()<2 {continue;}
+            let a=nui_parse_int(pair.at(0));
+            let b=nui_parse_int(pair.at(1));
+            if a<0 || b<0 || a>=n || b>=n {continue;}
+            let pa=nui_split_char(lines.at((long long)a),124);
+            let pb=nui_split_char(lines.at((long long)b),124);
+            if pa.length()<3 || pb.length()<3 {continue;}
+            let x0=rect.x+pan_x+nui_parse_double(pa.at(1))*zoom+node_w;
+            let y0=rect.y+pan_y+nui_parse_double(pa.at(2))*zoom
+                +node_h/2.0;
+            let x1=rect.x+pan_x+nui_parse_double(pb.at(1))*zoom;
+            let y1=rect.y+pan_y+nui_parse_double(pb.at(2))*zoom
+                +node_h/2.0;
+            let prev_x=x0;
+            let prev_y=y0;
+            for s in range(1,17) {
+                let t=(double)s/16.0;
+                let mt=1.0-t;
+                let cx0=x0+60.0*zoom;
+                let cx1=x1-60.0*zoom;
+                let px=mt*mt*mt*x0+3.0*mt*mt*t*cx0
+                    +3.0*mt*t*t*cx1+t*t*t*x1;
+                let py=mt*mt*mt*y0+3.0*mt*mt*t*y0
+                    +3.0*mt*t*t*y1+t*t*t*y1;
+                self.seg(prev_x,prev_y,px,py,2.0,self.theme.accent);
+                prev_x=px; prev_y=py;
+            }
+        }
+        let result=String.from(edges);
+        let drag_from=self.p3_i.at(slot);
+        // Nodes + ports.
+        for i in range(0,n) {
+            let parts=nui_split_char(lines.at((long long)i),124);
+            if parts.length()<3 {continue;}
+            let nx=rect.x+pan_x+nui_parse_double(parts.at(1))*zoom;
+            let ny=rect.y+pan_y+nui_parse_double(parts.at(2))*zoom;
+            self.rshadow(nx,ny,node_w,node_h,10.0,self.theme.shadow);
+            self.rrect(nx,ny,node_w,node_h,10.0,self.theme.surface);
+            self.rborder(nx,ny,node_w,node_h,10.0,1.0,self.theme.border);
+            self.rrect(nx,ny,node_w,22.0*zoom,10.0,
+                nui_with_alpha(self.theme.accent,40));
+            self.text_at(nx+12.0,ny+16.0*zoom,parts.at(0),
+                12.5*zoom,self.theme.text);
+            self.text_at(nx+12.0,ny+42.0*zoom,"in",11.0*zoom,
+                self.theme.text_secondary);
+            let out_label="out";
+            self.text_at(nx+node_w-self.text_w(out_label,11.0*zoom)-12.0,
+                ny+42.0*zoom,out_label,11.0*zoom,
+                self.theme.text_secondary);
+            let in_port=NuiRect(nx-7.0,ny+node_h/2.0-7.0,14.0,14.0);
+            let out_port=NuiRect(nx+node_w-7.0,ny+node_h/2.0-7.0,
+                14.0,14.0);
+            self.circle(nx,ny+node_h/2.0,6.0,self.theme.surface);
+            self.ring(nx,ny+node_h/2.0,6.0,2.0,self.theme.accent);
+            self.circle(nx+node_w,ny+node_h/2.0,6.0,self.theme.accent);
+            if self.hovered(out_port) && self.input.mouse_pressed {
+                self.p3_i.set(slot,(int)i+1);
+                drag_from=(int)i+1;
+            }
+            if drag_from>0 && self.input.mouse_released
+                    && self.hovered(in_port) && drag_from-1!=(int)i {
+                if result.length()>0 {result.append(";");}
+                let a=nui_number_string((long long)(drag_from-1));
+                let b=nui_number_string((long long)i);
+                result.append(a.to_string());
+                result.append(",");
+                result.append(b.to_string());
+                self.p3_i.set(slot,0);
+                drag_from=0;
+            }
+        }
+        if drag_from>0 && self.input.mouse_down {
+            let parts=nui_split_char(
+                lines.at((long long)(drag_from-1)),124);
+            if parts.length()>=3 {
+                let x0=rect.x+pan_x
+                    +nui_parse_double(parts.at(1))*zoom+node_w;
+                let y0=rect.y+pan_y
+                    +nui_parse_double(parts.at(2))*zoom+node_h/2.0;
+                self.seg(x0,y0,self.input.mouse_x,self.input.mouse_y,
+                    2.0,self.theme.warning);
+            }
+        }
+        if self.input.mouse_released && drag_from>0 {
+            self.p3_i.set(slot,0);
+        }
+        let z=nui_format_double(zoom,1);
+        let zl=join2(z.to_string(),"x");
+        self.text_at(rect.x+rect.w-44.0,rect.y+height-12.0,zl,11.5,
+            self.theme.text_secondary);
+        return move result;
+    }
+    // Node minimap: scaled node blocks + viewport frame.
+    public function node_minimap(nodes:string,height:double):void {
+        let rect=self.alloc_rect(160.0,height);
+        self.panel_t(rect,"");
+        let lines=nui_split_options(nodes);
+        for i in range(0,lines.length()) {
+            let parts=nui_split_char(lines.at(i),124);
+            if parts.length()<3 {continue;}
+            let nx=rect.x+10.0+nui_parse_double(parts.at(1))*0.22;
+            let ny=rect.y+10.0+nui_parse_double(parts.at(2))*0.22;
+            self.rrect(nx,ny,32.0,14.0,3.0,
+                nui_with_alpha(self.theme.accent,90));
+        }
+        self.rborder(rect.x+8.0,rect.y+8.0,110.0,height-16.0,6.0,1.5,
+            self.theme.accent);
+    }
+    // Milestone list with progress connectors.
+    public function milestone_list(items:string,done_count:int):void {
+        let lines=nui_split_options(items);
+        let rect=self.alloc_rect(-1.0,20.0+(double)lines.length()*40.0);
+        for i in range(0,lines.length()) {
+            let cy=rect.y+20.0+(double)i*40.0;
+            if i+1<lines.length() {
+                let color=self.theme.border;
+                if (int)i<done_count {color=self.theme.success;}
+                self.seg(rect.x+14.0,cy+10.0,rect.x+14.0,cy+40.0,2.5,
+                    color);
+            }
+            if (int)i<done_count {
+                self.circle(rect.x+14.0,cy,10.0,self.theme.success);
+                self.draw_icon(nui_icon_check,rect.x+8.0,cy-6.0,12.0,
+                    self.theme.accent_text);
+            } else { if (int)i==done_count {
+                self.circle(rect.x+14.0,cy,10.0,self.theme.accent);
+                self.circle(rect.x+14.0,cy,4.0,self.theme.accent_text);
+            } else {
+                self.ring(rect.x+14.0,cy,10.0,2.0,self.theme.border);
+            } }
+            self.text_at(rect.x+38.0,cy+5.0,lines.at(i),13.0,
+                self.theme.text);
+        }
+    }
+    // Capacity bar: stacked segments against a limit.
+    public function capacity_bar(label:string,segments:string,
+            limit:double):void {
+        let rect=self.alloc_rect(-1.0,56.0);
+        self.text_at(rect.x,rect.y+16.0,label,12.5,self.theme.text);
+        let vals=nui_parse_values(segments);
+        let total=0.0;
+        for i in range(0,vals.length()) {total=total+vals.at(i);}
+        let track=NuiRect(rect.x,rect.y+26.0,rect.w,16.0);
+        self.rrect(track.x,track.y,track.w,16.0,8.0,self.theme.track);
+        let x=track.x;
+        for i in range(0,vals.length()) {
+            let w=track.w*vals.at(i)/limit;
+            if x+w>track.x+track.w {w=track.x+track.w-x;}
+            if w>0.0 {
+                self.rrect(x,track.y,w,16.0,4.0,nui_chart_color((int)i));
+            }
+            x=x+w;
+        }
+        let pct=total/limit*100.0;
+        let p=nui_format_double(pct,0);
+        let label2=join2(p.to_string(),"% of capacity");
+        self.text_at(rect.x+rect.w-self.text_w(label2,12.0),
+            rect.y+16.0,label2,12.0,self.theme.text_secondary);
+    }
+
+    // Slope chart: before/after pairs with labels.
+    public function slope_chart(title:string,labels:string,
+            before:string,after:string,height:double):void {
+        let rect=self.alloc_rect(-1.0,height);
+        self.panel_t(rect,title);
+        let names=nui_split_options(labels);
+        let a=nui_parse_values(before);
+        let b=nui_parse_values(after);
+        let lo=1000000000.0;
+        let hi=-1000000000.0;
+        for i in range(0,a.length()) {
+            if a.at(i)<lo {lo=a.at(i);}
+            if a.at(i)>hi {hi=a.at(i);}
+        }
+        for i in range(0,b.length()) {
+            if b.at(i)<lo {lo=b.at(i);}
+            if b.at(i)>hi {hi=b.at(i);}
+        }
+        if hi<=lo {hi=lo+1.0;}
+        let x0=rect.x+150.0;
+        let x1=rect.x+rect.w-150.0;
+        let top=rect.y+48.0;
+        let plot_h=height-76.0;
+        for i in range(0,names.length()) {
+            if i>=a.length() || i>=b.length() {break;}
+            let y0=top+plot_h-(a.at(i)-lo)/(hi-lo)*plot_h;
+            let y1=top+plot_h-(b.at(i)-lo)/(hi-lo)*plot_h;
+            let color=nui_chart_color((int)i);
+            self.seg(x0,y0,x1,y1,2.5,color);
+            self.circle(x0,y0,4.5,color);
+            self.circle(x1,y1,4.5,color);
+            let label=names.at(i);
+            self.text_at(x0-self.text_w(label,12.0)-14.0,y0+4.0,
+                label,12.0,self.theme.text);
+            let v=nui_format_double(b.at(i),0);
+            self.text_at(x1+14.0,y1+4.0,v.to_string(),12.0,
+                self.theme.text_secondary);
+        }
+    }
+    // Contribution heatmap calendar (weeks x 7 days).
+    public function contribution_heatmap(title:string,values:string):int {
+        let rect=self.alloc_rect(-1.0,150.0);
+        self.panel_t(rect,title);
+        let vals=nui_parse_values(values);
+        let hi=nui_values_max(values);
+        if hi<=0.0 {hi=1.0;}
+        let cell=15.0;
+        let hover:int=-1;
+        for i in range(0,vals.length()) {
+            let col=(int)i/7;
+            let row=(int)i%7;
+            let x=rect.x+40.0+(double)col*(cell+3.0);
+            let y=rect.y+44.0+(double)row*(cell+3.0);
+            if x>rect.x+rect.w-24.0 {break;}
+            let frac=vals.at(i)/hi;
+            let color=self.theme.surface_sunken;
+            if frac>0.0 {
+                color=nui_mix(self.theme.surface_sunken,
+                    self.theme.success,0.25+frac*0.75);
+            }
+            self.rrect(x,y,cell,cell,3.5,color);
+            let hit=NuiRect(x,y,cell,cell);
+            if self.hovered(hit) {
+                hover=(int)i;
+                self.rborder(x,y,cell,cell,3.5,1.5,self.theme.accent);
+            }
+        }
+        let days="Mon\nWed\nFri";
+        let day_items=nui_split_options(days);
+        for i in range(0,3) {
+            self.text_at(rect.x+6.0,rect.y+56.0+(double)i*36.0,
+                day_items.at(i),10.5,self.theme.text_secondary);
+        }
+        return hover;
+    }
+    // Time range picker: start/end hour sliders.
+    public function time_range_picker(start_hour:double,
+            end_hour:double):double {
+        let rect=self.alloc_rect(-1.0,96.0);
+        self.panel_t(rect,"Time range");
+        let track=NuiRect(rect.x+20.0,rect.y+56.0,rect.w-40.0,10.0);
+        self.rrect(track.x,track.y,track.w,10.0,5.0,self.theme.track);
+        let x0=track.x+track.w*start_hour/24.0;
+        let x1=track.x+track.w*end_hour/24.0;
+        self.rrect(x0,track.y,x1-x0,10.0,5.0,self.theme.accent);
+        self.circle(x0,track.y+5.0,10.0,self.theme.surface);
+        self.ring(x0,track.y+5.0,10.0,2.5,self.theme.accent);
+        self.circle(x1,track.y+5.0,10.0,self.theme.surface);
+        self.ring(x1,track.y+5.0,10.0,2.5,self.theme.accent);
+        for h in range(0,5) {
+            let x=track.x+track.w*(double)h/4.0;
+            let label=nui_number_string((long long)(h*6));
+            self.text_at(x-6.0,track.y+30.0,label.to_string(),10.5,
+                self.theme.text_secondary);
+        }
+        let result=end_hour;
+        let hit=NuiRect(track.x,rect.y+40.0,track.w,42.0);
+        if self.hovered(hit) && self.input.mouse_down {
+            let hour=(self.input.mouse_x-track.x)/track.w*24.0;
+            if hour<start_hour+0.5 {hour=start_hour+0.5;}
+            if hour>24.0 {hour=24.0;}
+            result=hour;
+        }
+        let s=nui_format_double(start_hour,1);
+        let e=nui_format_double(result,1);
+        let label=join2(s.to_string()," - ");
+        label=join2(label,e.to_string());
+        self.text_at(rect.x+rect.w-self.text_w(label,12.0)-14.0,
+            rect.y+22.0,label,12.0,self.theme.text);
+        return result;
+    }
+    // Tab overflow menu button with hidden-tab count.
+    public function tab_overflow(hidden:int):bool {
+        let rect=self.alloc_rect(64.0,36.0);
+        let label=">>";
+        if hidden>0 {
+            let n=nui_number_string((long long)hidden);
+            label=join2("+",n.to_string());
+        }
+        self.rrect(rect.x,rect.y,64.0,32.0,8.0,
+            self.theme.surface_sunken);
+        self.rborder(rect.x,rect.y,64.0,32.0,8.0,1.0,
+            self.theme.border);
+        self.text_at(rect.x+32.0-self.text_w(label,12.5)/2.0,
+            rect.y+21.0,label,12.5,self.theme.text);
+        return self.hovered(rect) && self.input.mouse_pressed;
+    }
+    // Split view with draggable divider; returns ratio 0..1.
+    public function split_view(ratio:double,vertical:bool,
+            height:double):double {
+        let id=self.next_id("split-view");
+        let rect=self.alloc_rect(-1.0,height);
+        self.panel_t(rect,"");
+        let result=ratio;
+        if vertical {
+            let dx=rect.x+rect.w*ratio;
+            self.seg(dx,rect.y+8.0,dx,rect.y+height-8.0,3.0,
+                self.theme.border);
+            self.rrect(dx-14.0,rect.y+height/2.0-18.0,28.0,36.0,8.0,
+                self.theme.surface_sunken);
+            self.text_at(dx-6.0,rect.y+height/2.0+5.0,"<>",12.0,
+                self.theme.text_secondary);
+            let hit=NuiRect(dx-16.0,rect.y,32.0,height);
+            if self.hovered(hit) && self.input.mouse_pressed {
+                self.active_id=id;
+            }
+            if self.active_id==id && self.input.mouse_down {
+                result=(self.input.mouse_x-rect.x)/rect.w;
+            }
+        } else {
+            let dy=rect.y+height*ratio;
+            self.seg(rect.x+8.0,dy,rect.x+rect.w-8.0,dy,3.0,
+                self.theme.border);
+            self.rrect(rect.x+rect.w/2.0-18.0,dy-14.0,36.0,28.0,8.0,
+                self.theme.surface_sunken);
+            let hit=NuiRect(rect.x,dy-16.0,rect.w,32.0);
+            if self.hovered(hit) && self.input.mouse_pressed {
+                self.active_id=id;
+            }
+            if self.active_id==id && self.input.mouse_down {
+                result=(self.input.mouse_y-rect.y)/height;
+            }
+        }
+        if result<0.1 {result=0.1;}
+        if result>0.9 {result=0.9;}
+        return result;
+    }
+    // Breadcrumb with overflow collapse for deep paths.
+    public function breadcrumb_overflow(path:string,max_shown:int):int {
+        let segs=nui_split_char(path,47);
+        let rect=self.alloc_rect(-1.0,36.0);
+        let result:int=-1;
+        let start:int=0;
+        let total=(int)segs.length();
+        if total>max_shown {start=total-max_shown;}
+        let x=rect.x;
+        if start>0 {
+            if self.chip_at(x,rect.y+4.0,"...",false) {result=0;}
+            x=x+52.0;
+            self.text_at(x,rect.y+21.0,"/",12.0,
+                self.theme.text_disabled);
+            x=x+16.0;
+        }
+        for i in range(start,total) {
+            let seg=segs.at((long long)i);
+            if len(seg)==0 {continue;}
+            let last=(int)i==total-1;
+            if self.chip_at(x,rect.y+4.0,seg,last) {result=(int)i;}
+            x=x+self.text_w(seg,12.0)+30.0;
+            if !last {
+                self.text_at(x,rect.y+21.0,"/",12.0,
+                    self.theme.text_disabled);
+                x=x+16.0;
+            }
+        }
+        return result;
+    }
+
+    // Image viewer: checkerboard transparency, zoom chips.
+    // Pixel data comes from the app canvas blit in real use;
+    // here a drawn gradient stands in (labelled in NUI.md).
+    public function image_viewer(title:string,zoom:double,
+            height:double):double {
+        let rect=self.alloc_rect(-1.0,height);
+        self.panel_t(rect,title);
+        let view=NuiRect(rect.x+14.0,rect.y+40.0,rect.w-28.0,
+            height-84.0);
+        let cell=16.0;
+        let cx=view.x;
+        while cx<view.x+view.w {
+            let cy=view.y;
+            while cy<view.y+view.h {
+                let ix=(int)((cx-view.x)/cell);
+                let iy=(int)((cy-view.y)/cell);
+                let color=self.theme.surface_sunken;
+                if (ix+iy)%2==0 {color=self.theme.track;}
+                self.rrect(cx,cy,cell,cell,0.0,color);
+                cy=cy+cell;
+            }
+            cx=cx+cell;
+        }
+        let iw=view.w*0.55*zoom;
+        let ih=view.h*0.7*zoom;
+        if iw>view.w {iw=view.w;}
+        if ih>view.h {ih=view.h;}
+        let ix=view.x+(view.w-iw)/2.0;
+        let iy=view.y+(view.h-ih)/2.0;
+        for band in range(0,8) {
+            let t=(double)band/7.0;
+            self.rrect(ix,iy+ih*(double)band/8.0,iw,ih/8.0+1.0,0.0,
+                nui_mix(self.theme.accent,self.theme.success,t));
+        }
+        self.circle(ix+iw*0.72,iy+ih*0.3,ih*0.14,
+            nui_rgb(251,191,36));
+        self.rborder(view.x,view.y,view.w,view.h,8.0,1.0,
+            self.theme.border);
+        let result=zoom;
+        if self.chip_at(rect.x+14.0,rect.y+height-36.0,"-",false) {
+            result=zoom*0.8;
+        }
+        if self.chip_at(rect.x+64.0,rect.y+height-36.0,"+",false) {
+            result=zoom*1.25;
+        }
+        if result<0.25 {result=0.25;}
+        if result>4.0 {result=4.0;}
+        let z=nui_format_double(result*100.0,0);
+        let label=join2(z.to_string(),"%");
+        self.text_at(rect.x+118.0,rect.y+height-18.0,label,12.0,
+            self.theme.text);
+        return result;
+    }
+    // Audio waveform with playhead; click seeks. Playback itself
+    // needs an audio seam (remainder, labelled).
+    public function audio_waveform(samples:string,position:double,
+            height:double):double {
+        let rect=self.alloc_rect(-1.0,height);
+        self.panel_t(rect,"Audio");
+        let vals=nui_parse_values(samples);
+        let plot=NuiRect(rect.x+52.0,rect.y+36.0,rect.w-68.0,
+            height-52.0);
+        let mid=plot.y+plot.h/2.0;
+        self.seg(plot.x,mid,plot.x+plot.w,mid,1.0,self.theme.border);
+        let n=(int)vals.length();
+        let bar_w=plot.w/(double)n;
+        for i in range(0,n) {
+            let amp=vals.at((long long)i);
+            if amp<0.0 {amp=-amp;}
+            if amp>1.0 {amp=1.0;}
+            let x=plot.x+bar_w*(double)i;
+            let color=self.theme.track;
+            if (double)i/(double)n<=position {
+                color=self.theme.accent;
+            }
+            self.rrect(x+1.0,mid-amp*plot.h/2.0,bar_w-2.0,
+                amp*plot.h,2.0,color);
+        }
+        let px=plot.x+plot.w*position;
+        self.seg(px,plot.y,px,plot.y+plot.h,2.5,self.theme.danger);
+        self.circle(rect.x+28.0,mid,16.0,self.theme.accent);
+        self.seg(rect.x+24.0,mid-7.0,rect.x+24.0,mid+7.0,3.0,
+            self.theme.accent_text);
+        self.seg(rect.x+24.0,mid+7.0,rect.x+36.0,mid,3.0,
+            self.theme.accent_text);
+        self.seg(rect.x+36.0,mid,rect.x+24.0,mid-7.0,3.0,
+            self.theme.accent_text);
+        let result=position;
+        if self.hovered(plot) && self.input.mouse_down {
+            result=(self.input.mouse_x-plot.x)/plot.w;
+            if result<0.0 {result=0.0;}
+            if result>1.0 {result=1.0;}
+        }
+        return result;
+    }
+    // Video player UI: drawn frame, seek bar, controls.
+    // Decoding/playback needs a media seam (remainder).
+    public function video_player(title:string,position:double,
+            playing:bool,height:double):bool {
+        let rect=self.alloc_rect(-1.0,height);
+        self.rrect(rect.x,rect.y,rect.w,height-52.0,12.0,
+            nui_rgb(12,12,16));
+        self.circle(rect.x+rect.w*0.7,rect.y+(height-52.0)*0.35,
+            34.0,nui_with_alpha(self.theme.accent,120));
+        self.seg(rect.x,rect.y+(height-52.0)*0.78,rect.x+rect.w*0.4,
+            rect.y+(height-52.0)*0.5,26.0,
+            nui_with_alpha(self.theme.success,90));
+        self.seg(rect.x+rect.w*0.4,rect.y+(height-52.0)*0.5,
+            rect.x+rect.w,rect.y+(height-52.0)*0.82,26.0,
+            nui_with_alpha(self.theme.success,70));
+        self.text_at(rect.x+16.0,rect.y+28.0,title,14.0,
+            self.theme.accent_text);
+        let bar_y=rect.y+height-44.0;
+        self.rrect(rect.x,bar_y,rect.w,6.0,3.0,self.theme.track);
+        self.rrect(rect.x,bar_y,rect.w*position,6.0,3.0,
+            self.theme.accent);
+        self.circle(rect.x+rect.w*position,bar_y+3.0,8.0,
+            self.theme.accent);
+        let result=playing;
+        let btn=NuiRect(rect.x,rect.y+height-32.0,44.0,28.0);
+        if playing {
+            self.rrect(rect.x+8.0,btn.y+5.0,6.0,18.0,2.0,
+                self.theme.text);
+            self.rrect(rect.x+20.0,btn.y+5.0,6.0,18.0,2.0,
+                self.theme.text);
+        } else {
+            self.seg(rect.x+12.0,btn.y+5.0,rect.x+12.0,btn.y+23.0,
+                3.0,self.theme.text);
+            self.seg(rect.x+12.0,btn.y+23.0,rect.x+30.0,btn.y+14.0,
+                3.0,self.theme.text);
+            self.seg(rect.x+30.0,btn.y+14.0,rect.x+12.0,btn.y+5.0,
+                3.0,self.theme.text);
+        }
+        if self.hovered(btn) && self.input.mouse_pressed {
+            result=!playing;
+        }
+        let pct=nui_format_double(position*100.0,0);
+        let label=join2(pct.to_string(),"%");
+        self.text_at(rect.x+56.0,btn.y+19.0,label,12.0,
+            self.theme.text_secondary);
+        if self.chip_at(rect.x+rect.w-70.0,btn.y,"Full",false) {
+            result=playing;
+        }
+        return result;
+    }
+    // Map view: drawn street grid, pins, zoom chips. Tile data
+    // needs a network/tile seam (remainder, labelled).
+    public function map_view(pins:string,zoom:double,
+            height:double):int {
+        let rect=self.alloc_rect(-1.0,height);
+        self.rrect(rect.x,rect.y,rect.w,rect.h,12.0,
+            nui_mix(self.theme.surface_sunken,self.theme.success,0.18));
+        let step=44.0*zoom;
+        let x=rect.x+step;
+        while x<rect.x+rect.w {
+            self.seg(x,rect.y,x,rect.y+rect.h,7.0,self.theme.surface);
+            x=x+step;
+        }
+        let y=rect.y+step;
+        while y<rect.y+rect.h {
+            self.seg(rect.x,y,rect.x+rect.w,y,7.0,self.theme.surface);
+            y=y+step;
+        }
+        self.seg(rect.x,rect.y+rect.h*0.7,rect.x+rect.w,
+            rect.y+rect.h*0.45,12.0,
+            nui_with_alpha(self.theme.accent,70));
+        let items=nui_split_options(pins);
+        let result:int=-1;
+        for i in range(0,items.length()) {
+            let cells=nui_split_tab(items.at(i));
+            if cells.length()<3 {continue;}
+            let px=rect.x+nui_parse_double(cells.at(1))*rect.w;
+            let py=rect.y+nui_parse_double(cells.at(2))*rect.h;
+            self.circle(px,py-10.0,11.0,self.theme.danger);
+            self.seg(px-7.0,py-4.0,px,py+10.0,5.0,self.theme.danger);
+            self.seg(px+7.0,py-4.0,px,py+10.0,5.0,self.theme.danger);
+            self.circle(px,py-10.0,4.5,self.theme.accent_text);
+            self.text_at(px+14.0,py-6.0,cells.at(0),11.5,
+                self.theme.text);
+            let hit=NuiRect(px-14.0,py-24.0,28.0,36.0);
+            if self.hovered(hit) && self.input.mouse_pressed {
+                result=(int)i;
+            }
+        }
+        self.chip_at(rect.x+rect.w-56.0,rect.y+12.0,"+",false);
+        self.chip_at(rect.x+rect.w-56.0,rect.y+46.0,"-",false);
+        return result;
+    }
+}

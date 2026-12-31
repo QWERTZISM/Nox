@@ -1,0 +1,71 @@
+# `std/nx/operator.nx`
+
+Import: `import "std/nx/operator.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 65 top-level, 0 methods.
+
+- `function pyi_op_add_checked` — `function pyi_op_add_checked(a:long long,b:long long):Result<long long,int> {`
+- `function pyi_op_sub_checked` — `function pyi_op_sub_checked(a:long long,b:long long):Result<long long,int> {`
+- `function pyi_op_mul_checked` — `function pyi_op_mul_checked(a:long long,b:long long):Result<long long,int> {`
+- `function operator_add` — `function operator_add(a:long long,b:long long):Result<long long,int> {`
+- `function operator_sub` — `function operator_sub(a:long long,b:long long):Result<long long,int> {`
+- `function operator_mul` — `function operator_mul(a:long long,b:long long):Result<long long,int> {`
+- `function operator_neg` — `function operator_neg(a:long long):Result<long long,int> {`
+- `function operator_pos` — `function operator_pos(a:long long):long long {return a;}`
+- `function operator_abs` — `function operator_abs(a:long long):Result<long long,int> {`
+- `function operator_invert` — `function operator_invert(a:long long):long long {return ~a;}`
+- `function operator_truediv` — `function operator_truediv(a:long long,b:long long):Result<double,int> {`
+- `function operator_floordiv` — `function operator_floordiv(a:long long,b:long long):Result<long long,int> {`
+- `function operator_mod` — `function operator_mod(a:long long,b:long long):Result<long long,int> {`
+- `function operator_pow` — `function operator_pow(a:long long,b:long long):Result<long long,int> {`
+- `function operator_and_bits` — `function operator_and_bits(a:long long,b:long long):long long {return a&b;}`
+- `function operator_or_bits` — `function operator_or_bits(a:long long,b:long long):long long {return a|b;}`
+- `function operator_xor_bits` — `function operator_xor_bits(a:long long,b:long long):long long {return a^b;}`
+- `function operator_lshift` — `function operator_lshift(a:long long,b:long long):Result<long long,int> {`
+- `function operator_rshift` — `function operator_rshift(a:long long,b:long long):Result<long long,int> {`
+- `function operator_add_double` — `function operator_add_double(a:double,b:double):double {return a+b;}`
+- `function operator_sub_double` — `function operator_sub_double(a:double,b:double):double {return a-b;}`
+- `function operator_mul_double` — `function operator_mul_double(a:double,b:double):double {return a*b;}`
+- `function operator_truediv_double` — `function operator_truediv_double(a:double,b:double):double {return a/b;}`
+- `function operator_floordiv_double` — `function operator_floordiv_double(a:double,b:double):double {`
+- `function operator_mod_double` — `function operator_mod_double(a:double,b:double):double {`
+- `function operator_pow_double` — `function operator_pow_double(a:double,b:double):double {`
+- `function operator_neg_double` — `function operator_neg_double(a:double):double {return -a;}`
+- `function operator_abs_double` — `function operator_abs_double(a:double):double {return math_fabs(a);}`
+- `function operator_eq` — `function operator_eq(a:long long,b:long long):bool {return a==b;}`
+- `function operator_ne` — `function operator_ne(a:long long,b:long long):bool {return a!=b;}`
+- `function operator_lt` — `function operator_lt(a:long long,b:long long):bool {return a<b;}`
+- `function operator_le` — `function operator_le(a:long long,b:long long):bool {return a<=b;}`
+- `function operator_gt` — `function operator_gt(a:long long,b:long long):bool {return a>b;}`
+- `function operator_ge` — `function operator_ge(a:long long,b:long long):bool {return a>=b;}`
+- `function operator_eq_double` — `function operator_eq_double(a:double,b:double):bool {return a==b;}`
+- `function operator_ne_double` — `function operator_ne_double(a:double,b:double):bool {return a!=b;}`
+- `function operator_lt_double` — `function operator_lt_double(a:double,b:double):bool {return a<b;}`
+- `function operator_le_double` — `function operator_le_double(a:double,b:double):bool {return a<=b;}`
+- `function operator_gt_double` — `function operator_gt_double(a:double,b:double):bool {return a>b;}`
+- `function operator_ge_double` — `function operator_ge_double(a:double,b:double):bool {return a>=b;}`
+- `function operator_eq_text` — `function operator_eq_text(a:string,b:string):bool {return a==b;}`
+- `function operator_ne_text` — `function operator_ne_text(a:string,b:string):bool {return a!=b;}`
+- `function operator_lt_text` — `function operator_lt_text(a:string,b:string):bool {`
+- `function operator_le_text` — `function operator_le_text(a:string,b:string):bool {`
+- `function operator_gt_text` — `function operator_gt_text(a:string,b:string):bool {`
+- `function operator_ge_text` — `function operator_ge_text(a:string,b:string):bool {`
+- `function operator_truth_i64` — `function operator_truth_i64(a:long long):bool {return a!=0;}`
+- `function operator_truth_double` — `function operator_truth_double(a:double):bool {return a!=0.0;}`
+- `function operator_truth_text` — `function operator_truth_text(a:string):bool {return len(a)>0;}`
+- `function operator_not_bool` — `function operator_not_bool(a:bool):bool {return !a;}`
+- `function operator_and_bool` — `function operator_and_bool(a:bool,b:bool):bool {return a&&b;}`
+- `function operator_or_bool` — `function operator_or_bool(a:bool,b:bool):bool {return a||b;}`
+- `function operator_is_none_i64` — `function operator_is_none_i64(value:Option<long long>):bool {`
+- `function operator_concat_text` — `function operator_concat_text(a:string,b:string):String {`
+- `function operator_concat_i64` — `function operator_concat_i64(a:Vector<long long>,b:Vector<long long>):Vector<long long> {`
+- `function operator_contains_i64` — `function operator_contains_i64(items:Vector<long long>,value:long long):bool {`
+- `function operator_contains_text` — `function operator_contains_text(items:Vector<string>,value:string):bool {`
+- `function operator_count_of_i64` — `function operator_count_of_i64(items:Vector<long long>,value:long long):long long {`
+- `function operator_index_of_i64` — `function operator_index_of_i64(items:Vector<long long>,value:long long):Result<long long,int> {`
+- `function pyi_op_normalize_index` — `function pyi_op_normalize_index(index:long long,length:long long):long long {`
+- `function operator_itemgetter_i64` — `function operator_itemgetter_i64(items:Vector<long long>,index:long long):Result<long long,int> {`
+- `function operator_itemgetter_double` — `function operator_itemgetter_double(items:Vector<double>,index:long long):Result<double,int> {`
+- `function operator_itemgetter_text` — `function operator_itemgetter_text(items:Vector<string>,index:long long):Result<String,int> {`
+- `function operator_itemgetter_string` — `function operator_itemgetter_string(items:Vector<String>,index:long long):Result<String,int> {`
+- `function operator_itemgetter_many_i64` — `function operator_itemgetter_many_i64(items:Vector<long long>,indexes:Vector<long long>):Result<Vector<long long>,int> {`

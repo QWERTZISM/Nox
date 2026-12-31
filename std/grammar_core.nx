@@ -1,0 +1,668 @@
+// SPDX-License-Identifier: MIT
+// PEG core layer (split from std/grammar.nx for
+// the 1,200-line file cap; import
+// "std/grammar.nx" for the full surface): caps,
+// node kinds, PegError, PegTree, text helpers,
+// character-class decoding and PegiValidator, the
+// internal validation snapshot PegGrammar
+// (std/grammar_peg.nx) delegates validate/nullable/
+// left-corner checks to.
+import "string.nx";
+import "outcome.nx";
+import "vector.nx";
+import "hashmap.nx";
+function peg_max_input():long long {return 65536;}
+function peg_max_nodes():long long {return 4096;}
+function peg_max_rules():long long {return 256;}
+function peg_max_depth():long long {return 4096;}
+function peg_max_steps():long long {return 4000000;}
+function peg_max_tree_nodes():long long {return 262144;}
+
+// Node kinds.
+function peg_kind_lit():long long {return 0;}
+function peg_kind_class():long long {return 1;}
+function peg_kind_any():long long {return 2;}
+function peg_kind_seq():long long {return 3;}
+function peg_kind_choice():long long {return 4;}
+function peg_kind_star():long long {return 5;}
+function peg_kind_plus():long long {return 6;}
+function peg_kind_opt():long long {return 7;}
+function peg_kind_and():long long {return 8;}
+function peg_kind_not():long long {return 9;}
+function peg_kind_ref():long long {return 10;}
+function peg_kind_capture():long long {return 11;}
+function peg_kind_empty():long long {return 12;}
+function peg_kind_eof():long long {return 13;}
+function peg_kind_repeat():long long {return 14;}
+
+class PegError {
+    public let code:long long;
+    public let pos:long long;
+    public let expected:String;
+    public let message:String;
+    public constructor(code:long long,pos:long long,
+            expected:String,message:String) {
+        self.code=code;self.pos=pos;
+        self.expected=move expected;
+        self.message=move message;
+    }
+}
+
+// The capture tree: an arena of nodes. Roots are the
+// captures produced at the top level, in order. A node
+// with no children is a leaf; text(node) is the exact
+// input slice it captured.
+class PegTree {
+    public let input:String;
+    public let name_blob:String;
+    public let name_off:Vector<long long>;
+    public let name_len:Vector<long long>;
+    public let start_at:Vector<long long>;
+    public let end_at:Vector<long long>;
+    public let child_off:Vector<long long>;
+    public let child_count:Vector<long long>;
+    public let children:Vector<long long>;
+    public let roots:Vector<long long>;
+    public let end_position_value:long long;
+    public constructor(input:String,name_blob:String,
+            name_off:Vector<long long>,
+            name_len:Vector<long long>,
+            start_at:Vector<long long>,
+            end_at:Vector<long long>,
+            child_off:Vector<long long>,
+            child_count:Vector<long long>,
+            children:Vector<long long>,
+            roots:Vector<long long>,
+            end_position_value:long long) {
+        self.input=move input;
+        self.name_blob=move name_blob;
+        self.name_off=move name_off;
+        self.name_len=move name_len;
+        self.start_at=move start_at;
+        self.end_at=move end_at;
+        self.child_off=move child_off;
+        self.child_count=move child_count;
+        self.children=move children;
+        self.roots=move roots;
+        self.end_position_value=end_position_value;
+    }
+    public const function end_position():long long {
+        return self.end_position_value;
+    }
+    public const function node_count():long long {
+        return self.name_off.length();
+    }
+    public const function root_count():long long {
+        return self.roots.length();
+    }
+    public const function root(i:long long):long long {
+        return self.roots.at(i);
+    }
+    public const function name(node:long long):String {
+        return self.name_blob.substring(
+            self.name_off.at(node),
+            self.name_off.at(node)
+                +self.name_len.at(node));
+    }
+    public const function text(node:long long):String {
+        return self.input.substring(
+            self.start_at.at(node),self.end_at.at(node));
+    }
+    public const function start_of(node:long long)
+            :long long {
+        return self.start_at.at(node);
+    }
+    public const function end_of(node:long long)
+            :long long {
+        return self.end_at.at(node);
+    }
+    public const function child_count_of(node:long long)
+            :long long {
+        return self.child_count.at(node);
+    }
+    public const function child(node:long long,
+            i:long long):long long {
+        return self.children.at(
+            self.child_off.at(node)+i);
+    }
+    // (name child...) for a node with children,
+    // (name "text") for a leaf; roots joined by spaces.
+    // Text escapes: \" \\ \n \t \r, other bytes below
+    // 32 or equal to 127 as \xNN; bytes >= 128 raw.
+    public const function to_sexp():String {
+        let out=String();
+        for i in range(0,self.roots.length()) {
+            if i>0 {out.append(" ");}
+            let piece=self.sexp_node_text(
+                self.roots.at(i));
+            out.append_owned(move piece);
+        }
+        return move out;
+    }
+    public const function sexp_node_text(node:long long)
+            :String {
+        let out=String();
+        out.append("(");
+        let node_name=self.name(node);
+        out.append_owned(move node_name);
+        if self.child_count.at(node)==0 {
+            out.append(" \"");
+            let raw=self.text(node);
+            out.append_owned(peg_escape_text(
+                move raw));
+            out.append("\"");
+        }else {
+            for i in range(0,self.child_count.at(node)) {
+                out.append(" ");
+                let piece=self.sexp_node_text(
+                    self.child(node,i));
+                out.append_owned(move piece);
+            }
+        }
+        out.append(")");
+        return move out;
+    }
+}
+
+function peg_hex_digit(v:long long):long long {
+    if v<10 {return 48+v;}
+    return 87+v;
+}
+function peg_escape_text(raw:String):String {
+    let out=String();
+    for i in range(0,raw.length()) {
+        let b=(long long)raw.byte_at(i);
+        if b==34 {out.append("\\\"");}
+        else {
+            if b==92 {out.append("\\\\");}
+            else {
+                if b==10 {out.append("\\n");}
+                else {
+                    if b==9 {out.append("\\t");}
+                    else {
+                        if b==13 {out.append("\\r");}
+                        else {
+                            if b<32 || b==127 {
+                                out.append("\\x");
+                                out.append_byte(
+                                    (unsigned char)
+                                    peg_hex_digit(b/16));
+                                out.append_byte(
+                                    (unsigned char)
+                                    peg_hex_digit(b%16));
+                            }else {
+                                out.append_byte(
+                                    (unsigned char)b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return move out;
+}
+// Decoded character class: ranges lo[i]..hi[i],
+// negated when neg. ok is false for a malformed
+// spec; lo/hi/neg then hold the partial decode,
+// exactly as decode_class left cls_lo/cls_hi/cls_neg.
+class PegiClass {
+    public let lo:Vector<long long>;
+    public let hi:Vector<long long>;
+    public let neg:bool;
+    public let ok:bool;
+    public constructor() {
+        self.lo=Vector<long long>();
+        self.hi=Vector<long long>();
+        self.neg=false; self.ok=false;
+    }
+}
+function pegi_cls_escape_char(e:long long):long long {
+    if e==110 {return 10;}
+    if e==116 {return 9;}
+    if e==114 {return 13;}
+    return e;
+}
+function pegi_cls_is_escape_class(e:long long):bool {
+    return e==100 || e==68 || e==119 || e==87
+        || e==115 || e==83;
+}
+// Ranges for a class escape (\d \D \w \W \s \S);
+// empty for any other byte.
+function pegi_escape_ranges(e:long long):PegiClass {
+    let out=PegiClass(); out.ok=true;
+    if e==100 {out.lo.push(48);out.hi.push(57);}
+    if e==68 {
+        out.lo.push(0);out.hi.push(47);
+        out.lo.push(58);out.hi.push(255);
+    }
+    if e==119 {
+        out.lo.push(48);out.hi.push(57);
+        out.lo.push(65);out.hi.push(90);
+        out.lo.push(95);out.hi.push(95);
+        out.lo.push(97);out.hi.push(122);
+    }
+    if e==87 {
+        out.lo.push(0);out.hi.push(47);
+        out.lo.push(58);out.hi.push(64);
+        out.lo.push(91);out.hi.push(94);
+        out.lo.push(96);out.hi.push(96);
+        out.lo.push(123);out.hi.push(255);
+    }
+    if e==115 {
+        out.lo.push(9);out.hi.push(13);
+        out.lo.push(32);out.hi.push(32);
+    }
+    if e==83 {
+        out.lo.push(0);out.hi.push(8);
+        out.lo.push(14);out.hi.push(31);
+        out.lo.push(33);out.hi.push(255);
+    }
+    return move out;
+}
+// Decode a class spec (the node text) into ranges.
+// False (ok) when the spec is malformed.
+function pegi_decode_spec(spec:String):PegiClass {
+    let out=PegiClass();
+    let n=spec.length();
+    if n==0 {return move out;}
+    let i:long long=0;
+    if spec.byte_at(0)==94 {
+        out.neg=true;
+        i=1;
+        if i>=n {return move out;}
+    }
+    while i<n {
+        let c1:long long=0;
+        if spec.byte_at(i)==92 {
+            if i+1>=n {return move out;}
+            let e=(long long)spec.byte_at(i+1);
+            if pegi_cls_is_escape_class(e) {
+                let ranges=pegi_escape_ranges(e);
+                for j in range(0,ranges.lo.length()) {
+                    out.lo.push(ranges.lo.at(j));
+                    out.hi.push(ranges.hi.at(j));
+                }
+                i=i+2;
+                continue;
+            }
+            c1=pegi_cls_escape_char(e);
+            i=i+2;
+        }else {
+            c1=(long long)spec.byte_at(i);
+            i=i+1;
+        }
+        if i<n && spec.byte_at(i)==45 && i+1<n {
+            let c2:long long=0;
+            if spec.byte_at(i+1)==92 {
+                if i+2>=n {return move out;}
+                let e=(long long)spec.byte_at(i+2);
+                if pegi_cls_is_escape_class(e) {
+                    return move out;
+                }
+                c2=pegi_cls_escape_char(e);
+                i=i+3;
+            }else {
+                c2=(long long)spec.byte_at(i+1);
+                i=i+2;
+            }
+            if c2<c1 {return move out;}
+            out.lo.push(c1); out.hi.push(c2);
+        }else {
+            out.lo.push(c1); out.hi.push(c1);
+        }
+    }
+    out.ok=out.lo.length()>0;
+    return move out;
+}
+// Internal validation state: a snapshot of the
+// grammar's node/rule vectors plus the validation
+// scratch, so validate/nullable/left-corner/class
+// logic can live in this file while PegGrammar
+// (std/grammar_peg.nx) keeps its public fields.
+// PegGrammar clones its vectors in and copies the
+// scratch back out, preserving observable state.
+class PegiValidator {
+    public let kind:Vector<long long>;
+    public let child_a:Vector<long long>;
+    public let child_b:Vector<long long>;
+    public let param:Vector<long long>;
+    public let text_off:Vector<long long>;
+    public let text_len:Vector<long long>;
+    public let text_blob:String;
+    public let rule_name_off:Vector<long long>;
+    public let rule_name_len:Vector<long long>;
+    public let rule_node:Vector<long long>;
+    public let rule_blob:String;
+    public let node_nullable:Vector<long long>;
+    public let rule_nullable:Vector<long long>;
+    public let left_edges:Vector<long long>;
+    public let left_off:Vector<long long>;
+    public let left_count:Vector<long long>;
+    public let dfs_color:Vector<long long>;
+    public let cls_lo:Vector<long long>;
+    public let cls_hi:Vector<long long>;
+    public let cls_neg:bool;
+    public let collect_start:long long;
+    public constructor(kind:Vector<long long>,
+            child_a:Vector<long long>,
+            child_b:Vector<long long>,
+            param:Vector<long long>,
+            text_off:Vector<long long>,
+            text_len:Vector<long long>,text_blob:String,
+            rule_name_off:Vector<long long>,
+            rule_name_len:Vector<long long>,
+            rule_node:Vector<long long>,rule_blob:String,
+            node_nullable:Vector<long long>,
+            rule_nullable:Vector<long long>,
+            left_edges:Vector<long long>,
+            left_off:Vector<long long>,
+            left_count:Vector<long long>,
+            dfs_color:Vector<long long>,
+            cls_lo:Vector<long long>,
+            cls_hi:Vector<long long>,cls_neg:bool,
+            collect_start:long long) {
+        self.kind=move kind; self.child_a=move child_a;
+        self.child_b=move child_b; self.param=move param;
+        self.text_off=move text_off;
+        self.text_len=move text_len;
+        self.text_blob=move text_blob;
+        self.rule_name_off=move rule_name_off;
+        self.rule_name_len=move rule_name_len;
+        self.rule_node=move rule_node;
+        self.rule_blob=move rule_blob;
+        self.node_nullable=move node_nullable;
+        self.rule_nullable=move rule_nullable;
+        self.left_edges=move left_edges;
+        self.left_off=move left_off;
+        self.left_count=move left_count;
+        self.dfs_color=move dfs_color;
+        self.cls_lo=move cls_lo; self.cls_hi=move cls_hi;
+        self.cls_neg=cls_neg;
+        self.collect_start=collect_start;
+    }
+    // Rule index named by a ref node's text, or -1.
+    public const function ref_rule(node:long long)
+            :long long {
+        let off=self.text_off.at(node);
+        let n=self.text_len.at(node);
+        for i in range(0,self.rule_node.length()) {
+            if self.rule_name_len.at(i)==n {
+                let same=true;
+                for j in range(0,n) {
+                    if self.rule_blob.byte_at(
+                            self.rule_name_off.at(i)+j)
+                        !=self.text_blob.byte_at(off+j) {
+                        same=false;
+                    }
+                }
+                if same {return i;}
+            }
+        }
+        return -1;
+    }
+    public const function node_text(node:long long)
+            :String {
+        return self.text_blob.substring(
+            self.text_off.at(node),
+            self.text_off.at(node)
+                +self.text_len.at(node));
+    }
+    // ---- validation ----
+    // err codes: 2 invalid grammar, 3 left recursion,
+    // 4 cap exceeded. ok value is the node count.
+    public function validate():Result<long long,int> {
+        if self.kind.length()>peg_max_nodes()
+                || self.rule_node.length()
+                    >peg_max_rules() {
+            return Result<long long,int>.err(4);
+        }
+        for node in range(0,self.kind.length()) {
+            let k=self.kind.at(node);
+            if k<0 || k>14 {
+                return Result<long long,int>.err(2);
+            }
+            let needs_a=k==peg_kind_seq()
+                || k==peg_kind_choice()
+                || k==peg_kind_star()
+                || k==peg_kind_plus()
+                || k==peg_kind_opt()
+                || k==peg_kind_and()
+                || k==peg_kind_not()
+                || k==peg_kind_capture()
+                || k==peg_kind_repeat();
+            if needs_a {
+                let a=self.child_a.at(node);
+                if a<0 || a>=node {
+                    return Result<long long,int>.err(2);
+                }
+            }
+            if k==peg_kind_seq()
+                    || k==peg_kind_choice() {
+                let b=self.child_b.at(node);
+                if b<0 || b>=node {
+                    return Result<long long,int>.err(2);
+                }
+            }
+            if k==peg_kind_lit()
+                    && self.text_len.at(node)>1024 {
+                return Result<long long,int>.err(4);
+            }
+            if k==peg_kind_class()
+                    && !self.decode_class(node) {
+                return Result<long long,int>.err(2);
+            }
+            if k==peg_kind_capture() {
+                let n=self.text_len.at(node);
+                if n==0 || n>128 {
+                    return Result<long long,int>.err(2);
+                }
+            }
+            if k==peg_kind_ref() {
+                let n=self.text_len.at(node);
+                if n==0 || n>128
+                        || self.ref_rule(node)<0 {
+                    return Result<long long,int>.err(2);
+                }
+            }
+            if k==peg_kind_repeat() {
+                let min=self.child_b.at(node);
+                let max=self.param.at(node);
+                if min<0 || min>1000000 {
+                    return Result<long long,int>.err(2);
+                }
+                if max!=-1 && (max<min || max>1000000) {
+                    return Result<long long,int>.err(2);
+                }
+            }
+        }
+        for i in range(0,self.rule_node.length()) {
+            let node=self.rule_node.at(i);
+            if node<0 || node>=self.kind.length() {
+                return Result<long long,int>.err(2);
+            }
+        }
+        self.compute_nullable();
+        // Left-corner edges per rule, then cycle check.
+        self.left_edges.clear();
+        self.left_off.clear();
+        self.left_count.clear();
+        for i in range(0,self.rule_node.length()) {
+            self.left_off.push(self.left_edges.length());
+            self.collect_start=self.left_edges.length();
+            self.collect_left(self.rule_node.at(i));
+            self.left_count.push(
+                self.left_edges.length()
+                    -self.left_off.at(i));
+        }
+        self.dfs_color.clear();
+        for i in range(0,self.rule_node.length()) {
+            self.dfs_color.push(0);
+        }
+        for i in range(0,self.rule_node.length()) {
+            if self.dfs_color.at(i)==0
+                    && self.dfs_left(i) {
+                return Result<long long,int>.err(3);
+            }
+        }
+        return Result<long long,int>.ok(
+            self.kind.length());
+    }
+    public function compute_nullable():void {
+        self.node_nullable.clear();
+        for i in range(0,self.kind.length()) {
+            self.node_nullable.push(0);
+        }
+        self.rule_nullable.clear();
+        for i in range(0,self.rule_node.length()) {
+            self.rule_nullable.push(0);
+        }
+        let changed=true;
+        while changed {
+            changed=false;
+            for node in range(0,self.kind.length()) {
+                if self.node_nullable.at(node)==0
+                        && self.node_is_nullable(node) {
+                    self.node_nullable.set(node,1);
+                    changed=true;
+                }
+            }
+            for i in range(0,self.rule_node.length()) {
+                if self.rule_nullable.at(i)==0
+                        && self.node_nullable.at(
+                            self.rule_node.at(i))!=0 {
+                    self.rule_nullable.set(i,1);
+                    changed=true;
+                }
+            }
+        }
+    }
+    public const function node_is_nullable(
+            node:long long):bool {
+        let k=self.kind.at(node);
+        if k==peg_kind_empty() || k==peg_kind_eof()
+                || k==peg_kind_star()
+                || k==peg_kind_opt()
+                || k==peg_kind_and()
+                || k==peg_kind_not() {return true;}
+        if k==peg_kind_lit() {
+            return self.text_len.at(node)==0;
+        }
+        if k==peg_kind_seq() {
+            return self.node_nullable.at(
+                    self.child_a.at(node))!=0
+                && self.node_nullable.at(
+                    self.child_b.at(node))!=0;
+        }
+        if k==peg_kind_choice() {
+            return self.node_nullable.at(
+                    self.child_a.at(node))!=0
+                || self.node_nullable.at(
+                    self.child_b.at(node))!=0;
+        }
+        if k==peg_kind_repeat() {
+            if self.child_b.at(node)==0 {return true;}
+            return self.node_nullable.at(
+                self.child_a.at(node))!=0;
+        }
+        if k==peg_kind_plus()
+                || k==peg_kind_capture() {
+            return self.node_nullable.at(
+                self.child_a.at(node))!=0;
+        }
+        if k==peg_kind_ref() {
+            let rule=self.ref_rule(node);
+            if rule<0 {return false;}
+            return self.rule_nullable.at(rule)!=0;
+        }
+        return false;
+    }
+    // Append left-corner rule indices of node to
+    // left_edges, deduplicated within the segment
+    // starting at collect_start.
+    public function collect_left(node:long long):void {
+        let k=self.kind.at(node);
+        if k==peg_kind_ref() {
+            let rule=self.ref_rule(node);
+            if rule<0 {return;}
+            for i in range(self.collect_start,
+                    self.left_edges.length()) {
+                if self.left_edges.at(i)==rule {return;}
+            }
+            self.left_edges.push(rule);
+            return;
+        }
+        if k==peg_kind_seq() {
+            self.collect_left(self.child_a.at(node));
+            if self.node_nullable.at(
+                    self.child_a.at(node))!=0 {
+                self.collect_left(self.child_b.at(node));
+            }
+            return;
+        }
+        if k==peg_kind_choice() {
+            self.collect_left(self.child_a.at(node));
+            self.collect_left(self.child_b.at(node));
+            return;
+        }
+        if k==peg_kind_star() || k==peg_kind_plus()
+                || k==peg_kind_opt()
+                || k==peg_kind_and()
+                || k==peg_kind_not()
+                || k==peg_kind_capture()
+                || k==peg_kind_repeat() {
+            self.collect_left(self.child_a.at(node));
+            return;
+        }
+    }
+    // True when a left-corner cycle is reachable.
+    public function dfs_left(rule:long long):bool {
+        self.dfs_color.set(rule,1);
+        let off=self.left_off.at(rule);
+        for i in range(0,self.left_count.at(rule)) {
+            let next=self.left_edges.at(off+i);
+            if self.dfs_color.at(next)==1 {return true;}
+            if self.dfs_color.at(next)==0
+                    && self.dfs_left(next) {
+                return true;
+            }
+        }
+        self.dfs_color.set(rule,2);
+        return false;
+    }
+    // ---- character classes ----
+    public function cls_add(lo:long long,
+            hi:long long):void {
+        self.cls_lo.push(lo);
+        self.cls_hi.push(hi);
+    }
+    public function cls_add_escape_class(
+            e:long long):void {
+        let ranges=pegi_escape_ranges(e);
+        for i in range(0,ranges.lo.length()) {
+            self.cls_lo.push(ranges.lo.at(i));
+            self.cls_hi.push(ranges.hi.at(i));
+        }
+    }
+    public const function cls_escape_char(
+            e:long long):long long {
+        return pegi_cls_escape_char(e);
+    }
+    public const function cls_is_escape_class(
+            e:long long):bool {
+        return pegi_cls_is_escape_class(e);
+    }
+    // Decode a class node's spec into cls_lo/cls_hi/
+    // cls_neg. False when the spec is malformed.
+    public function decode_class(node:long long):bool {
+        let spec=self.node_text(node);
+        let decoded=pegi_decode_spec(move spec);
+        self.cls_lo.clear(); self.cls_hi.clear();
+        for i in range(0,decoded.lo.length()) {
+            self.cls_lo.push(decoded.lo.at(i));
+            self.cls_hi.push(decoded.hi.at(i));
+        }
+        self.cls_neg=decoded.neg;
+        return decoded.ok;
+    }
+}

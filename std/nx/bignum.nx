@@ -1,0 +1,761 @@
+// SPDX-License-Identifier: MIT
+// Arbitrary-precision unsigned integers (0.112 crypto depth),
+// pure Nox, no externs. Representation: little-endian limbs of
+// 26 nbits in Vector<long long>, trimmed (zero is one 0 limb).
+// 26-bit limbs keep every product plus carry inside signed
+// 64-bit checked arithmetic (no i128 in the language, and
+// unsigned overflow traps): (2^26-1)^2 + carry < 2^53.
+// This is a building block for rsa/ecdsa/x25519/ed25519/x509,
+// not a constant-time guarantee by itself: limb counts here are
+// value-dependent (trimmed). Secret-scalar paths in the crypto
+// modules use fixed limb counts via the Montgomery context
+// below (bn_mont_* always runs n limbs) plus ct.nx selection;
+// see CRYPTO.md for the exact side-channel scope. Errors:
+// Result err 1 = invalid argument (even/zero modulus, negative
+// or oversized input, non-invertible value).
+import "../vector.nx";
+import "../string.nx";
+import "../outcome.nx";
+
+function bni_mask():long long {return 67108863;}
+function bn_zero():Vector<long long> {
+    let v=Vector<long long>();v.push(0);return move v;
+}
+function bn_one():Vector<long long> {
+    let v=Vector<long long>();v.push(1);return move v;
+}
+function bn_from_long(x:long long):Vector<long long> {
+    if x<=0 {return bn_zero();}
+    let v=Vector<long long>();
+    let t=x;
+    while t>0 {v.push(t&bni_mask());t=t>>26;}
+    return move v;
+}
+function bn_trim(v:Vector<long long>):Vector<long long> {
+    let n=v.length();
+    while n>1 && v.at(n-1)==0 {n=n-1;}
+    let out=Vector<long long>();
+    for i in range(0,n) {out.push(v.at(i));}
+    if out.length()==0 {out.push(0);}
+    return move out;
+}
+function bn_is_zero(a:Vector<long long>):bool {
+    for i in range(0,a.length()) {if a.at(i)!=0 {return false;}}
+    return true;
+}
+function bn_is_one(a:Vector<long long>):bool {
+    if a.length()==0 || a.at(0)!=1 {return false;}
+    for i in range(1,a.length()) {if a.at(i)!=0 {return false;}}
+    return true;
+}
+function bn_is_odd(a:Vector<long long>):bool {
+    return a.length()>0 && (a.at(0)&1)==1;
+}
+function bn_cmp(a:Vector<long long>,b:Vector<long long>):long long {
+    let na=a.length();let nb=b.length();
+    while na>1 && a.at(na-1)==0 {na=na-1;}
+    while nb>1 && b.at(nb-1)==0 {nb=nb-1;}
+    if na!=nb {if na>nb {return 1;} return 0-1;}
+    let i=na-1;
+    while i>=0 {
+        if a.at(i)!=b.at(i) {if a.at(i)>b.at(i) {return 1;} return 0-1;}
+        i=i-1;
+    }
+    return 0;
+}
+function bn_eq(a:Vector<long long>,b:Vector<long long>):bool {
+    return bn_cmp(move a,move b)==0;
+}
+function bn_bit_length(a:Vector<long long>):long long {
+    let n=a.length();
+    while n>1 && a.at(n-1)==0 {n=n-1;}
+    let topv=a.at(n-1);
+    if topv==0 {return 0;}
+    let nbits=(n-1)*26;
+    while topv>0 {nbits=nbits+1;topv=topv>>1;}
+    return nbits;
+}
+function bn_test_bit(a:Vector<long long>,bit:long long):bool {
+    let limb=bit/26;
+    if limb>=a.length() {return false;}
+    return ((a.at(limb)>>(bit%26))&1)==1;
+}
+function bn_add(a:Vector<long long>,b:Vector<long long>)
+        :Vector<long long> {
+    let n=a.length();
+    if b.length()>n {n=b.length();}
+    let out=Vector<long long>();
+    let carry:long long=0;
+    for i in range(0,n) {
+        let av:long long=0;let bv:long long=0;
+        if i<a.length() {av=a.at(i);}
+        if i<b.length() {bv=b.at(i);}
+        let s=av+bv+carry;
+        out.push(s&bni_mask());
+        carry=s>>26;
+    }
+    if carry>0 {out.push(carry);}
+    return bn_trim(move out);
+}
+// a-b; caller guarantees a>=b (returns zero otherwise, documented
+// so secret paths never trap on a brw).
+function bn_sub(a:Vector<long long>,b:Vector<long long>)
+        :Vector<long long> {
+    if bn_cmp(a.clone(),b.clone())<0 {return bn_zero();}
+    let out=Vector<long long>();
+    let brw:long long=0;
+    for i in range(0,a.length()) {
+        let bv:long long=0;
+        if i<b.length() {bv=b.at(i);}
+        let d=a.at(i)-bv-brw;
+        if d<0 {
+            d=d+67108864;brw=1;
+        }else {
+            brw=0;
+        }
+        out.push(d);
+    }
+    return bn_trim(move out);
+}
+function bn_add_small(a:Vector<long long>,x:long long)
+        :Vector<long long> {
+    return bn_add(move a,bn_from_long(x));
+}
+function bn_mul_small(a:Vector<long long>,x:long long)
+        :Vector<long long> {
+    if x<=0 || bn_is_zero(a.clone()) {return bn_zero();}
+    let out=Vector<long long>();
+    let carry:long long=0;
+    for i in range(0,a.length()) {
+        let s=a.at(i)*x+carry;
+        out.push(s&bni_mask());
+        carry=s>>26;
+    }
+    while carry>0 {out.push(carry&bni_mask());carry=carry>>26;}
+    return bn_trim(move out);
+}
+function bn_div_small(a:Vector<long long>,x:long long)
+        :Vector<long long> {
+    let out=Vector<long long>();
+    for i in range(0,a.length()) {out.push(0);}
+    let rem:long long=0;
+    let i=a.length()-1;
+    while i>=0 {
+        let cur=rem*67108864+a.at(i);
+        out.set(i,cur/x);
+        rem=cur%x;
+        i=i-1;
+    }
+    return bn_trim(move out);
+}
+function bn_mod_small(a:Vector<long long>,x:long long):long long {
+    let rem:long long=0;
+    let i=a.length()-1;
+    while i>=0 {
+        rem=(rem*67108864+a.at(i))%x;
+        i=i-1;
+    }
+    return rem;
+}
+function bn_mul(a:Vector<long long>,b:Vector<long long>)
+        :Vector<long long> {
+    if bn_is_zero(a.clone()) || bn_is_zero(b.clone()) {
+        return bn_zero();
+    }
+    let out=Vector<long long>();
+    for i in range(0,a.length()+b.length()) {out.push(0);}
+    for i in range(0,a.length()) {
+        let carry:long long=0;
+        for j in range(0,b.length()) {
+            let s=out.at(i+j)+a.at(i)*b.at(j)+carry;
+            out.set(i+j,s&bni_mask());
+            carry=s>>26;
+        }
+        let k=i+b.length();
+        while carry>0 {
+            let s=out.at(k)+carry;
+            out.set(k,s&bni_mask());
+            carry=s>>26;
+            k=k+1;
+        }
+    }
+    return bn_trim(move out);
+}
+function bn_shl_bits(a:Vector<long long>,nbits:long long)
+        :Vector<long long> {
+    if bn_is_zero(a.clone()) || nbits<=0 {return bn_trim(move a);}
+    let limbs=nbits/26;
+    let rem=nbits%26;
+    let out=Vector<long long>();
+    for i in range(0,limbs) {out.push(0);}
+    let carry:long long=0;
+    for i in range(0,a.length()) {
+        let s=(a.at(i)<<rem)|carry;
+        out.push(s&bni_mask());
+        carry=s>>26;
+    }
+    if carry>0 {out.push(carry);}
+    return bn_trim(move out);
+}
+function bn_shr_bits(a:Vector<long long>,nbits:long long)
+        :Vector<long long> {
+    if nbits<=0 {return bn_trim(move a);}
+    let limbs=nbits/26;
+    let rem=nbits%26;
+    if limbs>=a.length() {return bn_zero();}
+    let out=Vector<long long>();
+    for i in range(limbs,a.length()) {
+        let lo=a.at(i)>>rem;
+        let hi:long long=0;
+        if rem>0 && i+1<a.length() {
+            hi=(a.at(i+1)<<(26-rem))&bni_mask();
+        }
+        out.push(lo|hi);
+    }
+    return bn_trim(move out);
+}
+class BnDivMod {
+    public let q:Vector<long long>;
+    public let r:Vector<long long>;
+    public constructor(q:Vector<long long>,r:Vector<long long>) {
+        self.q=move q;self.r=move r;
+    }
+}
+// Knuth Algorithm D, base 2^26. v must be non-zero.
+function bn_divmod(u:Vector<long long>,v:Vector<long long>)
+        :Result<BnDivMod,int> {
+    let uu=bn_trim(move u);
+    let vv=bn_trim(move v);
+    if bn_is_zero(vv.clone()) {
+        return Result<BnDivMod,int>.err(1);
+    }
+    if bn_cmp(uu.clone(),vv.clone())<0 {
+        return Result<BnDivMod,int>.ok(BnDivMod(bn_zero(),move uu));
+    }
+    if vv.length()==1 {
+        let d=vv.at(0);
+        let q=bn_div_small(uu.clone(),d);
+        let r=bn_from_long(bn_mod_small(move uu,d));
+        return Result<BnDivMod,int>.ok(BnDivMod(move q,move r));
+    }
+    let n=vv.length();
+    let m=uu.length()-n;
+    let topv=vv.at(n-1);
+    let top_bits:long long=0;
+    let probe=topv;
+    while probe>0 {top_bits=top_bits+1;probe=probe>>1;}
+    let shift=26-top_bits;
+    let vn=bn_shl_bits(vv.clone(),shift);
+    while vn.length()<n {vn.push(0);}
+    let un=bn_shl_bits(uu.clone(),shift);
+    while un.length()<m+n+1 {un.push(0);}
+    let q=Vector<long long>();
+    for i in range(0,m+1) {q.push(0);}
+    let j=m;
+    while j>=0 {
+        let num=un.at(j+n)*67108864+un.at(j+n-1);
+        let qhat=num/vn.at(n-1);
+        let rhat=num%vn.at(n-1);
+        let adjusting=true;
+        while adjusting {
+            if qhat<67108864
+                    && qhat*vn.at(n-2)<=rhat*67108864+un.at(j+n-2) {
+                adjusting=false;
+            }else {
+                qhat=qhat-1;
+                rhat=rhat+vn.at(n-1);
+                if rhat>=67108864 {adjusting=false;}
+            }
+        }
+        let brw:long long=0;
+        let carry:long long=0;
+        for i in range(0,n) {
+            let p=qhat*vn.at(i)+carry;
+            carry=p>>26;
+            let sub=un.at(i+j)-(p&bni_mask())-brw;
+            if sub<0 {
+                sub=sub+67108864;brw=1;
+            }else {
+                brw=0;
+            }
+            un.set(i+j,sub);
+        }
+        let sub2=un.at(j+n)-carry-brw;
+        if sub2<0 {
+            un.set(j+n,sub2+67108864);
+            qhat=qhat-1;
+            let carry2:long long=0;
+            for i in range(0,n) {
+                let s=un.at(i+j)+vn.at(i)+carry2;
+                carry2=s>>26;
+                un.set(i+j,s&bni_mask());
+            }
+            un.set(j+n,(un.at(j+n)+carry2)&bni_mask());
+        }else {
+            un.set(j+n,sub2);
+        }
+        q.set(j,qhat);
+        j=j-1;
+    }
+    let rem_limbs=Vector<long long>();
+    for i in range(0,n) {rem_limbs.push(un.at(i));}
+    let r=bn_shr_bits(move rem_limbs,shift);
+    return Result<BnDivMod,int>.ok(
+        BnDivMod(bn_trim(move q),move r));
+}
+function bn_mod(a:Vector<long long>,m:Vector<long long>)
+        :Result<Vector<long long>,int> {
+    let dm=bn_divmod(move a,move m);
+    if dm.is_err() {return Result<Vector<long long>,int>.err(1);}
+    let pair=dm.take();
+    return Result<Vector<long long>,int>.ok(pair.r.clone());
+}
+function bn_gcd(a:Vector<long long>,b:Vector<long long>)
+        :Vector<long long> {
+    let x=bn_trim(move a);
+    let y=bn_trim(move b);
+    while !bn_is_zero(y.clone()) {
+        let dm=bn_divmod(x.clone(),y.clone());
+        if dm.is_err() {return move x;}
+        let pair=dm.take();
+        x.clear();
+        x.extend(y.clone());
+        y.clear();
+        y.extend(pair.r.clone());
+    }
+    return move x;
+}
+// Modular inverse via extended Euclid with signed coefficients
+// kept as (sign, magnitude). err 1 if gcd(a,m) != 1 or m <= 1.
+class BniSigned {
+    public let negative:bool;
+    public let mag:Vector<long long>;
+    public constructor(negative:bool,mag:Vector<long long>) {
+        self.negative=negative;self.mag=move mag;
+    }
+}
+function bni_signed_sub(a:BniSigned,b:BniSigned):BniSigned {
+    // a - b
+    if a.negative==b.negative {
+        let c=bn_cmp(a.mag.clone(),b.mag.clone());
+        if c>=0 {
+            return BniSigned(a.negative,
+                bn_sub(a.mag.clone(),b.mag.clone()));
+        }
+        return BniSigned(!a.negative,
+            bn_sub(b.mag.clone(),a.mag.clone()));
+    }
+    return BniSigned(a.negative,bn_add(a.mag.clone(),b.mag.clone()));
+}
+function bni_signed_mul_bn(a:BniSigned,q:Vector<long long>)
+        :BniSigned {
+    return BniSigned(a.negative,bn_mul(a.mag.clone(),move q));
+}
+function bn_modinv(a:Vector<long long>,m:Vector<long long>)
+        :Result<Vector<long long>,int> {
+    if bn_cmp(m.clone(),bn_one())<=0 {
+        return Result<Vector<long long>,int>.err(1);
+    }
+    let red=bn_mod(a.clone(),m.clone());
+    if red.is_err() {return move red;}
+    let old_r=red.take();
+    let r=m.clone();
+    let old_s=BniSigned(false,bn_one());
+    let s=BniSigned(false,bn_zero());
+    while !bn_is_zero(r.clone()) {
+        let dm=bn_divmod(old_r.clone(),r.clone());
+        if dm.is_err() {
+            return Result<Vector<long long>,int>.err(1);
+        }
+        let pair=dm.take();
+        let next_r=pair.r.clone();
+        let prod=bni_signed_mul_bn(
+            BniSigned(s.negative,s.mag.clone()),pair.q.clone());
+        let next_s=bni_signed_sub(
+            BniSigned(old_s.negative,old_s.mag.clone()),move prod);
+        old_r.clear();old_r.extend(r.clone());
+        r.clear();r.extend(move next_r);
+        old_s.negative=s.negative;
+        old_s.mag.clear();old_s.mag.extend(s.mag.clone());
+        s.negative=next_s.negative;
+        s.mag.clear();s.mag.extend(next_s.mag.clone());
+    }
+    if !bn_is_one(old_r.clone()) {
+        return Result<Vector<long long>,int>.err(1);
+    }
+    let mag_mod=bn_mod(old_s.mag.clone(),m.clone());
+    if mag_mod.is_err() {return move mag_mod;}
+    let value=mag_mod.take();
+    if old_s.negative && !bn_is_zero(value.clone()) {
+        return Result<Vector<long long>,int>.ok(
+            bn_sub(move m,move value));
+    }
+    return Result<Vector<long long>,int>.ok(move value);
+}
+// Big-endian byte conversion. bn_to_bytes is fixed-width and
+// errors if the value does not fit (never truncates silently).
+function bn_from_bytes(data:String):Vector<long long> {
+    let out=bn_zero();
+    for i in range(0,data.length()) {
+        let next_out=bn_add_small(bn_mul_small(out.clone(),256),
+            (long long)data.byte_at(i));
+        out.clear();out.extend(move next_out);
+    }
+    return move out;
+}
+function bn_to_bytes(a:Vector<long long>,width:long long)
+        :Result<String,int> {
+    if width<0 {return Result<String,int>.err(1);}
+    let out=String();
+    for i in range(0,width) {out.append_byte(0);}
+    let cur=bn_trim(move a);
+    let pos=width-1;
+    while !bn_is_zero(cur.clone()) {
+        if pos<0 {return Result<String,int>.err(1);}
+        out.set_byte(pos,(unsigned char)bn_mod_small(cur.clone(),256));
+        let next_cur=bn_div_small(cur.clone(),256);
+        cur.clear();cur.extend(move next_cur);
+        pos=pos-1;
+    }
+    return Result<String,int>.ok(move out);
+}
+function bn_to_bytes_min(a:Vector<long long>):String {
+    if bn_is_zero(a.clone()) {
+        let out=String();out.append_byte(0);return move out;
+    }
+    let width=(bn_bit_length(a.clone())+7)/8;
+    let r=bn_to_bytes(move a,width);
+    if r.is_err() {return String();}
+    return r.take();
+}
+function bn_from_hex(text:string):Result<Vector<long long>,int> {
+    let out=bn_zero();
+    let n=(long long)len(text);
+    for i in range(0,n) {
+        let c=(long long)text[i];
+        let digit:long long=0-1;
+        if c>=48 && c<=57 {digit=c-48;}
+        if c>=97 && c<=102 {digit=c-87;}
+        if c>=65 && c<=70 {digit=c-55;}
+        if digit<0 {return Result<Vector<long long>,int>.err(1);}
+        let next_out=bn_add_small(bn_mul_small(out.clone(),16),
+            digit);
+        out.clear();out.extend(move next_out);
+    }
+    return Result<Vector<long long>,int>.ok(move out);
+}
+function bn_to_hex(a:Vector<long long>):String {
+    if bn_is_zero(a.clone()) {return String.from("0");}
+    let digits=String.from("0123456789abcdef");
+    let rev=String();
+    let cur=bn_trim(move a);
+    while !bn_is_zero(cur.clone()) {
+        rev.append_byte(digits.byte_at(bn_mod_small(cur.clone(),16)));
+        let next_cur=bn_div_small(cur.clone(),16);
+        cur.clear();cur.extend(move next_cur);
+    }
+    let out=String();
+    let i=rev.length()-1;
+    while i>=0 {out.append_byte(rev.byte_at(i));i=i-1;}
+    return move out;
+}
+// ---- Montgomery multiplication (odd modulus) ----
+// Fixed limb count n for every operation in a context, which is
+// what the secret-scalar paths rely on. CIOS form; the final
+// conditional subtraction is done with a mask select over all
+// limbs, not a data-dependent branch on the result value
+// (the brw out of the subtraction is the mask source).
+function bni_pad(a:Vector<long long>,n:long long)
+        :Vector<long long> {
+    let out=Vector<long long>();
+    for i in range(0,n) {
+        if i<a.length() {
+            out.push(a.at(i));
+        }else {
+            out.push(0);
+        }
+    }
+    return move out;
+}
+class BnMont {
+    public let modulus:Vector<long long>;
+    public let n:long long;
+    public let minv:long long;
+    public let r2:Vector<long long>;
+    public let one:Vector<long long>;
+    public constructor(modulus:Vector<long long>,n:long long,
+            minv:long long,r2:Vector<long long>,
+            one:Vector<long long>) {
+        self.modulus=move modulus;self.n=n;self.minv=minv;
+        self.r2=move r2;self.one=move one;
+    }
+    // Montgomery product a*b*R^-1 mod m, a,b < m, fixed n limbs.
+    public const function mul(a:Vector<long long>,
+            b:Vector<long long>):Vector<long long> {
+        let n=self.n;
+        let aa=bni_pad(move a,n);
+        let bb=bni_pad(move b,n);
+        let t=Vector<long long>();
+        for i in range(0,n+2) {t.push(0);}
+        for i in range(0,n) {
+            let carry:long long=0;
+            for j in range(0,n) {
+                let s=t.at(j)+aa.at(j)*bb.at(i)+carry;
+                t.set(j,s&bni_mask());
+                carry=s>>26;
+            }
+            let s2=t.at(n)+carry;
+            t.set(n,s2&bni_mask());
+            t.set(n+1,s2>>26);
+            let mm=(t.at(0)*self.minv)&bni_mask();
+            let carry2:long long=0;
+            for j in range(0,n) {
+                let s=t.at(j)+mm*self.modulus.at(j)+carry2;
+                t.set(j,s&bni_mask());
+                carry2=s>>26;
+            }
+            let s3=t.at(n)+carry2;
+            t.set(n,s3&bni_mask());
+            t.set(n+1,t.at(n+1)+(s3>>26));
+            for j in range(0,n+1) {t.set(j,t.at(j+1));}
+            t.set(n+1,0);
+        }
+        let diff=Vector<long long>();
+        let brw:long long=0;
+        for j in range(0,n) {
+            let d=t.at(j)-self.modulus.at(j)-brw;
+            if d<0 {
+                d=d+67108864;brw=1;
+            }else {
+                brw=0;
+            }
+            diff.push(d);
+        }
+        let extra=t.at(n)-brw;
+        let mask:long long=0;
+        if extra>=0 {mask=bni_mask();}
+        let out=Vector<long long>();
+        for j in range(0,n) {
+            out.push((diff.at(j)&mask)
+                |(t.at(j)&(bni_mask()^mask)));
+        }
+        return move out;
+    }
+    public const function sqr(a:Vector<long long>)
+            :Vector<long long> {
+        return self.mul(a.clone(),move a);
+    }
+    public const function to_mont(a:Vector<long long>)
+            :Vector<long long> {
+        let red=bn_mod(move a,self.modulus.clone());
+        let value=bn_zero();
+        if red.is_ok() {
+            value.clear();value.extend(red.take());
+        }
+        return self.mul(bni_pad(move value,self.n),
+            self.r2.clone());
+    }
+    public const function from_mont(a:Vector<long long>)
+            :Vector<long long> {
+        return bn_trim(self.mul(bni_pad(move a,self.n),
+            bni_pad(bn_one(),self.n)));
+    }
+    // (a+b) mod m for a,b < m, mask-selected subtraction.
+    public const function add(a:Vector<long long>,
+            b:Vector<long long>):Vector<long long> {
+        let n=self.n;
+        let aa=bni_pad(move a,n);
+        let bb=bni_pad(move b,n);
+        let sum=Vector<long long>();
+        let carry:long long=0;
+        for j in range(0,n) {
+            let s=aa.at(j)+bb.at(j)+carry;
+            sum.push(s&bni_mask());
+            carry=s>>26;
+        }
+        let diff=Vector<long long>();
+        let brw:long long=0;
+        for j in range(0,n) {
+            let d=sum.at(j)-self.modulus.at(j)-brw;
+            if d<0 {
+                d=d+67108864;brw=1;
+            }else {
+                brw=0;
+            }
+            diff.push(d);
+        }
+        let mask:long long=0;
+        if carry-brw>=0 {mask=bni_mask();}
+        let out=Vector<long long>();
+        for j in range(0,n) {
+            out.push((diff.at(j)&mask)
+                |(sum.at(j)&(bni_mask()^mask)));
+        }
+        return move out;
+    }
+    // (a-b) mod m for a,b < m, mask-selected addition of m.
+    public const function sub(a:Vector<long long>,
+            b:Vector<long long>):Vector<long long> {
+        let n=self.n;
+        let aa=bni_pad(move a,n);
+        let bb=bni_pad(move b,n);
+        let diff=Vector<long long>();
+        let brw:long long=0;
+        for j in range(0,n) {
+            let d=aa.at(j)-bb.at(j)-brw;
+            if d<0 {
+                d=d+67108864;brw=1;
+            }else {
+                brw=0;
+            }
+            diff.push(d);
+        }
+        let mask:long long=0;
+        if brw==1 {mask=bni_mask();}
+        let out=Vector<long long>();
+        let carry:long long=0;
+        for j in range(0,n) {
+            let s=diff.at(j)+(self.modulus.at(j)&mask)+carry;
+            out.push(s&bni_mask());
+            carry=s>>26;
+        }
+        return move out;
+    }
+    public const function neg(a:Vector<long long>)
+            :Vector<long long> {
+        return self.sub(bni_pad(bn_zero(),self.n),move a);
+    }
+    // Mask-select between two fixed-width values: mask is
+    // bni_mask() to pick a, 0 to pick b.
+    public const function select(mask:long long,
+            a:Vector<long long>,b:Vector<long long>)
+            :Vector<long long> {
+        let aa=bni_pad(move a,self.n);
+        let bb=bni_pad(move b,self.n);
+        let out=Vector<long long>();
+        for j in range(0,self.n) {
+            out.push((aa.at(j)&mask)
+                |(bb.at(j)&(bni_mask()^mask)));
+        }
+        return move out;
+    }
+    // Montgomery-form power, square-and-multiply-always.
+    public const function pow(a:Vector<long long>,
+            exp:Vector<long long>):Vector<long long> {
+        let result=self.one.clone();
+        let nbits=bn_bit_length(exp.clone());
+        let i=nbits-1;
+        while i>=0 {
+            let squared=self.sqr(result.clone());
+            result.clear();result.extend(move squared);
+            let prod=self.mul(result.clone(),a.clone());
+            let mask:long long=0;
+            if bn_test_bit(exp.clone(),i) {mask=bni_mask();}
+            let next=self.select(mask,move prod,result.clone());
+            result.clear();result.extend(move next);
+            i=i-1;
+        }
+        return move result;
+    }
+    // Inverse in Montgomery form via Fermat (prime modulus;
+    // for composite modulus this returns a^(m-2) which is the
+    // inverse only when gcd(a,m)=1 and m prime -- callers use
+    // bn_modinv for composite moduli).
+    public const function inv(a:Vector<long long>)
+            :Vector<long long> {
+        let exp=bn_sub(self.modulus.clone(),bn_from_long(2));
+        return self.pow(move a,move exp);
+    }
+    // Fixed-length exponentiation: exactly nbits iterations
+    // regardless of the exponent value (secret exponents).
+    public const function pow_fixed(a:Vector<long long>,
+            exp:Vector<long long>,nbits:long long)
+            :Vector<long long> {
+        let result=self.one.clone();
+        let i=nbits-1;
+        while i>=0 {
+            let squared=self.sqr(result.clone());
+            result.clear();result.extend(move squared);
+            let prod=self.mul(result.clone(),a.clone());
+            let mask:long long=0;
+            if bn_test_bit(exp.clone(),i) {mask=bni_mask();}
+            let next=self.select(mask,move prod,result.clone());
+            result.clear();result.extend(move next);
+            i=i-1;
+        }
+        return move result;
+    }
+}
+function bn_mont_new(modulus:Vector<long long>)
+        :Result<BnMont,int> {
+    let m=bn_trim(move modulus);
+    if bn_cmp(m.clone(),bn_one())<=0 || !bn_is_odd(m.clone()) {
+        return Result<BnMont,int>.err(1);
+    }
+    let n=m.length();
+    // minv = -m^{-1} mod 2^26 by Newton iteration.
+    let inv:long long=1;
+    for i in range(0,5) {
+        let t=(m.at(0)*inv)&bni_mask();
+        let u=(2-t)&bni_mask();
+        inv=(inv*u)&bni_mask();
+    }
+    let minv=(67108864-inv)&bni_mask();
+    // r2 = R^2 mod m, R = 2^(26n): double 2n*26 times from 1.
+    let r2=bn_one();
+    for i in range(0,2*n*26) {
+        let doubled=bn_add(r2.clone(),r2.clone());
+        r2.clear();r2.extend(move doubled);
+        if bn_cmp(r2.clone(),m.clone())>=0 {
+            let reduced=bn_sub(r2.clone(),m.clone());
+            r2.clear();r2.extend(move reduced);
+        }
+    }
+    let ctx0=BnMont(m.clone(),n,minv,bni_pad(r2.clone(),n),
+        bni_pad(bn_one(),n));
+    let one=ctx0.mul(bni_pad(bn_one(),n),bni_pad(r2.clone(),n));
+    return Result<BnMont,int>.ok(BnMont(m.clone(),n,minv,
+        bni_pad(move r2,n),move one));
+}
+// a^e mod m (plain values in/out). Square-and-multiply-always:
+// every exponent bit does a square and a multiply, selected by
+// mask, so the operation sequence does not depend on exponent
+// bits. Exponent bit-length is not hidden.
+function bn_modpow(base:Vector<long long>,exp:Vector<long long>,
+        modulus:Vector<long long>):Result<Vector<long long>,int> {
+    let ctx_r=bn_mont_new(move modulus);
+    if ctx_r.is_err() {
+        return Result<Vector<long long>,int>.err(1);
+    }
+    let ctx=ctx_r.take();
+    let result=ctx.one.clone();
+    let b=ctx.to_mont(move base);
+    let nbits=bn_bit_length(exp.clone());
+    let i=nbits-1;
+    while i>=0 {
+        let squared=ctx.sqr(result.clone());
+        result.clear();result.extend(move squared);
+        let prod=ctx.mul(result.clone(),b.clone());
+        let mask:long long=0;
+        if bn_test_bit(exp.clone(),i) {mask=bni_mask();}
+        let next=ctx.select(mask,move prod,result.clone());
+        result.clear();result.extend(move next);
+        i=i-1;
+    }
+    return Result<Vector<long long>,int>.ok(
+        ctx.from_mont(move result));
+}
+
+function bn_modpow_fixed(base:Vector<long long>,
+        exp:Vector<long long>,modulus:Vector<long long>,
+        nbits:long long):Result<Vector<long long>,int> {
+    let ctx_r=bn_mont_new(move modulus);
+    if ctx_r.is_err() {
+        return Result<Vector<long long>,int>.err(1);
+    }
+    let ctx=ctx_r.take();
+    let b=ctx.to_mont(move base);
+    let result=ctx.pow_fixed(move b,move exp,nbits);
+    return Result<Vector<long long>,int>.ok(
+        ctx.from_mont(move result));
+}

@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MIT
+// Context through fibers and channels (0.92): spawn with an
+// explicit or inherited ambient context, a Done channel
+// (Go <-ctx.Done()), and channel send/recv/select/sleep that
+// observe cancellation and deadlines. Status codes match
+// std/async.nx: 0 ok, 1 cancelled, 2 deadline/timeout,
+// 3 channel closed, 4 would block.
+import "async.nx";
+import "context.nx";
+import "option.nx";
+import "result.nx";
+import "vector.nx";
+
+// Spawn a fiber whose ambient context is ctx: inside the
+// job, context_current() returns it (per-task registry, so
+// interleaved fibers keep separate contexts), and nested
+// spawn_inheriting calls propagate it further.
+function spawn_ctx(runtime:AsyncRuntime,ctx:Context,
+                   job:AsyncJob):AsyncTask {
+    let held=ctx.clone();
+    let boxed=Option<AsyncJob>();
+    boxed.replace(move job);
+    return runtime.spawn(closure once
+        [move boxed:Option<AsyncJob>,
+         move held:Context]():void {
+        let previous=context_set_current(held.clone());
+        let inner=boxed.take();
+        inner();
+        context_clear_current();
+    });
+}
+function spawn_result_ctx(runtime:AsyncRuntime,ctx:Context,
+                          job:AsyncJobResult):AsyncTask {
+    let held=ctx.clone();
+    let boxed=Option<AsyncJobResult>();
+    boxed.replace(move job);
+    return runtime.spawn_result(closure once
+        [move boxed:Option<AsyncJobResult>,
+         move held:Context]():long long {
+        let previous=context_set_current(held.clone());
+        let inner=boxed.take();
+        let result=inner();
+        context_clear_current();
+        return result;
+    });
+}
+// Spawn inheriting the caller's ambient context (the Go
+// goroutine pattern made explicit: Go does not inherit, the
+// ctx is passed; here inheritance is opt-in by name).
+function spawn_inheriting(runtime:AsyncRuntime,
+                          job:AsyncJob):AsyncTask {
+    let current=context_current();
+    return spawn_ctx(runtime,current.clone(),move job);
+}
+
+// Done channel: closed when ctx is done. A watcher fiber
+// polls in 1 ms slices (cooperative; it yields the thread
+// between slices). Destroy the channel after draining, as
+// with any AsyncChannel. Already-done contexts return a
+// closed channel with no watcher.
+function context_done_channel(runtime:AsyncRuntime,
+        ctx:Context):AsyncChannel<long long> {
+    let channel=AsyncChannel<long long>(0);
+    if ctx.is_done() {
+        let rc=channel.close();
+        return channel;
+    }
+    let held=ctx.clone();
+    let watcher=channel.clone();
+    let _task=runtime.spawn(closure once
+        [move held:Context,
+         move watcher:AsyncChannel<long long>]():void {
+        while !held.is_done() {
+            let rc=async_sleep_ms(1);
+            if rc==1 {return;}
+        }
+        let rc=watcher.close();
+    });
+    return channel;
+}
+
+// Sleep that wakes early on cancellation: 0 slept fully,
+// 1 cancelled, 2 deadline exceeded.
+function async_sleep_ctx(ctx:Context,ms:long long):int {
+    let deadline=async_deadline_ms(ms);
+    while true {
+        if ctx.is_done() {return (int)ctx.err();}
+        let left=deadline-async_now_ms();
+        if left<=0 {return 0;}
+        let slice=left;
+        let remaining=ctx.remaining_ms();
+        if remaining>=0 && remaining<slice {
+            slice=remaining;
+        }
+        if slice>5 {slice=5;}
+        if slice<1 {slice=1;}
+        let rc=async_sleep_ms(slice);
+        if rc==1 {return 1;}
+    }
+    return 0;
+}
+
+// Channel send bounded by ctx: pre-cancelled returns the
+// ctx err without consuming... the value is consumed either
+// way (channel contract); check ctx.is_done() first when the
+// value must survive.
+function chan_send_ctx<T>(ctx:Context,
+        channel:AsyncChannel<T>,value:T):int {
+    if ctx.is_done() {
+        let boxed=Option<T>();
+        boxed.replace(move value);
+        return (int)ctx.err();
+    }
+    let rc=channel.send_timeout(move value,
+                                ctx.remaining_ms());
+    if rc==2 && ctx.is_done() {return (int)ctx.err();}
+    return rc;
+}
+function chan_recv_ctx<T>(ctx:Context,
+        channel:AsyncChannel<T>):Result<T,int> {
+    if ctx.is_done() {
+        return Result<T,int>.err((int)ctx.err());
+    }
+    let got=channel.recv_timeout(ctx.remaining_ms());
+    if got.is_err() && got.unwrap_err()==2 && ctx.is_done() {
+        return Result<T,int>.err((int)ctx.err());
+    }
+    return move got;
+}
+// Select bounded by ctx: status is the ctx err (1/2) when
+// the context ends the wait, else async_select codes.
+function select_ctx<T:Send>(ctx:Context,
+        channels:Vector<AsyncChannel<T>>):AsyncSelect<T> {
+    if ctx.is_done() {
+        return AsyncSelect<T>(-1,(int)ctx.err(),Option<T>());
+    }
+    let got=async_select<T>(move channels,
+                            ctx.remaining_ms());
+    if got.status==2 && ctx.is_done() {
+        return AsyncSelect<T>(-1,(int)ctx.err(),Option<T>());
+    }
+    return move got;
+}
+// Select over a reusable set, bounded by ctx (0.122
+// tranche E): same codes as select_ctx. The set handle
+// is consumed (move-only type); pass set.clone() to
+// keep and reuse the original across calls. Cancel
+// without a deadline is observed within one 5 ms slice
+// (the seam select park has no context wakeup; slicing
+// is the labelled cost, as in async_sleep_ctx).
+function select_ctx_set<T:Send>(ctx:Context, set:AsyncSelectSet<T>):AsyncSelect<T> { while true {
+        if ctx.is_done() { return AsyncSelect<T>(-1,(int)ctx.err(), Option<T>());
+        } let remaining=ctx.remaining_ms(); let slice:long long=5; if remaining>=0 && remaining<slice {
+            slice=remaining;
+        } let got=set.select(slice); if got.status==0 || got.status==3 { return move got;
+        } if got.status==1 {return move got;} if got.status!=2 {return move got;}
+        // Slice elapsed: loop to re-check ctx/deadline.
+        if remaining>=0 && remaining<=5 { if ctx.is_done() { return AsyncSelect<T>(-1,(int)ctx.err(),
+                    Option<T>());
+            } return AsyncSelect<T>(-1,2,Option<T>());
+        }
+    } return AsyncSelect<T>(-1,2,Option<T>());
+}
+// Send-side select over a reusable set, bounded by ctx:
+// status is the ctx err (1/2) when the context ends the
+// wait, else AsyncSendSelectSet codes; the value is
+// returned unconsumed on every non-zero status.
+function select_send_ctx_set<T:Send>(ctx:Context, set:AsyncSendSelectSet<T>,value:T)
+        :AsyncSendSelect<T> { if ctx.is_done() { let boxed=Option<T>(); boxed.replace(move value);
+        return AsyncSendSelect<T>(-1,(int)ctx.err(), move boxed);
+    } let got=set.select_send(move value, ctx.remaining_ms()); if got.status==2 && ctx.is_done() {
+        let held=got.value.take(); let boxed=Option<T>(); boxed.replace(move held);
+        return AsyncSendSelect<T>(-1,(int)ctx.err(), move boxed);
+    } return move got;
+}

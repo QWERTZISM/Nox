@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MIT
+// bootstrap/diag.nx -- diagnostics and small text helpers (P2 item 1).
+// Interface contract: error(message,offset) reports
+// "file:row:col: error: message" plus the source line, sets exit
+// code 1, and adds a generic-instantiation note when generic_site is
+// set. report_at(message,offset,level) is the shared formatter.
+// remember(file,text,begin) records an imported file's span so
+// offsets map back to file/row/col. The frontend owns and provides
+// the globals source, source_size, combined and directory; this
+// module owns spans, origin, importing, mark, generic_site/name.
+// digit/alpha/matches(_n)/number (v>=0)/unumber/read_number(_n)/field/join
+// are pure helpers. No imports; builtins only.
+static let spans:string="";
+static let origin:string="";
+static let importing:bool=true;
+static let mark:long long=0;
+static let generic_site:long long=0;
+static let generic_name:string="";
+// Item 29: "|name|name|" registry of top-level functions
+// that may checkpoint_jump (directly or through a direct
+// call chain), filled by the module scan in
+// frontend_program.nx and read by the checkpoint contract
+// check in frontend_cinterop.nx. Empty in programs that
+// never jump.
+static let may_jump:string="";
+// --diag-json: one JSON object per diagnostic line (error or note),
+// machine-readable for agents/LSP; text format stays the default.
+// Schema "nix-diag/1" (Phase 4): file, line (1-based), col (1-based
+// BYTE column, identical to the human format), char_col (1-based
+// Unicode code-point column), severity, message, span {start,end}
+// as 0-based byte offsets within the combined source (point span:
+// end == start; the frontend does not track token end here).
+// Consumers must ignore unknown fields; schema bumps on breaking
+// changes only. See TOOLING.md "Machine interfaces".
+static let diag_json:bool=false;
+function json_escape(text:string):string {
+    let out="";let n=(long long)len(text);
+    for i in range(0,n) {
+        let c=text_byte(text,i,n);
+        if c==34 {out=concat(out,"\\\"");}
+        else {if c==92 {out=concat(out,"\\\\");}
+        else {if c<32 {out=concat(out," ");}else {out=concat(out,substr(text,i,i+1));}}}
+    }
+    return out;
+}
+function read_number_n(text:string,n:long long):long long {
+    let v=0;
+    while mark<n && digit(text_byte(text,mark,n)) {v=v*10+((long long)text_byte(text,mark,n)-'0');mark=mark+1;}
+    mark=mark+1;return v;
+}
+function read_number(text:string):long long {
+    return read_number_n(text,(long long)len(text));
+}
+function field(n:long long):string {return concat(number(n)," ");}
+function remember(file:string,text:string,begin:long long):void {
+    let row=1;let col=1;
+    for i in range(0,begin) {if text[i]=='\n' {row=row+1;col=1;}else {col=col+1;}}
+    let head=join(field((long long)len(combined)),field(row),field(col));
+    spans=join(spans,head,concat(field((long long)len(file)),file));
+}
+function error(message:string,offset:long long):void {
+    report_at(message,offset,": error: ");set_exit_code(1);
+    if generic_site>0 && generic_site!=offset {
+        report_at(join("definition site above; instantiated here as ",generic_name,""),generic_site,": note: ");
+    }
+}
+function report_at(message:string,offset:long long,level:string):void {
+    let file=origin;let row=1;let col=1;let base=0;mark=0;
+    if !importing {
+        let spans_len=(long long)len(spans);
+        while mark<spans_len {
+            let at=read_number_n(spans,spans_len);if at>offset {break;}
+            base=at;row=read_number_n(spans,spans_len);col=read_number_n(spans,spans_len);
+            let n=read_number_n(spans,spans_len);file=text_part(spans,mark,mark+n,spans_len);mark=mark+n;
+        }
+    }
+    let left=base;let right=offset;
+    for i in range(base,offset) {
+        if text_byte(source,i,source_size)=='\n' {row=row+1;col=1;left=i+1;}else {col=col+1;}
+    }
+    while right<source_size && text_byte(source,right,source_size)!='\n' {right=right+1;}
+    if diag_json {
+        let severity="note";if level==": error: " {severity="error";}
+        // char_col: code points from line start to offset
+        // (UTF-8 continuation bytes 0x80..0xBF do not count).
+        let line_start=offset;
+        while line_start>0 && text_byte(source,line_start-1,source_size)!='\n' {line_start=line_start-1;}
+        let char_col=1;
+        for i in range(line_start,offset) {
+            let b=text_byte(source,i,source_size);
+            if b<128 || b>=192 {char_col=char_col+1;}
+        }
+        let out=concat("{\"schema\":\"nix-diag/1\",\"file\":\"",json_escape(concat(directory,file)));
+        out=join(out,"\",\"line\":",number(row));
+        out=join(out,",\"col\":",number(col));
+        out=join(out,",\"char_col\":",number(char_col));
+        out=join(out,",\"severity\":\"",severity);
+        out=join(out,"\",\"message\":\"",json_escape(message));
+        out=join(out,"\",\"span\":{\"start\":",number(offset));
+        out=join(out,",\"end\":",number(offset));
+        print(concat(out,"}}"));
+        return;
+    }
+    print(join(join(concat(directory,file),":",number(row)),":",join(number(col),level,message)));
+    if right>left {print(text_part(source,left,right,source_size));}
+}
+function digit(c: unsigned char): bool { return c >= '0' && c <= '9'; }
+function alpha(c: unsigned char): bool {
+    return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+function matches_n(s: string, start: long long, end: long long, key: string, n: long long): bool {
+    let klen=(long long)len(key);
+    if end - start != klen { return false; }
+    for i in range(0,klen) { if text_byte(s,start+i,n)!=text_byte(key,i,klen) { return false; } }
+    return true;
+}
+function matches(s: string, start: long long, end: long long, key: string): bool {
+    return matches_n(s,start,end,key,(long long)len(s));
+}
+function unumber(v: unsigned long long): string {
+    let digits = "0123456789";
+    let x = (long long)(v % 10);
+    let last_digit = substr(digits, x, x + 1);
+    if v < 10 { return last_digit; }
+    return concat(unumber(v / 10), last_digit);
+}
+function number(v: long long): string {
+    let digits = "0123456789";
+    let x = v % 10;
+    let last_digit = substr(digits, x, x + 1);
+    if v < 10 { return last_digit; }
+    return concat(number(v / 10), last_digit);
+}
+function join(a:string,b:string,c:string):string { return concat(concat(a,b),c); }

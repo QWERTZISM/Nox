@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: MIT
+// Charts as SVG text (0.122 P5, Xu-queue 5.11): line, area,
+// bar, scatter, pie/donut from data vectors to a standalone
+// SVG document string, for embedding in Nui (image/text
+// surfaces), web pages, or files. This complements the
+// native-drawn NuiCharts in std/nui/charts.nx; it does not
+// replace it. Output is deterministic: fixed palette, fixed
+// 2-decimal coordinates, XML-escaped labels. Negative pie
+// values are clamped to zero; empty data renders a labelled
+// "no data" chart instead of failing.
+import "nx/common.nx";
+import "nx/math.nx";
+
+function chartsi_color(index:long long):string {
+    let palette=Vector<string>();
+    palette.push("#4e79a7");
+    palette.push("#f28e2b");
+    palette.push("#e15759");
+    palette.push("#76b7b2");
+    palette.push("#59a14f");
+    palette.push("#edc948");
+    palette.push("#b07aa1");
+    palette.push("#ff9da7");
+    palette.push("#9c755f");
+    palette.push("#bab0ac");
+    let i=index%10;
+    if i<0 {i=i+10;}
+    return palette.at(i);
+}
+function chartsi_escape(text:String):String {
+    let out=String();
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if b==38 {out.append("&amp;");continue;}
+        if b==60 {out.append("&lt;");continue;}
+        if b==62 {out.append("&gt;");continue;}
+        if b==34 {out.append("&quot;");continue;}
+        if b==39 {out.append("&apos;");continue;}
+        out.append_byte(b);
+    }
+    return move out;
+}
+// Coordinate formatting: 2 decimal places, trimmed.
+function chartsi_num(value:double):String {
+    let scaled=value*100.0;
+    let rounded:long long=0;
+    if scaled>=0.0 {rounded=math_floor(scaled+0.5);}
+    else {rounded=-math_floor(-scaled+0.5);}
+    let out=String();
+    let magnitude=rounded;
+    if rounded<0 {
+        out.append("-");
+        magnitude=-rounded;
+    }
+    out.append_i64(magnitude/100);
+    let frac=magnitude%100;
+    if frac!=0 {
+        out.append(".");
+        if frac<10 {out.append("0");}
+        out.append_i64(frac);
+        if frac%10==0 {out.truncate(out.length()-1);}
+    }
+    return move out;
+}
+function chartsi_tick(value:double):String {
+    let magnitude=value;
+    if magnitude<0.0 {magnitude=-magnitude;}
+    if magnitude>=10000.0
+            || (magnitude>0.0 && magnitude<0.01) {
+        return pyi_double_text(value);
+    }
+    return chartsi_num(value);
+}
+// Plot geometry shared by line/area/bar/scatter.
+class ChartPlot {
+    public let left:double;
+    public let top:double;
+    public let width:double;
+    public let height:double;
+    public let min_v:double;
+    public let max_v:double;
+    public constructor(width:long long,height:long long,
+            min_v:double,max_v:double) {
+        self.left=56.0;
+        self.top=32.0;
+        self.width=(double)width-72.0;
+        self.height=(double)height-72.0;
+        self.min_v=min_v;
+        self.max_v=max_v;
+    }
+    public const function y(value:double):double {
+        let span=self.max_v-self.min_v;
+        if span==0.0 {span=1.0;}
+        return self.top+self.height
+            -(value-self.min_v)/span*self.height;
+    }
+    public const function x_at(index:long long,
+            count:long long):double {
+        if count<=1 {
+            return self.left+self.width/2.0;
+        }
+        return self.left+self.width*(double)index
+            /(double)(count-1);
+    }
+}
+function chartsi_svg_header(title:String,width:long long,
+        height:long long):String {
+    let out=String.from(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"");
+    out.append(" width=\"");
+    out.append_i64(width);
+    out.append("\" height=\"");
+    out.append_i64(height);
+    out.append("\" viewBox=\"0 0 ");
+    out.append_i64(width);
+    out.append(" ");
+    out.append_i64(height);
+    out.append("\">\n");
+    out.append(
+        "<rect width=\"100%\" height=\"100%\" fill=\"white\"/>\n");
+    if title.length()>0 {
+        out.append("<text x=\"");
+        out.append_owned(chartsi_num((double)width/2.0));
+        out.append("\" y=\"20\" text-anchor=\"middle\"");
+        out.append(" font-family=\"sans-serif\"");
+        out.append(" font-size=\"14\">");
+        out.append_owned(chartsi_escape(title.clone()));
+        out.append("</text>\n");
+    }
+    return move out;
+}
+class ChartSvg {
+    private let out:String;
+    private let width:long long;
+    private let height:long long;
+    public constructor(title:String,width:long long,
+            height:long long) {
+        self.out=chartsi_svg_header(move title,width,
+            height);
+        self.width=width;
+        self.height=height;
+    }
+    public function raw(text:string):void {
+        self.out.append(text);
+    }
+    public function raw_owned(text:String):void {
+        self.out.append_owned(move text);
+    }
+    public function text_at(x:double,y:double,text:String,
+            anchor:string,size:long long):void {
+        self.out.append("<text x=\"");
+        self.out.append_owned(chartsi_num(x));
+        self.out.append("\" y=\"");
+        self.out.append_owned(chartsi_num(y));
+        self.out.append("\" text-anchor=\"");
+        self.out.append(anchor);
+        self.out.append(
+            "\" font-family=\"sans-serif\" font-size=\"");
+        self.out.append_i64(size);
+        self.out.append("\">");
+        self.out.append_owned(chartsi_escape(move text));
+        self.out.append("</text>\n");
+    }
+    public function axes(plot:ChartPlot,
+        labels:Vector<string>,count:long long):void {
+    for grid in range(0,5) {
+        let frac=(double)grid/4.0;
+        let value=plot.min_v+(plot.max_v-plot.min_v)*frac;
+        let gy=plot.y(value);
+        self.raw("<line x1=\"");
+        self.raw_owned(chartsi_num(plot.left));
+        self.raw("\" y1=\"");
+        self.raw_owned(chartsi_num(gy));
+        self.raw("\" x2=\"");
+        self.raw_owned(chartsi_num(plot.left+plot.width));
+        self.raw("\" y2=\"");
+        self.raw_owned(chartsi_num(gy));
+        self.raw("\" stroke=\"#dddddd\"/>\n");
+        self.text_at(plot.left-6.0,gy+4.0,
+            chartsi_tick(value),"end",11);
+    }
+    self.raw("<line x1=\"");
+    self.raw_owned(chartsi_num(plot.left));
+    self.raw("\" y1=\"");
+    self.raw_owned(chartsi_num(plot.top));
+    self.raw("\" x2=\"");
+    self.raw_owned(chartsi_num(plot.left));
+    self.raw("\" y2=\"");
+    self.raw_owned(chartsi_num(plot.top+plot.height));
+    self.raw("\" stroke=\"#999999\"/>\n");
+    self.raw("<line x1=\"");
+    self.raw_owned(chartsi_num(plot.left));
+    self.raw("\" y1=\"");
+    self.raw_owned(chartsi_num(plot.top+plot.height));
+    self.raw("\" x2=\"");
+    self.raw_owned(chartsi_num(plot.left+plot.width));
+    self.raw("\" y2=\"");
+    self.raw_owned(chartsi_num(plot.top+plot.height));
+    self.raw("\" stroke=\"#999999\"/>\n");
+    let label_count=labels.length();
+    if label_count>count {label_count=count;}
+    for i in range(0,label_count) {
+        self.text_at(plot.x_at(i,count),
+            plot.top+plot.height+16.0,
+            String.from(labels.at(i)),"middle",11);
+    }
+}
+    public function legend(names:Vector<string>,
+        count:long long,width:long long):void {
+    let shown=names.length();
+    if shown>count {shown=count;}
+    let x=(double)width-16.0;
+    for i in range(0,shown) {
+        let name=String.from(names.at(i));
+        let y=20.0+(double)i*16.0;
+        self.raw("<rect x=\"");
+        self.raw_owned(chartsi_num(x-110.0));
+        self.raw("\" y=\"");
+        self.raw_owned(chartsi_num(y-9.0));
+        self.raw("\" width=\"10\" height=\"10\" fill=\"");
+        self.raw(chartsi_color(i));
+        self.raw("\"/>\n");
+        self.text_at(x-96.0,y,move name,"start",11);
+    }
+}
+    public function finish():String {
+        self.out.append("</svg>\n");
+        return self.out.clone();
+    }
+    public const function chart_width():long long {
+        return self.width;
+    }
+    public const function chart_height():long long {
+        return self.height;
+    }
+}
+function chartsi_range(values:Vector<double>,
+        include_zero:bool):Vector<double> {
+    let out=Vector<double>();
+    if values.length()==0 {
+        out.push(0.0);
+        out.push(1.0);
+        return move out;
+    }
+    let min_v=values.at(0);
+    let max_v=values.at(0);
+    for i in range(1,values.length()) {
+        if values.at(i)<min_v {min_v=values.at(i);}
+        if values.at(i)>max_v {max_v=values.at(i);}
+    }
+    if include_zero {
+        if min_v>0.0 {min_v=0.0;}
+        if max_v<0.0 {max_v=0.0;}
+    }
+    if min_v==max_v {
+        min_v=min_v-1.0;
+        max_v=max_v+1.0;
+    }else {
+        let pad=(max_v-min_v)*0.05;
+        min_v=min_v-pad;
+        max_v=max_v+pad;
+        if include_zero && min_v<0.0 && values.at(0)>=0.0 {
+            let all_nonneg=true;
+            for i in range(0,values.length()) {
+                if values.at(i)<0.0 {all_nonneg=false;}
+            }
+            if all_nonneg {min_v=0.0;}
+        }
+    }
+    out.push(min_v);
+    out.push(max_v);
+    return move out;
+}
+function chartsi_no_data(title:String,width:long long,
+        height:long long):String {
+    let svg=ChartSvg(move title,width,height);
+    svg.text_at((double)width/2.0,(double)height/2.0,
+        String.from("no data"),"middle",13);
+    return svg.finish();
+}
+function charts_svg_line(title:String,
+        labels:Vector<string>,values:Vector<double>,
+        width:long long,height:long long):String {
+    let series=Vector<Vector<double>>();
+    series.push(values.clone());
+    let names=Vector<string>();
+    return charts_svg_lines(move title,move labels,
+        move series,move names,width,height,false);
+}
+function charts_svg_area(title:String,
+        labels:Vector<string>,values:Vector<double>,
+        width:long long,height:long long):String {
+    let series=Vector<Vector<double>>();
+    series.push(values.clone());
+    let names=Vector<string>();
+    return charts_svg_lines(move title,move labels,
+        move series,move names,width,height,true);
+}
+function charts_svg_lines(title:String,
+        labels:Vector<string>,
+        series:Vector<Vector<double>>,
+        names:Vector<string>,width:long long,
+        height:long long,filled:bool):String {
+    if series.length()==0 {
+        return chartsi_no_data(move title,width,height);
+    }
+    let all=Vector<double>();
+    let count:long long=0;
+    let series_count=series.length();
+    // Drain series into a blob-free working copy: keep the
+    // vectors in a fresh outer vector via remove/push.
+    let work=Vector<Vector<double>>();
+    while series.length()>0 {
+        let one=series.remove(0);
+        if one.length()>count {count=one.length();}
+        for i in range(0,one.length()) {
+            all.push(one.at(i));
+        }
+        work.push(move one);
+    }
+    if count==0 {
+        return chartsi_no_data(move title,width,height);
+    }
+    let range=chartsi_range(move all,false);
+    let plot=ChartPlot(width,height,range.at(0),
+        range.at(1));
+    let svg=ChartSvg(move title,width,height);
+    svg.axes(plot,labels.clone(),count);
+    for s in range(0,series_count) {
+        let one=work.remove(0);
+        let color=chartsi_color(s);
+        if filled && one.length()>0 {
+            svg.raw("<path d=\"M");
+            svg.raw_owned(chartsi_num(plot.x_at(0,count)));
+            svg.raw(",");
+            svg.raw_owned(chartsi_num(
+                plot.y(plot.min_v)));
+            for i in range(0,one.length()) {
+                svg.raw(" L");
+                svg.raw_owned(chartsi_num(
+                    plot.x_at(i,count)));
+                svg.raw(",");
+                svg.raw_owned(chartsi_num(
+                    plot.y(one.at(i))));
+            }
+            svg.raw(" L");
+            svg.raw_owned(chartsi_num(
+                plot.x_at(one.length()-1,count)));
+            svg.raw(",");
+            svg.raw_owned(chartsi_num(
+                plot.y(plot.min_v)));
+            svg.raw(" Z\" fill=\"");
+            svg.raw(color);
+            svg.raw("\" fill-opacity=\"0.25\"/>\n");
+        }
+        svg.raw("<polyline fill=\"none\" stroke=\"");
+        svg.raw(color);
+        svg.raw("\" stroke-width=\"2\" points=\"");
+        for i in range(0,one.length()) {
+            if i>0 {svg.raw(" ");}
+            svg.raw_owned(chartsi_num(plot.x_at(i,count)));
+            svg.raw(",");
+            svg.raw_owned(chartsi_num(plot.y(one.at(i))));
+        }
+        svg.raw("\"/>\n");
+        for i in range(0,one.length()) {
+            svg.raw("<circle cx=\"");
+            svg.raw_owned(chartsi_num(plot.x_at(i,count)));
+            svg.raw("\" cy=\"");
+            svg.raw_owned(chartsi_num(plot.y(one.at(i))));
+            svg.raw("\" r=\"3\" fill=\"");
+            svg.raw(color);
+            svg.raw("\"/>\n");
+        }
+        work.push(move one);
+    }
+    svg.legend(names.clone(),
+        series_count,width);
+    return svg.finish();
+}
+function charts_svg_bar(title:String,
+        labels:Vector<string>,values:Vector<double>,
+        width:long long,height:long long):String {
+    if values.length()==0 {
+        return chartsi_no_data(move title,width,height);
+    }
+    let range=chartsi_range(values.clone(),true);
+    let plot=ChartPlot(width,height,range.at(0),
+        range.at(1));
+    let svg=ChartSvg(move title,width,height);
+    svg.axes(plot,
+        labels.clone(),values.length());
+    let count=values.length();
+    let slot=plot.width/(double)count;
+    let bar_width=slot*0.62;
+    let zero_y=plot.y(0.0);
+    for i in range(0,count) {
+        let cx=plot.left+slot*((double)i+0.5);
+        let value_y=plot.y(values.at(i));
+        let top=value_y;
+        let bar_height=zero_y-value_y;
+        if bar_height<0.0 {
+            top=zero_y;
+            bar_height=-bar_height;
+        }
+        svg.raw("<rect x=\"");
+        svg.raw_owned(chartsi_num(cx-bar_width/2.0));
+        svg.raw("\" y=\"");
+        svg.raw_owned(chartsi_num(top));
+        svg.raw("\" width=\"");
+        svg.raw_owned(chartsi_num(bar_width));
+        svg.raw("\" height=\"");
+        svg.raw_owned(chartsi_num(bar_height));
+        svg.raw("\" fill=\"");
+        svg.raw(chartsi_color(i));
+        svg.raw("\"/>\n");
+        svg.text_at(cx,top-4.0,
+            chartsi_tick(values.at(i)),"middle",11);
+    }
+    return svg.finish();
+}
+function charts_svg_scatter(title:String,
+        xs:Vector<double>,ys:Vector<double>,
+        width:long long,height:long long):String {
+    let count=xs.length();
+    if ys.length()<count {count=ys.length();}
+    if count==0 {
+        return chartsi_no_data(move title,width,height);
+    }
+    let x_range=chartsi_range(xs.clone(),false);
+    let y_range=chartsi_range(ys.clone(),false);
+    let plot=ChartPlot(width,height,y_range.at(0),
+        y_range.at(1));
+    let svg=ChartSvg(move title,width,height);
+    let no_labels=Vector<string>();
+    svg.axes(plot,move no_labels,0);
+    let x_span=x_range.at(1)-x_range.at(0);
+    for i in range(0,count) {
+        let cx=plot.left+(xs.at(i)-x_range.at(0))/x_span
+            *plot.width;
+        svg.raw("<circle cx=\"");
+        svg.raw_owned(chartsi_num(cx));
+        svg.raw("\" cy=\"");
+        svg.raw_owned(chartsi_num(plot.y(ys.at(i))));
+        svg.raw("\" r=\"4\" fill=\"");
+        svg.raw(chartsi_color(0));
+        svg.raw("\" fill-opacity=\"0.75\"/>\n");
+    }
+    return svg.finish();
+}
+function charts_svg_pie(title:String,
+        labels:Vector<string>,values:Vector<double>,
+        width:long long,height:long long):String {
+    return charts_svg_pie_inner(move title,move labels,
+        move values,width,height,0.0);
+}
+function charts_svg_donut(title:String,
+        labels:Vector<string>,values:Vector<double>,
+        width:long long,height:long long):String {
+    return charts_svg_pie_inner(move title,move labels,
+        move values,width,height,0.55);
+}
+function charts_svg_pie_inner(title:String,
+        labels:Vector<string>,values:Vector<double>,
+        width:long long,height:long long,
+        inner_fraction:double):String {
+    let total:double=0.0;
+    for i in range(0,values.length()) {
+        if values.at(i)>0.0 {total=total+values.at(i);}
+    }
+    if values.length()==0 || total<=0.0 {
+        return chartsi_no_data(move title,width,height);
+    }
+    let svg=ChartSvg(move title,width,height);
+    let cx=(double)width/2.0-60.0;
+    let cy=(double)height/2.0+10.0;
+    let radius=(double)height/2.0-48.0;
+    if radius>(double)width/2.0-110.0 {
+        radius=(double)width/2.0-110.0;
+    }
+    if radius<10.0 {radius=10.0;}
+    let inner=radius*inner_fraction;
+    let angle=-math_pi()/2.0;
+    for i in range(0,values.length()) {
+        let value=values.at(i);
+        if value<0.0 {value=0.0;}
+        let sweep=value/total*2.0*math_pi();
+        let color=chartsi_color(i);
+        if sweep>0.0 {
+            if sweep>=2.0*math_pi()-0.000001
+                    && inner==0.0 {
+                svg.raw("<circle cx=\"");
+                svg.raw_owned(chartsi_num(cx));
+                svg.raw("\" cy=\"");
+                svg.raw_owned(chartsi_num(cy));
+                svg.raw("\" r=\"");
+                svg.raw_owned(chartsi_num(radius));
+                svg.raw("\" fill=\"");
+                svg.raw(color);
+                svg.raw("\"/>\n");
+            }else {
+                let x1=cx+radius*math_cos(angle);
+                let y1=cy+radius*math_sin(angle);
+                let x2=cx+radius*math_cos(angle+sweep);
+                let y2=cy+radius*math_sin(angle+sweep);
+                let large:long long=0;
+                if sweep>math_pi() {large=1;}
+                svg.raw("<path d=\"M");
+                if inner>0.0 {
+                    let ix1=cx+inner*math_cos(angle);
+                    let iy1=cy+inner*math_sin(angle);
+                    let ix2=cx+inner*math_cos(angle+sweep);
+                    let iy2=cy+inner*math_sin(angle+sweep);
+                    svg.raw_owned(chartsi_num(x1));
+                    svg.raw(",");
+                    svg.raw_owned(chartsi_num(y1));
+                    svg.raw(" A");
+                    svg.raw_owned(chartsi_num(radius));
+                    svg.raw(",");
+                    svg.raw_owned(chartsi_num(radius));
+                    svg.raw(" 0 ");
+                    svg.raw_owned(chartsi_num(
+                        (double)large));
+                    svg.raw(" 1 ");
+                    svg.raw_owned(chartsi_num(x2));
+                    svg.raw(",");
+                    svg.raw_owned(chartsi_num(y2));
+                    svg.raw(" L");
+                    svg.raw_owned(chartsi_num(ix2));
+                    svg.raw(",");
+                    svg.raw_owned(chartsi_num(iy2));
+                    svg.raw(" A");
+                    svg.raw_owned(chartsi_num(inner));
+                    svg.raw(",");
+                    svg.raw_owned(chartsi_num(inner));
+                    svg.raw(" 0 ");
+                    svg.raw_owned(chartsi_num(
+                        (double)large));
+                    svg.raw(" 0 ");
+                    svg.raw_owned(chartsi_num(ix1));
+                    svg.raw(",");
+                    svg.raw_owned(chartsi_num(iy1));
+                    svg.raw(" Z\" fill=\"");
+                }else {
+                    svg.raw_owned(chartsi_num(cx));
+                    svg.raw(",");
+                    svg.raw_owned(chartsi_num(cy));
+                    svg.raw(" L");
+                    svg.raw_owned(chartsi_num(x1));
+                    svg.raw(",");
+                    svg.raw_owned(chartsi_num(y1));
+                    svg.raw(" A");
+                    svg.raw_owned(chartsi_num(radius));
+                    svg.raw(",");
+                    svg.raw_owned(chartsi_num(radius));
+                    svg.raw(" 0 ");
+                    svg.raw_owned(chartsi_num(
+                        (double)large));
+                    svg.raw(" 1 ");
+                    svg.raw_owned(chartsi_num(x2));
+                    svg.raw(",");
+                    svg.raw_owned(chartsi_num(y2));
+                    svg.raw(" Z\" fill=\"");
+                }
+                svg.raw(color);
+                svg.raw("\" stroke=\"white\"/>\n");
+            }
+        }
+        angle=angle+sweep;
+    }
+    svg.legend(labels.clone(),
+        values.length(),width);
+    return svg.finish();
+}

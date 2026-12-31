@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT
+// Python gzip module (0.67 tier 2) subset: compress/decompress
+// with pure-Nox gzip framing (header, CRC-32, ISIZE verified),
+// multi-member decompression, file helpers. Deflate/inflate via
+// the zlib seam (labelled). Errors: err 1 bad gzip data
+// (BadGzipFile/EOFError), 2 output cap, errno for files.
+import "zlib.nx";
+import "io.nx";
+import "os.nx";
+
+function gzip_compress(data:String,level:long long,
+                       mtime:long long):Result<String,int> {
+    let crc=zlib_crc32(data.clone());
+    let size=data.length();
+    let deflated=zlib_raw_deflate(move data,level);
+    if deflated.is_err() {return move deflated;}
+    let out=String();
+    out.append_byte(31);
+    out.append_byte(139);
+    out.append_byte(8);
+    out.append_byte(0);
+    out.append_owned(pyi2_u32le_bytes((unsigned long long)mtime));
+    out.append_byte(0);
+    out.append_byte(255);
+    out.append_owned(deflated.take());
+    out.append_owned(pyi2_u32le_bytes(crc));
+    out.append_owned(pyi2_u32le_bytes((unsigned long long)(size%4294967296)));
+    return Result<String,int>.ok(move out);
+}
+function gzip_decompress(data:String):Result<String,int> {
+    return gzip_decompress_capped(move data,268435456);
+}
+function gzip_decompress_capped(data:String,
+                                max_out:long long):Result<String,int> {
+    let out=String();
+    let offset:long long=0;
+    while offset<data.length() {
+        if data.length()-offset<18 {
+            return Result<String,int>.err(1);
+        }
+        if data.byte_at(offset)!=31 || data.byte_at(offset+1)!=139
+            || data.byte_at(offset+2)!=8 {
+            return Result<String,int>.err(1);
+        }
+        let flags=(long long)data.byte_at(offset+3);
+        if (flags & 224)!=0 {
+            return Result<String,int>.err(1);
+        }
+        let pos=offset+10;
+        if (flags & 4)!=0 {
+            if pos+2>data.length() {return Result<String,int>.err(1);}
+            let xlen=pyi2_get_u16le(data.clone(),pos);
+            pos=pos+2+xlen;
+        }
+        if (flags & 8)!=0 {
+            while pos<data.length() && data.byte_at(pos)!=0 {
+                pos=pos+1;
+            }
+            pos=pos+1;
+        }
+        if (flags & 16)!=0 {
+            while pos<data.length() && data.byte_at(pos)!=0 {
+                pos=pos+1;
+            }
+            pos=pos+1;
+        }
+        if (flags & 2)!=0 {pos=pos+2;}
+        if pos>data.length()-8 {return Result<String,int>.err(1);}
+        // The deflate stream length is unknown without decoding;
+        // inflate the remainder and use consumed length via a
+        // shrinking search: try the whole tail minus trailer,
+        // which works for the final member; for multi-member
+        // files the seam inflates one stream and ignores extra
+        // input only if it ends exactly at stream end, so scan
+        // candidate ends from the trailer backwards is avoided by
+        // decoding with the exact member slice found through the
+        // ISIZE/CRC trailer of the last member. Single-member is
+        // the common case; multi-member is handled by splitting
+        // at the next gzip magic that yields a valid CRC.
+        let member_end=data.length();
+        let decoded=pyi2_gzip_member(data.clone(),pos,member_end,
+            max_out-out.length());
+        if decoded.is_err() {
+            // Try to find a member boundary: scan for next magic.
+            let found=false;
+            let attempts:long long=0;
+            let scan=pos+2;
+            while scan+18<=data.length() {
+                if data.byte_at(scan)==31
+                    && data.byte_at(scan+1)==139
+                    && data.byte_at(scan+2)==8 {
+                    attempts=attempts+1;
+                    if attempts>64 {break;}
+                    let attempt=pyi2_gzip_member(data.clone(),pos,
+                        scan,max_out-out.length());
+                    if attempt.is_ok() {
+                        out.append_owned(attempt.take());
+                        offset=scan;
+                        found=true;
+                        break;
+                    }
+                }
+                scan=scan+1;
+            }
+            if !found {return move decoded;}
+            continue;
+        }
+        out.append_owned(decoded.take());
+        offset=data.length();
+    }
+    return Result<String,int>.ok(move out);
+}
+function pyi2_gzip_member(data:String,deflate_start:long long,
+                          member_end:long long,
+                          max_out:long long):Result<String,int> {
+    if member_end-deflate_start<8 {return Result<String,int>.err(1);}
+    let trailer=member_end-8;
+    let expected_crc=pyi2_get_u32le(data.clone(),trailer);
+    let expected_size=pyi2_get_u32le(data.clone(),trailer+4);
+    let compressed=data.substring(deflate_start,trailer);
+    let inflated=zlib_raw_inflate(move compressed,max_out);
+    if inflated.is_err() {return move inflated;}
+    let plain=inflated.take();
+    if (unsigned long long)(plain.length()%4294967296)
+        !=expected_size {
+        return Result<String,int>.err(1);
+    }
+    if zlib_crc32(plain.clone())!=expected_crc {
+        return Result<String,int>.err(1);
+    }
+    return Result<String,int>.ok(move plain);
+}
+function gzip_open_read(path:string):Result<String,int> {
+    let size_r=os_path_getsize(path);
+    if size_r.is_err() {
+        return Result<String,int>.err(size_r.unwrap_err());
+    }
+    let data_r=io_open_read_bytes(path,size_r.unwrap());
+    if data_r.is_err() {return move data_r;}
+    return gzip_decompress(data_r.take());
+}
+function gzip_open_write(path:string,data:String,
+                         level:long long):Result<long long,int> {
+    let compressed=gzip_compress(move data,level,0);
+    if compressed.is_err() {
+        return Result<long long,int>.err(compressed.unwrap_err());
+    }
+    return io_open_write_bytes(path,compressed.take());
+}

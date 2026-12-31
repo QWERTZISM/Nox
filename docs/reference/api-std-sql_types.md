@@ -1,0 +1,96 @@
+# `std/sql_types.nx`
+
+Import: `import "std/sql_types.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 29 top-level, 58 methods.
+
+- `class SqlNullInt` — `class SqlNullInt {`
+- `class SqlNullDouble` — `class SqlNullDouble {`
+- `class SqlNullBool` — `class SqlNullBool {`
+- `class SqlNullText` — `class SqlNullText {`
+- `class SqlValue` — `class SqlValue {`
+- `function sql_null` — `function sql_null():SqlValue {`
+- `function sql_int` — `function sql_int(value:long long):SqlValue {`
+- `function sql_double` — `function sql_double(value:double):SqlValue {`
+- `function sql_bool` — `function sql_bool(value:bool):SqlValue {`
+- `function sql_text` — `function sql_text(value:string):SqlValue {`
+- `function sql_blob` — `function sql_blob(value:String):SqlValue {`
+- `function sql_value_of_null_int` — `function sql_value_of_null_int(v:SqlNullInt):SqlValue {`
+- `function sql_value_of_null_double` — `function sql_value_of_null_double(v:SqlNullDouble) :SqlValue {`
+- `function sql_value_of_null_bool` — `function sql_value_of_null_bool(v:SqlNullBool):SqlValue {`
+- `function sql_value_of_null_text` — `function sql_value_of_null_text(v:SqlNullText):SqlValue {`
+- `function sql_args` — `function sql_args():Vector<SqlValue> {`
+- `class SqlResult` — `class SqlResult {`
+- `class SqlRow` — `class SqlRow {`
+- `class SqlRows` — `class SqlRows {`
+- `class SqlConfig` — `class SqlConfig {`
+- `function sql_drivers` — `function sql_drivers():Vector<string> {`
+- `function sqli_find` — `function sqli_find(text:String,needle:string, from:long long):long long {`
+- `function sqli_url_decode` — `function sqli_url_decode(text:String):String {`
+- `function sqli_hex` — `function sqli_hex(b:unsigned char):long long {`
+- `function sql_parse_dsn` — `function sql_parse_dsn(driver:string,dsn:string) :Result<SqlConfig,int> {`
+- `function sqli_apply_dsn_query` — `function sqli_apply_dsn_query(config:SqlConfig, query:String):SqlConfig {`
+- `class SqlStats` — `class SqlStats {`
+- `function sqli_now_ms` — `function sqli_now_ms():long long {`
+- `function sqli_sleep_ms` — `function sqli_sleep_ms(ms:long long):void {`
+
+## Methods
+
+- `clone():SqlNullText`
+- `clone():SqlValue`
+- `is_null():bool`
+- `type_name():String`
+- `as_int():Result<long long,int>`
+- `as_double():Result<double,int>`
+- `as_bool():Result<bool,int>`
+- `as_text():Result<String,int>`
+- `as_blob():Result<String,int>`
+- `as_null_int():SqlNullInt`
+- `as_null_double():SqlNullDouble`
+- `as_null_bool():SqlNullBool`
+- `as_null_text():SqlNullText`
+- `append_value(value:SqlValue):void`
+- `column_count():long long`
+- `column_index(name:string):long long`
+- `value_at(col:long long):SqlValue`
+- `is_null(col:long long):bool`
+- `scan_int(col:long long) :Result<long long,int>`
+- `scan_double(col:long long) :Result<double,int>`
+- `scan_bool(col:long long) :Result<bool,int>`
+- `scan_text(col:long long) :Result<String,int>`
+- `scan_blob(col:long long) :Result<String,int>`
+- `scan_null_int(col:long long) :SqlNullInt`
+- `scan_null_double(col:long long) :SqlNullDouble`
+- `scan_null_bool(col:long long) :SqlNullBool`
+- `scan_null_text(col:long long) :SqlNullText`
+- `scan_int_name(name:string) :Result<long long,int>`
+- `scan_text_name(name:string) :Result<String,int>`
+- `add_column(name:string, type_name:string):void`
+- `append_value(value:SqlValue):void`
+- `column_count():long long`
+- `row_count():long long`
+- `column_index(name:string):long long`
+- `column_name(col:long long):String`
+- `column_type(col:long long):String`
+- `value_at(row:long long, col:long long):SqlValue`
+- `is_null_at(row:long long, col:long long):bool`
+- `next():bool`
+- `err():long long`
+- `close():void`
+- `current_row():long long`
+- `scan_value(col:long long) :Result<SqlValue,int>`
+- `scan_int(col:long long) :Result<long long,int>`
+- `scan_double(col:long long) :Result<double,int>`
+- `scan_bool(col:long long) :Result<bool,int>`
+- `scan_text(col:long long) :Result<String,int>`
+- `scan_blob(col:long long) :Result<String,int>`
+- `scan_null_int(col:long long) :SqlNullInt`
+- `scan_null_double(col:long long) :SqlNullDouble`
+- `scan_null_bool(col:long long) :SqlNullBool`
+- `scan_null_text(col:long long) :SqlNullText`
+- `scan_int_name(name:string) :Result<long long,int>`
+- `scan_text_name(name:string) :Result<String,int>`
+- `row_at(row:long long):SqlRow`
+- `clone():SqlConfig`
+- `normalized_driver():String`
+- `default_port():long long`

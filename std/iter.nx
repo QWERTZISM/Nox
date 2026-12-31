@@ -1,0 +1,832 @@
+// SPDX-License-Identifier: MIT
+// Lazy pull iterators (item 13, Blood iter row): import
+// "std/iter.nx";. This complements std/nx/itertools.nx,
+// which materializes Vector results in Python shapes; here
+// nothing is pulled from a source until next() is called on
+// the outermost adapter, adapters compose without
+// intermediate collections, and infinite sources
+// (iter_counter, iter_repeat with count -1, iter_fn) work
+// under take()/find()/any().
+//
+// Shape, and why: there are no generic closure declarations
+// and no generic interfaces, so an iterator is any owned
+// value with `function next():Option<T>`, adapters are
+// generic classes holding their source and closure by value
+// (MapIter<T,U,I,F>), and Iter<T,I> is the chaining wrapper:
+//   closure Inc(x:long long):long long;
+//   let src=iter_range(0,10,1);
+//   let mapped=src.map<long long,Inc>(
+//       closure (x:long long):long long {return x+1;});
+//   let taken=mapped.take<long long>(3);
+//   let out=taken.collect();
+// The closure type is an explicit type argument because it
+// cannot be inferred or named generically; passing a
+// closure consumes it (fresh literal/factory per adapter).
+// take/skip/enumerate/step_by/cycle likewise spell the
+// element type (take<long long>(3)): a non-generic adapter
+// method returning Iter<T,TakeIter<T,S>> recurses record
+// specialization without bound when the wrapper type is
+// validated, so the element type rides as the method's
+// type argument (it must equal T; a mismatch is a compile
+// error when the result is pulled). Generic method calls
+// also cannot chain or sit on a temporary receiver in the
+// current grammar (it.take<long long>(2).collect() and
+// iter_counter(0,1).take<long long>(2) are parse errors):
+// bind each adapter step, then call the terminal.
+// Adapter construction pulls nothing: skip() does not skip
+// until the first next(), take(0) never pulls its source,
+// zip() does not pull the right side when the left is
+// exhausted, and any/all/find/position stop pulling at the
+// deciding element. Elements are transferred out of next()
+// by value, so move-only elements work through map/
+// filter_map/flat_map/zip/chain/enumerate/take/skip/
+// collect; filter/take_while/skip_while/find/any/all/
+// position/inspect/cycle/repeat hand a copy to the
+// predicate or replay copies and therefore need a copyable
+// element type (a move-only instantiation is a compile
+// error, not a shallow copy). Dropping an iterator destroys
+// its unpulled remainder exactly once (VecIter owns its
+// vector; a half-consumed chain drops both sides).
+import "option.nx";
+import "outcome.nx";
+import "string.nx";
+import "vector.nx";
+
+// ---- sources ----
+// Reverse once so VecIter.next() is a pop: O(1) and
+// move-only elements transfer out in order. (A helper,
+// because a constructor body may only assign fields.)
+function iter_reversed<T>(items:Vector<T>):Vector<T> {
+    items.reverse();
+    return move items;
+}
+class VecIter<T> {
+    private let items:Vector<T>;
+    public constructor(items:Vector<T>) {
+        self.items=iter_reversed<T>(move items);
+    }
+    public function next():Option<T> {
+        if self.items.is_empty() {return none<T>();}
+        return some<T>(self.items.pop());
+    }
+    public const function remaining():long long {
+        return self.items.length();
+    }
+}
+class RangeIter {
+    private let current:long long;
+    private let stop:long long;
+    private let step:long long;
+    public constructor(start:long long,stop:long long,
+            step:long long) {
+        self.current=start; self.stop=stop; self.step=step;
+    }
+    public function next():Option<long long> {
+        assert(self.step!=0,"RangeIter step must not be zero");
+        if self.step>0 && self.current>=self.stop {
+            return none<long long>();
+        }
+        if self.step<0 && self.current<=self.stop {
+            return none<long long>();
+        }
+        let value=self.current;
+        self.current=self.current+self.step;
+        return some<long long>(value);
+    }
+}
+// Infinite arithmetic source; checked addition traps at
+// the i64 boundary instead of wrapping.
+class CountIter {
+    private let current:long long;
+    private let step:long long;
+    public constructor(start:long long,step:long long) {
+        self.current=start; self.step=step;
+    }
+    public function next():Option<long long> {
+        let value=self.current;
+        self.current=self.current+self.step;
+        return some<long long>(value);
+    }
+}
+// Copyable T; count -1 repeats forever, count 0 is empty.
+class RepeatIter<T> {
+    private let value:Option<T>;
+    private let remaining:long long;
+    public constructor(value:T,count:long long) {
+        self.value=some<T>(move value);
+        self.remaining=count;
+    }
+    public function next():Option<T> {
+        if self.remaining==0 {return none<T>();}
+        if self.remaining>0 {
+            self.remaining=self.remaining-1;
+        }
+        return some<T>(self.value.unwrap());
+    }
+}
+class OnceIter<T> {
+    private let value:Option<T>;
+    public constructor(value:T) {
+        self.value=some<T>(move value);
+    }
+    public function next():Option<T> {
+        if self.value.is_none() {return none<T>();}
+        return some<T>(self.value.take());
+    }
+}
+class EmptyIter<T> {
+    private let dummy:long long;
+    public constructor() {self.dummy=0;}
+    public function next():Option<T> {return none<T>();}
+}
+// Generator source: f is a mut closure ()->Option<T>,
+// called once per pull, never at construction.
+class FnIter<T,F> {
+    private let f:F;
+    public constructor(f:F) {self.f=move f;}
+    public function next():Option<T> {return self.f();}
+}
+// Owned String bytes as i64 values 0..255.
+class ByteIter {
+    private let text:String;
+    private let pos:long long;
+    public constructor(text:String) {
+        self.text=move text; self.pos=0;
+    }
+    public function next():Option<long long> {
+        if self.pos>=self.text.length() {
+            return none<long long>();
+        }
+        let value=(long long)self.text.byte_at(self.pos);
+        self.pos=self.pos+1;
+        return some<long long>(value);
+    }
+}
+
+// ---- adapters (construction pulls nothing) ----
+class MapIter<T,U,I,F> {
+    private let src:I;
+    private let f:F;
+    public constructor(src:I,f:F) {
+        self.src=move src; self.f=move f;
+    }
+    public function next():Option<U> {
+        let item=self.src.next();
+        if item.is_none() {return none<U>();}
+        return some<U>(self.f(item.take()));
+    }
+}
+class FilterMapIter<T,U,I,F> {
+    private let src:I;
+    private let f:F;
+    public constructor(src:I,f:F) {
+        self.src=move src; self.f=move f;
+    }
+    public function next():Option<U> {
+        while true {
+            let item=self.src.next();
+            if item.is_none() {return none<U>();}
+            let mapped=self.f(item.take());
+            if mapped.is_some() {return move mapped;}
+        }
+        return none<U>();
+    }
+}
+// Copyable T: the predicate receives a copy.
+class FilterIter<T,I,F> {
+    private let src:I;
+    private let pred:F;
+    public constructor(src:I,pred:F) {
+        self.src=move src; self.pred=move pred;
+    }
+    public function next():Option<T> {
+        while true {
+            let item=self.src.next();
+            if item.is_none() {return none<T>();}
+            let value=item.take();
+            let probe=value;
+            if self.pred(probe) {return some<T>(move value);}
+        }
+        return none<T>();
+    }
+}
+class FlatMapIter<T,U,I,F,J> {
+    private let src:I;
+    private let f:F;
+    private let current:Option<J>;
+    public constructor(src:I,f:F) {
+        self.src=move src; self.f=move f;
+        self.current=none<J>();
+    }
+    public function next():Option<U> {
+        while true {
+            if self.current.is_some() {
+                let inner=self.current.take();
+                let item=inner.next();
+                if item.is_some() {
+                    self.current.replace(move inner);
+                    return move item;
+                }
+                continue;
+            }
+            let outer=self.src.next();
+            if outer.is_none() {return none<U>();}
+            self.current.replace(self.f(outer.take()));
+        }
+        return none<U>();
+    }
+}
+class TakeIter<T,I> {
+    private let src:I;
+    private let remaining:long long;
+    public constructor(src:I,count:long long) {
+        self.src=move src;
+        self.remaining=count;
+    }
+    public function next():Option<T> {
+        if self.remaining<=0 {return none<T>();}
+        self.remaining=self.remaining-1;
+        return self.src.next();
+    }
+}
+class SkipIter<T,I> {
+    private let src:I;
+    private let to_skip:long long;
+    public constructor(src:I,count:long long) {
+        self.src=move src;
+        self.to_skip=count;
+    }
+    public function next():Option<T> {
+        while self.to_skip>0 {
+            self.to_skip=self.to_skip-1;
+            let skipped=self.src.next();
+            if skipped.is_none() {return none<T>();}
+        }
+        return self.src.next();
+    }
+}
+class EnumerateIter<T,I> {
+    private let src:I;
+    private let index:long long;
+    public constructor(src:I,start:long long) {
+        self.src=move src; self.index=start;
+    }
+    public function next():Option<Tuple2<long long,T>> {
+        let item=self.src.next();
+        if item.is_none() {
+            return none<Tuple2<long long,T>>();
+        }
+        let at=self.index;
+        self.index=self.index+1;
+        return some<Tuple2<long long,T>>(
+            Tuple2<long long,T>(at,item.take()));
+    }
+}
+class ZipIter<A,B,IA,IB> {
+    private let left:IA;
+    private let right:IB;
+    public constructor(left:IA,right:IB) {
+        self.left=move left; self.right=move right;
+    }
+    public function next():Option<Tuple2<A,B>> {
+        let first=self.left.next();
+        if first.is_none() {return none<Tuple2<A,B>>();}
+        let second=self.right.next();
+        if second.is_none() {return none<Tuple2<A,B>>();}
+        return some<Tuple2<A,B>>(
+            Tuple2<A,B>(first.take(),second.take()));
+    }
+}
+class ChainIter<T,IA,IB> {
+    private let first:IA;
+    private let second:IB;
+    private let first_done:bool;
+    public constructor(first:IA,second:IB) {
+        self.first=move first; self.second=move second;
+        self.first_done=false;
+    }
+    public function next():Option<T> {
+        if !self.first_done {
+            let item=self.first.next();
+            if item.is_some() {return move item;}
+            self.first_done=true;
+        }
+        return self.second.next();
+    }
+}
+// Copyable T. Once the predicate fails, the iterator is
+// exhausted for good and pulls nothing more.
+class TakeWhileIter<T,I,F> {
+    private let src:I;
+    private let pred:F;
+    private let done:bool;
+    public constructor(src:I,pred:F) {
+        self.src=move src; self.pred=move pred;
+        self.done=false;
+    }
+    public function next():Option<T> {
+        if self.done {return none<T>();}
+        let item=self.src.next();
+        if item.is_none() {
+            self.done=true;
+            return none<T>();
+        }
+        let value=item.take();
+        let probe=value;
+        if !self.pred(probe) {
+            self.done=true;
+            return none<T>();
+        }
+        return some<T>(move value);
+    }
+}
+// Copyable T.
+class SkipWhileIter<T,I,F> {
+    private let src:I;
+    private let pred:F;
+    private let skipping:bool;
+    public constructor(src:I,pred:F) {
+        self.src=move src; self.pred=move pred;
+        self.skipping=true;
+    }
+    public function next():Option<T> {
+        while true {
+            let item=self.src.next();
+            if item.is_none() {return none<T>();}
+            if !self.skipping {return move item;}
+            let value=item.take();
+            let probe=value;
+            if !self.pred(probe) {
+                self.skipping=false;
+                return some<T>(move value);
+            }
+        }
+        return none<T>();
+    }
+}
+class StepByIter<T,I> {
+    private let src:I;
+    private let step:long long;
+    private let started:bool;
+    public constructor(src:I,step:long long) {
+        self.src=move src; self.step=step;
+        self.started=false;
+    }
+    public function next():Option<T> {
+        assert(self.step>0,"StepByIter step must be positive");
+        if self.started {
+            let to_skip=self.step-1;
+            while to_skip>0 {
+                to_skip=to_skip-1;
+                let skipped=self.src.next();
+                if skipped.is_none() {return none<T>();}
+            }
+        }
+        self.started=true;
+        return self.src.next();
+    }
+}
+// Copyable T: side effect on a copy, element passes on.
+class InspectIter<T,I,F> {
+    private let src:I;
+    private let f:F;
+    public constructor(src:I,f:F) {
+        self.src=move src; self.f=move f;
+    }
+    public function next():Option<T> {
+        let item=self.src.next();
+        if item.is_none() {return none<T>();}
+        let value=item.take();
+        let probe=value;
+        self.f(probe);
+        return some<T>(move value);
+    }
+}
+// Copyable T: caches each element as it passes, then
+// replays the cache forever. Empty source stays empty.
+class CycleIter<T,I> {
+    private let src:I;
+    private let cache:Vector<T>;
+    private let pos:long long;
+    private let source_done:bool;
+    public constructor(src:I) {
+        self.src=move src;
+        self.cache=Vector<T>();
+        self.pos=0;
+        self.source_done=false;
+    }
+    public function next():Option<T> {
+        if !self.source_done {
+            let item=self.src.next();
+            if item.is_some() {
+                let value=item.take();
+                let cached=value;
+                self.cache.push(move cached);
+                return some<T>(move value);
+            }
+            self.source_done=true;
+        }
+        if self.cache.is_empty() {return none<T>();}
+        let value=self.cache.at(self.pos%self.cache.length());
+        self.pos=self.pos+1;
+        return some<T>(value);
+    }
+}
+
+// ---- terminal operations over any next() iterator ----
+function iter_collect<T,I>(it:I):Vector<T> {
+    let out=Vector<T>();
+    while true {
+        let item=it.next();
+        if item.is_none() {break;}
+        out.push(item.take());
+    }
+    return move out;
+}
+function iter_count<T,I>(it:I):long long {
+    let total:long long=0;
+    while true {
+        let item=it.next();
+        if item.is_none() {break;}
+        total=total+1;
+    }
+    return total;
+}
+function iter_fold<T,A,I,F>(it:I,init:A,f:F):A {
+    let acc=some<A>(move init);
+    while true {
+        let item=it.next();
+        if item.is_none() {break;}
+        acc.replace(f(acc.take(),item.take()));
+    }
+    return acc.take();
+}
+function iter_for_each<T,I,F>(it:I,f:F):void {
+    while true {
+        let item=it.next();
+        if item.is_none() {break;}
+        f(item.take());
+    }
+}
+// Copyable T; stops pulling at the first match.
+function iter_find<T,I,F>(it:I,pred:F):Option<T> {
+    while true {
+        let item=it.next();
+        if item.is_none() {return none<T>();}
+        let value=item.take();
+        let probe=value;
+        if pred(probe) {return some<T>(move value);}
+    }
+    return none<T>();
+}
+function iter_position<T,I,F>(it:I,pred:F):Option<long long> {
+    let index:long long=0;
+    while true {
+        let item=it.next();
+        if item.is_none() {return none<long long>();}
+        let value=item.take();
+        if pred(value) {return some<long long>(index);}
+        index=index+1;
+    }
+    return none<long long>();
+}
+// Copyable T; both short-circuit.
+function iter_any<T,I,F>(it:I,pred:F):bool {
+    while true {
+        let item=it.next();
+        if item.is_none() {return false;}
+        let value=item.take();
+        let probe=value;
+        if pred(probe) {return true;}
+    }
+    return false;
+}
+function iter_all<T,I,F>(it:I,pred:F):bool {
+    while true {
+        let item=it.next();
+        if item.is_none() {return true;}
+        let value=item.take();
+        let probe=value;
+        if !pred(probe) {return false;}
+    }
+    return true;
+}
+function iter_nth<T,I>(it:I,index:long long):Option<T> {
+    let remaining=index;
+    while true {
+        let item=it.next();
+        if item.is_none() {return none<T>();}
+        if remaining<=0 {return move item;}
+        remaining=remaining-1;
+    }
+    return none<T>();
+}
+function iter_last<T,I>(it:I):Option<T> {
+    let last=none<T>();
+    while true {
+        let item=it.next();
+        if item.is_none() {break;}
+        last.replace(item.take());
+    }
+    return move last;
+}
+function iter_sum_i64<I>(it:I):long long {
+    let total:long long=0;
+    while true {
+        let item=it.next();
+        if item.is_none() {break;}
+        total=total+item.take();
+    }
+    return total;
+}
+function iter_min_i64<I>(it:I):Option<long long> {
+    let best=none<long long>();
+    while true {
+        let item=it.next();
+        if item.is_none() {break;}
+        let value=item.take();
+        if best.is_none() || value<best.unwrap() {
+            best.replace(value);
+        }
+    }
+    return move best;
+}
+function iter_max_i64<I>(it:I):Option<long long> {
+    let best=none<long long>();
+    while true {
+        let item=it.next();
+        if item.is_none() {break;}
+        let value=item.take();
+        if best.is_none() || value>best.unwrap() {
+            best.replace(value);
+        }
+    }
+    return move best;
+}
+// Collect an iterator of Result<U,E>, stopping at (and
+// returning) the first Err without pulling further. The
+// result is must-use like any other Result.
+function iter_collect_result<U,E,I>(it:I)
+        :Result<Vector<U>,E> {
+    let out=Vector<U>();
+    while true {
+        let item=it.next();
+        if item.is_none() {break;}
+        let inner=item.take();
+        if inner.is_err() {
+            return Result<Vector<U>,E>.err(
+                inner.take_err());
+        }
+        out.push(inner.take());
+    }
+    return Result<Vector<U>,E>.ok(move out);
+}
+
+// ---- chaining wrapper ----
+class Iter<T,S> {
+    // Stored in an Option so adapter methods can
+    // transfer a move-only source out with take(); a
+    // bare move-only field cannot be moved out of self.
+    private let src:Option<S>;
+    public constructor(src:S) {self.src=some<S>(move src);}
+    public function next():Option<T> {
+        let inner=self.src.take();
+        let item=inner.next();
+        self.src.replace(move inner);
+        return move item;
+    }
+    // Transfer the source out (zip/chain); Option<S>
+    // because a bare type-parameter return does not
+    // parse in this position.
+    public function unwrap_inner():Option<S> {
+        return some<S>(self.src.take());
+    }
+    public function map<U,F>(f:F):Iter<U,MapIter<T,U,S,F>> {
+        return Iter<U,MapIter<T,U,S,F>>(
+            MapIter<T,U,S,F>(self.src.take(),move f));
+    }
+    public function filter_map<U,F>(f:F)
+            :Iter<U,FilterMapIter<T,U,S,F>> {
+        return Iter<U,FilterMapIter<T,U,S,F>>(
+            FilterMapIter<T,U,S,F>(self.src.take(),move f));
+    }
+    public function filter<F>(pred:F)
+            :Iter<T,FilterIter<T,S,F>> {
+        return Iter<T,FilterIter<T,S,F>>(
+            FilterIter<T,S,F>(self.src.take(),move pred));
+    }
+    public function flat_map<U,F,J>(f:F)
+            :Iter<U,FlatMapIter<T,U,S,F,J>> {
+        return Iter<U,FlatMapIter<T,U,S,F,J>>(
+            FlatMapIter<T,U,S,F,J>(self.src.take(),move f));
+    }
+    public function take<U>(count:long long)
+            :Iter<U,TakeIter<U,S>> {
+        return Iter<U,TakeIter<U,S>>(
+            TakeIter<U,S>(self.src.take(),count));
+    }
+    public function skip<U>(count:long long)
+            :Iter<U,SkipIter<U,S>> {
+        return Iter<U,SkipIter<U,S>>(
+            SkipIter<U,S>(self.src.take(),count));
+    }
+    public function enumerate<U>(start:long long)
+            :Iter<Tuple2<long long,U>,EnumerateIter<U,S>> {
+        return Iter<Tuple2<long long,U>,
+            EnumerateIter<U,S>>(
+            EnumerateIter<U,S>(self.src.take(),start));
+    }
+    public function zip<U,J>(other:Iter<U,J>)
+            :Iter<Tuple2<T,U>,ZipIter<T,U,S,J>> {
+        let other_src=other.unwrap_inner();
+        return Iter<Tuple2<T,U>,ZipIter<T,U,S,J>>(
+            ZipIter<T,U,S,J>(self.src.take(),
+                other_src.take()));
+    }
+    public function chain<J>(other:Iter<T,J>)
+            :Iter<T,ChainIter<T,S,J>> {
+        let other_src=other.unwrap_inner();
+        return Iter<T,ChainIter<T,S,J>>(
+            ChainIter<T,S,J>(self.src.take(),
+                other_src.take()));
+    }
+    public function take_while<F>(pred:F)
+            :Iter<T,TakeWhileIter<T,S,F>> {
+        return Iter<T,TakeWhileIter<T,S,F>>(
+            TakeWhileIter<T,S,F>(self.src.take(),move pred));
+    }
+    public function skip_while<F>(pred:F)
+            :Iter<T,SkipWhileIter<T,S,F>> {
+        return Iter<T,SkipWhileIter<T,S,F>>(
+            SkipWhileIter<T,S,F>(self.src.take(),move pred));
+    }
+    public function step_by<U>(step:long long)
+            :Iter<U,StepByIter<U,S>> {
+        return Iter<U,StepByIter<U,S>>(
+            StepByIter<U,S>(self.src.take(),step));
+    }
+    public function inspect<F>(f:F)
+            :Iter<T,InspectIter<T,S,F>> {
+        return Iter<T,InspectIter<T,S,F>>(
+            InspectIter<T,S,F>(self.src.take(),move f));
+    }
+    public function cycle<U>():Iter<U,CycleIter<U,S>> {
+        return Iter<U,CycleIter<U,S>>(
+            CycleIter<U,S>(self.src.take()));
+    }
+    // Terminals (consume the iterator). Implemented on
+    // self.next() directly: a field cannot be moved out
+    // of self into a free function from a non-generic
+    // method (move-only resource error), while the
+    // generic adapter methods above move it into the
+    // next adapter's constructor.
+    public function collect():Vector<T> {
+        let out=Vector<T>();
+        while true {
+            let item=self.next();
+            if item.is_none() {break;}
+            out.push(item.take());
+        }
+        return move out;
+    }
+    public function count():long long {
+        let total:long long=0;
+        while true {
+            let item=self.next();
+            if item.is_none() {break;}
+            total=total+1;
+        }
+        return total;
+    }
+    public function fold<A,F>(init:A,f:F):A {
+        let acc=some<A>(move init);
+        while true {
+            let item=self.next();
+            if item.is_none() {break;}
+            acc.replace(f(acc.take(),item.take()));
+        }
+        return acc.take();
+    }
+    public function for_each<F>(f:F):void {
+        while true {
+            let item=self.next();
+            if item.is_none() {break;}
+            f(item.take());
+        }
+    }
+    public function find<F>(pred:F):Option<T> {
+        while true {
+            let item=self.next();
+            if item.is_none() {return none<T>();}
+            let value=item.take();
+            let probe=value;
+            if pred(probe) {return some<T>(move value);}
+        }
+        return none<T>();
+    }
+    public function position<F>(pred:F):Option<long long> {
+        let index:long long=0;
+        while true {
+            let item=self.next();
+            if item.is_none() {return none<long long>();}
+            let value=item.take();
+            if pred(value) {return some<long long>(index);}
+            index=index+1;
+        }
+        return none<long long>();
+    }
+    public function any<F>(pred:F):bool {
+        while true {
+            let item=self.next();
+            if item.is_none() {return false;}
+            let value=item.take();
+            let probe=value;
+            if pred(probe) {return true;}
+        }
+        return false;
+    }
+    public function all<F>(pred:F):bool {
+        while true {
+            let item=self.next();
+            if item.is_none() {return true;}
+            let value=item.take();
+            let probe=value;
+            if !pred(probe) {return false;}
+        }
+        return true;
+    }
+    public function nth(index:long long):Option<T> {
+        let remaining=index;
+        while true {
+            let item=self.next();
+            if item.is_none() {return none<T>();}
+            if remaining<=0 {return move item;}
+            remaining=remaining-1;
+        }
+        return none<T>();
+    }
+    public function last():Option<T> {
+        let last=none<T>();
+        while true {
+            let item=self.next();
+            if item.is_none() {break;}
+            last.replace(item.take());
+        }
+        return move last;
+    }
+    // No sum_i64/min_i64/max_i64 methods: a non-generic
+    // method body is validated for every element type,
+    // so i64 arithmetic would break Iter<Tuple2<...>>
+    // instantiations; use the free iter_sum_i64 /
+    // iter_min_i64 / iter_max_i64 on the raw iterator
+    // (or fold).
+    // Only valid when T is Result<U,E>.
+    public function collect_result<U,E>()
+            :Result<Vector<U>,E> {
+        let out=Vector<U>();
+        while true {
+            let item=self.next();
+            if item.is_none() {break;}
+            let inner=item.take();
+            if inner.is_err() {
+                return Result<Vector<U>,E>.err(
+                    inner.take_err());
+            }
+            out.push(inner.take());
+        }
+        return Result<Vector<U>,E>.ok(move out);
+    }
+}
+
+// ---- source factories (already wrapped for chaining) ----
+function iter_vector<T>(items:Vector<T>):Iter<T,VecIter<T>> {
+    return Iter<T,VecIter<T>>(VecIter<T>(move items));
+}
+function iter_range(start:long long,stop:long long,
+        step:long long):Iter<long long,RangeIter> {
+    return Iter<long long,RangeIter>(
+        RangeIter(start,stop,step));
+}
+function iter_counter(start:long long,step:long long)
+        :Iter<long long,CountIter> {
+    return Iter<long long,CountIter>(
+        CountIter(start,step));
+}
+function iter_repeat<T>(value:T,count:long long)
+        :Iter<T,RepeatIter<T>> {
+    return Iter<T,RepeatIter<T>>(
+        RepeatIter<T>(move value,count));
+}
+function iter_once<T>(value:T):Iter<T,OnceIter<T>> {
+    return Iter<T,OnceIter<T>>(OnceIter<T>(move value));
+}
+function iter_empty<T>():Iter<T,EmptyIter<T>> {
+    return Iter<T,EmptyIter<T>>(EmptyIter<T>());
+}
+function iter_fn<T,F>(f:F):Iter<T,FnIter<T,F>> {
+    return Iter<T,FnIter<T,F>>(FnIter<T,F>(move f));
+}
+function iter_bytes(text:String):Iter<long long,ByteIter> {
+    return Iter<long long,ByteIter>(
+        ByteIter(move text));
+}

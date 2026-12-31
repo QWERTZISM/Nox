@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MIT
+// Python queue module (0.67 tier 2) subset: Queue<T>,
+// LifoQueue<T>, PriorityQueue (i64 priorities with i64 values).
+// Blocking put/get with timeouts poll at 1 ms under a lock
+// (documented; condition-variable wakeup is remainder because
+// generic classes cannot share the condition lock cleanly).
+// Errors: err 1005 Empty, 1006 Full.
+import "threading.nx";
+
+class PyQueue<T> {
+    private let items:Vector<T>;
+    private let maxsize:long long;
+    private let lock_value:PyLock;
+    private let unfinished:long long;
+    private let all_done:PyEvent;
+    public constructor(maxsize:long long) {
+        self.items=Vector<T>();
+        self.maxsize=maxsize;
+        self.lock_value=PyLock(false);
+        self.unfinished=0;
+        self.all_done=PyEvent();
+    }
+    public function qsize():long long {
+        let _locked=self.lock_value.acquire();
+        let n=self.items.length();
+        let _released=self.lock_value.release();
+        return n;
+    }
+    public function empty():bool {return self.qsize()==0;}
+    public function full():bool {
+        return self.maxsize>0 && self.qsize()>=self.maxsize;
+    }
+    public function put_nowait(value:T):Result<long long,int> {
+        let _locked=self.lock_value.acquire();
+        if self.maxsize>0 && self.items.length()>=self.maxsize {
+            let _released=self.lock_value.release();
+            return Result<long long,int>.err(1006);
+        }
+        self.items.push(move value);
+        self.unfinished=self.unfinished+1;
+        self.all_done.clear();
+        let _released=self.lock_value.release();
+        return Result<long long,int>.ok(0);
+    }
+    public function put(value:T,timeout_ms:long long):Result<long long,int> {
+        let deadline=time_monotonic_ns()/1000000+timeout_ms;
+        while true {
+            // Try under lock without consuming value on failure:
+            // check fullness first, then move in.
+            let _locked=self.lock_value.acquire();
+            let is_full=self.maxsize>0
+                && self.items.length()>=self.maxsize;
+            if !is_full {
+                self.items.push(move value);
+                self.unfinished=self.unfinished+1;
+                self.all_done.clear();
+                let _released=self.lock_value.release();
+                return Result<long long,int>.ok(0);
+            }
+            let _released=self.lock_value.release();
+            if timeout_ms>=0
+                && time_monotonic_ns()/1000000>=deadline {
+                return Result<long long,int>.err(1006);
+            }
+            let _slept=time_sleep(0.001);
+        }
+        return Result<long long,int>.err(1006);
+    }
+    public function get_nowait():Result<T,int> {
+        let _locked=self.lock_value.acquire();
+        if self.items.length()==0 {
+            let _released=self.lock_value.release();
+            return Result<T,int>.err(1005);
+        }
+        let value=self.items.remove(0);
+        let _released=self.lock_value.release();
+        return Result<T,int>.ok(move value);
+    }
+    public function get(timeout_ms:long long):Result<T,int> {
+        let deadline=time_monotonic_ns()/1000000+timeout_ms;
+        while true {
+            let result=self.get_nowait();
+            if result.is_ok() {return move result;}
+            if timeout_ms>=0
+                && time_monotonic_ns()/1000000>=deadline {
+                return Result<T,int>.err(1005);
+            }
+            let _slept=time_sleep(0.001);
+        }
+        return Result<T,int>.err(1005);
+    }
+    public function task_done():Result<long long,int> {
+        let _locked=self.lock_value.acquire();
+        if self.unfinished<=0 {
+            let _released=self.lock_value.release();
+            return Result<long long,int>.err(1);
+        }
+        self.unfinished=self.unfinished-1;
+        if self.unfinished==0 {self.all_done.set();}
+        let _released=self.lock_value.release();
+        return Result<long long,int>.ok(0);
+    }
+    public function join(timeout_ms:long long):bool {
+        let _locked=self.lock_value.acquire();
+        let pending=self.unfinished;
+        let _released=self.lock_value.release();
+        if pending==0 {return true;}
+        return self.all_done.wait(timeout_ms);
+    }
+}
+// The internal lock makes the queue shareable exactly when the
+// payload may cross threads (0.79 Send/Sync proof).
+unsafe impl<T:Send> Sync for PyQueue<T>;
+
+class PyLifoQueue<T> {
+    private let items:Vector<T>;
+    private let maxsize:long long;
+    private let lock_value:PyLock;
+    public constructor(maxsize:long long) {
+        self.items=Vector<T>();
+        self.maxsize=maxsize;
+        self.lock_value=PyLock(false);
+    }
+    public function qsize():long long {
+        let locked=self.lock_value.acquire();
+        let n=self.items.length();
+        let released=self.lock_value.release();
+        return n;
+    }
+    public function empty():bool {return self.qsize()==0;}
+    public function put_nowait(value:T):Result<long long,int> {
+        let locked=self.lock_value.acquire();
+        if self.maxsize>0 && self.items.length()>=self.maxsize {
+            let released=self.lock_value.release();
+            return Result<long long,int>.err(1006);
+        }
+        self.items.push(move value);
+        let released=self.lock_value.release();
+        return Result<long long,int>.ok(0);
+    }
+    public function get_nowait():Result<T,int> {
+        let locked=self.lock_value.acquire();
+        if self.items.length()==0 {
+            let released=self.lock_value.release();
+            return Result<T,int>.err(1005);
+        }
+        let value=self.items.pop();
+        let released=self.lock_value.release();
+        return Result<T,int>.ok(move value);
+    }
+    public function get(timeout_ms:long long):Result<T,int> {
+        let deadline=time_monotonic_ns()/1000000+timeout_ms;
+        while true {
+            let result=self.get_nowait();
+            if result.is_ok() {return move result;}
+            if timeout_ms>=0
+                && time_monotonic_ns()/1000000>=deadline {
+                return Result<T,int>.err(1005);
+            }
+            let slept=time_sleep(0.001);
+        }
+        return Result<T,int>.err(1005);
+    }
+}
+unsafe impl<T:Send> Sync for PyLifoQueue<T>;
+
+// (priority, value) i64 pairs, smallest priority first, FIFO
+// among equal priorities (insertion sequence tiebreak).
+class PyPriorityQueue {
+    private let priorities:Vector<long long>;
+    private let values:Vector<long long>;
+    private let sequences:Vector<long long>;
+    private let next_sequence:long long;
+    private let lock_value:PyLock;
+    public constructor() {
+        self.priorities=Vector<long long>();
+        self.values=Vector<long long>();
+        self.sequences=Vector<long long>();
+        self.next_sequence=0;
+        self.lock_value=PyLock(false);
+    }
+    public function qsize():long long {
+        let _locked=self.lock_value.acquire();
+        let n=self.values.length();
+        let _released=self.lock_value.release();
+        return n;
+    }
+    public function empty():bool {return self.qsize()==0;}
+    public function put(priority:long long,value:long long):void {
+        let _locked=self.lock_value.acquire();
+        self.priorities.push(priority);
+        self.values.push(value);
+        self.sequences.push(self.next_sequence);
+        self.next_sequence=self.next_sequence+1;
+        let _released=self.lock_value.release();
+    }
+    public function get_nowait():Result<long long,int> {
+        let _locked=self.lock_value.acquire();
+        if self.values.length()==0 {
+            let _released=self.lock_value.release();
+            return Result<long long,int>.err(1005);
+        }
+        let best:long long=0;
+        for i in range(1,self.values.length()) {
+            if self.priorities.at(i)<self.priorities.at(best)
+                || (self.priorities.at(i)==self.priorities.at(best)
+                    && self.sequences.at(i)<self.sequences.at(best)) {
+                best=i;
+            }
+        }
+        let value=self.values.remove(best);
+        self.priorities.remove(best);
+        self.sequences.remove(best);
+        let _released=self.lock_value.release();
+        return Result<long long,int>.ok(value);
+    }
+    public function get(timeout_ms:long long):Result<long long,int> {
+        let deadline=time_monotonic_ns()/1000000+timeout_ms;
+        while true {
+            let result=self.get_nowait();
+            if result.is_ok() {return move result;}
+            if timeout_ms>=0
+                && time_monotonic_ns()/1000000>=deadline {
+                return Result<long long,int>.err(1005);
+            }
+            let _slept=time_sleep(0.001);
+        }
+        return Result<long long,int>.err(1005);
+    }
+}

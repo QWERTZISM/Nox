@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: MIT
+// nx-grep: ripgrep-subset search dogfooding std/walk.nx
+// (deterministic walk + .gitignore) and std/regex_linear.nx.
+//
+//   nx-grep [flags] PATTERN [PATH...]
+//   -i ignore case    -F fixed string (not regex)
+//   -n line numbers (default)  --no-line-number
+//   -c count matches per file  -l files with matches
+//   -v invert match   --no-ignore (search ignored files
+//                     and .git too)
+//   --max-depth N     -a/--text (search binary files)
+//   -- PATTERN        (pattern starting with -)
+//
+// With no PATH, searches "." respecting .gitignore.
+// A PATH that is a file is searched directly (ignore
+// rules do not apply, like rg); a directory is walked.
+// Output is path:line:content in deterministic walk
+// order (byte-sorted siblings, depth-first), which is
+// a labelled divergence from rg's parallel order.
+// Binary files (NUL byte) are skipped unless -a; files
+// over 64 MiB are an error (read_text cap), reported
+// per file. Regex is the std/nx/re subset: no
+// backreferences/lookaround, byte semantics (\w is
+// ASCII), catastrophic patterns stop at the engine's
+// step limit and count as no match on that line.
+// Exit codes: 0 any match, 1 no match, 2 usage/IO
+// error (matches found before an error still print).
+// Import note: std/walk.nx declares host-seam externs
+// (nx_byte/nx_list) that std/nx/common.nx also declares,
+// so walk cannot currently compose with std:nx/*
+// modules in one program (duplicate-function error,
+// verified). This app therefore uses std/regex_linear
+// (no common.nx) and writes via one declared seam
+// extern below; argc/arg/set_exit_code are builtins.
+import "std:walk";
+import "std:regex_linear";
+import "std:stream";
+
+extern function nx_py_write_fd(fd:int,text:string):int;
+
+function grep_write(fd:int,text:string):void {
+    let n:int=0;
+    unsafe {n=nx_py_write_fd(fd,text);}
+    if n<0 {return;}
+}
+function grep_stderr(text:string):void {
+    grep_write(2,text);
+}
+function grep_is_dir(path:string):bool {
+    let v:long long=0;
+    unsafe {v=nx_py_stat(path,4);}
+    return v>0;
+}
+function grep_is_file(path:string):bool {
+    let v:long long=0;
+    unsafe {v=nx_py_stat(path,5);}
+    return v>0;
+}
+
+class GrepOptions {
+    public let ignore_case:bool;
+    public let fixed:bool;
+    public let line_numbers:bool;
+    public let count_only:bool;
+    public let files_only:bool;
+    public let invert:bool;
+    public let no_ignore:bool;
+    public let text_binary:bool;
+    public let max_depth:long long;
+    public constructor() {
+        self.ignore_case=false;
+        self.fixed=false;
+        self.line_numbers=true;
+        self.count_only=false;
+        self.files_only=false;
+        self.invert=false;
+        self.no_ignore=false;
+        self.text_binary=false;
+        self.max_depth=-1;
+    }
+    public const function clone_options():GrepOptions {
+        let out=GrepOptions();
+        out.ignore_case=self.ignore_case;
+        out.fixed=self.fixed;
+        out.line_numbers=self.line_numbers;
+        out.count_only=self.count_only;
+        out.files_only=self.files_only;
+        out.invert=self.invert;
+        out.no_ignore=self.no_ignore;
+        out.text_binary=self.text_binary;
+        out.max_depth=self.max_depth;
+        return move out;
+    }
+}
+
+function grep_usage():int {
+    grep_stderr("usage: nx-grep [-iFclvna] [--no-ignore] [--no-line-number] [--max-depth N] PATTERN [PATH...]\n");
+    return 2;
+}
+
+function grep_parse_depth(text:string):long long {
+    if len(text)==0 {return -2;}
+    let value:long long=0;
+    for i in range(0,(long long)len(text)) {
+        let b=text[i];
+        if b<48 || b>57 {return -2;}
+        value=value*10+((long long)b-48);
+        if value>1000000 {return -2;}
+    }
+    return value;
+}
+
+// Search one file; returns match count, or -1 on IO
+// error (message already printed). The regex is passed
+// by value and returned through the result pair shape:
+// callers recompile per file is wasteful, so instead
+// this takes the pattern text and options and the
+// compiled regex lives in the caller loop below via
+// grep_search_file_re. This wrapper exists for -F.
+function grep_line_matches(line:String,pattern:string,
+        options:GrepOptions):bool {
+    if options.fixed {
+        if options.ignore_case {
+            let hay=line.lower();
+            let needle=String.from(pattern);
+            let lowered=needle.lower();
+            return hay.contains(lowered.to_string());
+        }
+        return line.contains(pattern);
+    }
+    return false;  // regex path handled by caller
+}
+
+
+// Streamed whole-file read with a 64 MiB cap; binary
+// (NUL) detection is the caller's. Err = errno, or -4
+// over cap. (read_text would allocate limit+1 bytes
+// per file; streaming keeps peak near file size.)
+function grep_read_file(path:string)
+        :Result<String,int> {
+    let opened=stream_open_reader_buffered(path,65536);
+    if opened.is_err() {
+        return Result<String,int>.err(
+            opened.unwrap_err());
+    }
+    let reader=opened.take();
+    let text=String();
+    while true {
+        let chunk_r=reader.read_chunk();
+        if chunk_r.is_err() {
+            let code=chunk_r.unwrap_err();
+            let closed=reader.close();
+            if closed.is_err() {
+                let _c=closed.unwrap_err();
+            }
+            return Result<String,int>.err(code);
+        }
+        let chunk=chunk_r.take();
+        if chunk.length()==0 {break;}
+        text.append_owned(move chunk);
+        if text.length()>67108864 {
+            let closed=reader.close();
+            if closed.is_err() {
+                let _c=closed.unwrap_err();
+            }
+            return Result<String,int>.err(-4);
+        }
+    }
+    let closed=reader.close();
+    if closed.is_err() {
+        let _c=closed.unwrap_err();
+    }
+    return Result<String,int>.ok(move text);
+}
+function grep_has_nul(text:String):bool {
+    for i in range(0,text.length()) {
+        if text.byte_at(i)==0 {return true;}
+    }
+    return false;
+}
+
+function grep_run():int {
+    let options=GrepOptions();
+    let pattern="";
+    let have_pattern=false;
+    let paths=Vector<string>();
+    let only_paths=false;
+    let i:int=1;
+    while i<argc() {
+        let arg_text=arg(i);
+        i=i+1;
+        if only_paths || have_pattern {
+            // Once the pattern is set, remaining args are
+            // paths (rg also accepts flags after the
+            // pattern; labelled divergence: put flags
+            // first).
+            paths.push(arg_text);
+            continue;
+        }
+        if arg_text=="--" {
+            only_paths=true;
+            continue;
+        }
+        if arg_text=="--no-ignore" {
+            options.no_ignore=true;
+            continue;
+        }
+        if arg_text=="--no-line-number" {
+            options.line_numbers=false;
+            continue;
+        }
+        if arg_text=="--text" {
+            options.text_binary=true;
+            continue;
+        }
+        if arg_text=="--max-depth" {
+            if i>=argc() {return grep_usage();}
+            let depth=grep_parse_depth(arg(i));
+            i=i+1;
+            if depth<-1 || depth==-2 {
+                return grep_usage();
+            }
+            options.max_depth=depth;
+            continue;
+        }
+        if len(arg_text)>1 && arg_text[0]==45 {
+            let bad=false;
+            for j in range(1,(long long)len(arg_text)) {
+                let flag=arg_text[j];
+                if flag==105 {options.ignore_case=true;}
+                if flag==70 {options.fixed=true;}
+                if flag==110 {
+                    options.line_numbers=true;
+                }
+                if flag==99 {options.count_only=true;}
+                if flag==108 {options.files_only=true;}
+                if flag==118 {options.invert=true;}
+                if flag==97 {options.text_binary=true;}
+                if flag!=105 && flag!=70 && flag!=110
+                    && flag!=99 && flag!=108
+                    && flag!=118 && flag!=97 {
+                    bad=true;
+                }
+            }
+            if bad {
+                let msg=String.from(
+                    "error: unknown flag in ");
+                msg.append(arg_text);
+                msg.append("\n");
+                grep_stderr(msg.to_string());
+                return grep_usage();
+            }
+            continue;
+        }
+        pattern=arg_text;
+        have_pattern=true;
+    }
+    if !have_pattern {return grep_usage();}
+    if paths.length()==0 {paths.push(".");}
+
+    // Compile the regex once (unless -F).
+    let dummy=linear_compile_flags("",0);
+    let regex_box=some<LinearRegex>(dummy.take());
+    if !options.fixed {
+        let flags:long long=0;
+        if options.ignore_case {
+            flags=linear_flag_ignorecase();
+        }
+        let compiled=linear_compile_flags(pattern,flags);
+        if compiled.is_err() {
+            let code=compiled.unwrap_err();
+            let msg=String.from(
+                "error: invalid regex (code ");
+            msg.append_i64((long long)code);
+            msg.append("): ");
+            msg.append(pattern);
+            msg.append("\n");
+            grep_stderr(msg.to_string());
+            return 2;
+        }
+        regex_box.replace(compiled.take());
+    }
+    let regex=regex_box.take();
+
+    // Collect files to search, in order.
+    let files=Vector<string>();
+    let had_error=false;
+    for p in range(0,paths.length()) {
+        let path=paths.at(p);
+        if grep_is_file(path) {
+            files.push(path);
+            continue;
+        }
+        if grep_is_dir(path) {
+            let walked=walk_list(path,options.max_depth,
+                false,!options.no_ignore);
+            if walked.is_err() {
+                let code=walked.unwrap_err();
+                let msg=String.from("error: cannot walk ");
+                msg.append(path);
+                msg.append(" (errno ");
+                msg.append_i64((long long)code);
+                msg.append(")\n");
+                grep_stderr(msg.to_string());
+                had_error=true;
+                continue;
+            }
+            let entries=walked.take();
+            while entries.length()>0 {
+                let entry=entries.remove(0);
+                if entry.is_file {
+                    files.push(entry.path.to_string());
+                }
+            }
+            continue;
+        }
+        let msg=String.from("error: no such path: ");
+        msg.append(path);
+        msg.append("\n");
+        grep_stderr(msg.to_string());
+        had_error=true;
+    }
+
+    let total_matches:long long=0;
+    for f in range(0,files.length()) {
+        let path=files.at(f);
+        let read=grep_read_file(path);
+        if read.is_err() {
+            let code=read.unwrap_err();
+            let msg=String.from("error: cannot read ");
+            msg.append(path);
+            msg.append(" (errno ");
+            msg.append_i64((long long)code);
+            msg.append(")\n");
+            grep_stderr(msg.to_string());
+            had_error=true;
+            continue;
+        }
+        let text=read.take();
+        if !options.text_binary
+            && grep_has_nul(text.clone()) {
+            continue;  // binary: skipped like rg
+        }
+        let lines=text.split_byte(10);
+        // A trailing newline does not invent a last line.
+        let line_total=lines.length();
+        if text.length()==0 {line_total=0;}
+        if text.length()>0
+            && text.byte_at(text.length()-1)==10 {
+            line_total=line_total-1;
+        }
+        let file_matches:long long=0;
+        let ln:long long=0;
+        while lines.length()>0 {
+            let line=lines.remove(0);
+            if ln>=line_total {break;}
+            let line_no=ln+1;
+            ln=ln+1;
+            let matched=false;
+            if options.fixed {
+                matched=grep_line_matches(line.clone(),
+                    pattern,options.clone_options());
+            }else {
+                matched=regex.is_match(line.clone());
+            }
+            if options.invert {matched=!matched;}
+            if !matched {continue;}
+            file_matches=file_matches+1;
+            if options.count_only || options.files_only {
+                continue;
+            }
+            let out=String.from(path);
+            out.append(":");
+            if options.line_numbers {
+                out.append_i64(line_no);
+                out.append(":");
+            }
+            let display_end=line.length();
+            for bi in range(0,line.length()) {
+                if line.byte_at(bi)==0 {
+                    display_end=bi;
+                    break;
+                }
+            }
+            let display=line.substring(0,display_end);
+            out.append(display.to_string());
+            out.append("\n");
+            grep_write(1,out.to_string());
+        }
+        total_matches=total_matches+file_matches;
+        if options.files_only && file_matches>0 {
+            let out=String.from(path);
+            out.append("\n");
+            grep_write(1,out.to_string());
+        }
+        if options.count_only {
+            let out=String.from(path);
+            out.append(":");
+            out.append_i64(file_matches);
+            out.append("\n");
+            grep_write(1,out.to_string());
+        }
+    }
+    if had_error {return 2;}
+    if total_matches>0 {return 0;}
+    return 1;
+}
+
+set_exit_code(grep_run());

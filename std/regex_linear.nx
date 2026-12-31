@@ -1,0 +1,1193 @@
+// SPDX-License-Identifier: MIT
+// Linear-time regular expressions (Xu-queue tranche B,
+// clean-room): a Thompson NFA simulated with a Pike VM, in
+// the RE2 class. The existing std/nx/re.nx engine backtracks
+// and can take exponential time on adversarial patterns (it
+// has a step limit); this engine never backtracks. Every
+// program counter enters a thread list at most once per input
+// position (generation-stamped visited set), so matching is
+// O(n * program) time for a fixed pattern, plus O(groups)
+// slot copying per thread. Captures follow leftmost-first
+// (Perl/Python) priority for the supported subset, not POSIX
+// leftmost-longest.
+//
+// Supported: literals, ., classes [a-z]/[^...] with ranges,
+// \d\w\s\D\W\S inside and outside classes, POSIX classes
+// [:alpha:] etc. inside brackets, anchors ^ $ \A \z, word
+// boundaries \b \B, greedy/lazy * + ? {m,n} {m,} {m}, groups
+// (...) and (?:...), alternation |, escapes \n\r\t\f\v\a
+// \xHH, octal \0.., and flags IGNORECASE/MULTILINE/DOTALL
+// (byte semantics: \w is [A-Za-z0-9_], . is any byte except
+// \n unless DOTALL).
+//
+// Rejected at compile time, never silently mis-matched:
+// backreferences \1..\9, lookaround (?= (?! (?<= (?<!,
+// named groups, atomic groups, possessive quantifiers,
+// inline flag groups (?i) (pass flags to the compiler
+// instead), and conditionals are err 2 (unsupported);
+// malformed patterns are err 1; oversized patterns,
+// programs, repeat counts, or group counts are err 3.
+// A LinearRegex carries mutable Pike VM state during a
+// search, like PyRegex: one search at a time per instance.
+import "string.nx";
+import "outcome.nx";
+
+function linear_flag_ignorecase():long long {return 2;}
+function linear_flag_multiline():long long {return 8;}
+function linear_flag_dotall():long long {return 16;}
+
+function lineari_is_word(b:unsigned char):bool {
+    return (b>=65 && b<=90) || (b>=97 && b<=122)
+        || (b>=48 && b<=57) || b==95;
+}
+function lineari_kind_matches(kind:long long,b:unsigned char):bool {
+    // kind: 0 \d 1 \D 2 \w 3 \W 4 \s 5 \S
+    if kind==0 {return b>=48 && b<=57;}
+    if kind==1 {return !(b>=48 && b<=57);}
+    if kind==2 {return lineari_is_word(b);}
+    if kind==3 {return !lineari_is_word(b);}
+    let space=b==32 || b==9 || b==10 || b==13 || b==11 || b==12;
+    if kind==4 {return space;}
+    return !space;
+}
+function lineari_lower(b:unsigned char):unsigned char {
+    if b>=65 && b<=90 {return b+32;}
+    return b;
+}
+function lineari_upper(b:unsigned char):unsigned char {
+    if b>=97 && b<=122 {return b-32;}
+    return b;
+}
+
+class LinearMatch {
+    private let text:String;
+    public let start:long long;
+    public let end:long long;
+    private let slots:Vector<long long>;
+    public constructor(text:String,start:long long,end:long long,
+            slots:Vector<long long>) {
+        self.text=move text;
+        self.start=start;
+        self.end=end;
+        self.slots=move slots;
+    }
+    public const function clone():LinearMatch {
+        return LinearMatch(self.text.clone(),self.start,self.end,
+            self.slots.clone());
+    }
+    public const function group0():String {
+        return self.text.substring(self.start,self.end);
+    }
+    public const function group(i:long long):Option<String> {
+        if i<0 || i*2+1>=self.slots.length() {
+            return none<String>();
+        }
+        let lo=self.slots.at(i*2);
+        let hi=self.slots.at(i*2+1);
+        if lo<0 || hi<0 {return none<String>();}
+        return some<String>(self.text.substring(lo,hi));
+    }
+    public const function span(i:long long):Vector<long long> {
+        let out=Vector<long long>();
+        if i<0 || i*2+1>=self.slots.length() {
+            out.push(-1);out.push(-1);
+            return move out;
+        }
+        out.push(self.slots.at(i*2));
+        out.push(self.slots.at(i*2+1));
+        return move out;
+    }
+}
+
+// Instruction kinds: 0 char(argument=byte) 1 any 2 class(argument=id)
+// 3 split(nxt preferred, alt other) 4 save(argument=slot) 5 bol
+// 6 eol 7 bola 8 eola 9 wordb(argument=negate) 10 match.
+// Every instruction carries an explicit nxt pointer, so the
+// compiler can emit fragments in any order.
+class LinearRegex {
+    private let prog_kind:Vector<long long>;
+    private let prog_arg:Vector<long long>;
+    private let prog_nxt:Vector<long long>;
+    private let prog_alt:Vector<long long>;
+    private let class_off:Vector<long long>;
+    private let class_len:Vector<long long>;
+    private let class_neg:Vector<long long>;
+    private let range_lo:Vector<long long>;
+    private let range_hi:Vector<long long>;
+    private let flags:long long;
+    private let group_count:long long;
+    private let start_pc:long long;
+    private let pattern_text:String;
+    // Pike VM state (one search at a time per instance).
+    private let cur_text:String;
+    private let list0_pc:Vector<long long>;
+    private let list0_slots:Vector<long long>;
+    private let list1_pc:Vector<long long>;
+    private let list1_slots:Vector<long long>;
+    private let visited:Vector<long long>;
+    private let gen_value:long long;
+    private let list_gen:long long;
+    public constructor(kind:Vector<long long>,
+            argument:Vector<long long>,nxt:Vector<long long>,
+            alt:Vector<long long>,coff:Vector<long long>,
+            clen:Vector<long long>,cneg:Vector<long long>,
+            rlo:Vector<long long>,rhi:Vector<long long>,
+            flags:long long,groups:long long,start:long long,
+            pattern:String) {
+        self.prog_kind=move kind;
+        self.prog_arg=move argument;
+        self.prog_nxt=move nxt;
+        self.prog_alt=move alt;
+        self.class_off=move coff;
+        self.class_len=move clen;
+        self.class_neg=move cneg;
+        self.range_lo=move rlo;
+        self.range_hi=move rhi;
+        self.flags=flags;
+        self.group_count=groups;
+        self.start_pc=start;
+        self.pattern_text=move pattern;
+        self.cur_text=String();
+        self.list0_pc=Vector<long long>();
+        self.list0_slots=Vector<long long>();
+        self.list1_pc=Vector<long long>();
+        self.list1_slots=Vector<long long>();
+        self.visited=Vector<long long>();
+        self.gen_value=0;
+        self.list_gen=0;
+    }
+    public const function groups():long long {
+        return self.group_count;
+    }
+    public const function program_size():long long {
+        return self.prog_kind.length();
+    }
+    public const function pattern():String {
+        return self.pattern_text.clone();
+    }
+    private const function class_matches(id:long long,
+            b:unsigned char):bool {
+        let matched=false;
+        let off=self.class_off.at(id);
+        let count=self.class_len.at(id);
+        for k in range(0,count) {
+            let lo=self.range_lo.at(off+k);
+            let hi=self.range_hi.at(off+k);
+            if lo==255 {
+                if lineari_kind_matches(hi,b) {matched=true;}
+                continue;
+            }
+            if (long long)b>=lo && (long long)b<=hi {
+                matched=true;
+            }
+            if (self.flags&2)!=0 {
+                let lower=(long long)lineari_lower(b);
+                let upper=(long long)lineari_upper(b);
+                if lower>=lo && lower<=hi {matched=true;}
+                if upper>=lo && upper<=hi {matched=true;}
+            }
+        }
+        if self.class_neg.at(id)!=0 {return !matched;}
+        return matched;
+    }
+    private const function char_matches(want:long long,
+            b:unsigned char):bool {
+        if (long long)b==want {return true;}
+        if (self.flags&2)!=0 {
+            return lineari_lower(b)
+                ==lineari_lower((unsigned char)want);
+        }
+        return false;
+    }
+    private const function assert_holds(kind:long long,
+            argument:long long,pos:long long):bool {
+        let n=self.cur_text.length();
+        if kind==5 {
+            if pos==0 {return true;}
+            return (self.flags&8)!=0 && pos>0
+                && self.cur_text.byte_at(pos-1)==10;
+        }
+        if kind==6 {
+            if pos==n {return true;}
+            if pos<n && self.cur_text.byte_at(pos)==10 {
+                if pos+1==n {return true;}
+                return (self.flags&8)!=0;
+            }
+            return false;
+        }
+        if kind==7 {return pos==0;}
+        if kind==8 {return pos==n;}
+        // word is_boundary
+        let before=false;
+        let after=false;
+        if pos>0 {
+            before=lineari_is_word(self.cur_text.byte_at(pos-1));
+        }
+        if pos<n {
+            after=lineari_is_word(self.cur_text.byte_at(pos));
+        }
+        let is_boundary=before!=after;
+        if argument!=0 {is_boundary=!is_boundary;}
+        return is_boundary;
+    }
+    // Epsilon closure: add pc and everything reachable without
+    // consuming input to the given list (0 or 1), in priority
+    // order, deduplicated by the current generation stamp.
+    // Iterative with an explicit stack: closure depth never
+    // depends on the call stack.
+    private function add_thread(list_id:long long,pc:long long,
+            pos:long long,slots:Vector<long long>):void {
+        let stride=(self.group_count+1)*2;
+        let stack_pc=Vector<long long>();
+        let stack_slots=Vector<long long>();
+        stack_pc.push(pc);
+        for k in range(0,stride) {stack_slots.push(slots.at(k));}
+        while stack_pc.length()>0 {
+            let cur_pc=stack_pc.pop();
+            let cur_slots=Vector<long long>();
+            for k in range(0,stride) {cur_slots.push(-1);}
+            let k=stride-1;
+            while k>=0 {
+                cur_slots.set(k,stack_slots.pop());
+                k=k-1;
+            }
+            if self.visited.at(cur_pc)==self.gen_value {
+                continue;
+            }
+            self.visited.set(cur_pc,self.gen_value);
+            let kind=self.prog_kind.at(cur_pc);
+            let argument=self.prog_arg.at(cur_pc);
+            if kind==3 {
+                // Push the lower-priority branch first.
+                stack_pc.push(self.prog_alt.at(cur_pc));
+                for j in range(0,stride) {
+                    stack_slots.push(cur_slots.at(j));
+                }
+                stack_pc.push(self.prog_nxt.at(cur_pc));
+                for j in range(0,stride) {
+                    stack_slots.push(cur_slots.at(j));
+                }
+                continue;
+            }
+            if kind==4 {
+                cur_slots.set(argument,pos);
+                stack_pc.push(self.prog_nxt.at(cur_pc));
+                for j in range(0,stride) {
+                    stack_slots.push(cur_slots.at(j));
+                }
+                continue;
+            }
+            if kind>=5 && kind<=9 {
+                if self.assert_holds(kind,argument,pos) {
+                    stack_pc.push(self.prog_nxt.at(cur_pc));
+                    for j in range(0,stride) {
+                        stack_slots.push(cur_slots.at(j));
+                    }
+                }
+                continue;
+            }
+            // Consuming instruction or match: a real thread.
+            if list_id==0 {
+                self.list0_pc.push(cur_pc);
+                for j in range(0,stride) {
+                    self.list0_slots.push(cur_slots.at(j));
+                }
+            }else {
+                self.list1_pc.push(cur_pc);
+                for j in range(0,stride) {
+                    self.list1_slots.push(cur_slots.at(j));
+                }
+            }
+        }
+    }
+    // anchored: 0 search, 1 match at start, 2 fullmatch.
+    public function search_from(text:String,start:long long,
+            anchored:long long):Option<LinearMatch> {
+        let n=text.length();
+        let begin=start;
+        if begin<0 {begin=0;}
+        if begin>n {return none<LinearMatch>();}
+        self.cur_text.clear();
+        self.cur_text.append_owned(text.clone());
+        if self.visited.length()!=self.prog_kind.length() {
+            self.visited.clear();
+            for i in range(0,self.prog_kind.length()) {
+                self.visited.push(0);
+            }
+            self.gen_value=0;
+        }
+        if self.gen_value>1000000000 {
+            for i in range(0,self.visited.length()) {
+                self.visited.set(i,0);
+            }
+            self.gen_value=0;
+        }
+        let stride=(self.group_count+1)*2;
+        self.list0_pc.clear();
+        self.list0_slots.clear();
+        self.list1_pc.clear();
+        self.list1_slots.clear();
+        self.gen_value=self.gen_value+1;
+        self.list_gen=self.gen_value;
+        let current:long long=0;
+        let have_match=false;
+        let match_end:long long=-1;
+        let matched_slots=Vector<long long>();
+        for k in range(0,stride) {matched_slots.push(-1);}
+        let pos=begin;
+        while pos<=n {
+            if (anchored==0 && !have_match) || pos==begin {
+                self.gen_value=self.list_gen;
+                let slots=Vector<long long>();
+                for k in range(0,stride) {slots.push(-1);}
+                slots.set(0,pos);
+                self.add_thread(current,self.start_pc,pos,
+                    move slots);
+            }
+            let cur_count=self.list0_pc.length();
+            if current==1 {cur_count=self.list1_pc.length();}
+            if cur_count==0 && (have_match || anchored!=0) {
+                break;
+            }
+            // Step every thread over byte pos (or record a
+            // match at pos and cut lower-priority threads).
+            let other=1-current;
+            if other==0 {
+                self.list0_pc.clear();
+                self.list0_slots.clear();
+            }else {
+                self.list1_pc.clear();
+                self.list1_slots.clear();
+            }
+            self.gen_value=self.list_gen+1;
+            let idx:long long=0;
+            while idx<cur_count {
+                let pc:long long=-1;
+                if current==0 {pc=self.list0_pc.at(idx);}
+                else {pc=self.list1_pc.at(idx);}
+                let slots=Vector<long long>();
+                for k in range(0,stride) {
+                    if current==0 {
+                        slots.push(
+                            self.list0_slots.at(idx*stride+k));
+                    }else {
+                        slots.push(
+                            self.list1_slots.at(idx*stride+k));
+                    }
+                }
+                idx=idx+1;
+                let kind=self.prog_kind.at(pc);
+                if kind==10 {
+                    if anchored==2 && pos!=n {continue;}
+                    for k in range(0,stride) {
+                        matched_slots.set(k,slots.at(k));
+                    }
+                    match_end=pos;
+                    have_match=true;
+                    break;
+                }
+                if pos>=n {continue;}
+                let b=self.cur_text.byte_at(pos);
+                let ok=false;
+                if kind==0 {
+                    ok=self.char_matches(self.prog_arg.at(pc),b);
+                }
+                if kind==1 {
+                    ok=b!=10 || (self.flags&16)!=0;
+                }
+                if kind==2 {
+                    ok=self.class_matches(self.prog_arg.at(pc),b);
+                }
+                if ok {
+                    self.add_thread(other,self.prog_nxt.at(pc),
+                        pos+1,slots.clone());
+                }
+            }
+            current=other;
+            self.list_gen=self.list_gen+1;
+            pos=pos+1;
+        }
+        if !have_match {return none<LinearMatch>();}
+        matched_slots.set(1,match_end);
+        let match_start=matched_slots.at(0);
+        return some<LinearMatch>(LinearMatch(move text,
+            match_start,match_end,move matched_slots));
+    }
+    public function search(text:String):Option<LinearMatch> {
+        return self.search_from(move text,0,0);
+    }
+    public function match_at(text:String):Option<LinearMatch> {
+        return self.search_from(move text,0,1);
+    }
+    public function fullmatch(text:String):Option<LinearMatch> {
+        return self.search_from(move text,0,2);
+    }
+    public function is_match(text:String):bool {
+        let found=self.search(move text);
+        return found.is_some();
+    }
+    public function findall(text:String):Vector<String> {
+        let out=Vector<String>();
+        let pos:long long=0;
+        while pos<=text.length() {
+            let found=self.search_from(text.clone(),pos,0);
+            if found.is_none() {break;}
+            let m=found.take();
+            if self.group_count==1 {
+                let g=m.group(1);
+                if g.is_some() {out.push(g.take());}
+                else {out.push(String());}
+            }else {
+                out.push(m.group0());
+            }
+            if m.end>pos {pos=m.end;}
+            else {pos=m.end+1;}
+        }
+        return move out;
+    }
+    // Replacement: $0..$9 group references, $$ for a literal
+    // dollar; a $ before anything else is literal.
+    public function sub(repl:string,text:String):String {
+        let out=String();
+        let pos:long long=0;
+        while pos<=text.length() {
+            let found=self.search_from(text.clone(),pos,0);
+            if found.is_none() {break;}
+            let m=found.take();
+            out.append_owned(text.substring(pos,m.start));
+            out.append_owned(lineari_expand(repl,m.clone()));
+            if m.end>pos {
+                pos=m.end;
+            }else {
+                if m.end<text.length() {
+                    out.append_byte(text.byte_at(m.end));
+                }
+                pos=m.end+1;
+            }
+        }
+        if pos<=text.length() {
+            out.append_owned(text.substring(pos,text.length()));
+        }
+        return move out;
+    }
+    public function split(text:String):Vector<String> {
+        let out=Vector<String>();
+        let pos:long long=0;
+        while pos<=text.length() {
+            let found=self.search_from(text.clone(),pos,0);
+            if found.is_none() {break;}
+            let m=found.take();
+            out.push(text.substring(pos,m.start));
+            for g in range(1,self.group_count+1) {
+                let part=m.group(g);
+                if part.is_some() {out.push(part.take());}
+            }
+            if m.end>pos {pos=m.end;}
+            else {pos=m.end+1;}
+        }
+        out.push(text.substring(pos,text.length()));
+        return move out;
+    }
+}
+function lineari_expand(repl:string,m:LinearMatch):String {
+    let out=String();
+    let n=(long long)len(repl);
+    let i:long long=0;
+    while i<n {
+        if repl[i]==36 && i+1<n {
+            let c=repl[i+1];
+            if c==36 {
+                out.append_byte(36);
+                i=i+2;
+                continue;
+            }
+            if c>=48 && c<=57 {
+                let g=m.group((long long)c-48);
+                if g.is_some() {out.append_owned(g.take());}
+                i=i+2;
+                continue;
+            }
+        }
+        out.append_byte(repl[i]);
+        i=i+1;
+    }
+    return move out;
+}
+
+// Parser + compiler. AST nodes are parallel vectors; kinds:
+// 0 empty 1 char 2 any 3 class 4 concat 5 alt 6 group
+// 7 repeat 8 bol 9 eol 10 bola 11 eola 12 wordb.
+class LinearCompiler {
+    private let pattern:String;
+    private let pos:long long;
+    private let flags:long long;
+    private let error:long long;
+    private let group_count:long long;
+    private let node_kind:Vector<long long>;
+    private let node_arg:Vector<long long>;
+    private let node_left:Vector<long long>;
+    private let node_right:Vector<long long>;
+    private let node_min:Vector<long long>;
+    private let node_max:Vector<long long>;
+    private let node_greedy:Vector<long long>;
+    private let prog_kind:Vector<long long>;
+    private let prog_arg:Vector<long long>;
+    private let prog_nxt:Vector<long long>;
+    private let prog_alt:Vector<long long>;
+    private let class_off:Vector<long long>;
+    private let class_len:Vector<long long>;
+    private let class_neg:Vector<long long>;
+    private let range_lo:Vector<long long>;
+    private let range_hi:Vector<long long>;
+    public constructor() {
+        self.pattern=String();
+        self.pos=0;
+        self.flags=0;
+        self.error=0;
+        self.group_count=0;
+        self.node_kind=Vector<long long>();
+        self.node_arg=Vector<long long>();
+        self.node_left=Vector<long long>();
+        self.node_right=Vector<long long>();
+        self.node_min=Vector<long long>();
+        self.node_max=Vector<long long>();
+        self.node_greedy=Vector<long long>();
+        self.prog_kind=Vector<long long>();
+        self.prog_arg=Vector<long long>();
+        self.prog_nxt=Vector<long long>();
+        self.prog_alt=Vector<long long>();
+        self.class_off=Vector<long long>();
+        self.class_len=Vector<long long>();
+        self.class_neg=Vector<long long>();
+        self.range_lo=Vector<long long>();
+        self.range_hi=Vector<long long>();
+    }
+    private const function peek():long long {
+        if self.pos>=self.pattern.length() {return -1;}
+        return (long long)self.pattern.byte_at(self.pos);
+    }
+    private const function peek_at(offset:long long):long long {
+        if self.pos+offset>=self.pattern.length() {return -1;}
+        return (long long)self.pattern.byte_at(self.pos+offset);
+    }
+    private function new_node(kind:long long,argument:long long,
+            left:long long,right:long long):long long {
+        self.node_kind.push(kind);
+        self.node_arg.push(argument);
+        self.node_left.push(left);
+        self.node_right.push(right);
+        self.node_min.push(0);
+        self.node_max.push(0);
+        self.node_greedy.push(1);
+        return self.node_kind.length()-1;
+    }
+    private function new_class(negate:bool):long long {
+        self.class_off.push(self.range_lo.length());
+        self.class_len.push(0);
+        let neg:long long=0;
+        if negate {neg=1;}
+        self.class_neg.push(neg);
+        return self.class_off.length()-1;
+    }
+    private function add_range(id:long long,lo:long long,
+            hi:long long):void {
+        self.range_lo.push(lo);
+        self.range_hi.push(hi);
+        self.class_len.set(id,self.class_len.at(id)+1);
+    }
+    private function add_kind_class(kind:long long):long long {
+        let id=self.new_class(false);
+        self.add_range(id,255,kind);
+        return self.new_node(3,id,-1,-1);
+    }
+    public function compile(pattern:String,flags:long long)
+            :Result<LinearRegex,int> {
+        if pattern.length()>100000 {
+            return Result<LinearRegex,int>.err(3);
+        }
+        self.pattern.clear();
+        self.pattern.append_owned(pattern.clone());
+        self.pos=0;
+        self.flags=flags;
+        self.error=0;
+        self.group_count=0;
+        let root=self.parse_alt();
+        if self.error==0 && self.pos<self.pattern.length() {
+            self.error=1;
+        }
+        if self.error!=0 {
+            return Result<LinearRegex,int>.err((int)self.error);
+        }
+        let match_pc=self.emit(10,0,-1,-1);
+        let start=self.compile_node(root,match_pc);
+        if self.error!=0 {
+            return Result<LinearRegex,int>.err((int)self.error);
+        }
+        return Result<LinearRegex,int>.ok(LinearRegex(
+            self.prog_kind.clone(),self.prog_arg.clone(),
+            self.prog_nxt.clone(),self.prog_alt.clone(),
+            self.class_off.clone(),self.class_len.clone(),
+            self.class_neg.clone(),self.range_lo.clone(),
+            self.range_hi.clone(),flags,self.group_count,start,
+            move pattern));
+    }
+    private function parse_alt():long long {
+        let left=self.parse_concat();
+        while self.error==0 && self.peek()==124 {
+            self.pos=self.pos+1;
+            let right=self.parse_concat();
+            left=self.new_node(5,0,left,right);
+        }
+        return left;
+    }
+    private function parse_concat():long long {
+        let node=self.new_node(0,0,-1,-1);
+        let first=true;
+        while self.error==0 {
+            let c=self.peek();
+            if c<0 || c==124 || c==41 {break;}
+            let atom=self.parse_repeatable();
+            if self.error!=0 {break;}
+            if first {
+                node=atom;
+                first=false;
+            }else {
+                node=self.new_node(4,0,node,atom);
+            }
+        }
+        return node;
+    }
+    // Scan a counted repeat at pos without consuming; returns
+    // the length in bytes or -1 when '{' is a literal.
+    private const function counted_length():long long {
+        let i=self.pos+1;
+        let digits:long long=0;
+        while i<self.pattern.length() {
+            let b=self.pattern.byte_at(i);
+            if b<48 || b>57 {break;}
+            i=i+1;digits=digits+1;
+        }
+        if digits==0 {return -1;}
+        if i<self.pattern.length()
+                && self.pattern.byte_at(i)==44 {
+            i=i+1;
+            while i<self.pattern.length() {
+                let b=self.pattern.byte_at(i);
+                if b<48 || b>57 {break;}
+                i=i+1;
+            }
+        }
+        if i<self.pattern.length()
+                && self.pattern.byte_at(i)==125 {
+            return i-self.pos+1;
+        }
+        return -1;
+    }
+    private function parse_repeatable():long long {
+        let atom=self.parse_atom();
+        if self.error!=0 {return atom;}
+        let c=self.peek();
+        let min:long long=-1;
+        let max:long long=-1;
+        if c==42 {min=0;max=-1;self.pos=self.pos+1;}
+        if c==43 {min=1;max=-1;self.pos=self.pos+1;}
+        if c==63 {min=0;max=1;self.pos=self.pos+1;}
+        if c==123 && self.counted_length()>0 {
+            self.pos=self.pos+1;
+            min=self.parse_count();
+            max=min;
+            if self.peek()==44 {
+                self.pos=self.pos+1;
+                if self.peek()==125 {max=-1;}
+                else {max=self.parse_count();}
+            }
+            self.pos=self.pos+1;
+            if max>=0 && max<min {self.error=1;return atom;}
+            if min>10000 || max>10000 {
+                self.error=3;return atom;
+            }
+        }
+        if min<0 {return atom;}
+        let greedy:long long=1;
+        if self.peek()==63 {
+            greedy=0;
+            self.pos=self.pos+1;
+        }else {
+            if self.peek()==43 {
+                // Possessive quantifier: unsupported, labelled.
+                self.error=2;
+                return atom;
+            }
+        }
+        let next=self.peek();
+        if next==42 || next==43 || next==63 {
+            self.error=1;
+            return atom;
+        }
+        if next==123 && self.counted_length()>0 {
+            self.error=1;
+            return atom;
+        }
+        let node=self.new_node(7,0,atom,-1);
+        self.node_min.set(node,min);
+        self.node_max.set(node,max);
+        self.node_greedy.set(node,greedy);
+        return node;
+    }
+    private function parse_count():long long {
+        let value:long long=0;
+        while self.peek()>=48 && self.peek()<=57 {
+            if value<100000 {
+                value=value*10+(self.peek()-48);
+            }
+            self.pos=self.pos+1;
+        }
+        return value;
+    }
+    private function parse_atom():long long {
+        let c=self.peek();
+        if c<0 {self.error=1;return self.new_node(0,0,-1,-1);}
+        if c==40 {
+            self.pos=self.pos+1;
+            let slot:long long=-1;
+            if self.peek()==63 {
+                let marker=self.peek_at(1);
+                if marker==58 {
+                    self.pos=self.pos+2;
+                }else {
+                    // Lookaround, named, atomic, inline flags,
+                    // conditionals: all unsupported here.
+                    self.error=2;
+                    return self.new_node(0,0,-1,-1);
+                }
+            }else {
+                self.group_count=self.group_count+1;
+                if self.group_count>1000 {
+                    self.error=3;
+                    return self.new_node(0,0,-1,-1);
+                }
+                slot=self.group_count;
+            }
+            let inner=self.parse_alt();
+            if self.error!=0 {return inner;}
+            if self.peek()!=41 {
+                self.error=1;
+                return inner;
+            }
+            self.pos=self.pos+1;
+            return self.new_node(6,slot,inner,-1);
+        }
+        if c==91 {return self.parse_class();}
+        if c==46 {
+            self.pos=self.pos+1;
+            return self.new_node(2,0,-1,-1);
+        }
+        if c==94 {
+            self.pos=self.pos+1;
+            return self.new_node(8,0,-1,-1);
+        }
+        if c==36 {
+            self.pos=self.pos+1;
+            return self.new_node(9,0,-1,-1);
+        }
+        if c==42 || c==43 || c==63 {
+            self.error=1;
+            return self.new_node(0,0,-1,-1);
+        }
+        if c==92 {return self.parse_escape(false);}
+        self.pos=self.pos+1;
+        return self.new_node(1,c,-1,-1);
+    }
+    // Escape outside (in_class=false) or inside a class. In a
+    // class the caller needs the raw item, so class escapes go
+    // through parse_class_escape instead; this handles atoms.
+    private function parse_escape(in_class:bool):long long {
+        self.pos=self.pos+1;
+        let c=self.peek();
+        if c<0 {
+            self.error=1;
+            return self.new_node(0,0,-1,-1);
+        }
+        self.pos=self.pos+1;
+        if c>=49 && c<=57 {
+            // Backreference: unsupported in a linear engine.
+            self.error=2;
+            return self.new_node(0,0,-1,-1);
+        }
+        if c==100 {return self.add_kind_class(0);}
+        if c==68 {return self.add_kind_class(1);}
+        if c==119 {return self.add_kind_class(2);}
+        if c==87 {return self.add_kind_class(3);}
+        if c==115 {return self.add_kind_class(4);}
+        if c==83 {return self.add_kind_class(5);}
+        if c==65 {return self.new_node(10,0,-1,-1);}
+        if c==122 {return self.new_node(11,0,-1,-1);}
+        if c==98 {return self.new_node(12,0,-1,-1);}
+        if c==66 {return self.new_node(12,1,-1,-1);}
+        let byte=self.escape_byte(c);
+        if self.error!=0 {return self.new_node(0,0,-1,-1);}
+        return self.new_node(1,byte,-1,-1);
+    }
+    // Byte value of an escape letter already consumed, or -1
+    // with error set. Handles \xHH and octal after \0.
+    private function escape_byte(c:long long):long long {
+        if c==110 {return 10;}
+        if c==114 {return 13;}
+        if c==116 {return 9;}
+        if c==102 {return 12;}
+        if c==118 {return 11;}
+        if c==97 {return 7;}
+        if c==120 {
+            let hi=self.hex_digit();
+            let lo=self.hex_digit();
+            if hi<0 || lo<0 {self.error=1;return -1;}
+            return hi*16+lo;
+        }
+        if c==48 {
+            let value:long long=0;
+            let taken:long long=0;
+            while taken<2 && self.peek()>=48 && self.peek()<=55 {
+                value=value*8+(self.peek()-48);
+                self.pos=self.pos+1;
+                taken=taken+1;
+            }
+            return value;
+        }
+        let alpha=(c>=65 && c<=90) || (c>=97 && c<=122);
+        if alpha {
+            self.error=1;
+            return -1;
+        }
+        return c;
+    }
+    private function hex_digit():long long {
+        let c=self.peek();
+        if c<0 {return -1;}
+        self.pos=self.pos+1;
+        if c>=48 && c<=57 {return c-48;}
+        if c>=97 && c<=102 {return c-87;}
+        if c>=65 && c<=70 {return c-55;}
+        return -1;
+    }
+    private function parse_class():long long {
+        self.pos=self.pos+1;
+        let negate=false;
+        if self.peek()==94 {
+            negate=true;
+            self.pos=self.pos+1;
+        }
+        let id=self.new_class(negate);
+        let first=true;
+        while self.error==0 {
+            let c=self.peek();
+            if c<0 {self.error=1;break;}
+            if c==93 && !first {
+                self.pos=self.pos+1;
+                return self.new_node(3,id,-1,-1);
+            }
+            first=false;
+            if c==91 && self.peek_at(1)==58 {
+                if self.parse_posix_class(id) {continue;}
+                if self.error!=0 {break;}
+            }
+            let lo_kind:long long=-1;
+            let lo=self.class_char();
+            if self.error!=0 {break;}
+            if lo>=256 {
+                lo_kind=lo-256;
+                self.add_range(id,255,lo_kind);
+                continue;
+            }
+            if self.peek()==45 && self.peek_at(1)!=93
+                    && self.peek_at(1)>=0 {
+                self.pos=self.pos+1;
+                let hi=self.class_char();
+                if self.error!=0 {break;}
+                if hi>=256 || hi<lo {
+                    self.error=1;
+                    break;
+                }
+                self.add_range(id,lo,hi);
+            }else {
+                self.add_range(id,lo,lo);
+            }
+        }
+        return self.new_node(3,id,-1,-1);
+    }
+    // One class item: a byte, or 256+kind for \d\w\s classes.
+    private function class_char():long long {
+        let c=self.peek();
+        if c<0 {self.error=1;return -1;}
+        self.pos=self.pos+1;
+        if c!=92 {return c;}
+        let e=self.peek();
+        if e<0 {self.error=1;return -1;}
+        self.pos=self.pos+1;
+        if e==100 {return 256;}
+        if e==68 {return 257;}
+        if e==119 {return 258;}
+        if e==87 {return 259;}
+        if e==115 {return 260;}
+        if e==83 {return 261;}
+        if e==98 {return 8;}
+        if e>=49 && e<=55 {
+            // Octal escape inside a class (Python semantics).
+            let value=e-48;
+            let taken:long long=0;
+            while taken<2 && self.peek()>=48 && self.peek()<=55 {
+                value=value*8+(self.peek()-48);
+                self.pos=self.pos+1;
+                taken=taken+1;
+            }
+            return value;
+        }
+        return self.escape_byte(e);
+    }
+    // [:alpha:] and friends inside a bracket expression.
+    // Returns true when a POSIX class was consumed.
+    private function parse_posix_class(id:long long):bool {
+        let start=self.pos;
+        let i=start+2;
+        let negated=false;
+        if i<self.pattern.length()
+                && self.pattern.byte_at(i)==94 {
+            negated=true;
+            i=i+1;
+        }
+        let name=String();
+        while i<self.pattern.length() {
+            let b=self.pattern.byte_at(i);
+            if b==58 {break;}
+            name.append_byte(b);
+            i=i+1;
+        }
+        if i+1>=self.pattern.length()
+                || self.pattern.byte_at(i)!=58
+                || self.pattern.byte_at(i+1)!=93 {
+            return false;
+        }
+        let text=name.to_string();
+        let ranges=lineari_posix_ranges(text);
+        if ranges.length()==0 {
+            self.error=1;
+            return true;
+        }
+        if negated {
+            // Negated POSIX class inside brackets needs a
+            // complement set; reject rather than mis-match.
+            self.error=2;
+            return true;
+        }
+        let k:long long=0;
+        while k+1<ranges.length() {
+            self.add_range(id,ranges.at(k),ranges.at(k+1));
+            k=k+2;
+        }
+        self.pos=i+2;
+        return true;
+    }
+    private function emit(kind:long long,argument:long long,
+            nxt:long long,alt:long long):long long {
+        if self.prog_kind.length()>=200000 {
+            self.error=3;
+            return 0;
+        }
+        self.prog_kind.push(kind);
+        self.prog_arg.push(argument);
+        self.prog_nxt.push(nxt);
+        self.prog_alt.push(alt);
+        return self.prog_kind.length()-1;
+    }
+    private function compile_node(node:long long,next:long long)
+            :long long {
+        if self.error!=0 {return next;}
+        let kind=self.node_kind.at(node);
+        if kind==0 {return next;}
+        if kind==1 {
+            return self.emit(0,self.node_arg.at(node),next,-1);
+        }
+        if kind==2 {return self.emit(1,0,next,-1);}
+        if kind==3 {
+            return self.emit(2,self.node_arg.at(node),next,-1);
+        }
+        if kind==4 {
+            let right=self.compile_node(
+                self.node_right.at(node),next);
+            return self.compile_node(
+                self.node_left.at(node),right);
+        }
+        if kind==5 {
+            let split=self.emit(3,0,-1,-1);
+            let left=self.compile_node(
+                self.node_left.at(node),next);
+            let right=self.compile_node(
+                self.node_right.at(node),next);
+            self.prog_nxt.set(split,left);
+            self.prog_alt.set(split,right);
+            return split;
+        }
+        if kind==6 {
+            let slot=self.node_arg.at(node);
+            if slot<0 {
+                return self.compile_node(
+                    self.node_left.at(node),next);
+            }
+            let open=self.emit(4,slot*2,-1,-1);
+            let close=self.emit(4,slot*2+1,next,-1);
+            let body=self.compile_node(
+                self.node_left.at(node),close);
+            self.prog_nxt.set(open,body);
+            return open;
+        }
+        if kind==7 {return self.compile_repeat(node,next);}
+        if kind>=8 && kind<=12 {
+            let prog_kind=kind-3;
+            return self.emit(prog_kind,self.node_arg.at(node),
+                next,-1);
+        }
+        self.error=1;
+        return next;
+    }
+    private function compile_star(child:long long,next:long long,
+            greedy:long long):long long {
+        let split=self.emit(3,0,-1,-1);
+        let body=self.compile_node(child,split);
+        if greedy!=0 {
+            self.prog_nxt.set(split,body);
+            self.prog_alt.set(split,next);
+        }else {
+            self.prog_nxt.set(split,next);
+            self.prog_alt.set(split,body);
+        }
+        return split;
+    }
+    private function compile_quest(child:long long,
+            next:long long,greedy:long long):long long {
+        let split=self.emit(3,0,-1,-1);
+        let body=self.compile_node(child,next);
+        if greedy!=0 {
+            self.prog_nxt.set(split,body);
+            self.prog_alt.set(split,next);
+        }else {
+            self.prog_nxt.set(split,next);
+            self.prog_alt.set(split,body);
+        }
+        return split;
+    }
+    private function compile_repeat(node:long long,
+            next:long long):long long {
+        let child=self.node_left.at(node);
+        let min=self.node_min.at(node);
+        let max=self.node_max.at(node);
+        let greedy=self.node_greedy.at(node);
+        let cur=next;
+        if max<0 {
+            cur=self.compile_star(child,next,greedy);
+            let i:long long=0;
+            while i<min {
+                cur=self.compile_node(child,cur);
+                i=i+1;
+            }
+            return cur;
+        }
+        let i=max-1;
+        while i>=0 {
+            if i<min {
+                cur=self.compile_node(child,cur);
+            }else {
+                cur=self.compile_quest(child,cur,greedy);
+            }
+            i=i-1;
+        }
+        return cur;
+    }
+}
+// Flat (lo,hi) ranges for a POSIX class name, empty when the
+// name is unknown. ASCII definitions (RE2 default).
+function lineari_posix_ranges(name:string):Vector<long long> {
+    let out=Vector<long long>();
+    if name=="alpha" {
+        out.push(65);out.push(90);out.push(97);out.push(122);
+        return move out;
+    }
+    if name=="digit" {out.push(48);out.push(57);return move out;}
+    if name=="alnum" {
+        out.push(48);out.push(57);out.push(65);out.push(90);
+        out.push(97);out.push(122);
+        return move out;
+    }
+    if name=="upper" {out.push(65);out.push(90);return move out;}
+    if name=="lower" {out.push(97);out.push(122);return move out;}
+    if name=="space" {
+        out.push(9);out.push(13);out.push(32);out.push(32);
+        return move out;
+    }
+    if name=="blank" {
+        out.push(9);out.push(9);out.push(32);out.push(32);
+        return move out;
+    }
+    if name=="xdigit" {
+        out.push(48);out.push(57);out.push(65);out.push(70);
+        out.push(97);out.push(102);
+        return move out;
+    }
+    if name=="word" {
+        out.push(48);out.push(57);out.push(65);out.push(90);
+        out.push(95);out.push(95);out.push(97);out.push(122);
+        return move out;
+    }
+    if name=="ascii" {out.push(0);out.push(127);return move out;}
+    if name=="cntrl" {
+        out.push(0);out.push(31);out.push(127);out.push(127);
+        return move out;
+    }
+    if name=="print" {out.push(32);out.push(126);return move out;}
+    if name=="graph" {out.push(33);out.push(126);return move out;}
+    if name=="punct" {
+        out.push(33);out.push(47);out.push(58);out.push(64);
+        out.push(91);out.push(96);out.push(123);out.push(126);
+        return move out;
+    }
+    return move out;
+}
+function linear_compile(pattern:string)
+        :Result<LinearRegex,int> {
+    return linear_compile_flags(pattern,0);
+}
+function linear_compile_flags(pattern:string,flags:long long)
+        :Result<LinearRegex,int> {
+    let compiler=LinearCompiler();
+    return compiler.compile(String.from(pattern),flags);
+}
+function linear_search(pattern:string,text:string)
+        :Result<Option<LinearMatch>,int> {
+    let compiled=linear_compile(pattern);
+    if compiled.is_err() {
+        return Result<Option<LinearMatch>,int>.err(
+            compiled.unwrap_err());
+    }
+    let regex=compiled.take();
+    return Result<Option<LinearMatch>,int>.ok(
+        regex.search(String.from(text)));
+}
+function linear_is_match(pattern:string,text:string)
+        :Result<bool,int> {
+    let compiled=linear_compile(pattern);
+    if compiled.is_err() {
+        return Result<bool,int>.err(compiled.unwrap_err());
+    }
+    let regex=compiled.take();
+    return Result<bool,int>.ok(regex.is_match(String.from(text)));
+}
+function linear_escape(text:string):String {
+    let out=String();
+    let n=(long long)len(text);
+    for i in range(0,n) {
+        let b=text_byte(text,i,n);
+        let alnum=(b>=65 && b<=90) || (b>=97 && b<=122)
+            || (b>=48 && b<=57) || b==95;
+        if !alnum {out.append_byte(92);}
+        out.append_byte(b);
+    }
+    return move out;
+}

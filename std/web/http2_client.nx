@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: MIT
+// HTTP/2 sending + client/server entry points (0.85 split):
+// H2Connection (layer 3 of 3, extends H2ConnectionFrames)
+// with header/data/trailer sending, flow-control flush,
+// respond/open_stream/collect/request; h2_connect/
+// h2_listen and H2Server<T>. Public API unchanged.
+import "http2_frames.nx";
+
+class H2Connection extends H2ConnectionFrames {
+    public constructor(sock:PySocket,is_server:bool) {
+        super(move sock,is_server);
+    }
+    public function send_headers(stream_id:long long,
+                                 headers:H2HeaderList,
+                                 end_stream:bool)
+            :Result<long long,int> {
+        let block=self.encoder.encode(move headers);
+        let flags:long long=4;
+        if end_stream {flags=flags+1;}
+        let sent=self.send_header_block(stream_id,move block,
+                                        flags);
+        if sent.is_err() {return move sent;}
+        let index=self.find_index(stream_id);
+        if index>=0 && end_stream {
+            let stream=self.streams.remove(index);
+            stream.sent_end=true;
+            if stream.state==1 {stream.state=3;}
+            else {
+                if stream.state==2 {stream.state=4;}
+            }
+            self.streams.insert(index,move stream);
+        }
+        return Result<long long,int>.ok(0);
+    }
+    protected function send_header_block(stream_id:long long,
+                                       block:String,
+                                       first_flags:long long)
+            :Result<long long,int> {
+        let max_frame=self.peer_max_frame_size;
+        if block.length()<=max_frame {
+            return self.send_frame(1,first_flags,stream_id,
+                                   move block);
+        }
+        let first=block.substring(0,max_frame);
+        let sent=self.send_frame(1,first_flags-4,stream_id,
+                                 move first);
+        if sent.is_err() {return move sent;}
+        let pos=max_frame;
+        while pos<block.length() {
+            let chunk_end=pos+max_frame;
+            if chunk_end>block.length() {
+                chunk_end=block.length();
+            }
+            let chunk=block.substring(pos,chunk_end);
+            let flags:long long=0;
+            if chunk_end==block.length() {flags=4;}
+            let sent_chunk=self.send_frame(9,flags,stream_id,
+                                           move chunk);
+            if sent_chunk.is_err() {return move sent_chunk;}
+            pos=chunk_end;
+        }
+        return Result<long long,int>.ok(0);
+    }
+    // Queue DATA; flushed as far as flow windows allow, the
+    // remainder stays pending until WINDOW_UPDATE arrives.
+    public function queue_data(stream_id:long long,
+                               data:String,end_stream:bool)
+            :Result<long long,int> {
+        let index=self.find_index(stream_id);
+        if index<0 {
+            return Result<long long,int>.err(2001);
+        }
+        let stream=self.streams.remove(index);
+        stream.pending.append_owned(move data);
+        if end_stream {stream.pending_end=true;}
+        self.streams.insert(index,move stream);
+        return self.flush_stream(stream_id);
+    }
+    public function send_trailers(stream_id:long long,
+                                  trailers:H2HeaderList)
+            :Result<long long,int> {
+        let index=self.find_index(stream_id);
+        if index<0 {
+            return Result<long long,int>.err(2001);
+        }
+        let stream=self.streams.remove(index);
+        stream.pending_trailers.assign(trailers.clone());
+        stream.has_pending_trailers=true;
+        stream.pending_end=true;
+        self.streams.insert(index,move stream);
+        return self.flush_stream(stream_id);
+    }
+    public override function flush_all():Result<long long,int> {
+        for i in range(0,self.streams.length()) {
+            let stream=self.streams.remove(i);
+            let stream_id=stream.stream_id;
+            let has_pending=stream.pending.length()>0
+                || stream.pending_end;
+            self.streams.insert(i,move stream);
+            if has_pending {
+                let flushed=self.flush_stream(stream_id);
+                if flushed.is_err() {return move flushed;}
+            }
+        }
+        return Result<long long,int>.ok(1);
+    }
+    public override function flush_stream(stream_id:long long)
+            :Result<long long,int> {
+        while true {
+            let index=self.find_index(stream_id);
+            if index<0 {
+                return Result<long long,int>.ok(1);
+            }
+            let stream=self.streams.remove(index);
+            if stream.state==4 {
+                stream.pending.clear();
+                self.streams.insert(index,move stream);
+                return Result<long long,int>.ok(1);
+            }
+            if stream.pending.length()==0 {
+                if stream.pending_end && !stream.sent_end {
+                    if stream.has_pending_trailers {
+                        let trailers=
+                            stream.pending_trailers.clone();
+                        stream.has_pending_trailers=false;
+                        stream.pending_end=false;
+                        self.streams.insert(index,move stream);
+                        return self.send_headers(
+                            stream_id,move trailers,true);
+                    }
+                    stream.pending_end=false;
+                    stream.sent_end=true;
+                    if stream.state==1 {stream.state=3;}
+                    else {
+                        if stream.state==2 {stream.state=4;}
+                    }
+                    self.streams.insert(index,move stream);
+                    let sent=self.send_frame(0,1,stream_id,
+                                             String());
+                    if sent.is_err() {return move sent;}
+                    return Result<long long,int>.ok(1);
+                }
+                self.streams.insert(index,move stream);
+                return Result<long long,int>.ok(1);
+            }
+            let allowed=self.conn_send_window;
+            if stream.send_window<allowed {
+                allowed=stream.send_window;
+            }
+            if allowed<=0 {
+                self.streams.insert(index,move stream);
+                return Result<long long,int>.ok(1);
+            }
+            let chunk_len=stream.pending.length();
+            if chunk_len>allowed {chunk_len=allowed;}
+            if chunk_len>self.peer_max_frame_size {
+                chunk_len=self.peer_max_frame_size;
+            }
+            let chunk=stream.pending.substring(0,chunk_len);
+            let rest=stream.pending.substring(
+                chunk_len,stream.pending.length());
+            stream.pending.clear();
+            stream.pending.append_owned(move rest);
+            stream.send_window=stream.send_window-chunk_len;
+            self.conn_send_window=
+                self.conn_send_window-chunk_len;
+            let last=stream.pending.length()==0
+                && stream.pending_end
+                && !stream.has_pending_trailers;
+            let flags:long long=0;
+            if last {
+                flags=1;
+                stream.pending_end=false;
+                stream.sent_end=true;
+                if stream.state==1 {stream.state=3;}
+                else {
+                    if stream.state==2 {stream.state=4;}
+                }
+            }
+            self.streams.insert(index,move stream);
+            let sent=self.send_frame(0,flags,stream_id,
+                                     move chunk);
+            if sent.is_err() {return move sent;}
+        }
+        return Result<long long,int>.ok(1);
+    }
+    // Send a handler response on a completed request stream.
+    public function respond(stream_id:long long,
+                            response:H2Response,
+                            head_only:bool):long long {
+        let headers=H2HeaderList();
+        headers.add_owned(String.from(":status"),
+                          h2_uint_text(response.status));
+        for i in range(0,response.headers.length()) {
+            let name=response.headers.name_at(i);
+            let value=response.headers.value_at(i);
+            headers.add_owned(move name,move value);
+        }
+        let no_body=response.status==204
+            || response.status==304
+            || response.status>=100 && response.status<200;
+        let body_len=response.body.length();
+        if !headers.has("content-length") && !no_body {
+            headers.add_owned(String.from("content-length"),
+                              h2_uint_text(body_len));
+        }
+        let has_trailers=response.trailers.length()>0;
+        if no_body || head_only || body_len==0 {
+            let sent=self.send_headers(
+                stream_id,move headers,!has_trailers);
+            if sent.is_err() {return -1;}
+            if has_trailers {
+                let sent_trailers=self.send_trailers(
+                    stream_id,response.trailers.clone());
+                if sent_trailers.is_err() {return -1;}
+            }
+            return 0;
+        }
+        let sent=self.send_headers(stream_id,move headers,
+                                   false);
+        if sent.is_err() {return -1;}
+        if response.chunk_sizes.length()==0 {
+            let queued=self.queue_data(
+                stream_id,response.body.clone(),!has_trailers);
+            if queued.is_err() {return -1;}
+        }else {
+            let pos:long long=0;
+            for i in range(0,response.chunk_sizes.length()) {
+                let size=response.chunk_sizes.at(i);
+                let chunk=response.body.substring(
+                    pos,pos+size);
+                pos=pos+size;
+                let last=i==response.chunk_sizes.length()-1;
+                let queued=self.queue_data(
+                    stream_id,move chunk,
+                    last && !has_trailers);
+                if queued.is_err() {return -1;}
+            }
+        }
+        if has_trailers {
+            let sent_trailers=self.send_trailers(
+                stream_id,response.trailers.clone());
+            if sent_trailers.is_err() {return -1;}
+        }
+        return 0;
+    }
+    // Client: open a stream, send headers (+ optional body
+    // queued under flow control). Returns the stream id.
+    public function open_stream(headers:H2HeaderList,
+                                body:String,end_stream:bool)
+            :Result<long long,int> {
+        if self.is_server || self.goaway_received {
+            return Result<long long,int>.err(2001);
+        }
+        let stream_id=self.next_stream_id;
+        self.next_stream_id=self.next_stream_id+2;
+        let stream=H2Stream(stream_id,
+                            self.peer_initial_window,
+                            self.local_initial_window);
+        let method=headers.get(":method");
+        stream.sent_method.append_owned(move method);
+        self.streams.push(move stream);
+        let header_end=end_stream && body.length()==0;
+        let sent=self.send_headers(stream_id,move headers,
+                                   header_end);
+        if sent.is_err() {
+            return Result<long long,int>.err(
+                sent.unwrap_err());
+        }
+        if body.length()>0 || (end_stream && !header_end) {
+            let queued=self.queue_data(stream_id,body.clone(),
+                                       end_stream);
+            if queued.is_err() {
+                return Result<long long,int>.err(
+                    queued.unwrap_err());
+            }
+        }
+        return Result<long long,int>.ok(stream_id);
+    }
+    // Pump until stream_id completes (or RST/GOAWAY/EOF).
+    public function collect(stream_id:long long)
+            :Result<H2Stream,int> {
+        while true {
+            let done=self.take_completed(stream_id);
+            if done.is_some() {
+                return Result<H2Stream,int>.ok(done.take());
+            }
+            if self.was_reset(stream_id)>=0 {
+                return Result<H2Stream,int>.err(2007);
+            }
+            if self.goaway_received
+                    && stream_id>self.goaway_last_stream {
+                return Result<H2Stream,int>.err(2008);
+            }
+            let pumped=self.pump_once();
+            if pumped.is_err() {
+                return Result<H2Stream,int>.err(
+                    pumped.unwrap_err());
+            }
+            if pumped.unwrap()==0 {
+                return Result<H2Stream,int>.err(2004);
+            }
+        }
+        return Result<H2Stream,int>.err(2001);
+    }
+    public function request(headers:H2HeaderList,body:String)
+            :Result<H2Stream,int> {
+        let opened=self.open_stream(move headers,move body,
+                                    true);
+        if opened.is_err() {
+            return Result<H2Stream,int>.err(
+                opened.unwrap_err());
+        }
+        return self.collect(opened.unwrap());
+    }
+}
+
+
+function h2_connect(host:string,port:long long,
+                    timeout_ms:long long)
+        :Result<H2Connection,int> {
+    let connected=socket_create_connection(host,port,
+                                           timeout_ms);
+    if connected.is_err() {
+        return Result<H2Connection,int>.err(
+            connected.unwrap_err());
+    }
+    let conn=H2Connection(connected.take(),false);
+    let handshake=conn.client_handshake();
+    if handshake.is_err() {
+        return Result<H2Connection,int>.err(
+            handshake.unwrap_err());
+    }
+    return Result<H2Connection,int>.ok(move conn);
+}
+function h2_listen(host:string,port:long long)
+        :Result<PySocket,int> {
+    let created=socket_socket(socket_AF_INET(),
+                              socket_SOCK_STREAM());
+    if created.is_err() {return move created;}
+    let listener=created.take();
+    let _reuse=listener.setsockopt(socket_SOL_SOCKET(),
+                                  socket_SO_REUSEADDR(),1);
+    let bound=listener.bind(host,port);
+    if bound.is_err() {
+        return Result<PySocket,int>.err(bound.unwrap_err());
+    }
+    let listening=listener.listen(128);
+    if listening.is_err() {
+        return Result<PySocket,int>.err(
+            listening.unwrap_err());
+    }
+    return Result<PySocket,int>.ok(move listener);
+}
+
+class H2Server<T> {
+    public let app:T;
+    public let timeout_ms:long long;
+    public let initial_window:long long;
+    public let max_concurrent:long long;
+    public let auto_replenish:bool;
+    public let served:long long;
+    public constructor(app:T) {
+        self.app=move app;
+        self.timeout_ms=10000;
+        self.initial_window=65535;
+        self.max_concurrent=100;
+        self.auto_replenish=true;
+        self.served=0;
+    }
+    // Serve one accepted connection until EOF/GOAWAY/timeout
+    // or max_requests completed streams (0 = unlimited).
+    public function serve_connection(conn:H2Connection,
+                                     max_requests:long long)
+            :long long {
+        conn.local_initial_window=self.initial_window;
+        conn.local_max_concurrent=self.max_concurrent;
+        conn.auto_replenish=self.auto_replenish;
+        let _timeout_set=conn.set_timeout_ms(self.timeout_ms);
+        let handshake=conn.server_handshake();
+        if handshake.is_err() {return -1;}
+        let handled:long long=0;
+        while true {
+            let done=conn.take_any_completed();
+            if done.is_some() {
+                let stream=done.take();
+                let request=H2Request(
+                    stream.stream_id,stream.headers.clone(),
+                    stream.body.clone(),
+                    stream.trailers.clone());
+                let method=request.method();
+                let response=self.app.handle(move request);
+                let dispatched=conn.respond(
+                    stream.stream_id,move response,
+                    method.equals_text("HEAD"));
+                if dispatched<0 {return handled;}
+                handled=handled+1;
+                self.served=self.served+1;
+                if max_requests>0 && handled>=max_requests {
+                    let _ignored=conn.send_goaway(0,"done");
+                    return handled;
+                }
+                continue;
+            }
+            if conn.goaway_received
+                    && conn.open_peer_streams()==0 {
+                return handled;
+            }
+            let pumped=conn.pump_once();
+            if pumped.is_err() {return handled;}
+            if pumped.unwrap()==0 {return handled;}
+        }
+        return handled;
+    }
+    // Accept loop: max_connections 0 = serve forever.
+    // Returns connections served, or -errno on setup failure.
+    public function serve(host:string,port:long long,
+                          max_connections:long long,
+                          max_requests_per_conn:long long)
+            :long long {
+        let listener_r=h2_listen(host,port);
+        if listener_r.is_err() {
+            return -(long long)listener_r.unwrap_err();
+        }
+        let listener=listener_r.take();
+        let connections:long long=0;
+        while max_connections==0
+                || connections<max_connections {
+            let accepted=listener.accept();
+            if accepted.is_err() {
+                if connections>0 {return connections;}
+                return -(long long)accepted.unwrap_err();
+            }
+            let conn=H2Connection(accepted.take(),true);
+            let handled=self.serve_connection(
+                move conn,max_requests_per_conn);
+            connections=connections+1;
+        }
+        return connections;
+    }
+}

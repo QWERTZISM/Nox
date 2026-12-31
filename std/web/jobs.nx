@@ -1,0 +1,495 @@
+// SPDX-License-Identifier: MIT
+// Durable SQLite job queue (0.114 jobs tranche). One queue
+// object owns one connection; use one per worker process /
+// thread (connections are not shared). Payload and result are
+// text; the application encodes its own job shape.
+//
+// Why this module exists: the naive pattern (INSERT per
+// enqueue, SELECT + claim UPDATE + done UPDATE per job, one
+// poller per worker, default wal_autocheckpoint=1000) collapsed
+// under multi-connection WAL load. Checkpoint restart is
+// blocked while other connections are active, so nearly every
+// commit past 1000 WAL pages attempted a checkpoint: page
+// copies plus a database fsync on the enqueue path, WAL growth
+// without bound, enqueue p99 in the hundreds of ms. Measured
+// on the backend bench, jobs enqueue was 0.48x Go / 0.42x Rust
+// while every other scenario was at or ahead.
+//
+// The fixes, none of which weaken durability:
+// - Checkpoint ownership: wal_autocheckpoint=0 on queue
+//   connections, journal_size_limit bounds the WAL file, and
+//   the worker calls checkpoint() periodically (RESTART).
+//   Every other connection to the same database must also set
+//   wal_autocheckpoint=0, or its commits reintroduce the
+//   pathology; see WEB.md.
+// - Batch claim/complete: claim_batch flips up to N queued
+//   rows to running in ONE write transaction (single UPDATE
+//   ... RETURNING), complete_batch stores N results in one
+//   transaction. Poller write transactions per job fall from
+//   2 to 2/N. Enqueue stays one INSERT transaction per job
+//   and acknowledges only after commit.
+// - Partial indexes: only queued rows are indexed by id (the
+//   claim scan), only running rows by claimed_at (lease
+//   reclaim). Done rows cost no index maintenance.
+// - Short-nap busy handler in the sqlite seam (see
+//   PySqliteConnection.set_busy_timeout): writer waits poll
+//   at sub-ms granularity instead of SQLite's progressive
+//   multi-ms busy sleeps. Do not issue PRAGMA busy_timeout on
+//   a queue connection; it replaces that handler.
+//
+// Durability modes: durable=false is synchronous=NORMAL in
+// WAL: acknowledged jobs survive a process crash; an OS crash
+// or power loss may lose the most recent transactions.
+// durable=true is synchronous=FULL: acknowledged jobs survive
+// power loss, at fsync-per-commit cost. Batch claiming means
+// a worker crash can leave up to one batch in 'running';
+// reclaim_expired returns rows whose lease expired to
+// 'queued', so execution is at-least-once, never exactly-once.
+import "../nx/sqlite3.nx";
+import "../nx/time.nx";
+
+class WebJob {
+    public let id:long long;
+    public let payload:String;
+    public let status:String;
+    public let result:String;
+    public constructor(id:long long,payload:String,
+                       status:String,result:String) {
+        self.id=id;
+        self.payload=move payload;
+        self.status=move status;
+        self.result=move result;
+    }
+    public const function clone():WebJob {
+        return WebJob(self.id,self.payload.clone(),
+                      self.status.clone(),self.result.clone());
+    }
+}
+
+function web_jobs_text_param(value:String):PySqlValue {
+    // kind 3 = TEXT; built directly so embedded bytes survive
+    // (sqlite_text takes a legacy C string).
+    return PySqlValue(3,0,0.0,move value);
+}
+
+class WebJobQueue {
+    private let conn:Option<PySqliteConnection>;
+    public constructor(conn:PySqliteConnection) {
+        self.conn=some<PySqliteConnection>(move conn);
+    }
+    // Whitelisted PRAGMA readback (autocheckpoint, synchronous,
+    // journal_size_limit, cache_size, busy_timeout).
+    public function config_value(name:string):Result<long long,int> {
+        let sql="";
+        if name=="wal_autocheckpoint" {
+            sql="PRAGMA wal_autocheckpoint";
+        }else {
+            if name=="synchronous" {
+                sql="PRAGMA synchronous";
+            }else {
+                if name=="journal_size_limit" {
+                    sql="PRAGMA journal_size_limit";
+                }else {
+                    if name=="cache_size" {
+                        sql="PRAGMA cache_size";
+                    }else {
+                        if name=="busy_timeout" {
+                            sql="PRAGMA busy_timeout";
+                        }else {
+                            return Result<long long,int>.err(22);
+                        }
+                    }
+                }
+            }
+        }
+        if self.conn.is_none() {
+            return Result<long long,int>.err(9);
+        }
+        let conn=self.conn.take();
+        let cur_r=conn.execute(sql,Vector<PySqlValue>());
+        if cur_r.is_err() {
+            let code=cur_r.unwrap_err();
+            self.conn.replace(move conn);
+            return Result<long long,int>.err(code);
+        }
+        let cur=cur_r.take();
+        let row_r=cur.fetchone();
+        cur.close();
+        self.conn.replace(move conn);
+        if row_r.is_err() {
+            return Result<long long,int>.err(row_r.unwrap_err());
+        }
+        let row_opt=row_r.take();
+        if row_opt.is_none() {
+            return Result<long long,int>.err(2);
+        }
+        let row=row_opt.take();
+        let value=row.remove(0);
+        return value.as_int();
+    }
+    public function set_busy_timeout(ms:long long):Result<long long,int> {
+        if self.conn.is_none() {
+            return Result<long long,int>.err(9);
+        }
+        let conn=self.conn.take();
+        let result=conn.set_busy_timeout(ms);
+        self.conn.replace(move conn);
+        return move result;
+    }
+    // Enqueue one job; returns its id after the INSERT commits.
+    public function enqueue(payload:String):Result<long long,int> {
+        if self.conn.is_none() {
+            return Result<long long,int>.err(9);
+        }
+        let conn=self.conn.take();
+        let params=Vector<PySqlValue>();
+        params.push(web_jobs_text_param(move payload));
+        let cur_r=conn.execute(
+            "INSERT INTO web_jobs(payload,status,result,claimed_at) VALUES(?,'queued','',0) RETURNING id",
+            move params);
+        if cur_r.is_err() {
+            let code=cur_r.unwrap_err();
+            self.conn.replace(move conn);
+            return Result<long long,int>.err(code);
+        }
+        let cur=cur_r.take();
+        let row_r=cur.fetchone();
+        cur.close();
+        self.conn.replace(move conn);
+        if row_r.is_err() {
+            return Result<long long,int>.err(row_r.unwrap_err());
+        }
+        let row_opt=row_r.take();
+        if row_opt.is_none() {
+            return Result<long long,int>.err(2);
+        }
+        let row=row_opt.take();
+        let value=row.remove(0);
+        return value.as_int();
+    }
+    // Claim up to limit queued jobs in one write transaction,
+    // oldest first. now_ms is the caller's clock (wall ms);
+    // it is stored as the lease start for reclaim_expired.
+    public function claim_batch(limit:long long,
+                                now_ms:long long):Result<Vector<WebJob>,int> {
+        if self.conn.is_none() {
+            return Result<Vector<WebJob>,int>.err(9);
+        }
+        let conn=self.conn.take();
+        let params=Vector<PySqlValue>();
+        params.push(sqlite_int(now_ms));
+        params.push(sqlite_int(limit));
+        let cur_r=conn.execute(
+            "UPDATE web_jobs SET status='running',claimed_at=? WHERE id IN (SELECT id FROM web_jobs WHERE status='queued' ORDER BY id LIMIT ?) RETURNING id,payload",
+            move params);
+        if cur_r.is_err() {
+            let code=cur_r.unwrap_err();
+            self.conn.replace(move conn);
+            return Result<Vector<WebJob>,int>.err(code);
+        }
+        let cur=cur_r.take();
+        let rows_r=cur.fetchall();
+        cur.close();
+        self.conn.replace(move conn);
+        if rows_r.is_err() {
+            return Result<Vector<WebJob>,int>.err(
+                rows_r.unwrap_err());
+        }
+        let rows=rows_r.take();
+        let jobs=Vector<WebJob>();
+        while rows.length()>0 {
+            let row=rows.remove(0);
+            let id_value=row.remove(0);
+            let payload_value=row.remove(0);
+            let id_r=id_value.as_int();
+            let payload_r=payload_value.as_text();
+            let payload=String();
+            if payload_r.is_ok() {
+                payload.append_owned(payload_r.take());
+            }
+            let job_id:long long=0;
+            if id_r.is_ok() {job_id=id_r.unwrap();}
+            jobs.push(WebJob(job_id,move payload,
+                             String.from("running"),String()));
+        }
+        return Result<Vector<WebJob>,int>.ok(move jobs);
+    }
+    // Store one result; the job must be running (claimed).
+    public function complete(id:long long,
+                             result:String):Result<long long,int> {
+        if self.conn.is_none() {
+            return Result<long long,int>.err(9);
+        }
+        let conn=self.conn.take();
+        let params=Vector<PySqlValue>();
+        params.push(web_jobs_text_param(move result));
+        params.push(sqlite_int(id));
+        let updated=conn.execute_dml(
+            "UPDATE web_jobs SET status='done',result=? WHERE id=? AND status='running'",
+            move params);
+        self.conn.replace(move conn);
+        if updated.is_err() {return move updated;}
+        if updated.unwrap()!=1 {
+            return Result<long long,int>.err(2);
+        }
+        return Result<long long,int>.ok(1);
+    }
+    // Store a batch of results (job.result per job) in one
+    // write transaction. All-or-nothing: on any error the
+    // batch rolls back and the jobs stay running for reclaim.
+    public function complete_batch(jobs:Vector<WebJob>):Result<long long,int> {
+        if self.conn.is_none() {
+            return Result<long long,int>.err(9);
+        }
+        let conn=self.conn.take();
+        let begun=conn.execute_dml("BEGIN IMMEDIATE",
+                                   Vector<PySqlValue>());
+        if begun.is_err() {
+            let code=begun.unwrap_err();
+            self.conn.replace(move conn);
+            return Result<long long,int>.err(code);
+        }
+        let count:long long=0;
+        let failure:int=0;
+        while jobs.length()>0 {
+            let job=jobs.remove(0);
+            let params=Vector<PySqlValue>();
+            params.push(web_jobs_text_param(job.result.clone()));
+            params.push(sqlite_int(job.id));
+            let updated=conn.execute_dml(
+                "UPDATE web_jobs SET status='done',result=? WHERE id=? AND status='running'",
+                move params);
+            if updated.is_err() {
+                failure=updated.unwrap_err();
+                break;
+            }
+            if updated.unwrap()!=1 {
+                failure=2;
+                break;
+            }
+            count=count+1;
+        }
+        if failure!=0 {
+            let _rolled=conn.execute_dml("ROLLBACK",
+                                        Vector<PySqlValue>());
+            self.conn.replace(move conn);
+            return Result<long long,int>.err(failure);
+        }
+        let committed=conn.execute_dml("COMMIT",
+                                       Vector<PySqlValue>());
+        self.conn.replace(move conn);
+        if committed.is_err() {
+            return Result<long long,int>.err(
+                committed.unwrap_err());
+        }
+        return Result<long long,int>.ok(count);
+    }
+    // Return a claimed job to the queue (handler failure).
+    public function requeue(id:long long):Result<long long,int> {
+        if self.conn.is_none() {
+            return Result<long long,int>.err(9);
+        }
+        let conn=self.conn.take();
+        let params=Vector<PySqlValue>();
+        params.push(sqlite_int(id));
+        let updated=conn.execute_dml(
+            "UPDATE web_jobs SET status='queued',claimed_at=0 WHERE id=? AND status='running'",
+            move params);
+        self.conn.replace(move conn);
+        if updated.is_err() {return move updated;}
+        if updated.unwrap()!=1 {
+            return Result<long long,int>.err(2);
+        }
+        return Result<long long,int>.ok(1);
+    }
+    // Return running jobs whose lease expired to the queue;
+    // returns how many. Call periodically (about 1/s is
+    // plenty); it is one write transaction even when empty.
+    public function reclaim_expired(now_ms:long long,
+                                    lease_ms:long long):Result<long long,int> {
+        if self.conn.is_none() {
+            return Result<long long,int>.err(9);
+        }
+        let conn=self.conn.take();
+        let params=Vector<PySqlValue>();
+        params.push(sqlite_int(now_ms-lease_ms));
+        let cur_r=conn.execute(
+            "UPDATE web_jobs SET status='queued',claimed_at=0 WHERE status='running' AND claimed_at<=? RETURNING id",
+            move params);
+        if cur_r.is_err() {
+            let code=cur_r.unwrap_err();
+            self.conn.replace(move conn);
+            return Result<long long,int>.err(code);
+        }
+        let cur=cur_r.take();
+        let rows_r=cur.fetchall();
+        cur.close();
+        self.conn.replace(move conn);
+        if rows_r.is_err() {
+            return Result<long long,int>.err(rows_r.unwrap_err());
+        }
+        let rows=rows_r.take();
+        return Result<long long,int>.ok(rows.length());
+    }
+    public function get(id:long long):Result<Option<WebJob>,int> {
+        if self.conn.is_none() {
+            return Result<Option<WebJob>,int>.err(9);
+        }
+        let conn=self.conn.take();
+        let params=Vector<PySqlValue>();
+        params.push(sqlite_int(id));
+        let cur_r=conn.execute(
+            "SELECT payload,status,result FROM web_jobs WHERE id=?",
+            move params);
+        if cur_r.is_err() {
+            let code=cur_r.unwrap_err();
+            self.conn.replace(move conn);
+            return Result<Option<WebJob>,int>.err(code);
+        }
+        let cur=cur_r.take();
+        let row_r=cur.fetchone();
+        cur.close();
+        self.conn.replace(move conn);
+        if row_r.is_err() {
+            return Result<Option<WebJob>,int>.err(
+                row_r.unwrap_err());
+        }
+        let row_opt=row_r.take();
+        if row_opt.is_none() {
+            return Result<Option<WebJob>,int>.ok(
+                none<WebJob>());
+        }
+        let row=row_opt.take();
+        let payload_value=row.remove(0);
+        let status_value=row.remove(0);
+        let result_value=row.remove(0);
+        let payload=String();
+        let payload_r=payload_value.as_text();
+        if payload_r.is_ok() {
+            payload.append_owned(payload_r.take());
+        }
+        let status=String();
+        let status_r=status_value.as_text();
+        if status_r.is_ok() {
+            status.append_owned(status_r.take());
+        }
+        let result=String();
+        let result_r=result_value.as_text();
+        if result_r.is_ok() {
+            result.append_owned(result_r.take());
+        }
+        return Result<Option<WebJob>,int>.ok(
+            some<WebJob>(WebJob(id,move payload,move status,
+                                move result)));
+    }
+    // Row count by status (admin/tests; done is a table scan).
+    public function count_status(status:string):Result<long long,int> {
+        if self.conn.is_none() {
+            return Result<long long,int>.err(9);
+        }
+        let conn=self.conn.take();
+        let params=Vector<PySqlValue>();
+        params.push(sqlite_text(status));
+        let cur_r=conn.execute(
+            "SELECT count(*) FROM web_jobs WHERE status=?",
+            move params);
+        if cur_r.is_err() {
+            let code=cur_r.unwrap_err();
+            self.conn.replace(move conn);
+            return Result<long long,int>.err(code);
+        }
+        let cur=cur_r.take();
+        let row_r=cur.fetchone();
+        cur.close();
+        self.conn.replace(move conn);
+        if row_r.is_err() {
+            return Result<long long,int>.err(row_r.unwrap_err());
+        }
+        let row_opt=row_r.take();
+        if row_opt.is_none() {
+            return Result<long long,int>.err(2);
+        }
+        let row=row_opt.take();
+        let value=row.remove(0);
+        return value.as_int();
+    }
+    // wal_checkpoint(RESTART): copy WAL frames into the
+    // database and restart the WAL. Returns the busy flag
+    // (0 = restarted, 1 = a reader blocked the restart; the
+    // next periodic call retries). Workers call this about
+    // every 250 ms; it is the only checkpoint path because
+    // autocheckpoint is off.
+    public function checkpoint():Result<long long,int> {
+        if self.conn.is_none() {
+            return Result<long long,int>.err(9);
+        }
+        let conn=self.conn.take();
+        let cur_r=conn.execute("PRAGMA wal_checkpoint(RESTART)",
+                               Vector<PySqlValue>());
+        if cur_r.is_err() {
+            let code=cur_r.unwrap_err();
+            self.conn.replace(move conn);
+            return Result<long long,int>.err(code);
+        }
+        let cur=cur_r.take();
+        let row_r=cur.fetchone();
+        cur.close();
+        self.conn.replace(move conn);
+        if row_r.is_err() {
+            return Result<long long,int>.err(row_r.unwrap_err());
+        }
+        let row_opt=row_r.take();
+        if row_opt.is_none() {
+            return Result<long long,int>.err(2);
+        }
+        let row=row_opt.take();
+        let value=row.remove(0);
+        return value.as_int();
+    }
+    public function close():void {
+        if self.conn.is_some() {
+            let conn=self.conn.take();
+            conn.close();
+        }
+    }
+    destructor() {self.close();}
+}
+
+// Open (creating if needed) the queue database at path and
+// apply the queue connection contract. durable selects
+// synchronous=FULL over NORMAL (see module header).
+function web_jobs_open(path:string,
+                       durable:bool):Result<WebJobQueue,int> {
+    let opened=sqlite_connect(path);
+    if opened.is_err() {
+        return Result<WebJobQueue,int>.err(opened.unwrap_err());
+    }
+    let conn=opened.take();
+    let busy=conn.set_busy_timeout(5000);
+    if busy.is_err() {
+        let code=busy.unwrap_err();
+        conn.close();
+        return Result<WebJobQueue,int>.err(code);
+    }
+    let sync_sql="PRAGMA synchronous=NORMAL";
+    if durable {sync_sql="PRAGMA synchronous=FULL";}
+    let pragmas=Vector<string>();
+    pragmas.push("PRAGMA journal_mode=WAL");
+    pragmas.push(sync_sql);
+    pragmas.push("PRAGMA wal_autocheckpoint=0");
+    pragmas.push("PRAGMA journal_size_limit=8388608");
+    pragmas.push("PRAGMA cache_size=-8192");
+    pragmas.push("CREATE TABLE IF NOT EXISTS web_jobs(id INTEGER PRIMARY KEY,payload TEXT,status TEXT,result TEXT,claimed_at INTEGER)");
+    pragmas.push("CREATE INDEX IF NOT EXISTS web_jobs_queued_id ON web_jobs(id) WHERE status='queued'");
+    pragmas.push("CREATE INDEX IF NOT EXISTS web_jobs_running_claimed ON web_jobs(claimed_at) WHERE status='running'");
+    for i in range(0,pragmas.length()) {
+        let applied=conn.execute_dml(pragmas.at(i),
+                                     Vector<PySqlValue>());
+        if applied.is_err() {
+            let code=applied.unwrap_err();
+            conn.close();
+            return Result<WebJobQueue,int>.err(code);
+        }
+    }
+    return Result<WebJobQueue,int>.ok(WebJobQueue(move conn));
+}

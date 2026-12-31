@@ -1,0 +1,1033 @@
+// SPDX-License-Identifier: MIT
+// ACME client (0.95, RFC 8555 subset, Go autocert shape):
+// directory discovery, Replay-Nonce handling with badNonce
+// retry, ES256 JWS account (EC P-256, JWK thumbprint),
+// newOrder, http-01 and tls-alpn-01 (RFC 8737) challenges,
+// finalize with CSR, certificate download. Transport is
+// HTTP or HTTPS (verified against root_ca_file when set);
+// the proof suite runs against a labelled local fake ACME
+// server on loopback — no public CA, no real domains.
+// Challenge ports default to 80/443 like Go autocert and are
+// configurable for local testing (labelled divergence: a
+// public CA always validates on 80/443).
+//
+// Errors: 3701 transport, 3702 protocol/directory/account,
+// 3703 challenge validation failed, 3704 order/finalize.
+// last_error carries the server problem document text.
+import "tls.nx";
+import "nx/json.nx";
+import "nx/hashlib.nx";
+import "nx/base64.nx";
+import "nx/io.nx";
+
+function acme_b64u(data: String): String {
+    let encoded = base64_urlsafe_b64encode(move data);
+    let end = encoded.length();
+    while end > 0 && encoded.byte_at(end - 1) == 61 { end = end - 1; }
+    return encoded.substring(0, end);
+}
+function acme_hex_bytes(hex: String): String {
+    let out = String();
+    let i: long long = 0;
+    while i + 1 < hex.length() {
+        let hi = hex.byte_at(i);
+        let lo = hex.byte_at(i + 1);
+        let hv: long long = 0;
+        let lv: long long = 0;
+        if hi >= 48 && hi <= 57 { hv =(long long)hi - 48; }
+        if hi >= 97 && hi <= 102 { hv =(long long)hi - 87; }
+        if hi >= 65 && hi <= 70 { hv =(long long)hi - 55; }
+        if lo >= 48 && lo <= 57 { lv =(long long)lo - 48; }
+        if lo >= 97 && lo <= 102 { lv =(long long)lo - 87; }
+        if lo >= 65 && lo <= 70 { lv =(long long)lo - 55; }
+        out.append_byte((unsigned char)(hv * 16 + lv));
+        i = i + 2;
+    }
+    return move out;
+}
+function acme_json_string(obj: PyJsonValue, key: string): String {
+    let found = obj.get(key);
+    if found.is_none() { return String(); }
+    let value = found.take();
+    let text = value.as_string();
+    if text.is_err() { return String(); }
+    return text.take();
+}
+function acme_json_strings(obj: PyJsonValue, key: string)
+: Vector<String> {
+    let out = Vector<String>();
+    let found = obj.get(key);
+    if found.is_none() { return move out; }
+    let value = found.take();
+    let count = value.length();
+    for i in range(0, count) {
+        let item = value.at(i);
+        if item.is_some() {
+            let entry = item.take();
+            let text = entry.as_string();
+            if text.is_ok() { out.push(text.take()); }
+        }
+    }
+    return move out;
+}
+
+class AcmeResponse {
+    public let status: long long;
+    public let headers: String;
+    public let body: String;
+    public constructor(status: long long, headers: String,
+        body: String) {
+        self.status = status;
+        self.headers = move headers;
+        self.body = move body;
+    }
+    public function header(name: string): String {
+        let lines = self.headers.split_byte(10);
+        while lines.length() > 0 {
+            let raw_line = lines.remove(0);
+            let line = raw_line.strip();
+            let colon = line.find_byte(58);
+            if colon > 0 {
+                let field = line.substring(0, colon);
+                let lowered = field.lower();
+                if lowered.equals_text(name) {
+                    let value = line.substring(
+                        colon + 1, line.length());
+                    return value.strip();
+                }
+            }
+        }
+        return String();
+    }
+}
+
+class AcmeResult {
+    public let cert_pem: String;
+    public let account_url: String;
+    public let order_url: String;
+    public let domains: String;
+    public constructor(cert_pem: String, account_url: String,
+        order_url: String, domains: String) {
+        self.cert_pem = move cert_pem;
+        self.account_url = move account_url;
+        self.order_url = move order_url;
+        self.domains = move domains;
+    }
+}
+
+class AcmeOrder {
+    public let order_url: String;
+    public let finalize_url: String;
+    public let authz_urls: Vector<String>;
+    public let domains_csv: String;
+    public let first_domain: String;
+    public constructor(order_url: String, finalize_url: String,
+        authz_urls: Vector<String>,
+        domains_csv: String, first_domain: String) {
+        self.order_url = move order_url;
+        self.finalize_url = move finalize_url;
+        self.authz_urls = move authz_urls;
+        self.domains_csv = move domains_csv;
+        self.first_domain = move first_domain;
+    }
+}
+
+class AcmeClient {
+    public let directory_url: String;
+    public let account_key_file: String;
+    public let contact_email: String;
+    public let root_ca_file: String;
+    public let insecure_skip_verify: bool;
+    public let http01_port: long long;
+    public let tls_alpn_port: long long;
+    public let poll_attempts: long long;
+    public let poll_delay_ms: long long;
+    public let last_error: String;
+    private let nonce: String;
+    private let account_url: String;
+    private let new_nonce_url: String;
+    private let new_account_url: String;
+    private let new_order_url: String;
+    private let jwk_x: String;
+    private let jwk_y: String;
+    private let thumbprint: String;
+    public constructor(directory_url: string,
+        account_key_file: string) {
+        self.directory_url = String.from(directory_url);
+        self.account_key_file = String.from(account_key_file);
+        self.contact_email = String();
+        self.root_ca_file = String();
+        self.insecure_skip_verify = false;
+        self.http01_port = 80;
+        self.tls_alpn_port = 443;
+        self.poll_attempts = 40;
+        self.poll_delay_ms = 250;
+        self.last_error = String();
+        self.nonce = String();
+        self.account_url = String();
+        self.new_nonce_url = String();
+        self.new_account_url = String();
+        self.new_order_url = String();
+        self.jwk_x = String();
+        self.jwk_y = String();
+        self.thumbprint = String();
+    }
+    private function set_error(text: String): void {
+        self.last_error.clear();
+        self.last_error.append_owned(move text);
+    }
+    public function account_url_value(): String {
+        return self.account_url.clone();
+    }
+    public function thumbprint_value(): String {
+        return self.thumbprint.clone();
+    }
+    // ---- transport ----
+    private function parse_url(url: String): Vector<String> {
+        // [scheme, host, port, path]
+        let out = Vector<String>();
+        let scheme_end = url.find_byte(58);
+        let scheme = url.substring(0, scheme_end);
+        let rest = url.substring(scheme_end + 3, url.length());
+        let slash = rest.find_byte(47);
+        let authority = rest.clone();
+        let path = String.from("/");
+        if slash >= 0 {
+            authority.clear();
+            authority.append_owned(rest.substring(0, slash));
+            path.clear();
+            path.append_owned(
+                rest.substring(slash, rest.length()));
+        }
+        let host = authority.clone();
+        let port = String.from("80");
+        if scheme.equals_text("https") {
+            port.clear();
+            port.append("443");
+        }
+        let colon = authority.find_byte(58);
+        if colon >= 0 {
+            host.clear();
+            host.append_owned(authority.substring(0, colon));
+            port.clear();
+            port.append_owned(authority.substring(
+                colon + 1, authority.length()));
+        }
+        out.push(move scheme);
+        out.push(move host);
+        out.push(move port);
+        out.push(move path);
+        return move out;
+    }
+    private function decode_chunked(body: String): String {
+        let out = String();
+        let pos: long long = 0;
+        while pos < body.length() {
+            let line_end = pos;
+            while line_end < body.length()
+            && body.byte_at(line_end) != 10 {
+                line_end = line_end + 1;
+            }
+            let size_line = body.substring(pos, line_end);
+            let trimmed = size_line.strip();
+            let size: long long = 0;
+            let valid = true;
+            for i in range(0, trimmed.length()) {
+                let b = trimmed.byte_at(i);
+                let digit: long long =-1;
+                if b >= 48 && b <= 57 { digit =(long long)b - 48; }
+                if b >= 97 && b <= 102 { digit =(long long)b - 87; }
+                if b >= 65 && b <= 70 { digit =(long long)b - 55; }
+                if digit < 0 { valid = false; }
+                if valid { size = size * 16 + digit; }
+            }
+            if!valid || size == 0 { return move out; }
+            let start = line_end + 1;
+            if start + size > body.length() {
+                out.append_owned(
+                    body.substring(start, body.length()));
+                return move out;
+            }
+            out.append_owned(body.substring(start, start + size));
+            pos = start + size + 2;
+        }
+        return move out;
+    }
+    private function parse_response(raw: String)
+    : Result<AcmeResponse, int> {
+        let split_at: long long =-1;
+        let i: long long = 0;
+        while i + 3 < raw.length() {
+            if raw.byte_at(i) == 13 && raw.byte_at(i + 1) == 10
+            && raw.byte_at(i + 2) == 13
+            && raw.byte_at(i + 3) == 10 {
+                split_at = i;
+                i = raw.length();
+            } else {
+                i = i + 1;
+            }
+        }
+        if split_at < 0 { return Result<AcmeResponse, int>.err(3701); }
+        let head = raw.substring(0, split_at);
+        let body = raw.substring(split_at + 4, raw.length());
+        let first_line_end = head.find_byte(10);
+        let first_line = head.clone();
+        if first_line_end >= 0 {
+            first_line.clear();
+            first_line.append_owned(
+                head.substring(0, first_line_end));
+        }
+        let parts = first_line.split_byte(32);
+        let status: long long = 0;
+        if parts.length() >= 2 {
+            let _first = parts.remove(0);
+            let second = parts.remove(0);
+            let second_text = second.strip();
+            let parsed = pyi_parse_i64(second_text.to_string());
+            if parsed.is_ok() { status = parsed.unwrap(); }
+        }
+        let response = AcmeResponse(status, move head, move body);
+        let encoding = response.header("transfer-encoding");
+        if encoding.contains("chunked") {
+            let decoded = self.decode_chunked(response.body.clone());
+            response.body.clear();
+            response.body.append_owned(move decoded);
+        }
+        return Result<AcmeResponse, int>.ok(move response);
+    }
+    private function request(method: string, url: String, body: String,
+        content_type: string)
+    : Result<AcmeResponse, int> {
+        let parts = self.parse_url(url.clone());
+        let scheme = parts.remove(0);
+        let host = parts.remove(0);
+        let port_text = parts.remove(0);
+        let path = parts.remove(0);
+        let port_parsed = pyi_parse_i64(port_text.to_string());
+        if port_parsed.is_err() {
+            return Result<AcmeResponse, int>.err(3701);
+        }
+        let port = port_parsed.unwrap();
+        let request_text = String();
+        request_text.append(method);
+        request_text.append(" ");
+        request_text.append_owned(path.clone());
+        request_text.append(" HTTP/1.1\r\nHost: ");
+        request_text.append_owned(host.clone());
+        request_text.append("\r\nConnection: close\r\n");
+        request_text.append("User-Agent: nix-acme/0.95\r\n");
+        if body.length() > 0 {
+            request_text.append("Content-Type: ");
+            request_text.append(content_type);
+            request_text.append("\r\nContent-Length: ");
+            request_text.append_owned(pyi_i64_text(body.length()));
+            request_text.append("\r\n");
+        }
+        request_text.append("\r\n");
+        request_text.append_owned(body.clone());
+        let sock_r = socket_create_connection(
+            host.to_string(), port, 10000);
+        if sock_r.is_err() {
+            return Result<AcmeResponse, int>.err(3701);
+        }
+        let sock = sock_r.take();
+        let raw = String();
+        if scheme.equals_text("https") {
+            let verify = ssl_CERT_REQUIRED();
+            if self.insecure_skip_verify { verify = ssl_CERT_NONE(); }
+            let ctx_r = ssl_client_context(verify);
+            if ctx_r.is_err() {
+                return Result<AcmeResponse, int>.err(3701);
+            }
+            let ctx = ctx_r.take();
+            if self.root_ca_file.length() > 0
+            &&!self.insecure_skip_verify {
+                let loaded = ctx.load_verify_locations(
+                    self.root_ca_file.to_string());
+                if loaded.is_err() {
+                    return Result<AcmeResponse, int>.err(3701);
+                }
+            }
+            let wrapped = ctx.wrap_socket(
+                move sock, host.to_string());
+            if wrapped.is_err() {
+                return Result<AcmeResponse, int>.err(3701);
+            }
+            let tls = wrapped.take();
+            let sent = tls.sendall(move request_text);
+            if sent.is_err() {
+                return Result<AcmeResponse, int>.err(3701);
+            }
+            while true {
+                let chunk_r = tls.recv(65536);
+                if chunk_r.is_err() { break; }
+                let chunk = chunk_r.take();
+                if chunk.length() == 0 { break; }
+                raw.append_owned(move chunk);
+            }
+            tls.close();
+        } else {
+            let sent = sock.sendall(move request_text);
+            if sent.is_err() {
+                return Result<AcmeResponse, int>.err(3701);
+            }
+            while true {
+                let chunk_r = sock.recv(65536);
+                if chunk_r.is_err() { break; }
+                let chunk = chunk_r.take();
+                if chunk.length() == 0 { break; }
+                raw.append_owned(move chunk);
+            }
+            sock.close();
+            let _dropped_sock = move sock;
+        }
+        if raw.length() == 0 {
+            return Result<AcmeResponse, int>.err(3701);
+        }
+        return self.parse_response(move raw);
+    }
+    // ---- JWS ----
+    private function ensure_key(): Result<long long, int> {
+        if self.thumbprint.length() > 0 {
+            return Result<long long, int>.ok(0);
+        }
+        let coords_r = ssl_ec_account_key(
+            self.account_key_file.to_string());
+        if coords_r.is_err() {
+            return Result<long long, int>.err(3702);
+        }
+        let coords = coords_r.take();
+        let x_hex = tls_info_value(coords.clone(), "x");
+        let y_hex = tls_info_value(coords.clone(), "y");
+        let x_bytes = acme_hex_bytes(move x_hex);
+        let x_b64 = acme_b64u(move x_bytes);
+        self.jwk_x.clear();
+        self.jwk_x.append_owned(move x_b64);
+        let y_bytes = acme_hex_bytes(move y_hex);
+        let y_b64 = acme_b64u(move y_bytes);
+        self.jwk_y.clear();
+        self.jwk_y.append_owned(move y_b64);
+        let canonical = String();
+        canonical.append("{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"");
+        canonical.append_owned(self.jwk_x.clone());
+        canonical.append("\",\"y\":\"");
+        canonical.append_owned(self.jwk_y.clone());
+        canonical.append("\"}");
+        let digest = hashlib_sha256(move canonical);
+        self.thumbprint.clear();
+        self.thumbprint.append_owned(acme_b64u(move digest));
+        return Result<long long, int>.ok(0);
+    }
+    private function fetch_nonce(): Result<long long, int> {
+        let response_r = self.request(
+            "HEAD", self.new_nonce_url.clone(), String(), "");
+        if response_r.is_err() {
+            return Result<long long, int>.err(3701);
+        }
+        let response = response_r.take();
+        let fresh = response.header("replay-nonce");
+        if fresh.length() == 0 {
+            return Result<long long, int>.err(3702);
+        }
+        self.nonce.clear();
+        self.nonce.append_owned(move fresh);
+        return Result<long long, int>.ok(0);
+    }
+    // Signed POST; empty payload = POST-as-GET. Retries on
+    // badNonce with the fresh Replay-Nonce (RFC 8555 6.5).
+    private function post_jws(url: String, payload: String)
+    : Result<AcmeResponse, int> {
+        let key_ready = self.ensure_key();
+        if key_ready.is_err() {
+            return Result<AcmeResponse, int>.err(3702);
+        }
+        let attempt: long long = 0;
+        while attempt < 3 {
+            attempt = attempt + 1;
+            if self.nonce.length() == 0 {
+                let got = self.fetch_nonce();
+                if got.is_err() {
+                    return Result<AcmeResponse, int>.err(3701);
+                }
+            }
+            let protected_obj = json_object();
+            protected_obj.put(String.from("alg"),
+                json_string(String.from("ES256")));
+            protected_obj.put(String.from("nonce"),
+                json_string(self.nonce.clone()));
+            protected_obj.put(String.from("url"),
+                json_string(url.clone()));
+            if self.account_url.length() > 0 {
+                protected_obj.put(
+                    String.from("kid"),
+                    json_string(self.account_url.clone()));
+            } else {
+                let jwk = json_object();
+                jwk.put(String.from("kty"),
+                    json_string(String.from("EC")));
+                jwk.put(String.from("crv"),
+                    json_string(String.from("P-256")));
+                jwk.put(String.from("x"),
+                    json_string(self.jwk_x.clone()));
+                jwk.put(String.from("y"),
+                    json_string(self.jwk_y.clone()));
+                protected_obj.put(String.from("jwk"), move jwk);
+            }
+            let protected_text = json_dumps(move protected_obj);
+            let protected_b64 = acme_b64u(move protected_text);
+            let payload_b64 = String();
+            if payload.length() > 0 {
+                let payload_copy = payload.clone();
+                let payload_encoded = acme_b64u(move payload_copy);
+                payload_b64.append_owned(move payload_encoded);
+            }
+            let signing_input = String();
+            signing_input.append_owned(protected_b64.clone());
+            signing_input.append(".");
+            signing_input.append_owned(payload_b64.clone());
+            let signature_r = ssl_ec_sign(
+                self.account_key_file.to_string(),
+                move signing_input);
+            if signature_r.is_err() {
+                return Result<AcmeResponse, int>.err(3702);
+            }
+            let signature = signature_r.take();
+            let flattened = json_object();
+            flattened.put(String.from("protected"),
+                json_string(move protected_b64));
+            flattened.put(String.from("payload"),
+                json_string(move payload_b64));
+            let signature_b64 = acme_b64u(move signature);
+            flattened.put(String.from("signature"),
+                json_string(move signature_b64));
+            let body = json_dumps(move flattened);
+            self.nonce.clear();
+            let response_r = self.request(
+                "POST", url.clone(), move body,
+                "application/jose+json");
+            if response_r.is_err() {
+                return Result<AcmeResponse, int>.err(3701);
+            }
+            let response = response_r.take();
+            let fresh = response.header("replay-nonce");
+            if fresh.length() > 0 {
+                self.nonce.clear();
+                self.nonce.append_owned(fresh.clone());
+            }
+            if response.status >= 400
+            && response.body.contains("badNonce")
+            && attempt < 3 {
+                continue;
+            }
+            if response.status >= 400 {
+                self.set_error(response.body.clone());
+            }
+            return Result<AcmeResponse, int>.ok(move response);
+        }
+        return Result<AcmeResponse, int>.err(3702);
+    }
+    // ---- protocol steps ----
+    public function fetch_directory(): Result<long long, int> {
+        let response_r = self.request(
+            "GET", self.directory_url.clone(), String(), "");
+        if response_r.is_err() {
+            return Result<long long, int>.err(3701);
+        }
+        let response = response_r.take();
+        if response.status != 200 {
+            self.set_error(response.body.clone());
+            return Result<long long, int>.err(3702);
+        }
+        let parsed = json_loads_owned(response.body.clone());
+        if parsed.is_err() {
+            return Result<long long, int>.err(3702);
+        }
+        let directory = parsed.take();
+        self.new_nonce_url.clear();
+        self.new_nonce_url.append_owned(
+            acme_json_string(directory.clone(), "newNonce"));
+        self.new_account_url.clear();
+        self.new_account_url.append_owned(
+            acme_json_string(directory.clone(), "newAccount"));
+        self.new_order_url.clear();
+        self.new_order_url.append_owned(
+            acme_json_string(directory.clone(), "newOrder"));
+        if self.new_nonce_url.length() == 0
+        || self.new_account_url.length() == 0
+        || self.new_order_url.length() == 0 {
+            return Result<long long, int>.err(3702);
+        }
+        return Result<long long, int>.ok(0);
+    }
+    public function ensure_account(): Result<long long, int> {
+        if self.account_url.length() > 0 {
+            return Result<long long, int>.ok(0);
+        }
+        if self.new_account_url.length() == 0 {
+            let directory = self.fetch_directory();
+            if directory.is_err() { return move directory; }
+        }
+        let payload_obj = json_object();
+        payload_obj.put(String.from("termsOfServiceAgreed"),
+            json_bool(true));
+        if self.contact_email.length() > 0 {
+            let contact = json_array();
+            let mailto = String.from("mailto:");
+            mailto.append_owned(self.contact_email.clone());
+            contact.append(json_string(move mailto));
+            payload_obj.put(String.from("contact"), move contact);
+        }
+        let payload = json_dumps(move payload_obj);
+        let response_r = self.post_jws(
+            self.new_account_url.clone(), move payload);
+        if response_r.is_err() {
+            return Result<long long, int>.err(3702);
+        }
+        let response = response_r.take();
+        if response.status != 201 && response.status != 200 {
+            return Result<long long, int>.err(3702);
+        }
+        let location = response.header("location");
+        if location.length() == 0 {
+            return Result<long long, int>.err(3702);
+        }
+        self.account_url.clear();
+        self.account_url.append_owned(move location);
+        return Result<long long, int>.ok(0);
+    }
+    public function key_authorization(token: string): String {
+        let out = String.from(token);
+        out.append(".");
+        out.append_owned(self.thumbprint.clone());
+        return move out;
+    }
+    private function serve_http01_once(listener_fd: long long,
+        token: String,
+        key_auth: String)
+    : long long {
+        // 1 served, 0 timeout/none, -1 error.
+        let listener = socket_borrowed(listener_fd);
+        let accepted = listener.accept();
+        if accepted.is_err() { return 0; }
+        let conn = accepted.take();
+        let _timeout_set = conn.settimeout_ms(5000);
+        let line_r = conn.recv_line(8192);
+        if line_r.is_err() { conn.close(); return -1; }
+        let line = line_r.take();
+        let expected = String.from(
+            "GET /.well-known/acme-challenge/");
+        expected.append_owned(token.clone());
+        expected.append(" ");
+        let response = String();
+        let served: long long = 0;
+        if line.starts_with_text(expected.to_string()) {
+            response.append("HTTP/1.1 200 OK\r\n");
+            response.append("Content-Type: text/plain\r\n");
+            response.append("Content-Length: ");
+            response.append_owned(pyi_i64_text(key_auth.length()));
+            response.append("\r\nConnection: close\r\n\r\n");
+            response.append_owned(key_auth.clone());
+            served = 1;
+        } else {
+            response.append("HTTP/1.1 404 Not Found\r\n");
+            response.append("Content-Length: 0\r\n");
+            response.append("Connection: close\r\n\r\n");
+        }
+        let _sent= conn.sendall(move response);
+        conn.close();
+        return served;
+    }
+    private function prepare_order(domains: Vector<String>)
+    : Result<AcmeOrder, int> {
+        let account = self.ensure_account();
+        if account.is_err() {
+            return Result<AcmeOrder, int>.err(3702);
+        }
+        let domains_csv = String();
+        let first_domain = String();
+        let domain_list = Vector<String>();
+        while domains.length() > 0 {
+            let domain = domains.remove(0);
+            if first_domain.length() == 0 {
+                first_domain.append_owned(domain.clone());
+            }
+            if domains_csv.length() > 0 { domains_csv.append(","); }
+            domains_csv.append_owned(domain.clone());
+            domain_list.push(move domain);
+        }
+        if domain_list.length() == 0 {
+            return Result<AcmeOrder, int>.err(3702);
+        }
+        let identifiers = json_array();
+        while domain_list.length() > 0 {
+            let domain = domain_list.remove(0);
+            let identifier = json_object();
+            identifier.put(String.from("type"),
+                json_string(String.from("dns")));
+            identifier.put(String.from("value"),
+                json_string(move domain));
+            identifiers.append(move identifier);
+        }
+        let order_payload_obj = json_object();
+        order_payload_obj.put(String.from("identifiers"),
+            move identifiers);
+        let order_payload = json_dumps(move order_payload_obj);
+        let order_r = self.post_jws(self.new_order_url.clone(),
+            move order_payload);
+        if order_r.is_err() {
+            return Result<AcmeOrder, int>.err(3704);
+        }
+        let order_response = order_r.take();
+        if order_response.status != 201 {
+            return Result<AcmeOrder, int>.err(3704);
+        }
+        let order_url = order_response.header("location");
+        let order_parsed = json_loads_owned(
+            order_response.body.clone());
+        if order_parsed.is_err() {
+            return Result<AcmeOrder, int>.err(3704);
+        }
+        let order = order_parsed.take();
+        let finalize_url = acme_json_string(
+            order.clone(), "finalize");
+        let authz_urls = acme_json_strings(
+            order.clone(), "authorizations");
+        if finalize_url.length() == 0 || authz_urls.length() == 0 {
+            return Result<AcmeOrder, int>.err(3704);
+        }
+        return Result<AcmeOrder, int>.ok(AcmeOrder(
+            order_url.clone(), finalize_url.clone(),
+            move authz_urls, domains_csv.clone(),
+            first_domain.clone()));
+    }
+    private function solve_http01(challenge_url: String,
+        authz_url: String, token: String,
+        key_auth: String)
+    : Result<int, int> {
+        let http_listener_r = socket_socket(
+            socket_AF_INET(), socket_SOCK_STREAM());
+        if http_listener_r.is_err() {
+            return Result<int, int>.err(3703);
+        }
+        let listener = http_listener_r.take();
+        let _opt = listener.setsockopt(
+            socket_SOL_SOCKET(), socket_SO_REUSEADDR(), 1);
+        let bound = listener.bind(
+            "127.0.0.1", self.http01_port);
+        if bound.is_err() {
+            return Result<int, int>.err(3703);
+        }
+        let _listened = listener.listen(8);
+        let _accept_timeout= listener.settimeout_ms(300);
+        let triggered = self.post_jws(
+            challenge_url.clone(), String.from("{}"));
+        if triggered.is_err() {
+            listener.close();
+            return Result<int, int>.err(3703);
+        }
+        let valid = false;
+        let attempt: long long = 0;
+        while attempt < self.poll_attempts &&!valid {
+            attempt = attempt + 1;
+            let served = self.serve_http01_once(
+                listener.fileno(), token.clone(),
+                key_auth.clone());
+            let check_r = self.post_jws(
+                authz_url.clone(), String());
+            if check_r.is_ok() {
+                let check = check_r.take();
+                let check_parsed = json_loads_owned(
+                    check.body.clone());
+                if check_parsed.is_ok() {
+                    let check_obj = check_parsed.take();
+                    let check_status = acme_json_string(
+                        check_obj.clone(), "status");
+                    if check_status.equals_text("valid") {
+                        valid = true;
+                    }
+                    if check_status.equals_text(
+                        "invalid") {
+                        self.set_error(
+                            check.body.clone());
+                        listener.close();
+                        return Result<int, int>
+                        .err(3703);
+                    }
+                }
+            }
+            if!valid {
+                let _slept= time_sleep(
+                    (double)self.poll_delay_ms / 1000.0);
+            }
+        }
+        listener.close();
+        if!valid {
+            return Result<int, int>.err(3703);
+        }
+        return Result<int, int>.ok(0);
+    }
+    private function solve_tls_alpn(challenge_url: String,
+        authz_url: String,
+        domain: String, key_auth: String,
+        challenge_cert: String,
+        challenge_key: String)
+    : Result<int, int> {
+        let digest_hex = hashlib_sha256_hex(
+            key_auth.clone());
+        let made = ssl_x509_selfsigned(
+            challenge_cert.to_string(),
+            challenge_key.to_string(),
+            domain.to_string(), domain.to_string(), 1,
+            digest_hex.to_string());
+        if made.is_err() {
+            return Result<int, int>.err(3703);
+        }
+        let config = TlsConfig();
+        config.cert_file.append_owned(
+            challenge_cert.clone());
+        config.key_file.append_owned(
+            challenge_key.clone());
+        config.alpn.append("acme-tls/1");
+        let listener_r = tls_listen(
+            "127.0.0.1", self.tls_alpn_port, move config);
+        if listener_r.is_err() {
+            return Result<int, int>.err(3703);
+        }
+        let listener = listener_r.take();
+        let _accept_timeout=
+        listener.set_accept_timeout_ms(300);
+        let triggered = self.post_jws(
+            challenge_url.clone(), String.from("{}"));
+        if triggered.is_err() {
+            listener.close();
+            return Result<int, int>.err(3703);
+        }
+        let valid = false;
+        let attempt: long long = 0;
+        while attempt < self.poll_attempts &&!valid {
+            attempt = attempt + 1;
+            let accepted = listener.accept();
+            if accepted.is_ok() {
+                let conn = accepted.take();
+                conn.close();
+            }
+            let check_r = self.post_jws(
+                authz_url.clone(), String());
+            if check_r.is_ok() {
+                let check = check_r.take();
+                let check_parsed = json_loads_owned(
+                    check.body.clone());
+                if check_parsed.is_ok() {
+                    let check_obj = check_parsed.take();
+                    let check_status = acme_json_string(
+                        check_obj.clone(), "status");
+                    if check_status.equals_text("valid") {
+                        valid = true;
+                    }
+                    if check_status.equals_text(
+                        "invalid") {
+                        self.set_error(
+                            check.body.clone());
+                        listener.close();
+                        return Result<int, int>
+                        .err(3703);
+                    }
+                }
+            }
+            if!valid {
+                let _slept= time_sleep(
+                    (double)self.poll_delay_ms / 1000.0);
+            }
+        }
+        listener.close();
+        if!valid {
+            return Result<int, int>.err(3703);
+        }
+        return Result<int, int>.ok(0);
+    }
+    private function solve_authorization(authz_url: String,
+        challenge: string,
+        first_domain: String,
+        key_out: string)
+    : Result<int, int> {
+        let authz_r = self.post_jws(authz_url.clone(), String());
+        if authz_r.is_err() {
+            return Result<int, int>.err(3703);
+        }
+        let authz_response = authz_r.take();
+        let authz_parsed = json_loads_owned(
+            authz_response.body.clone());
+        if authz_parsed.is_err() {
+            return Result<int, int>.err(3703);
+        }
+        let authz = authz_parsed.take();
+        let status = acme_json_string(authz.clone(), "status");
+        if status.equals_text("valid") {
+            return Result<int, int>.ok(0);
+        }
+        let identifier_found = authz.get("identifier");
+        let domain = first_domain.clone();
+        if identifier_found.is_some() {
+            let identifier = identifier_found.take();
+            let value = acme_json_string(
+                identifier.clone(), "value");
+            if value.length() > 0 {
+                domain.clear();
+                domain.append_owned(value.clone());
+            }
+        }
+        let challenges_found = authz.get("challenges");
+        if challenges_found.is_none() {
+            return Result<int, int>.err(3703);
+        }
+        let challenges = challenges_found.take();
+        let token = String();
+        let challenge_url = String();
+        for i in range(0, challenges.length()) {
+            let item = challenges.at(i);
+            if item.is_some() {
+                let entry = item.take();
+                let kind = acme_json_string(
+                    entry.clone(), "type");
+                if kind.equals_text(challenge) {
+                    token.clear();
+                    token.append_owned(acme_json_string(
+                        entry.clone(), "token"));
+                    challenge_url.clear();
+                    challenge_url.append_owned(
+                        acme_json_string(entry.clone(), "url"));
+                }
+            }
+        }
+        if token.length() == 0 || challenge_url.length() == 0 {
+            self.set_error(String.from(
+                "challenge type not offered"));
+            return Result<int, int>.err(3703);
+        }
+        let key_auth = self.key_authorization(
+            token.to_string());
+        // Present the challenge, then trigger validation.
+        let challenge_cert = String.from(key_out);
+        challenge_cert.append(".acme-challenge.pem");
+        let challenge_key = String.from(key_out);
+        challenge_key.append(".acme-challenge-key.pem");
+        if challenge == "http-01" {
+            return self.solve_http01(challenge_url.clone(),
+                authz_url.clone(),
+                token.clone(),
+                key_auth.clone());
+        }
+        if challenge != "tls-alpn-01" {
+            return Result<int, int>.err(3703);
+        }
+        return self.solve_tls_alpn(challenge_url.clone(),
+            authz_url.clone(),
+            domain.clone(), key_auth.clone(),
+            challenge_cert.clone(),
+            challenge_key.clone());
+    }
+    private function finalize_order(order_url: String,
+        finalize_url: String,
+        domains_csv: String,
+        first_domain: String,
+        cert_out: string, key_out: string)
+    : Result<AcmeResult, int> {
+        let csr_r = ssl_x509_csr(key_out, first_domain.to_string(),
+            domains_csv.to_string());
+        if csr_r.is_err() {
+            return Result<AcmeResult, int>.err(3704);
+        }
+        let csr = csr_r.take();
+        let finalize_obj = json_object();
+        let csr_b64 = acme_b64u(move csr);
+        finalize_obj.put(String.from("csr"),
+            json_string(move csr_b64));
+        let finalize_payload = json_dumps(move finalize_obj);
+        let finalize_r = self.post_jws(finalize_url.clone(),
+            move finalize_payload);
+        if finalize_r.is_err() {
+            return Result<AcmeResult, int>.err(3704);
+        }
+        let certificate_url = String();
+        let attempt: long long = 0;
+        while attempt < self.poll_attempts
+        && certificate_url.length() == 0 {
+            attempt = attempt + 1;
+            let check_r = self.post_jws(order_url.clone(), String());
+            if check_r.is_err() {
+                return Result<AcmeResult, int>.err(3704);
+            }
+            let check = check_r.take();
+            let check_parsed = json_loads_owned(check.body.clone());
+            if check_parsed.is_err() {
+                return Result<AcmeResult, int>.err(3704);
+            }
+            let check_obj = check_parsed.take();
+            let check_status = acme_json_string(
+                check_obj.clone(), "status");
+            if check_status.equals_text("valid") {
+                certificate_url.clear();
+                certificate_url.append_owned(acme_json_string(
+                    check_obj.clone(), "certificate"));
+            }
+            if check_status.equals_text("invalid") {
+                self.set_error(check.body.clone());
+                return Result<AcmeResult, int>.err(3704);
+            }
+            if certificate_url.length() == 0 {
+                let _slept= time_sleep(
+                    (double)self.poll_delay_ms / 1000.0);
+            }
+        }
+        if certificate_url.length() == 0 {
+            return Result<AcmeResult, int>.err(3704);
+        }
+        let cert_r = self.post_jws(certificate_url.clone(), String());
+        if cert_r.is_err() {
+            return Result<AcmeResult, int>.err(3704);
+        }
+        let cert_response = cert_r.take();
+        if cert_response.status != 200
+        ||!cert_response.body.contains(
+            "BEGIN CERTIFICATE") {
+            self.set_error(cert_response.body.clone());
+            return Result<AcmeResult, int>.err(3704);
+        }
+        let written = io_open_write_bytes(
+            cert_out, cert_response.body.clone());
+        if written.is_err() {
+            return Result<AcmeResult, int>.err(3704);
+        }
+        return Result<AcmeResult, int>.ok(AcmeResult(
+            cert_response.body.clone(),
+            self.account_url.clone(), order_url.clone(),
+            domains_csv.clone()));
+    }
+    // Full obtain flow. challenge: "http-01" or "tls-alpn-01".
+    // Writes cert chain PEM to cert_out, cert key (load-or-
+    // create EC P-256) at key_out.
+    public function obtain(domains: Vector<String>,
+        challenge: string, cert_out: string,
+        key_out: string)
+    : Result<AcmeResult, int> {
+        let order_r = self.prepare_order(move domains);
+        if order_r.is_err() {
+            return Result<AcmeResult, int>.err(
+                order_r.unwrap_err());
+        }
+        let order = order_r.take();
+        while order.authz_urls.length() > 0 {
+            let authz_url = order.authz_urls.remove(0);
+            let solved = self.solve_authorization(
+                authz_url.clone(), challenge,
+                order.first_domain.clone(), key_out);
+            if solved.is_err() {
+                return Result<AcmeResult, int>.err(3703);
+            }
+        }
+        return self.finalize_order(
+            order.order_url.clone(), order.finalize_url.clone(),
+            order.domains_csv.clone(),
+            order.first_domain.clone(), cert_out, key_out);
+    }
+}

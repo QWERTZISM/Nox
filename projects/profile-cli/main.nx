@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: MIT
+// profile-cli: read, validate, transform and ATOMICALLY write a
+// (potentially large) UTF-8 text file.
+//
+//   profile-cli <input> <output> [upper|number|copy]
+//
+// How atomicity works here:
+//   1. A uniquely named temp file is created with O_EXCL
+//      (tempfile_mkstemp, mode 0600) IN THE SAME DIRECTORY as the
+//      output, so the final rename stays on one filesystem.
+//   2. Input is streamed in 64 KiB chunks (std/stream.nx
+//      FileReader/FileWriter), validated as strict UTF-8
+//      incrementally across chunk boundaries, transformed, and
+//      written to the temp file. The output path is never opened
+//      for writing.
+//   3. The temp file is flushed + fsynced (FileWriter.sync) and
+//      closed, then renamed over the output (os_rename).
+//   Therefore: if validation or any I/O step fails, or the
+//   process is killed at any point before the rename, a
+//   pre-existing output file is byte-for-byte untouched (at most
+//   an orphaned ".profile-cli-*.tmp" file remains after a hard
+//   kill; on handled errors the temp file is removed). Readers
+//   only ever see the old output or the complete new output,
+//   never a partial one. Caveat: the directory entry itself is
+//   not fsynced after rename (no dir-fsync API in the stdlib),
+//   so power-loss durability of the rename is filesystem-
+//   dependent; the file contents are fsynced before rename.
+//
+// Memory: bounded by a few 64 KiB chunks, independent of file
+// size. There is NO whole-file size cap on this path (unlike
+// std/fs.nx read_text / std/nx/io.nx, which cap at 64 MiB).
+//
+// Exit codes: 0 ok, 2 usage / bad transform / input==output,
+// 3 input open/read error, 4 invalid UTF-8,
+// 5 output temp/write/sync/rename error.
+//
+// Paths are legacy NUL-terminated strings at the stdlib
+// boundary; non-ASCII (e.g. Persian) path bytes pass through
+// unchanged. Output permissions: the renamed temp file keeps
+// mkstemp's 0600 mode regardless of any previous output mode.
+import "std:stream";
+import "std:nx/os";
+import "std:nx/sys";
+import "std:nx/pathlib";
+import "std:nx/tempfile";
+
+function pc_err(message:String):void {
+    let _written=sys_stderr_write(message.to_string());
+}
+
+function pc_usage():int {
+    pc_err(String.from("usage: profile-cli <input> <output> [upper|number|copy]\n  upper  (default) ASCII a-z -> A-Z, other bytes kept\n  number prefix each line with N: \n  copy   validate UTF-8 and copy unchanged\n"));
+    return 2;
+}
+
+// Strict incremental UTF-8 validator state. Rejects stray
+// continuations, overlong forms, UTF-16 surrogates, code
+// points above U+10FFFF and truncated sequences, including
+// sequences split across chunk boundaries.
+class Utf8Validator {
+    private let remaining:long long;
+    private let cp:long long;
+    private let min_cp:long long;
+    private let seq_start:long long;
+    public constructor() {
+        self.remaining=0;
+        self.cp=0;
+        self.min_cp=0;
+        self.seq_start=0;
+    }
+    // Feed one byte at absolute file offset `offset`.
+    // Returns -1 when valid so far, else the offset of the
+    // first byte of the invalid sequence.
+    public function feed(b:unsigned char,offset:long long):long long {
+        let v=(long long)b;
+        if self.remaining==0 {
+            if v<128 {return -1;}
+            self.seq_start=offset;
+            if v>=194 && v<=223 {
+                self.remaining=1;self.cp=v-192;self.min_cp=128;
+                return -1;
+            }
+            if v>=224 && v<=239 {
+                self.remaining=2;self.cp=v-224;self.min_cp=2048;
+                return -1;
+            }
+            if v>=240 && v<=244 {
+                self.remaining=3;self.cp=v-240;self.min_cp=65536;
+                return -1;
+            }
+            return offset;
+        }
+        if v<128 || v>191 {return self.seq_start;}
+        self.cp=self.cp*64+(v-128);
+        self.remaining=self.remaining-1;
+        if self.remaining==0 {
+            if self.cp<self.min_cp || self.cp>1114111 {
+                return self.seq_start;
+            }
+            if self.cp>=55296 && self.cp<=57343 {
+                return self.seq_start;
+            }
+        }
+        return -1;
+    }
+    // At EOF: -1 if complete, else offset of truncated sequence.
+    public const function finish():long long {
+        if self.remaining>0 {return self.seq_start;}
+        return -1;
+    }
+}
+
+function pc_run():int {
+    if argc()<3 || argc()>4 {return pc_usage();}
+    let input=arg(1);
+    let output=arg(2);
+    let mode="upper";
+    if argc()==4 {mode=arg(3);}
+    if mode!="upper" && mode!="number" && mode!="copy" {
+        let msg=String.from("error: unknown transform '");
+        msg.append(mode);
+        msg.append("' (expected upper|number|copy)\n");
+        pc_err(move msg);
+        return pc_usage();
+    }
+    // Reject input == output by normalized absolute path, so
+    // "a.txt", "./a.txt" and "dir/../a.txt" all collide.
+    // (Symlink/hardlink aliases are not detected: PyStat exposes
+    // no inode. Rename replaces the output directory entry, so
+    // an aliased input file's contents still survive; only the
+    // literal same-path case is rejected, as specified.)
+    let abs_in=os_path_abspath(input);
+    let abs_out=os_path_abspath(output);
+    if abs_in.equals_owned(move abs_out) {
+        let msg=String.from(
+            "error: input and output are the same file: ");
+        msg.append(input);
+        msg.append("\n");
+        pc_err(move msg);
+        return 2;
+    }
+    if os_path_isdir(input) {
+        let msg=String.from("error: input is a directory: ");
+        msg.append(input);
+        msg.append("\n");
+        pc_err(move msg);
+        return 3;
+    }
+    if os_path_isdir(output) {
+        let msg=String.from("error: output is a directory: ");
+        msg.append(output);
+        msg.append("\n");
+        pc_err(move msg);
+        return 5;
+    }
+
+    let reader_r=stream_open_reader_buffered(input,65536);
+    if reader_r.is_err() {
+        let msg=String.from("error: cannot open input '");
+        msg.append(input);
+        msg.append("' (errno ");
+        msg.append_i64((long long)reader_r.unwrap_err());
+        msg.append(")\n");
+        pc_err(move msg);
+        return 3;
+    }
+    let reader=reader_r.take();
+
+    // Temp file in the output's own directory (atomic rename).
+    let out_path=pathlib_path(output);
+    let out_dir=out_path.parent();
+    let temp_r=tempfile_mkstemp(".profile-cli-",".tmp",
+                                 out_dir.to_string());
+    if temp_r.is_err() {
+        let msg=String.from(
+            "error: cannot create temp file in output directory '");
+        msg.append(out_dir.to_string());
+        msg.append("' (errno ");
+        msg.append_i64((long long)temp_r.unwrap_err());
+        msg.append("); output untouched\n");
+        pc_err(move msg);
+        let closed=reader.close();
+        if closed.is_err() {
+            let _code=closed.unwrap_err();
+        }
+        return 5;
+    }
+    let temp_path=temp_r.take();
+
+    let writer_r=stream_open_writer_buffered(
+        temp_path.to_string(),65536);
+    if writer_r.is_err() {
+        let msg=String.from(
+            "error: cannot open temp file for writing (errno ");
+        msg.append_i64((long long)writer_r.unwrap_err());
+        msg.append("); output untouched\n");
+        pc_err(move msg);
+        let removed=os_remove(temp_path.to_string());
+        if removed.is_err() {
+            let _code=removed.unwrap_err();
+        }
+        let closed=reader.close();
+        if closed.is_err() {
+            let _code=closed.unwrap_err();
+        }
+        return 5;
+    }
+    let writer=writer_r.take();
+
+    let validator=Utf8Validator();
+    let bytes_in:long long=0;
+    let bytes_out:long long=0;
+    let newline_count:long long=0;
+    let last_byte:long long=-1;
+    let line_no:long long=1;
+    let at_line_start=true;
+    let fail_code:int=0;
+    let fail_msg=String();
+
+    while true {
+        let chunk_r=reader.read_chunk();
+        if chunk_r.is_err() {
+            fail_code=3;
+            fail_msg.append("error: read failed on input '");
+            fail_msg.append(input);
+            fail_msg.append("' at byte ");
+            fail_msg.append_i64(bytes_in);
+            fail_msg.append(" (errno ");
+            fail_msg.append_i64((long long)chunk_r.unwrap_err());
+            fail_msg.append("); output untouched\n");
+            break;
+        }
+        let chunk=chunk_r.take();
+        if chunk.length()==0 {break;}  // EOF
+        // Validate the whole chunk before writing any of it.
+        let bad:long long=-1;
+        for i in range(0,chunk.length()) {
+            bad=validator.feed(chunk.byte_at(i),bytes_in+i);
+            if bad>=0 {break;}
+        }
+        if bad>=0 {
+            fail_code=4;
+            fail_msg.append("error: invalid UTF-8 in input '");
+            fail_msg.append(input);
+            fail_msg.append("' at byte offset ");
+            fail_msg.append_i64(bad);
+            fail_msg.append("; output untouched\n");
+            break;
+        }
+        // Transform into a fresh chunk buffer.
+        let out_chunk=String();
+        out_chunk.reserve(chunk.length()+64);
+        for i in range(0,chunk.length()) {
+            let b=chunk.byte_at(i);
+            if mode=="number" && at_line_start {
+                out_chunk.append_i64(line_no);
+                out_chunk.append(": ");
+                at_line_start=false;
+            }
+            let ob=b;
+            if mode=="upper" && b>=97 && b<=122 {ob=b-32;}
+            out_chunk.append_byte(ob);
+            if b==10 {
+                newline_count=newline_count+1;
+                line_no=line_no+1;
+                at_line_start=true;
+            }
+            last_byte=(long long)b;
+        }
+        let out_len=out_chunk.length();
+        let written_r=writer.write(move out_chunk);
+        if written_r.is_err() {
+            fail_code=5;
+            fail_msg.append(
+                "error: write to temp file failed (errno ");
+            fail_msg.append_i64((long long)written_r.unwrap_err());
+            fail_msg.append("); output untouched\n");
+            break;
+        }
+        if written_r.unwrap()!=out_len {
+            fail_code=5;
+            fail_msg.append("error: partial write to temp file; output untouched\n");
+            break;
+        }
+        bytes_in=bytes_in+chunk.length();
+        bytes_out=bytes_out+out_len;
+    }
+
+    if fail_code==0 {
+        let bad=validator.finish();
+        if bad>=0 {
+            fail_code=4;
+            fail_msg.append(
+                "error: truncated UTF-8 sequence in input '");
+            fail_msg.append(input);
+            fail_msg.append("' at byte offset ");
+            fail_msg.append_i64(bad);
+            fail_msg.append("; output untouched\n");
+        }
+    }
+
+    // Flush + fsync the temp file before it becomes the output.
+    if fail_code==0 {
+        let synced=writer.sync();
+        if synced.is_err() {
+            fail_code=5;
+            fail_msg.append("error: fsync of temp file failed (errno ");
+            fail_msg.append_i64((long long)synced.unwrap_err());
+            fail_msg.append("); output untouched\n");
+        }
+    }
+    let writer_closed=writer.close();
+    if writer_closed.is_err() && fail_code==0 {
+        fail_code=5;
+        fail_msg.append("error: closing temp file failed (errno ");
+        fail_msg.append_i64((long long)writer_closed.unwrap_err());
+        fail_msg.append("); output untouched\n");
+    }
+    if writer_closed.is_err() && fail_code!=0 {
+        let _code=writer_closed.unwrap_err();
+    }
+    let reader_closed=reader.close();
+    if reader_closed.is_err() {
+        let _code=reader_closed.unwrap_err();
+    }
+
+    if fail_code!=0 {
+        let removed=os_remove(temp_path.to_string());
+        if removed.is_err() {
+            fail_msg.append("warning: could not remove temp file ");
+            fail_msg.append(temp_path.to_string());
+            fail_msg.append(" (errno ");
+            fail_msg.append_i64((long long)removed.unwrap_err());
+            fail_msg.append(")\n");
+        }
+        pc_err(move fail_msg);
+        return fail_code;
+    }
+
+    // The atomic step: rename temp over output (same directory).
+    let renamed=os_rename(temp_path.to_string(),output);
+    if renamed.is_err() {
+        let msg=String.from("error: rename of temp file over '");
+        msg.append(output);
+        msg.append("' failed (errno ");
+        msg.append_i64((long long)renamed.unwrap_err());
+        msg.append("); output untouched\n");
+        let removed=os_remove(temp_path.to_string());
+        if removed.is_err() {
+            msg.append("warning: could not remove temp file ");
+            msg.append(temp_path.to_string());
+            msg.append("\n");
+        }
+        pc_err(move msg);
+        return 5;
+    }
+
+    let lines=newline_count;
+    if bytes_in>0 && last_byte!=10 {lines=lines+1;}
+    let msg=String.from("ok transform=");
+    msg.append(mode);
+    msg.append(" bytes_in=");
+    msg.append_i64(bytes_in);
+    msg.append(" bytes_out=");
+    msg.append_i64(bytes_out);
+    msg.append(" lines=");
+    msg.append_i64(lines);
+    msg.append(" output=");
+    msg.append(output);
+    msg.append("\n");
+    let _written=sys_stdout_write(msg.to_string());
+    return 0;
+}
+
+set_exit_code(pc_run());

@@ -1,0 +1,1172 @@
+// SPDX-License-Identifier: MIT
+// Python xml.etree.ElementTree subset (stdlib tier 3): parse,
+// serialize, find/findall/iter over a flat node arena.
+//
+// Representation: the compiler rejects self-referential generic
+// fields (Vector<PyXmlElement> inside PyXmlElement, see json.nx),
+// so an element owns parallel arena vectors (tags/texts/tails/
+// parents plus flattened attributes) and a node index into them.
+// child_at/find/findall/iter return elements holding a COPY of the
+// arena with a different node index: mutating such a copy does not
+// mutate the element it came from (documented divergence from
+// Python's shared tree). append() merges the child's arena in.
+//
+// Supported: elements, attributes (single/double quotes), text,
+// tails, self-closing tags, comments and processing instructions
+// (skipped, like the default TreeBuilder), CDATA sections, the
+// five predefined entities plus decimal/hex character references,
+// DOCTYPE (skipped, internal subset not read: entities declared
+// there are NOT expanded and their use is an error), namespaces
+// kept as literal names ("ns:tag", "xmlns:ns" attributes).
+// Remainder: DTD validation/entity declarations, namespace-aware
+// {uri}tag expansion, ElementPath predicates beyond
+// [@attr]/[@attr='value'], incremental XMLPullParser, tostring
+// encoding declarations / pretty-print indent.
+// Input must be well-formed UTF-8 (invalid sequences are an
+// error, never passed through); the XML declaration, when
+// present, is validated (version required, then optional
+// encoding/standalone in order) and only UTF-8/ASCII encoding
+// declarations are accepted, since other encodings are not
+// transcoded.
+//
+// Errors: Python ParseError becomes Result err = byte position+1
+// (so err-1 is the offset, like json.nx). Guards: input over
+// 16 MiB, nesting over 256, or over 1000000 nodes is an error at
+// the offending position, never a trap. Control bytes other than
+// tab/LF/CR (including NUL) are rejected, as in expat.
+import "common.nx";
+
+function pyi_xml_is_name_start(b:unsigned char):bool {
+    return pyi_is_alpha(b) || b==95 || b==58 || b>=128;
+}
+function pyi_xml_is_name_char(b:unsigned char):bool {
+    return pyi_is_alnum(b) || b==95 || b==58 || b==45 || b==46
+        || b>=128;
+}
+function pyi_xml_valid_name(text:string):bool {
+    let n=(long long)len(text);
+    if n==0 {return false;}
+    if !pyi_xml_is_name_start(text[0]) {return false;}
+    for i in range(1,n) {
+        if !pyi_xml_is_name_char(text[i]) {return false;}
+    }
+    return true;
+}
+// Escape for element text: & < > (Python ET also escapes > only
+// as part of this set; quotes stay literal in text).
+function xml_escape_text(text:string):String {
+    let out=String();
+    let n=(long long)len(text);
+    for i in range(0,n) {
+        let b=text[i];
+        if b==38 {out.append("&amp;");}
+        else {
+            if b==60 {out.append("&lt;");}
+            else {
+                if b==62 {out.append("&gt;");}
+                else {out.append_byte(b);}
+            }
+        }
+    }
+    return move out;
+}
+// Escape for a double-quoted attribute value, ET style: tab, LF
+// and CR become character references so they round-trip.
+function xml_escape_attr(text:string):String {
+    let out=String();
+    let n=(long long)len(text);
+    for i in range(0,n) {
+        let b=text[i];
+        if b==38 {out.append("&amp;");}
+        else {
+            if b==60 {out.append("&lt;");}
+            else {
+                if b==62 {out.append("&gt;");}
+                else {
+                    if b==34 {out.append("&quot;");}
+                    else {
+                        if b==9 {out.append("&#09;");}
+                        else {
+                            if b==10 {out.append("&#10;");}
+                            else {
+                                if b==13 {out.append("&#13;");}
+                                else {out.append_byte(b);}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return move out;
+}
+
+function pyi_xml_one_string(value:string):Vector<string> {
+    let out=Vector<string>();
+    out.push(value);
+    return move out;
+}
+function pyi_xml_one_i64(value:long long):Vector<long long> {
+    let out=Vector<long long>();
+    out.push(value);
+    return move out;
+}
+
+class PyXmlElement {
+    private let tags:Vector<string>;
+    private let texts:Vector<string>;
+    private let text_present:Vector<long long>;
+    private let tails:Vector<string>;
+    private let tail_present:Vector<long long>;
+    private let parents:Vector<long long>;
+    private let attr_owners:Vector<long long>;
+    private let attr_names:Vector<string>;
+    private let attr_values:Vector<string>;
+    private let node:long long;
+
+    // Element(tag) with no text, attributes or children. An
+    // invalid tag name is kept as-is (Python also accepts any
+    // string here; serialization then emits it verbatim).
+    public constructor(tag:string) {
+        self.tags=pyi_xml_one_string(tag);
+        self.texts=pyi_xml_one_string("");
+        self.text_present=pyi_xml_one_i64(0);
+        self.tails=pyi_xml_one_string("");
+        self.tail_present=pyi_xml_one_i64(0);
+        self.parents=pyi_xml_one_i64(-1);
+        self.attr_owners=Vector<long long>();
+        self.attr_names=Vector<string>();
+        self.attr_values=Vector<string>();
+        self.node=0;
+    }
+    private const function arena_copy(at:long long):PyXmlElement {
+        // Move-only fields cannot be reassigned; refill in place.
+        let out=PyXmlElement("");
+        out.tags.clear();
+        out.texts.clear();
+        out.text_present.clear();
+        out.tails.clear();
+        out.tail_present.clear();
+        out.parents.clear();
+        for i in range(0,self.tags.length()) {
+            out.tags.push(self.tags.at(i));
+            out.texts.push(self.texts.at(i));
+            out.text_present.push(self.text_present.at(i));
+            out.tails.push(self.tails.at(i));
+            out.tail_present.push(self.tail_present.at(i));
+            out.parents.push(self.parents.at(i));
+        }
+        for k in range(0,self.attr_owners.length()) {
+            out.attr_owners.push(self.attr_owners.at(k));
+            out.attr_names.push(self.attr_names.at(k));
+            out.attr_values.push(self.attr_values.at(k));
+        }
+        out.node=at;
+        return move out;
+    }
+    public const function clone():PyXmlElement {
+        return self.arena_copy(self.node);
+    }
+    public const function tag():String {
+        return String.from(self.tags.at(self.node));
+    }
+    public function set_tag(tag:string):void {
+        self.tags.set(self.node,tag);
+    }
+    // Python .text is None when absent: text() returns "" then,
+    // text_option() distinguishes absent from empty.
+    public const function text():String {
+        return String.from(self.texts.at(self.node));
+    }
+    public const function text_option():Option<String> {
+        if self.text_present.at(self.node)==0 {
+            return none<String>();
+        }
+        return some<String>(String.from(self.texts.at(self.node)));
+    }
+    public function set_text(text:string):void {
+        self.texts.set(self.node,text);
+        self.text_present.set(self.node,1);
+    }
+    public function clear_text():void {
+        self.texts.set(self.node,"");
+        self.text_present.set(self.node,0);
+    }
+    public const function tail():String {
+        return String.from(self.tails.at(self.node));
+    }
+    public const function tail_option():Option<String> {
+        if self.tail_present.at(self.node)==0 {
+            return none<String>();
+        }
+        return some<String>(String.from(self.tails.at(self.node)));
+    }
+    public function set_tail(text:string):void {
+        self.tails.set(self.node,text);
+        self.tail_present.set(self.node,1);
+    }
+    // Attributes in document/insertion order.
+    public const function attrib_count():long long {
+        let count:long long=0;
+        for i in range(0,self.attr_owners.length()) {
+            if self.attr_owners.at(i)==self.node {count=count+1;}
+        }
+        return count;
+    }
+    public const function attrib_name_at(i:long long):String {
+        let seen:long long=0;
+        for k in range(0,self.attr_owners.length()) {
+            if self.attr_owners.at(k)==self.node {
+                if seen==i {
+                    return String.from(self.attr_names.at(k));
+                }
+                seen=seen+1;
+            }
+        }
+        return String.from("");
+    }
+    public const function attrib_value_at(i:long long):String {
+        let seen:long long=0;
+        for k in range(0,self.attr_owners.length()) {
+            if self.attr_owners.at(k)==self.node {
+                if seen==i {
+                    return String.from(self.attr_values.at(k));
+                }
+                seen=seen+1;
+            }
+        }
+        return String.from("");
+    }
+    public const function get(name:string):Option<String> {
+        for k in range(0,self.attr_owners.length()) {
+            if self.attr_owners.at(k)==self.node
+                && self.attr_names.at(k)==name {
+                return some<String>(
+                    String.from(self.attr_values.at(k)));
+            }
+        }
+        return none<String>();
+    }
+    public const function get_or(name:string,fallback:string):String {
+        let value=self.get(name);
+        if value.is_none() {return String.from(fallback);}
+        return value.take();
+    }
+    public function set(name:string,value:string):void {
+        for k in range(0,self.attr_owners.length()) {
+            if self.attr_owners.at(k)==self.node
+                && self.attr_names.at(k)==name {
+                self.attr_values.set(k,value);
+                return;
+            }
+        }
+        self.attr_owners.push(self.node);
+        self.attr_names.push(name);
+        self.attr_values.push(value);
+    }
+    // Direct children, in order. Python len(elem).
+    private const function child_indices(at:long long):Vector<long long> {
+        let out=Vector<long long>();
+        for i in range(0,self.parents.length()) {
+            if self.parents.at(i)==at {out.push(i);}
+        }
+        return move out;
+    }
+    public const function child_count():long long {
+        let kids=self.child_indices(self.node);
+        return kids.length();
+    }
+    public const function child_at(i:long long):Option<PyXmlElement> {
+        let kids=self.child_indices(self.node);
+        if i<0 || i>=kids.length() {
+            return none<PyXmlElement>();
+        }
+        return some<PyXmlElement>(self.arena_copy(kids.at(i)));
+    }
+    // Merge child's whole arena under this element (child's root
+    // becomes a new last child; its tail is kept).
+    public function append(child:PyXmlElement):void {
+        let offset=self.tags.length();
+        for i in range(0,child.tags.length()) {
+            self.tags.push(child.tags.at(i));
+            self.texts.push(child.texts.at(i));
+            self.text_present.push(child.text_present.at(i));
+            self.tails.push(child.tails.at(i));
+            self.tail_present.push(child.tail_present.at(i));
+            let parent=child.parents.at(i);
+            if parent<0 {
+                if i==child.node {self.parents.push(self.node);}
+                else {self.parents.push(-2);}
+            }else {
+                self.parents.push(parent+offset);
+            }
+        }
+        for k in range(0,child.attr_owners.length()) {
+            self.attr_owners.push(child.attr_owners.at(k)+offset);
+            self.attr_names.push(child.attr_names.at(k));
+            self.attr_values.push(child.attr_values.at(k));
+        }
+    }
+    // Detach the i-th child subtree (arena nodes stay, unreachable).
+    public function remove_at(i:long long):bool {
+        let kids=self.child_indices(self.node);
+        if i<0 || i>=kids.length() {return false;}
+        self.parents.set(kids.at(i),-2);
+        return true;
+    }
+    public function clear():void {
+        let kids=self.child_indices(self.node);
+        for i in range(0,kids.length()) {
+            self.parents.set(kids.at(i),-2);
+        }
+        self.clear_text();
+        let k:long long=0;
+        while k<self.attr_owners.length() {
+            if self.attr_owners.at(k)==self.node {
+                self.attr_owners.remove(k);
+                self.attr_names.remove(k);
+                self.attr_values.remove(k);
+            }else {k=k+1;}
+        }
+    }
+    // Preorder indices of the subtree rooted at `at`, iterative
+    // so deep (guard-bounded) trees cannot overflow the stack.
+    private const function subtree_indices(at:long long):Vector<long long> {
+        let out=Vector<long long>();
+        let stack=Vector<long long>();
+        stack.push(at);
+        while stack.length()>0 {
+            let cur=stack.pop();
+            out.push(cur);
+            let kids=self.child_indices(cur);
+            let i=kids.length()-1;
+            while i>=0 {stack.push(kids.at(i));i=i-1;}
+        }
+        return move out;
+    }
+    // Python elem.iter(): self first, then descendants preorder.
+    public const function iter():Vector<PyXmlElement> {
+        return self.iter_tag("*");
+    }
+    public const function iter_tag(tag:string):Vector<PyXmlElement> {
+        let out=Vector<PyXmlElement>();
+        let order=self.subtree_indices(self.node);
+        for i in range(0,order.length()) {
+            let at=order.at(i);
+            if tag=="*" || self.tags.at(at)==tag {
+                out.push(self.arena_copy(at));
+            }
+        }
+        return move out;
+    }
+    // Concatenated text of the subtree (itertext subset): text
+    // and tails in document order.
+    public const function itertext():String {
+        let out=String();
+        let order=self.subtree_indices(self.node);
+        for i in range(0,order.length()) {
+            let at=order.at(i);
+            out.append(self.texts.at(at));
+            if at!=self.node {out.append(self.tails.at(at));}
+        }
+        return move out;
+    }
+    private const function matches(at:long long,name:string,
+                                   attr:string,attr_value:string,
+                                   has_attr:bool,
+                                   has_value:bool):bool {
+        if name!="*" && self.tags.at(at)!=name {return false;}
+        if !has_attr {return true;}
+        for k in range(0,self.attr_owners.length()) {
+            if self.attr_owners.at(k)==at
+                && self.attr_names.at(k)==attr {
+                if !has_value {return true;}
+                return self.attr_values.at(k)==attr_value;
+            }
+        }
+        return false;
+    }
+    // ElementPath subset: segments separated by "/" (direct
+    // children) or "//" (descendants at any depth, excluding the
+    // context node itself); a leading "./" or ".//" is accepted;
+    // a segment is a tag name or "*", optionally followed by
+    // [@attr] or [@attr='value'] / [@attr="value"]. Anything
+    // else (position predicates, .., axes, functions) matches
+    // nothing rather than guessing. findall(".") returns self.
+    public const function findall(path:string):Vector<PyXmlElement> {
+        let out=Vector<PyXmlElement>();
+        let current=Vector<long long>();
+        current.push(self.node);
+        let n=(long long)len(path);
+        let i:long long=0;
+        if path=="." {
+            out.push(self.arena_copy(self.node));
+            return move out;
+        }
+        while i<n {
+            let descendant=false;
+            if path[i]==46 && i+1<n && path[i+1]==47 {
+                i=i+1;
+            }
+            if i<n && path[i]==47 {
+                i=i+1;
+                if i<n && path[i]==47 {descendant=true;i=i+1;}
+            }
+            if i>=n {return move out;}
+            let begin=i;
+            while i<n && path[i]!=47 && path[i]!=91 {i=i+1;}
+            let name=substr(path,begin,i);
+            let attr="";
+            let attr_value="";
+            let has_attr=false;
+            let has_value=false;
+            if i<n && path[i]==91 {
+                // [@attr] or [@attr='value']
+                let close=pyi_find(path,"]",i);
+                if close<0 {return move out;}
+                let inner=pyi_trim(substr(path,i+1,close));
+                if len(inner)==0 || inner[0]!=64 {
+                    return move out;
+                }
+                let eq=pyi_find(inner,"=",0);
+                if eq<0 {
+                    attr=pyi_trim(substr(inner,1,(long long)len(inner)));
+                    has_attr=true;
+                }else {
+                    attr=pyi_trim(substr(inner,1,eq));
+                    let raw=pyi_trim(
+                        substr(inner,eq+1,(long long)len(inner)));
+                    if len(raw)>=2
+                        && (raw[0]==39 || raw[0]==34)
+                        && raw[len(raw)-1]==raw[0] {
+                        attr_value=substr(raw,1,(long long)len(raw)-1);
+                        has_attr=true;
+                        has_value=true;
+                    }else {return move out;}
+                }
+                i=close+1;
+            }
+            if name!="*" && !pyi_xml_valid_name(name) {
+                return move out;
+            }
+            let next=Vector<long long>();
+            for c in range(0,current.length()) {
+                let base=current.at(c);
+                if descendant {
+                    let order=self.subtree_indices(base);
+                    for k in range(1,order.length()) {
+                        let at=order.at(k);
+                        if self.matches(at,name,attr,attr_value,
+                                        has_attr,has_value) {
+                            let dup=false;
+                            for d in range(0,next.length()) {
+                                if next.at(d)==at {dup=true;}
+                            }
+                            if !dup {next.push(at);}
+                        }
+                    }
+                }else {
+                    let kids=self.child_indices(base);
+                    for k in range(0,kids.length()) {
+                        let at=kids.at(k);
+                        if self.matches(at,name,attr,attr_value,
+                                        has_attr,has_value) {
+                            next.push(at);
+                        }
+                    }
+                }
+            }
+            current.clear();
+            for c in range(0,next.length()) {
+                current.push(next.at(c));
+            }
+            if current.length()==0 {return move out;}
+        }
+        for c in range(0,current.length()) {
+            out.push(self.arena_copy(current.at(c)));
+        }
+        return move out;
+    }
+    public const function find(path:string):Option<PyXmlElement> {
+        let all=self.findall(path);
+        if all.length()==0 {return none<PyXmlElement>();}
+        return some<PyXmlElement>(all.remove(0));
+    }
+    private const function serialize_node(at:long long):String {
+        let out=PyBuilder();
+        out.append("<");
+        out.append(self.tags.at(at));
+        for k in range(0,self.attr_owners.length()) {
+            if self.attr_owners.at(k)==at {
+                out.append(" ");
+                out.append(self.attr_names.at(k));
+                out.append("=\"");
+                out.append_owned(
+                    xml_escape_attr(self.attr_values.at(k)));
+                out.append("\"");
+            }
+        }
+        let kids=self.child_indices(at);
+        if kids.length()==0
+            && self.text_present.at(at)==0 {
+            out.append(" />");
+            return out.finish();
+        }
+        out.append(">");
+        out.append_owned(xml_escape_text(self.texts.at(at)));
+        for i in range(0,kids.length()) {
+            let kid=kids.at(i);
+            out.append_owned(self.serialize_node(kid));
+            out.append_owned(xml_escape_text(self.tails.at(kid)));
+        }
+        out.append("</");
+        out.append(self.tags.at(at));
+        out.append(">");
+        return out.finish();
+    }
+    // Arena internals, public only for PyXmlParser in this
+    // module; not part of the ElementTree-like API.
+    public const function arena_node_count():long long {
+        return self.tags.length();
+    }
+    public const function arena_tag_at(at:long long):string {
+        return self.tags.at(at);
+    }
+    public const function arena_child_indices(at:long long):Vector<long long> {
+        return self.child_indices(at);
+    }
+    public function arena_add_node(tag:string,parent:long long):long long {
+        let at=self.tags.length();
+        self.tags.push(tag);
+        self.texts.push("");
+        self.text_present.push(0);
+        self.tails.push("");
+        self.tail_present.push(0);
+        self.parents.push(parent);
+        return at;
+    }
+    public function arena_append_text(at:long long,chunk:string):void {
+        let out=String.from(self.texts.at(at));
+        out.append(chunk);
+        self.texts.set(at,out.to_string());
+        self.text_present.set(at,1);
+    }
+    public function arena_append_tail(at:long long,chunk:string):void {
+        let out=String.from(self.tails.at(at));
+        out.append(chunk);
+        self.tails.set(at,out.to_string());
+        self.tail_present.set(at,1);
+    }
+    public const function arena_has_attr(at:long long,name:string):bool {
+        for k in range(0,self.attr_owners.length()) {
+            if self.attr_owners.at(k)==at
+                && self.attr_names.at(k)==name {return true;}
+        }
+        return false;
+    }
+    public function arena_add_attr(at:long long,name:string,
+                                   value:string):void {
+        self.attr_owners.push(at);
+        self.attr_names.push(name);
+        self.attr_values.push(value);
+    }
+    public function arena_set_node(at:long long):void {
+        self.node=at;
+    }
+    // ET.tostring(elem) shape, including this element's tail.
+    // Recursion depth is bounded by the parser's 256 guard for
+    // parsed trees; hand-built trees deeper than that are the
+    // caller's responsibility.
+    public const function tostring():String {
+        let out=PyBuilder();
+        out.append_owned(self.serialize_node(self.node));
+        out.append_owned(xml_escape_text(self.tails.at(self.node)));
+        return out.finish();
+    }
+}
+
+function xml_element(tag:string):PyXmlElement {
+    return PyXmlElement(tag);
+}
+// Consuming, like json_dumps: clone first to keep the element.
+function xml_tostring(elem:PyXmlElement):String {
+    return elem.tostring();
+}
+
+// ---- parser ----
+class PyXmlParser {
+    private let text:String;
+    private let pos:long long;
+    private let elem:PyXmlElement;
+    private let stack:Vector<long long>;
+    private let root:long long;
+    private let error:long long;
+    private let scratch:PyBuilder;
+    public constructor(data:String) {
+        self.text=move data;
+        self.pos=0;
+        self.elem=PyXmlElement("");
+        self.stack=Vector<long long>();
+        self.root=-1;
+        self.error=0;
+        self.scratch=PyBuilder();
+    }
+    private function fail(at:long long):bool {
+        if self.error==0 {self.error=at+1;}
+        return false;
+    }
+    private const function peek():long long {
+        if self.pos>=self.text.length() {return -1;}
+        return (long long)self.text.byte_at(self.pos);
+    }
+    private const function peek_at(off:long long):long long {
+        if self.pos+off>=self.text.length() {return -1;}
+        return (long long)self.text.byte_at(self.pos+off);
+    }
+    private function skip_ws():void {
+        while self.pos<self.text.length() {
+            let b=self.text.byte_at(self.pos);
+            if b==32 || b==9 || b==10 || b==13 {
+                self.pos=self.pos+1;
+            }else {return;}
+        }
+    }
+    private function starts_with(lit:string):bool {
+        let n=(long long)len(lit);
+        if self.pos+n>self.text.length() {return false;}
+        for i in range(0,n) {
+            if self.text.byte_at(self.pos+i)!=lit[i] {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Decode one reference at '&' into builder; advances past ';'.
+    private function decode_reference():bool {
+        let start=self.pos;
+        self.pos=self.pos+1;
+        if self.peek()==35 {
+            self.pos=self.pos+1;
+            let hex=false;
+            if self.peek()==120 || self.peek()==88 {
+                hex=true;
+                self.pos=self.pos+1;
+            }
+            let value:long long=0;
+            let digits:long long=0;
+            while self.pos<self.text.length() {
+                let b=self.text.byte_at(self.pos);
+                let d:long long=-1;
+                if hex {d=pyi_hex_value(b);}
+                else {
+                    if pyi_is_digit(b) {d=(long long)b-48;}
+                }
+                if d<0 {break;}
+                if hex {value=value*16+d;}
+                else {value=value*10+d;}
+                if value>1114111 {return self.fail(start);}
+                digits=digits+1;
+                self.pos=self.pos+1;
+            }
+            if digits==0 || self.peek()!=59 {
+                return self.fail(start);
+            }
+            self.pos=self.pos+1;
+            if value==0 || (value<32 && value!=9 && value!=10
+                            && value!=13)
+                || (value>=55296 && value<=57343)
+                || value==65534 || value==65535 {
+                return self.fail(start);
+            }
+            self.scratch.append_utf8(value);
+            return true;
+        }
+        let begin=self.pos;
+        while self.pos<self.text.length()
+            && pyi_is_alpha(self.text.byte_at(self.pos)) {
+            self.pos=self.pos+1;
+        }
+        if self.pos==begin || self.peek()!=59 {
+            return self.fail(start);
+        }
+        let name_owned=self.text.substring(begin,self.pos);
+        let name=name_owned.to_string();
+        self.pos=self.pos+1;
+        if name=="amp" {self.scratch.append_byte(38);return true;}
+        if name=="lt" {self.scratch.append_byte(60);return true;}
+        if name=="gt" {self.scratch.append_byte(62);return true;}
+        if name=="quot" {self.scratch.append_byte(34);return true;}
+        if name=="apos" {self.scratch.append_byte(39);return true;}
+        return self.fail(start);
+    }
+    // Character data up to '<' or EOF, entity-decoded, CR/CRLF
+    // normalized to LF. Returns false on error.
+    private function read_text():bool {
+        while self.pos<self.text.length() {
+            let b=self.text.byte_at(self.pos);
+            if b==60 {return true;}
+            if b==38 {
+                if !self.decode_reference() {return false;}
+                continue;
+            }
+            if b==93 && self.starts_with("]]>") {
+                return self.fail(self.pos);
+            }
+            if b<32 && b!=9 && b!=10 && b!=13 {
+                return self.fail(self.pos);
+            }
+            if b==13 {
+                self.scratch.append_byte(10);
+                self.pos=self.pos+1;
+                if self.peek()==10 {self.pos=self.pos+1;}
+                continue;
+            }
+            self.scratch.append_byte(b);
+            self.pos=self.pos+1;
+        }
+        return true;
+    }
+    private function add_text_chunk(chunk:String):bool {
+        if chunk.length()==0 {return true;}
+        if self.stack.length()==0 {
+            // Outside the root only whitespace may appear.
+            for i in range(0,chunk.length()) {
+                let b=chunk.byte_at(i);
+                if b!=32 && b!=9 && b!=10 {
+                    return self.fail(self.pos);
+                }
+            }
+            return true;
+        }
+        let parent=self.stack.at(self.stack.length()-1);
+        let kids=self.elem.arena_child_indices(parent);
+        if kids.length()==0 {
+            self.elem.arena_append_text(parent,chunk.to_string());
+        }else {
+            let last=kids.at(kids.length()-1);
+            self.elem.arena_append_tail(last,chunk.to_string());
+        }
+        return true;
+    }
+    private function read_name():string {
+        let begin=self.pos;
+        if self.pos<self.text.length()
+            && pyi_xml_is_name_start(self.text.byte_at(self.pos)) {
+            self.pos=self.pos+1;
+            while self.pos<self.text.length()
+                && pyi_xml_is_name_char(
+                    self.text.byte_at(self.pos)) {
+                self.pos=self.pos+1;
+            }
+        }
+        let name_owned=self.text.substring(begin,self.pos);
+        return name_owned.to_string();
+    }
+    // Attribute value after the opening quote; literal tab/LF/CR
+    // normalize to space, references keep their character.
+    private function read_attr_value(quote:unsigned char):Option<String> {
+        let discarded=self.scratch.finish();
+        while self.pos<self.text.length() {
+            let b=self.text.byte_at(self.pos);
+            if b==quote {
+                self.pos=self.pos+1;
+                return some<String>(self.scratch.finish());
+            }
+            if b==60 {self.fail(self.pos);return none<String>();}
+            if b==38 {
+                if !self.decode_reference() {
+                    return none<String>();
+                }
+                continue;
+            }
+            if b<32 && b!=9 && b!=10 && b!=13 {
+                self.fail(self.pos);
+                return none<String>();
+            }
+            if b==9 || b==10 || b==13 {
+                self.scratch.append_byte(32);
+                self.pos=self.pos+1;
+                if b==13 && self.peek()==10 {
+                    self.pos=self.pos+1;
+                }
+                continue;
+            }
+            self.scratch.append_byte(b);
+            self.pos=self.pos+1;
+        }
+        self.fail(self.pos);
+        return none<String>();
+    }
+    private function parse_start_tag():bool {
+        // pos at '<', next byte is a name start.
+        self.pos=self.pos+1;
+        let tag=self.read_name();
+        if self.elem.arena_node_count()>1000000 {
+            return self.fail(self.pos);
+        }
+        let at=self.elem.arena_node_count();
+        if self.stack.length()==0 {
+            if self.root>=0 {return self.fail(self.pos);}
+            self.root=at;
+        }
+        if self.stack.length()>=256 {return self.fail(self.pos);}
+        let parent:long long=-1;
+        if self.stack.length()>0 {
+            parent=self.stack.at(self.stack.length()-1);
+        }
+        self.elem.arena_add_node(tag,parent);
+        while true {
+            let before=self.pos;
+            self.skip_ws();
+            let had_ws=self.pos>before;
+            let b=self.peek();
+            if b==62 {
+                self.pos=self.pos+1;
+                self.stack.push(at);
+                return true;
+            }
+            if b==47 {
+                if self.peek_at(1)==62 {
+                    self.pos=self.pos+2;
+                    return true;
+                }
+                return self.fail(self.pos);
+            }
+            if b<0 {return self.fail(self.pos);}
+            if !had_ws {return self.fail(self.pos);}
+            let name=self.read_name();
+            if len(name)==0 {return self.fail(self.pos);}
+            if self.elem.arena_has_attr(at,name) {
+                return self.fail(self.pos);
+            }
+            self.skip_ws();
+            if self.peek()!=61 {return self.fail(self.pos);}
+            self.pos=self.pos+1;
+            self.skip_ws();
+            let q=self.peek();
+            if q!=34 && q!=39 {return self.fail(self.pos);}
+            self.pos=self.pos+1;
+            let value=self.read_attr_value((unsigned char)q);
+            if value.is_none() {return false;}
+            let value_owned=value.take();
+            self.elem.arena_add_attr(at,name,value_owned.to_string());
+        }
+        return false;
+    }
+    private function parse_end_tag():bool {
+        // pos at "</".
+        self.pos=self.pos+2;
+        let tag=self.read_name();
+        if len(tag)==0 {return self.fail(self.pos);}
+        self.skip_ws();
+        if self.peek()!=62 {return self.fail(self.pos);}
+        self.pos=self.pos+1;
+        if self.stack.length()==0 {return self.fail(self.pos);}
+        let open=self.stack.pop();
+        if self.elem.arena_tag_at(open)!=tag {
+            return self.fail(self.pos);
+        }
+        return true;
+    }
+    // Skip to a literal terminator (comments, PIs, CDATA handled
+    // by caller for content). False if EOF first.
+    private function skip_until(lit:string):bool {
+        let n=(long long)len(lit);
+        while self.pos+n<=self.text.length() {
+            if self.starts_with(lit) {
+                self.pos=self.pos+n;
+                return true;
+            }
+            self.pos=self.pos+1;
+        }
+        return self.fail(self.pos);
+    }
+    // Eq + quoted value of an XML-declaration pseudo-attribute
+    // (no entity decoding: values are validated literally).
+    private function read_decl_value():Option<String> {
+        self.skip_ws();
+        if self.peek()!=61 {
+            self.fail(self.pos);
+            return none<String>();
+        }
+        self.pos=self.pos+1;
+        self.skip_ws();
+        let q=self.peek();
+        if q!=34 && q!=39 {
+            self.fail(self.pos);
+            return none<String>();
+        }
+        self.pos=self.pos+1;
+        let begin=self.pos;
+        while self.pos<self.text.length()
+            && (long long)self.text.byte_at(self.pos)!=q {
+            self.pos=self.pos+1;
+        }
+        if self.pos>=self.text.length() {
+            self.fail(begin);
+            return none<String>();
+        }
+        let value=self.text.substring(begin,self.pos);
+        self.pos=self.pos+1;
+        return some<String>(move value);
+    }
+    // XML declaration body, pos just after "<?xml": the spec
+    // grammar S 'version' Eq VersionNum (S 'encoding' Eq
+    // EncName)? (S 'standalone' Eq ('yes'|'no'))? S? '?>',
+    // with VersionNum = '1.' [0-9]+. Only UTF-8/ASCII
+    // encodings are accepted (no transcoding). B5: this was
+    // previously skipped unvalidated, so malformed
+    // declarations such as <?xml vers"?> were accepted.
+    private function parse_xml_decl():bool {
+        let before=self.pos;
+        self.skip_ws();
+        if self.pos==before || !self.starts_with("version") {
+            return self.fail(before);
+        }
+        self.pos=self.pos+7;
+        let version_opt=self.read_decl_value();
+        if version_opt.is_none() {return false;}
+        let version=version_opt.take();
+        let version_ok=version.length()>=3
+            && version.byte_at(0)==49
+            && version.byte_at(1)==46;
+        if version_ok {
+            for i in range(2,version.length()) {
+                if !pyi_is_digit(version.byte_at(i)) {
+                    version_ok=false;
+                }
+            }
+        }
+        if !version_ok {return self.fail(before);}
+        // stage: 1 = encoding or standalone may follow,
+        // 2 = only standalone, 3 = only '?>'.
+        let stage:long long=1;
+        while true {
+            let ws_before=self.pos;
+            self.skip_ws();
+            let had_ws=self.pos>ws_before;
+            if self.starts_with("?>") {
+                self.pos=self.pos+2;
+                return true;
+            }
+            if !had_ws {return self.fail(self.pos);}
+            if stage==1 && self.starts_with("encoding") {
+                self.pos=self.pos+8;
+                let enc_opt=self.read_decl_value();
+                if enc_opt.is_none() {return false;}
+                let enc=enc_opt.take();
+                if !self.decl_encoding_ok(enc.clone()) {
+                    return self.fail(ws_before);
+                }
+                stage=2;
+                continue;
+            }
+            if stage<=2 && self.starts_with("standalone") {
+                self.pos=self.pos+10;
+                let sd_opt=self.read_decl_value();
+                if sd_opt.is_none() {return false;}
+                let sd=sd_opt.take();
+                if sd.to_string()!="yes"
+                        && sd.to_string()!="no" {
+                    return self.fail(ws_before);
+                }
+                stage=3;
+                continue;
+            }
+            return self.fail(self.pos);
+        }
+        return false;
+    }
+    private const function decl_encoding_ok(enc:String):bool {
+        // EncName shape, then UTF-8/ASCII names only.
+        if enc.length()==0
+                || !pyi_is_alpha(enc.byte_at(0)) {
+            return false;
+        }
+        let lower=String();
+        for i in range(0,enc.length()) {
+            let b=enc.byte_at(i);
+            if !pyi_is_alnum(b) && b!=46 && b!=95 && b!=45 {
+                return false;
+            }
+            lower.append_byte(pyi_lower_byte(b));
+        }
+        let name=lower.to_string();
+        return name=="utf-8" || name=="utf8"
+            || name=="us-ascii" || name=="ascii";
+    }
+    private function parse_markup_decl():bool {
+        // pos at "<!": comment, CDATA or DOCTYPE.
+        if self.starts_with("<!--") {
+            self.pos=self.pos+4;
+            let begin=self.pos;
+            if !self.skip_until("-->") {return false;}
+            // "--" inside a comment is malformed in XML.
+            let body=self.text.substring(begin,self.pos-3);
+            if pyi_find(body.to_string(),"--",0)>=0 {
+                return self.fail(begin);
+            }
+            return true;
+        }
+        if self.starts_with("<![CDATA[") {
+            if self.stack.length()==0 {
+                return self.fail(self.pos);
+            }
+            self.pos=self.pos+9;
+            let begin=self.pos;
+            if !self.skip_until("]]>") {return false;}
+            let raw=self.text.substring(begin,self.pos-3);
+            for i in range(0,raw.length()) {
+                let b=raw.byte_at(i);
+                if b<32 && b!=9 && b!=10 && b!=13 {
+                    return self.fail(begin+i);
+                }
+            }
+            let norm=pyi_replace_all(raw.to_string(),"\r\n","\n");
+            let norm2=pyi_replace_all(norm.to_string(),"\r","\n");
+            return self.add_text_chunk(move norm2);
+        }
+        if self.starts_with("<!DOCTYPE") {
+            if self.root>=0 || self.stack.length()>0 {
+                return self.fail(self.pos);
+            }
+            self.pos=self.pos+9;
+            // Skip to '>', honoring quotes and an internal
+            // subset in [ ... ] (contents not interpreted).
+            let depth:long long=0;
+            while self.pos<self.text.length() {
+                let b=self.text.byte_at(self.pos);
+                if b==34 || b==39 {
+                    self.pos=self.pos+1;
+                    while self.pos<self.text.length()
+                        && self.text.byte_at(self.pos)!=b {
+                        self.pos=self.pos+1;
+                    }
+                    if self.pos>=self.text.length() {
+                        return self.fail(self.pos);
+                    }
+                }
+                if b==91 {depth=depth+1;}
+                if b==93 {depth=depth-1;}
+                if b==62 && depth<=0 {
+                    self.pos=self.pos+1;
+                    return true;
+                }
+                self.pos=self.pos+1;
+            }
+            return self.fail(self.pos);
+        }
+        return self.fail(self.pos);
+    }
+    public function parse():Result<PyXmlElement,int> {
+        if self.text.length()>16777216 {
+            return Result<PyXmlElement,int>.err(1);
+        }
+        // Reject invalid UTF-8 anywhere (text, attributes,
+        // names, comments) instead of passing raw bytes
+        // through to the tree/serializer (B5).
+        let invalid=pyi_utf8_first_invalid(self.text.clone());
+        if invalid>=0 {
+            return Result<PyXmlElement,int>
+                .err((int)(invalid+1));
+        }
+        // Strip a UTF-8 BOM, as expat does.
+        if self.text.length()>=3
+            && self.text.byte_at(0)==239
+            && self.text.byte_at(1)==187
+            && self.text.byte_at(2)==191 {self.pos=3;}
+        // An XML declaration is only legal at the very start
+        // of the document (after the BOM).
+        let doc_start=self.pos;
+        while self.pos<self.text.length() {
+            if self.text.byte_at(self.pos)==60 {
+                let next=self.peek_at(1);
+                if next==63 {
+                    // Processing instruction / XML declaration.
+                    // The target "xml" (any case) is reserved:
+                    // exactly "<?xml" at the document start is
+                    // the declaration and is validated; any
+                    // other use is an error (B5).
+                    let pi_start=self.pos;
+                    self.pos=self.pos+2;
+                    let target=self.read_name();
+                    if len(target)==0 {
+                        return Result<PyXmlElement,int>.err(
+                            (int)(self.pos+1));
+                    }
+                    if len(target)==3
+                        && pyi_lower_byte(target[0])==120
+                        && pyi_lower_byte(target[1])==109
+                        && pyi_lower_byte(target[2])==108 {
+                        if target!="xml"
+                                || pi_start!=doc_start {
+                            return Result<PyXmlElement,int>
+                                .err((int)(pi_start+1));
+                        }
+                        if !self.parse_xml_decl() {
+                            return Result<PyXmlElement,int>
+                                .err((int)self.error);
+                        }
+                        continue;
+                    }
+                    if !self.skip_until("?>") {
+                        return Result<PyXmlElement,int>.err(
+                            (int)self.error);
+                    }
+                    continue;
+                }
+                if next==33 {
+                    if !self.parse_markup_decl() {
+                        return Result<PyXmlElement,int>.err(
+                            (int)self.error);
+                    }
+                    continue;
+                }
+                if next==47 {
+                    if !self.parse_end_tag() {
+                        return Result<PyXmlElement,int>.err(
+                            (int)self.error);
+                    }
+                    continue;
+                }
+                if next>=0
+                    && pyi_xml_is_name_start((unsigned char)next) {
+                    if !self.parse_start_tag() {
+                        return Result<PyXmlElement,int>.err(
+                            (int)self.error);
+                    }
+                    continue;
+                }
+                return Result<PyXmlElement,int>.err(
+                    (int)(self.pos+1));
+            }
+            let discarded=self.scratch.finish();
+            if !self.read_text() {
+                return Result<PyXmlElement,int>.err(
+                    (int)self.error);
+            }
+            if !self.add_text_chunk(self.scratch.finish()) {
+                return Result<PyXmlElement,int>.err(
+                    (int)self.error);
+            }
+        }
+        if self.stack.length()>0 || self.root<0 {
+            return Result<PyXmlElement,int>.err(
+                (int)(self.text.length()+1));
+        }
+        // Drop the placeholder node 0 by re-rooting: node indices
+        // were built on top of it, so just point at the root and
+        // detach the placeholder (it has no children: the root's
+        // parent is -1).
+        self.elem.arena_set_node(self.root);
+        let out=self.elem.clone();
+        return Result<PyXmlElement,int>.ok(move out);
+    }
+}
+function xml_fromstring(text:string):Result<PyXmlElement,int> {
+    return xml_fromstring_owned(String.from(text));
+}
+function xml_fromstring_owned(data:String):Result<PyXmlElement,int> {
+    let parser=PyXmlParser(move data);
+    return parser.parse();
+}

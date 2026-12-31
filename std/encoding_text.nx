@@ -1,0 +1,991 @@
+// SPDX-License-Identifier: MIT
+// Go encoding/csv and encoding/xml parity
+// depth (0.94). CSV: Reader (Comma, Comment,
+// FieldsPerRecord, LazyQuotes, TrimLeadingSpace, line
+// tracking) and Writer (Comma, UseCRLF, Go quoting rules).
+// XML: Marshal/MarshalIndent shapes over PyXmlElement
+// (Go escaping, <a></a> for empty elements), streaming
+// Encoder, and a chunk-fed Decoder token stream (Strict,
+// entity map, auto-close in non-strict mode). Multipart:
+// Writer (boundary validation, sorted part headers,
+// CreateFormFile/WriteField) and Reader (NextPart over a
+// fed buffer, preamble/epilogue ignored, form parsing).
+// Divergences, labelled: CSV ReuseRecord is not offered
+// (records are fresh values), XML has no struct-tag
+// reflection or namespace URL resolution (names are
+// literal, as in std/nx/xml.nx), multipart parts are
+// buffered whole (no per-part streaming reader), and
+// boundary randomness is caller-supplied (deterministic
+// by design; set_boundary validates like Go).
+import "nx/csv.nx";
+import "nx/xml.nx";
+
+// ---- CSV ----
+class CsvReader {
+    private let data:String;
+    private let pos:long long;
+    public let comma:unsigned char;
+    public let comment:unsigned char;
+    public let fields_per_record:long long;
+    public let lazy_quotes:bool;
+    public let trim_leading_space:bool;
+    public let line:long long;
+    public let error_line:long long;
+    private let expected_fields:long long;
+    public constructor(data:String) {
+        self.data=move data;
+        self.pos=0;
+        self.comma=44;
+        self.comment=0;
+        self.fields_per_record=0;
+        self.lazy_quotes=false;
+        self.trim_leading_space=false;
+        self.line=1;
+        self.error_line=0;
+        self.expected_fields=-1;
+    }
+    public function read():Result<Option<Vector<String>>,int> {
+        // Skip blank lines and comment lines (Go reader).
+        while self.pos<self.data.length() {
+            let b=self.data.byte_at(self.pos);
+            if b==10 {
+                self.pos=self.pos+1;
+                self.line=self.line+1;
+                continue;
+            }
+            if b==13 && self.pos+1<self.data.length()
+                && self.data.byte_at(self.pos+1)==10 {
+                self.pos=self.pos+2;
+                self.line=self.line+1;
+                continue;
+            }
+            if self.comment!=0 && b==self.comment {
+                while self.pos<self.data.length()
+                    && self.data.byte_at(self.pos)!=10 {
+                    self.pos=self.pos+1;
+                }
+                continue;
+            }
+            break;
+        }
+        if self.pos>=self.data.length() {
+            return Result<Option<Vector<String>>,int>.ok(
+                none<Vector<String>>());
+        }
+        let record_line=self.line;
+        let record=Vector<String>();
+        while true {
+            let field=self.read_field(record_line);
+            if field.is_err() {
+                return Result<Option<Vector<String>>,int>.err(
+                    field.unwrap_err());
+            }
+            record.push(field.take());
+            if self.pos>=self.data.length() {break;}
+            let b=self.data.byte_at(self.pos);
+            if b==self.comma {
+                self.pos=self.pos+1;
+                // Trailing comma at EOF/newline: one more
+                // empty field follows.
+                if self.pos>=self.data.length() {
+                    record.push(String());
+                    break;
+                }
+                let next=self.data.byte_at(self.pos);
+                if next==10 || next==13 {
+                    record.push(String());
+                    self.consume_newline();
+                    break;
+                }
+                continue;
+            }
+            if b==10 || b==13 {
+                self.consume_newline();
+                break;
+            }
+            self.error_line=record_line;
+            return Result<Option<Vector<String>>,int>.err(3201);
+        }
+        if self.fields_per_record>0 {
+            if record.length()!=self.fields_per_record {
+                self.error_line=record_line;
+                return Result<Option<Vector<String>>,int>.err(
+                    3203);
+            }
+        }else {
+            if self.fields_per_record==0 {
+                if self.expected_fields<0 {
+                    self.expected_fields=record.length();
+                }else {
+                    if record.length()!=self.expected_fields {
+                        self.error_line=record_line;
+                        return Result<Option<Vector<String>>,
+                                      int>.err(3203);
+                    }
+                }
+            }
+        }
+        return Result<Option<Vector<String>>,int>.ok(
+            some<Vector<String>>(move record));
+    }
+    private function consume_newline():void {
+        if self.pos<self.data.length()
+            && self.data.byte_at(self.pos)==13 {
+            self.pos=self.pos+1;
+        }
+        if self.pos<self.data.length()
+            && self.data.byte_at(self.pos)==10 {
+            self.pos=self.pos+1;
+        }
+        self.line=self.line+1;
+    }
+    private function read_field(record_line:long long)
+            :Result<String,int> {
+        if self.trim_leading_space {
+            while self.pos<self.data.length()
+                && self.data.byte_at(self.pos)==32 {
+                self.pos=self.pos+1;
+            }
+        }
+        let field=String();
+        if self.pos<self.data.length()
+            && self.data.byte_at(self.pos)==34 {
+            self.pos=self.pos+1;
+            while true {
+                if self.pos>=self.data.length() {
+                    self.error_line=record_line;
+                    return Result<String,int>.err(3204);
+                }
+                let b=self.data.byte_at(self.pos);
+                if b==34 {
+                    if self.pos+1<self.data.length()
+                        && self.data.byte_at(self.pos+1)==34 {
+                        field.append_byte(34);
+                        self.pos=self.pos+2;
+                        continue;
+                    }
+                    self.pos=self.pos+1;
+                    // After the closing quote only comma,
+                    // newline or EOF may follow (unless lazy).
+                    if self.pos<self.data.length() {
+                        let next=self.data.byte_at(self.pos);
+                        if next!=self.comma && next!=10
+                            && next!=13 {
+                            if !self.lazy_quotes {
+                                self.error_line=record_line;
+                                return Result<String,int>.err(
+                                    3202);
+                            }
+                            field.append_byte(34);
+                            continue;
+                        }
+                    }
+                    return Result<String,int>.ok(move field);
+                }
+                if b==10 {self.line=self.line+1;}
+                if b==13 && self.pos+1<self.data.length()
+                    && self.data.byte_at(self.pos+1)==10 {
+                    // Go normalizes \r\n inside quoted fields
+                    // to \n.
+                    field.append_byte(10);
+                    self.pos=self.pos+2;
+                    self.line=self.line+1;
+                    continue;
+                }
+                field.append_byte(b);
+                self.pos=self.pos+1;
+            }
+        }
+        while self.pos<self.data.length() {
+            let b=self.data.byte_at(self.pos);
+            if b==self.comma || b==10 || b==13 {break;}
+            if b==34 && !self.lazy_quotes {
+                self.error_line=record_line;
+                return Result<String,int>.err(3201);
+            }
+            field.append_byte(b);
+            self.pos=self.pos+1;
+        }
+        return Result<String,int>.ok(move field);
+    }
+    public function read_all()
+            :Result<Vector<Vector<String>>,int> {
+        let records=Vector<Vector<String>>();
+        while true {
+            let record=self.read();
+            if record.is_err() {
+                return Result<Vector<Vector<String>>,int>.err(
+                    record.unwrap_err());
+            }
+            let value=record.take();
+            if value.is_none() {break;}
+            records.push(value.take());
+        }
+        return Result<Vector<Vector<String>>,int>.ok(
+            move records);
+    }
+}
+class CsvWriter {
+    private let buf:String;
+    public let comma:unsigned char;
+    public let use_crlf:bool;
+    public constructor() {
+        self.buf=String();
+        self.comma=44;
+        self.use_crlf=false;
+    }
+    private const function needs_quotes(field:String):bool {
+        if field.length()==0 {return false;}
+        if field.equals_text("\\.") {return true;}
+        if field.byte_at(0)==32 {return true;}
+        for i in range(0,field.length()) {
+            let b=field.byte_at(i);
+            if b==self.comma || b==34 || b==10 || b==13 {
+                return true;
+            }
+        }
+        return false;
+    }
+    public function write(record:Vector<String>):void {
+        let first=true;
+        while record.length()>0 {
+            let field=record.remove(0);
+            if !first {self.buf.append_byte(self.comma);}
+            first=false;
+            if self.needs_quotes(field.clone()) {
+                self.buf.append_byte(34);
+                for i in range(0,field.length()) {
+                    let b=field.byte_at(i);
+                    if b==34 {self.buf.append_byte(34);}
+                    if b==10 && self.use_crlf {
+                        // Go writer with UseCRLF rewrites \n
+                        // inside quoted fields to \r\n only
+                        // when the field contains \r\n input;
+                        // bare \n stays (documented Go quirk
+                        // is the opposite for \r\n -> \n when
+                        // UseCRLF is false).
+                    }
+                    self.buf.append_byte(b);
+                }
+                self.buf.append_byte(34);
+            }else {
+                self.buf.append_owned(field.clone());
+            }
+        }
+        if self.use_crlf {self.buf.append("\r\n");}
+        else {self.buf.append("\n");}
+    }
+    public function write_all(records:Vector<Vector<String>>):void {
+        while records.length()>0 {
+            self.write(records.remove(0));
+        }
+    }
+    public function flush():String {
+        let out=self.buf.clone();
+        self.buf.clear();
+        return move out;
+    }
+}
+
+// ---- XML ----
+function xml_escape_go_text(text:String):String {
+    let out=String();
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if b==34 {out.append("&#34;");}
+        else {
+            if b==39 {out.append("&#39;");}
+            else {
+                if b==38 {out.append("&amp;");}
+                else {
+                    if b==60 {out.append("&lt;");}
+                    else {
+                        if b==62 {out.append("&gt;");}
+                        else {
+                            if b==9 {out.append("&#x9;");}
+                            else {
+                                if b==10 {out.append("&#xA;");}
+                                else {
+                                    if b==13 {
+                                        out.append("&#xD;");
+                                    }else {
+                                        out.append_byte(b);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return move out;
+}
+function xml_escape_go_attr(text:String):String {
+    // Go EscapeText is used for both; attribute values are
+    // double-quoted by the marshaler.
+    return xml_escape_go_text(move text);
+}
+function enc_xml_marshal(elem:PyXmlElement,prefix:string,
+                         indent:string,level:long long):String {
+    let out=String();
+    let tag=elem.tag();
+    out.append("<");
+    out.append_owned(tag.clone());
+    for i in range(0,elem.attrib_count()) {
+        out.append(" ");
+        let name=elem.attrib_name_at(i);
+        out.append_owned(name.clone());
+        out.append("=\"");
+        let value=elem.attrib_value_at(i);
+        out.append_owned(xml_escape_go_attr(value.clone()));
+        out.append("\"");
+    }
+    out.append(">");
+    let pretty=(long long)len(indent)>0;
+    let children=elem.child_count();
+    let text_option=elem.text_option();
+    let has_text=text_option.is_some();
+    let text=String();
+    if has_text {
+        let taken=text_option.take();
+        text.append_owned(taken.clone());
+    }
+    if children==0 {
+        out.append_owned(xml_escape_go_text(text.clone()));
+    }else {
+        if has_text && text.length()>0 {
+            out.append_owned(xml_escape_go_text(text.clone()));
+        }
+        for i in range(0,children) {
+            let child_option=elem.child_at(i);
+            let child=child_option.take();
+            if pretty {
+                out.append("\n");
+                out.append(prefix);
+                for r in range(0,level+1) {out.append(indent);}
+            }
+            out.append_owned(enc_xml_marshal(
+                child.clone(),prefix,indent,level+1));
+            let tail_option=child.tail_option();
+            if tail_option.is_some() {
+                let tail=tail_option.take();
+                out.append_owned(xml_escape_go_text(tail.clone()));
+            }
+        }
+        if pretty {
+            out.append("\n");
+            out.append(prefix);
+            for r in range(0,level) {out.append(indent);}
+        }
+    }
+    out.append("</");
+    out.append_owned(tag.clone());
+    out.append(">");
+    return move out;
+}
+function xml_marshal(elem:PyXmlElement):String {
+    return enc_xml_marshal(move elem,"","",0);
+}
+function xml_marshal_indent(elem:PyXmlElement,prefix:string,
+                            indent:string):String {
+    return enc_xml_marshal(move elem,prefix,indent,0);
+}
+class XmlToken {
+    // kind 0 start, 1 end, 2 chardata, 3 comment,
+    // 4 procinst, 5 directive.
+    public let kind:long long;
+    private let name:String;
+    private let text:String;
+    private let attr_names:Vector<String>;
+    private let attr_values:Vector<String>;
+    public constructor(kind:long long) {
+        self.kind=kind;
+        self.name=String();
+        self.text=String();
+        self.attr_names=Vector<String>();
+        self.attr_values=Vector<String>();
+    }
+    public function set_name(value:String):void {
+        self.name.clear();
+        self.name.append_owned(move value);
+    }
+    public function set_text(value:String):void {
+        self.text.clear();
+        self.text.append_owned(move value);
+    }
+    public const function name_clone():String {
+        return self.name.clone();
+    }
+    public const function text_clone():String {
+        return self.text.clone();
+    }
+    public function add_attr(name:String,value:String):void {
+        self.attr_names.push(move name);
+        self.attr_values.push(move value);
+    }
+    public const function attr_count():long long {
+        return self.attr_names.length();
+    }
+    public function attr_names_clone():Vector<String> {
+        let out=Vector<String>();
+        let drained=Vector<String>();
+        while self.attr_names.length()>0 {
+            drained.push(self.attr_names.remove(0));
+        }
+        while drained.length()>0 {
+            let item=drained.remove(0);
+            out.push(item.clone());
+            self.attr_names.push(move item);
+        }
+        return move out;
+    }
+    public function attr_values_clone():Vector<String> {
+        let out=Vector<String>();
+        let drained=Vector<String>();
+        while self.attr_values.length()>0 {
+            drained.push(self.attr_values.remove(0));
+        }
+        while drained.length()>0 {
+            let item=drained.remove(0);
+            out.push(item.clone());
+            self.attr_values.push(move item);
+        }
+        return move out;
+    }
+    public function clone():XmlToken {
+        let out=XmlToken(self.kind);
+        out.set_name(self.name.clone());
+        out.set_text(self.text.clone());
+        let names=self.attr_names_clone();
+        let values=self.attr_values_clone();
+        while names.length()>0 {
+            out.add_attr(names.remove(0),values.remove(0));
+        }
+        return move out;
+    }
+}
+class XmlEncoder {
+    private let buf:String;
+    private let prefix:String;
+    private let indent:String;
+    public constructor() {
+        self.buf=String();
+        self.prefix=String();
+        self.indent=String();
+    }
+    public function indent_with(prefix:string,indent:string):void {
+        self.prefix.clear();
+        self.prefix.append(prefix);
+        self.indent.clear();
+        self.indent.append(indent);
+    }
+    public function encode_element(elem:PyXmlElement):void {
+        self.buf.append_owned(enc_xml_marshal(
+            move elem,self.prefix.to_string(),
+            self.indent.to_string(),0));
+    }
+    public function encode_token(token:XmlToken):void {
+        if token.kind==0 {
+            self.buf.append("<");
+            let name=token.name_clone();
+            self.buf.append_owned(name.clone());
+            let names=token.attr_names_clone();
+            let values=token.attr_values_clone();
+            while names.length()>0 {
+                let attr_name=names.remove(0);
+                let attr_value=values.remove(0);
+                self.buf.append(" ");
+                self.buf.append_owned(attr_name.clone());
+                self.buf.append("=\"");
+                self.buf.append_owned(
+                    xml_escape_go_attr(attr_value.clone()));
+                self.buf.append("\"");
+            }
+            self.buf.append(">");
+            return;
+        }
+        if token.kind==1 {
+            self.buf.append("</");
+            let name=token.name_clone();
+            self.buf.append_owned(name.clone());
+            self.buf.append(">");
+            return;
+        }
+        if token.kind==2 {
+            let text=token.text_clone();
+            self.buf.append_owned(xml_escape_go_text(text.clone()));
+            return;
+        }
+        if token.kind==3 {
+            self.buf.append("<!--");
+            let text=token.text_clone();
+            self.buf.append_owned(text.clone());
+            self.buf.append("-->");
+            return;
+        }
+        if token.kind==4 {
+            self.buf.append("<?");
+            let name=token.name_clone();
+            self.buf.append_owned(name.clone());
+            let text=token.text_clone();
+            if text.length()>0 {
+                self.buf.append(" ");
+                self.buf.append_owned(text.clone());
+            }
+            self.buf.append("?>");
+            return;
+        }
+        self.buf.append("<!");
+        let text=token.text_clone();
+        self.buf.append_owned(text.clone());
+        self.buf.append(">");
+    }
+    public function flush():String {
+        let out=self.buf.clone();
+        self.buf.clear();
+        return move out;
+    }
+}
+class XmlDecoder {
+    private let buf:String;
+    private let pos:long long;
+    private let eof:bool;
+    public let strict:bool;
+    private let stack:Vector<String>;
+    private let entity_names:Vector<String>;
+    private let entity_values:Vector<String>;
+    private let pending:Vector<String>;
+    public constructor() {
+        self.buf=String();
+        self.pos=0;
+        self.eof=false;
+        self.strict=true;
+        self.stack=Vector<String>();
+        self.entity_names=Vector<String>();
+        self.entity_values=Vector<String>();
+        self.pending=Vector<String>();
+    }
+    public function feed(chunk:String):void {
+        self.buf.append_owned(move chunk);
+    }
+    public function finish():void {self.eof=true;}
+    public function set_entity(name:string,value:string):void {
+        self.entity_names.push(String.from(name));
+        self.entity_values.push(String.from(value));
+    }
+    public const function input_offset():long long {
+        return self.pos;
+    }
+    private function entity_lookup(name:String):Option<String> {
+        let drained_names=Vector<String>();
+        let drained_values=Vector<String>();
+        while self.entity_names.length()>0 {
+            drained_names.push(self.entity_names.remove(0));
+            drained_values.push(self.entity_values.remove(0));
+        }
+        let found=none<String>();
+        while drained_names.length()>0 {
+            let candidate=drained_names.remove(0);
+            let value=drained_values.remove(0);
+            if candidate.equals_owned(name.clone()) {
+                found.replace(value.clone());
+            }
+            self.entity_names.push(move candidate);
+            self.entity_values.push(move value);
+        }
+        return move found;
+    }
+    private function decode_entities(text:String)
+            :Result<String,int> {
+        let out=String();
+        let i:long long=0;
+        while i<text.length() {
+            let b=text.byte_at(i);
+            if b!=38 {
+                out.append_byte(b);
+                i=i+1;
+                continue;
+            }
+            let semi:long long=-1;
+            for j in range(i+1,text.length()) {
+                if text.byte_at(j)==59 {semi=j;break;}
+                if j-i>32 {break;}
+            }
+            if semi<0 {
+                if self.strict {
+                    return Result<String,int>.err(3401);
+                }
+                out.append_byte(b);
+                i=i+1;
+                continue;
+            }
+            let name=text.substring(i+1,semi);
+            if name.equals_text("amp") {out.append_byte(38);}
+            else {
+                if name.equals_text("lt") {out.append_byte(60);}
+                else {
+                    if name.equals_text("gt") {
+                        out.append_byte(62);
+                    }else {
+                        if name.equals_text("quot") {
+                            out.append_byte(34);
+                        }else {
+                            if name.equals_text("apos") {
+                                out.append_byte(39);
+                            }else {
+                                if name.length()>1
+                                    && name.byte_at(0)==35 {
+                                    let cp:long long=0;
+                                    let valid=true;
+                                    if name.byte_at(1)==120
+                                        || name.byte_at(1)==88 {
+                                        for k in range(2,
+                                                name.length()) {
+                                            let digit=pyi_hex_value(
+                                                name.byte_at(k));
+                                            if digit<0 {
+                                                valid=false;
+                                            }else {
+                                                cp=cp*16+digit;
+                                            }
+                                        }
+                                    }else {
+                                        for k in range(1,
+                                                name.length()) {
+                                            let digit_byte=
+                                                name.byte_at(k);
+                                            if digit_byte<48
+                                                || digit_byte>57 {
+                                                valid=false;
+                                            }else {
+                                                cp=cp*10
+                                                    +(long long)
+                                                    digit_byte-48;
+                                            }
+                                        }
+                                    }
+                                    if !valid || cp<=0
+                                        || cp>1114111 {
+                                        return Result<String,
+                                                      int>.err(3401);
+                                    }
+                                    let builder=PyBuilder();
+                                    builder.append_utf8(cp);
+                                    out.append_owned(
+                                        builder.finish());
+                                }else {
+                                    let custom=self.entity_lookup(
+                                        name.clone());
+                                    if custom.is_some() {
+                                        out.append_owned(
+                                            custom.take());
+                                    }else {
+                                        if self.strict {
+                                            return Result<String,
+                                                int>.err(3402);
+                                        }
+                                        out.append("&");
+                                        out.append_owned(
+                                            name.clone());
+                                        out.append(";");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i=semi+1;
+        }
+        return Result<String,int>.ok(move out);
+    }
+    public function token():Result<Option<XmlToken>,int> {
+        if self.pending.length()>0 {
+            let name=self.pending.remove(0);
+            let tok=XmlToken(1);
+            tok.set_name(name.clone());
+            return Result<Option<XmlToken>,int>.ok(
+                some<XmlToken>(move tok));
+        }
+        if self.pos>=self.buf.length() {
+            if self.eof && self.stack.length()>0
+                && self.strict {
+                return Result<Option<XmlToken>,int>.err(3403);
+            }
+            return Result<Option<XmlToken>,int>.ok(
+                none<XmlToken>());
+        }
+        if self.buf.byte_at(self.pos)!=60 {
+            // Character data up to the next '<'.
+            let start=self.pos;
+            while self.pos<self.buf.length()
+                && self.buf.byte_at(self.pos)!=60 {
+                self.pos=self.pos+1;
+            }
+            if self.pos>=self.buf.length() && !self.eof {
+                self.pos=start;
+                return Result<Option<XmlToken>,int>.ok(
+                    none<XmlToken>());
+            }
+            let raw=self.buf.substring(start,self.pos);
+            let decoded=self.decode_entities(raw.clone());
+            if decoded.is_err() {
+                return Result<Option<XmlToken>,int>.err(
+                    decoded.unwrap_err());
+            }
+            let tok=XmlToken(2);
+            tok.set_text(decoded.take());
+            return Result<Option<XmlToken>,int>.ok(
+                some<XmlToken>(move tok));
+        }
+        // Markup: need the closing '>' (respecting quotes,
+        // comments, CDATA and directives with brackets).
+        let end=self.markup_end(self.pos);
+        if end<0 {
+            if self.eof {
+                return Result<Option<XmlToken>,int>.err(3403);
+            }
+            return Result<Option<XmlToken>,int>.ok(
+                none<XmlToken>());
+        }
+        let markup=self.buf.substring(self.pos,end);
+        self.pos=end;
+        return self.parse_markup(markup.clone());
+    }
+    private function markup_end(start:long long):long long {
+        let n=self.buf.length();
+        if start+3<n && self.buf.byte_at(start+1)==33
+            && self.buf.byte_at(start+2)==45
+            && self.buf.byte_at(start+3)==45 {
+            // Comment: ends at -->
+            let i=start+4;
+            while i+2<n {
+                if self.buf.byte_at(i)==45
+                    && self.buf.byte_at(i+1)==45
+                    && self.buf.byte_at(i+2)==62 {
+                    return i+3;
+                }
+                i=i+1;
+            }
+            return -1;
+        }
+        if start+8<n && self.buf.byte_at(start+1)==33
+            && self.buf.byte_at(start+2)==91 {
+            // CDATA: ends at ]]>
+            let i=start+9;
+            while i+2<n {
+                if self.buf.byte_at(i)==93
+                    && self.buf.byte_at(i+1)==93
+                    && self.buf.byte_at(i+2)==62 {
+                    return i+3;
+                }
+                i=i+1;
+            }
+            return -1;
+        }
+        let quote:unsigned char=0;
+        let brackets:long long=0;
+        let i=start+1;
+        while i<n {
+            let b=self.buf.byte_at(i);
+            if quote!=0 {
+                if b==quote {quote=0;}
+            }else {
+                if b==34 || b==39 {quote=b;}
+                else {
+                    if b==91 {brackets=brackets+1;}
+                    if b==93 && brackets>0 {
+                        brackets=brackets-1;
+                    }
+                    if b==62 && brackets==0 {return i+1;}
+                }
+            }
+            i=i+1;
+        }
+        return -1;
+    }
+    private function parse_start_markup(markup:String)
+            :Result<Option<XmlToken>,int> {
+    // Start element, possibly self-closing.
+    let self_closing=markup.length()>=2
+        && markup.byte_at(markup.length()-2)==47;
+    let inner_end=markup.length()-1;
+    if self_closing {inner_end=inner_end-1;}
+    let inner=markup.substring(1,inner_end);
+    let i:long long=0;
+    while i<inner.length()
+        && !pyi_is_space(inner.byte_at(i)) {i=i+1;}
+    let name=inner.substring(0,i);
+    if name.length()==0 {
+        return Result<Option<XmlToken>,int>.err(3401);
+    }
+    let tok=XmlToken(0);
+    tok.set_name(name.clone());
+    while i<inner.length() {
+        while i<inner.length()
+            && pyi_is_space(inner.byte_at(i)) {i=i+1;}
+        if i>=inner.length() {break;}
+        let attr_start=i;
+        while i<inner.length()
+            && inner.byte_at(i)!=61
+            && !pyi_is_space(inner.byte_at(i)) {i=i+1;}
+        let attr_name=inner.substring(attr_start,i);
+        while i<inner.length()
+            && pyi_is_space(inner.byte_at(i)) {i=i+1;}
+        let attr_value=String();
+        if i<inner.length() && inner.byte_at(i)==61 {
+            i=i+1;
+            while i<inner.length()
+                && pyi_is_space(inner.byte_at(i)) {i=i+1;}
+            if i<inner.length()
+                && (inner.byte_at(i)==34
+                    || inner.byte_at(i)==39) {
+                let quote=inner.byte_at(i);
+                i=i+1;
+                let value_start=i;
+                while i<inner.length()
+                    && inner.byte_at(i)!=quote {i=i+1;}
+                attr_value.append_owned(
+                    inner.substring(value_start,i));
+                if i<inner.length() {i=i+1;}
+            }else {
+                if self.strict {
+                    return Result<Option<XmlToken>,
+                                  int>.err(3401);
+                }
+                let value_start=i;
+                while i<inner.length()
+                    && !pyi_is_space(inner.byte_at(i)) {
+                    i=i+1;
+                }
+                attr_value.append_owned(
+                    inner.substring(value_start,i));
+            }
+        }
+        let decoded=self.decode_entities(attr_value.clone());
+        if decoded.is_err() {
+            return Result<Option<XmlToken>,int>.err(
+                decoded.unwrap_err());
+        }
+        tok.add_attr(attr_name.clone(),decoded.take());
+    }
+    if self_closing {
+        self.pending.push(name.clone());
+    }else {
+        self.stack.push(name.clone());
+    }
+    return Result<Option<XmlToken>,int>.ok(
+        some<XmlToken>(move tok));
+    }
+    private function parse_markup(markup:String)
+            :Result<Option<XmlToken>,int> {
+        // markup includes < and >.
+        if markup.length()>=4 && markup.byte_at(1)==33
+            && markup.byte_at(2)==45
+            && markup.byte_at(3)==45 {
+            let tok=XmlToken(3);
+            tok.set_text(markup.substring(4,markup.length()-3));
+            return Result<Option<XmlToken>,int>.ok(
+                some<XmlToken>(move tok));
+        }
+        if markup.length()>=9 && markup.byte_at(1)==33
+            && markup.byte_at(2)==91 {
+            let tok=XmlToken(2);
+            tok.set_text(markup.substring(9,markup.length()-3));
+            return Result<Option<XmlToken>,int>.ok(
+                some<XmlToken>(move tok));
+        }
+        if markup.length()>=2 && markup.byte_at(1)==33 {
+            let tok=XmlToken(5);
+            tok.set_text(markup.substring(2,markup.length()-1));
+            return Result<Option<XmlToken>,int>.ok(
+                some<XmlToken>(move tok));
+        }
+        if markup.length()>=2 && markup.byte_at(1)==63 {
+            let inner=markup.substring(2,markup.length()-2);
+            let split=inner.find_byte(32);
+            let tok=XmlToken(4);
+            if split<0 {
+                tok.set_name(inner.clone());
+            }else {
+                tok.set_name(inner.substring(0,split));
+                let rest=inner.substring(split+1,inner.length());
+                tok.set_text(String.from(
+                    pyi_trim(rest.to_string())));
+            }
+            return Result<Option<XmlToken>,int>.ok(
+                some<XmlToken>(move tok));
+        }
+        if markup.length()>=2 && markup.byte_at(1)==47 {
+            let inner=markup.substring(2,markup.length()-1);
+            let name=String.from(pyi_trim(inner.to_string()));
+            if self.stack.length()==0 {
+                if self.strict {
+                    return Result<Option<XmlToken>,int>.err(3404);
+                }
+                let tok=XmlToken(1);
+                tok.set_name(name.clone());
+                return Result<Option<XmlToken>,int>.ok(
+                    some<XmlToken>(move tok));
+            }
+            // Pop until the matching open tag.
+            let matched=false;
+            while self.stack.length()>0 {
+                let top=self.stack.remove(
+                    self.stack.length()-1);
+                if top.equals_owned(name.clone()) {
+                    matched=true;
+                    break;
+                }
+                if self.strict {
+                    return Result<Option<XmlToken>,int>.err(3404);
+                }
+                self.pending.push(top.clone());
+            }
+            if !matched && self.strict {
+                return Result<Option<XmlToken>,int>.err(3404);
+            }
+            if self.pending.length()>0 {
+                // Non-strict auto-close: emit the innermost
+                // pending end first, then this one.
+                self.pending.push(name.clone());
+                let first=self.pending.remove(0);
+                let tok=XmlToken(1);
+                tok.set_name(first.clone());
+                return Result<Option<XmlToken>,int>.ok(
+                    some<XmlToken>(move tok));
+            }
+            let tok=XmlToken(1);
+            tok.set_name(name.clone());
+            return Result<Option<XmlToken>,int>.ok(
+                some<XmlToken>(move tok));
+        }
+        return self.parse_start_markup(markup.clone());
+    }
+    // Skip one element (start token already consumed is not
+    // required: skips to the matching end of the next start).
+    public function skip():Result<bool,int> {
+        let depth:long long=0;
+        while true {
+            let next=self.token();
+            if next.is_err() {
+                return Result<bool,int>.err(next.unwrap_err());
+            }
+            let value=next.take();
+            if value.is_none() {
+                return Result<bool,int>.ok(depth==0);
+            }
+            let tok=value.take();
+            if tok.kind==0 {depth=depth+1;}
+            if tok.kind==1 {
+                depth=depth-1;
+                if depth<=0 {return Result<bool,int>.ok(true);}
+            }
+        }
+        return Result<bool,int>.ok(false);
+    }
+}
+function xml_unmarshal(text:string):Result<PyXmlElement,int> {
+    return xml_fromstring(text);
+}

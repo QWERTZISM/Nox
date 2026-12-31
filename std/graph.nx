@@ -1,0 +1,861 @@
+// SPDX-License-Identifier: MIT
+// Graph algorithms (item 13 tranche D, Blood graph
+// row; clean-room Nox design, Blood not executed).
+// The matrix said keep it tiny: one adjacency graph
+// over dense long long node ids 0..node_count-1 with
+// the traversals and shortest paths compiler/tooling
+// code actually reaches for.
+//
+// Representation, labelled: a flat edge list
+// (from/to/weight parallel vectors), so neighbors(u)
+// scans all edges -- O(E) per query, BFS/DFS
+// O(V*E), Dijkstra O(V^2 + V*E) with a plain
+// selection loop instead of a heap. That is the
+// deliberate tiny-module trade; it is exact and
+// deterministic at tooling scale (caps below), and
+// a CSR/heap version would be a different module.
+// Neighbor order is edge insertion order everywhere
+// (parallel edges and self-loops are kept as added;
+// traversals visit each node once, so parallels do
+// not duplicate visits). Undirected edges are stored
+// once and matched in both directions; a self-loop
+// in an undirected graph contributes 2 to degree,
+// the usual convention.
+//
+// Determinism rules (the differential oracle relies
+// on them): BFS marks on enqueue and expands
+// neighbors in insertion order; DFS is iterative
+// preorder identical to recursive DFS in insertion
+// order, dfs_postorder its finishing order;
+// Dijkstra selects the unvisited node with smallest
+// distance, ties by smallest id, relaxes in
+// insertion order and only on strict improvement,
+// so parents are first-found; topo_sort is Kahn
+// choosing the smallest ready id each step;
+// components are numbered in scan order of their
+// first unassigned node; SCC is Kosaraju (finishing
+// order on the graph, then flood on the transpose)
+// with component ids assigned in that discovery
+// order. Distances use -1 for unreachable.
+//
+// Weights are long long and must be >= 0 (err 3):
+// Dijkstra is the only weighted algorithm here and
+// negative weights would silently break it, so they
+// are rejected at insertion instead of at query
+// time. add_edge is weight 1. Errors are must-use
+// Result err codes: 1 node id out of range, 2 cycle
+// (topo_sort), 3 negative weight, 4 operation needs
+// a directed graph, 5 cap exceeded (node cap
+// graph_max_nodes(), edge cap graph_max_edges()).
+// has_cycle: directed by DFS colours, undirected by
+// DFS with parent-edge tracking, so a parallel edge
+// or a self-loop is a cycle in both modes. Not
+// thread-safe; share via std/sync.nx. Remainder,
+// labelled: no node/edge payloads or labels (keep a
+// side vector indexed by id), no Bellman-Ford or
+// negative weights, no MST/flow/matching, no
+// incremental updates beyond add/remove_edge, and
+// no graph file formats.
+import "outcome.nx";
+import "vector.nx";
+
+function graph_max_nodes():long long {return 1000000;}
+function graph_max_edges():long long {return 4000000;}
+
+class Graph {
+    private let directed:bool;
+    private let nodes:long long;
+    private let froms:Vector<long long>;
+    private let tos:Vector<long long>;
+    private let weights:Vector<long long>;
+    public constructor(directed:bool) {
+        self.directed=directed;
+        self.nodes=0;
+        self.froms=Vector<long long>();
+        self.tos=Vector<long long>();
+        self.weights=Vector<long long>();
+    }
+    public static function directed_graph():Graph {
+        return Graph(true);
+    }
+    public static function undirected_graph():Graph {
+        return Graph(false);
+    }
+    public const function is_directed():bool {
+        return self.directed;
+    }
+    public const function node_count():long long {
+        return self.nodes;
+    }
+    public const function edge_count():long long {
+        return self.froms.length();
+    }
+    public const function is_empty():bool {
+        return self.nodes==0;
+    }
+    private const function valid(node:long long):bool {
+        return node>=0 && node<self.nodes;
+    }
+    // New node id, or -1 at the cap.
+    public function add_node():long long {
+        if self.nodes>=graph_max_nodes() {return 0-1;}
+        let id=self.nodes;
+        self.nodes=self.nodes+1;
+        return id;
+    }
+    public function add_nodes(count:long long)
+            :Result<long long,int> {
+        if count<0 || self.nodes+count
+                >graph_max_nodes() {
+            return Result<long long,int>.err(5);
+        }
+        let first=self.nodes;
+        self.nodes=self.nodes+count;
+        return Result<long long,int>.ok(first);
+    }
+    public function add_weighted_edge(from:long long,
+            to:long long,weight:long long)
+            :Result<bool,int> {
+        if !self.valid(from) || !self.valid(to) {
+            return Result<bool,int>.err(1);
+        }
+        if weight<0 {return Result<bool,int>.err(3);}
+        if self.froms.length()>=graph_max_edges() {
+            return Result<bool,int>.err(5);
+        }
+        self.froms.push(from);
+        self.tos.push(to);
+        self.weights.push(weight);
+        return Result<bool,int>.ok(true);
+    }
+    public function add_edge(from:long long,to:long long)
+            :Result<bool,int> {
+        return self.add_weighted_edge(from,to,1);
+    }
+    // Remove the first matching edge (either direction
+    // when undirected); true when one was removed.
+    public function remove_edge(from:long long,
+            to:long long):bool {
+        for i in range(0,self.froms.length()) {
+            let f=self.froms.at(i);
+            let t=self.tos.at(i);
+            if (f==from && t==to) || (!self.directed
+                    && f==to && t==from) {
+                let a=self.froms.remove(i);
+                let b=self.tos.remove(i);
+                let c=self.weights.remove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+    public function clear_edges():void {
+        self.froms.clear();
+        self.tos.clear();
+        self.weights.clear();
+    }
+    public const function has_edge(from:long long,
+            to:long long):bool {
+        for i in range(0,self.froms.length()) {
+            let f=self.froms.at(i);
+            let t=self.tos.at(i);
+            if f==from && t==to {return true;}
+            if !self.directed && f==to && t==from {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Smallest weight among parallel from->to edges,
+    // or none.
+    public const function edge_weight(from:long long,
+            to:long long):Option<long long> {
+        let best:long long=0-1;
+        for i in range(0,self.froms.length()) {
+            let f=self.froms.at(i);
+            let t=self.tos.at(i);
+            if (f==from && t==to) || (!self.directed
+                    && f==to && t==from) {
+                if best<0 || self.weights.at(i)<best {
+                    best=self.weights.at(i);
+                }
+            }
+        }
+        if best<0 {return none<long long>();}
+        return some<long long>(best);
+    }
+    // Out-neighbors in insertion order, parallels
+    // included (one entry per edge).
+    public const function neighbors(node:long long)
+            :Result<Vector<long long>,int> {
+        if !self.valid(node) {
+            return Result<Vector<long long>,int>.err(1);
+        }
+        let out=Vector<long long>();
+        for i in range(0,self.froms.length()) {
+            if self.froms.at(i)==node {
+                out.push(self.tos.at(i));
+            } else {
+                if !self.directed
+                        && self.tos.at(i)==node {
+                    out.push(self.froms.at(i));
+                }
+            }
+        }
+        return Result<Vector<long long>,int>.ok(
+            move out);
+    }
+    public const function out_degree(node:long long)
+            :Result<long long,int> {
+        let r=self.neighbors(node);
+        if r.is_err() {
+            return Result<long long,int>.err(
+                r.unwrap_err());
+        }
+        let ns=r.take();
+        return Result<long long,int>.ok(ns.length());
+    }
+    public const function in_degree(node:long long)
+            :Result<long long,int> {
+        if !self.valid(node) {
+            return Result<long long,int>.err(1);
+        }
+        if !self.directed {
+            return self.degree(node);
+        }
+        let count:long long=0;
+        for i in range(0,self.tos.length()) {
+            if self.tos.at(i)==node {
+                count=count+1;
+            }
+        }
+        return Result<long long,int>.ok(count);
+    }
+    // Undirected degree (self-loop counts 2); for a
+    // directed graph, in+out.
+    public const function degree(node:long long)
+            :Result<long long,int> {
+        if !self.valid(node) {
+            return Result<long long,int>.err(1);
+        }
+        let count:long long=0;
+        for i in range(0,self.froms.length()) {
+            let f=self.froms.at(i);
+            let t=self.tos.at(i);
+            if f==node && t==node {
+                count=count+2;
+            } else {
+                if f==node || t==node {
+                    count=count+1;
+                }
+            }
+        }
+        return Result<long long,int>.ok(count);
+    }
+    // Edge i as (from,to,weight) via three accessors.
+    public const function edge_from(i:long long)
+            :Option<long long> {
+        if i<0 || i>=self.froms.length() {
+            return none<long long>();
+        }
+        return some<long long>(self.froms.at(i));
+    }
+    public const function edge_to(i:long long)
+            :Option<long long> {
+        if i<0 || i>=self.tos.length() {
+            return none<long long>();
+        }
+        return some<long long>(self.tos.at(i));
+    }
+    public const function edge_weight_at(i:long long)
+            :Option<long long> {
+        if i<0 || i>=self.weights.length() {
+            return none<long long>();
+        }
+        return some<long long>(self.weights.at(i));
+    }
+    public const function clone():Graph {
+        let out=Graph(self.directed);
+        out.nodes=self.nodes;
+        for i in range(0,self.froms.length()) {
+            out.froms.push(self.froms.at(i));
+            out.tos.push(self.tos.at(i));
+            out.weights.push(self.weights.at(i));
+        }
+        return move out;
+    }
+    // All edges reversed; undirected graphs transpose
+    // to themselves (same stored edges).
+    public const function transpose():Graph {
+        let out=Graph(self.directed);
+        out.nodes=self.nodes;
+        for i in range(0,self.froms.length()) {
+            if self.directed {
+                out.froms.push(self.tos.at(i));
+                out.tos.push(self.froms.at(i));
+            } else {
+                out.froms.push(self.froms.at(i));
+                out.tos.push(self.tos.at(i));
+            }
+            out.weights.push(self.weights.at(i));
+        }
+        return move out;
+    }
+
+    // ---- traversals ----
+
+    private const function bfs_inner(start:long long)
+            :Vector<long long> {
+        let order=Vector<long long>();
+        let queue=Vector<long long>();
+        let seen=Vector<bool>();
+        for i in range(0,self.nodes) {seen.push(false);}
+        seen.set(start,true);
+        queue.push(start);
+        let head:long long=0;
+        while head<queue.length() {
+            let u=queue.at(head);
+            head=head+1;
+            order.push(u);
+            let ns_r=self.neighbors(u);
+            let ns=ns_r.take();
+            for i in range(0,ns.length()) {
+                let v=ns.at(i);
+                if !seen.at(v) {
+                    seen.set(v,true);
+                    queue.push(v);
+                }
+            }
+        }
+        return move order;
+    }
+    public const function bfs(start:long long)
+            :Result<Vector<long long>,int> {
+        if !self.valid(start) {
+            return Result<Vector<long long>,int>.err(1);
+        }
+        return Result<Vector<long long>,int>.ok(
+            self.bfs_inner(start));
+    }
+    // Hop distances from start, -1 unreachable.
+    public const function bfs_distances(start:long long)
+            :Result<Vector<long long>,int> {
+        if !self.valid(start) {
+            return Result<Vector<long long>,int>.err(1);
+        }
+        let dist=Vector<long long>();
+        for i in range(0,self.nodes) {dist.push(0-1);}
+        let queue=Vector<long long>();
+        dist.set(start,0);
+        queue.push(start);
+        let head:long long=0;
+        while head<queue.length() {
+            let u=queue.at(head);
+            head=head+1;
+            let ns_r=self.neighbors(u);
+            let ns=ns_r.take();
+            for i in range(0,ns.length()) {
+                let v=ns.at(i);
+                if dist.at(v)<0 {
+                    dist.set(v,dist.at(u)+1);
+                    queue.push(v);
+                }
+            }
+        }
+        return Result<Vector<long long>,int>.ok(
+            move dist);
+    }
+    // Iterative DFS, recursive-equivalent preorder.
+    // When postorder is true the finishing order is
+    // returned instead.
+    private const function dfs_inner(start:long long,
+            want_post:bool):Vector<long long> {
+        let order=Vector<long long>();
+        let seen=Vector<bool>();
+        for i in range(0,self.nodes) {seen.push(false);}
+        // Stack of (node, next neighbor index); -1
+        // index marks first sight for preorder.
+        let stack=Vector<long long>();
+        let cursor=Vector<long long>();
+        seen.set(start,true);
+        stack.push(start);
+        cursor.push(0-1);
+        while stack.length()>0 {
+            let top=stack.length()-1;
+            let u=stack.at(top);
+            if cursor.at(top)<0 {
+                if !want_post {order.push(u);}
+                cursor.set(top,0);
+            }
+            let ns_r=self.neighbors(u);
+            let ns=ns_r.take();
+            let advanced=false;
+            while cursor.at(top)<ns.length() {
+                let v=ns.at(cursor.at(top));
+                cursor.set(top,cursor.at(top)+1);
+                if !seen.at(v) {
+                    seen.set(v,true);
+                    stack.push(v);
+                    cursor.push(0-1);
+                    advanced=true;
+                    break;
+                }
+            }
+            if !advanced {
+                if want_post {order.push(u);}
+                let a=stack.pop();
+                let b=cursor.pop();
+            }
+        }
+        return move order;
+    }
+    public const function dfs(start:long long)
+            :Result<Vector<long long>,int> {
+        if !self.valid(start) {
+            return Result<Vector<long long>,int>.err(1);
+        }
+        return Result<Vector<long long>,int>.ok(
+            self.dfs_inner(start,false));
+    }
+    public const function dfs_postorder(start:long long)
+            :Result<Vector<long long>,int> {
+        if !self.valid(start) {
+            return Result<Vector<long long>,int>.err(1);
+        }
+        return Result<Vector<long long>,int>.ok(
+            self.dfs_inner(start,true));
+    }
+    public const function reachable(from:long long,
+            to:long long):Result<bool,int> {
+        if !self.valid(from) || !self.valid(to) {
+            return Result<bool,int>.err(1);
+        }
+        let dist_r=self.bfs_distances(from);
+        let dist=dist_r.take();
+        return Result<bool,int>.ok(dist.at(to)>=0);
+    }
+    // Unweighted shortest path, empty when unreachable.
+    public const function shortest_path(from:long long,
+            to:long long)
+            :Result<Vector<long long>,int> {
+        if !self.valid(from) || !self.valid(to) {
+            return Result<Vector<long long>,int>.err(1);
+        }
+        let parent=Vector<long long>();
+        let dist=Vector<long long>();
+        for i in range(0,self.nodes) {
+            parent.push(0-1);dist.push(0-1);
+        }
+        let queue=Vector<long long>();
+        dist.set(from,0);
+        queue.push(from);
+        let head:long long=0;
+        while head<queue.length() {
+            let u=queue.at(head);
+            head=head+1;
+            if u==to {break;}
+            let ns_r=self.neighbors(u);
+            let ns=ns_r.take();
+            for i in range(0,ns.length()) {
+                let v=ns.at(i);
+                if dist.at(v)<0 {
+                    dist.set(v,dist.at(u)+1);
+                    parent.set(v,u);
+                    queue.push(v);
+                }
+            }
+        }
+        let path=Vector<long long>();
+        if dist.at(to)<0 {
+            return Result<Vector<long long>,int>.ok(
+                move path);
+        }
+        let cur=to;
+        while cur>=0 {
+            path.push(cur);
+            if cur==from {break;}
+            cur=parent.at(cur);
+        }
+        path.reverse();
+        return Result<Vector<long long>,int>.ok(
+            move path);
+    }
+
+    // ---- Dijkstra ----
+
+    private const function dijkstra_inner(
+            start:long long):Vector<long long> {
+        let dist=Vector<long long>();
+        let done=Vector<bool>();
+        for i in range(0,self.nodes) {
+            dist.push(0-1);done.push(false);
+        }
+        dist.set(start,0);
+        for step in range(0,self.nodes) {
+            let u:long long=0-1;
+            for i in range(0,self.nodes) {
+                if done.at(i) || dist.at(i)<0 {
+                    continue;
+                }
+                if u<0 || dist.at(i)<dist.at(u) {
+                    u=i;
+                }
+            }
+            if u<0 {break;}
+            done.set(u,true);
+            for i in range(0,self.froms.length()) {
+                let v:long long=0-1;
+                if self.froms.at(i)==u {
+                    v=self.tos.at(i);
+                } else {
+                    if !self.directed
+                            && self.tos.at(i)==u {
+                        v=self.froms.at(i);
+                    }
+                }
+                if v<0 || done.at(v) {continue;}
+                let cand=dist.at(u)+self.weights.at(i);
+                if dist.at(v)<0 || cand<dist.at(v) {
+                    dist.set(v,cand);
+                }
+            }
+        }
+        return move dist;
+    }
+    public const function dijkstra(start:long long)
+            :Result<Vector<long long>,int> {
+        if !self.valid(start) {
+            return Result<Vector<long long>,int>.err(1);
+        }
+        return Result<Vector<long long>,int>.ok(
+            self.dijkstra_inner(start));
+    }
+    // Weighted shortest path, empty when unreachable.
+    // Same selection/relaxation order as dijkstra(),
+    // with parents recorded on strict improvement.
+    public const function dijkstra_path(from:long long,
+            to:long long)
+            :Result<Vector<long long>,int> {
+        if !self.valid(from) || !self.valid(to) {
+            return Result<Vector<long long>,int>.err(1);
+        }
+        let dist=Vector<long long>();
+        let parent=Vector<long long>();
+        let done=Vector<bool>();
+        for i in range(0,self.nodes) {
+            dist.push(0-1);parent.push(0-1);
+            done.push(false);
+        }
+        dist.set(from,0);
+        for step in range(0,self.nodes) {
+            let u:long long=0-1;
+            for i in range(0,self.nodes) {
+                if done.at(i) || dist.at(i)<0 {
+                    continue;
+                }
+                if u<0 || dist.at(i)<dist.at(u) {
+                    u=i;
+                }
+            }
+            if u<0 {break;}
+            done.set(u,true);
+            if u==to {break;}
+            for i in range(0,self.froms.length()) {
+                let v:long long=0-1;
+                if self.froms.at(i)==u {
+                    v=self.tos.at(i);
+                } else {
+                    if !self.directed
+                            && self.tos.at(i)==u {
+                        v=self.froms.at(i);
+                    }
+                }
+                if v<0 || done.at(v) {continue;}
+                let cand=dist.at(u)+self.weights.at(i);
+                if dist.at(v)<0 || cand<dist.at(v) {
+                    dist.set(v,cand);
+                    parent.set(v,u);
+                }
+            }
+        }
+        let path=Vector<long long>();
+        if dist.at(to)<0 {
+            return Result<Vector<long long>,int>.ok(
+                move path);
+        }
+        let cur=to;
+        while cur>=0 {
+            path.push(cur);
+            if cur==from {break;}
+            cur=parent.at(cur);
+        }
+        path.reverse();
+        return Result<Vector<long long>,int>.ok(
+            move path);
+    }
+
+    // ---- cycles, topo, components, SCC ----
+
+    public const function has_cycle():bool {
+        if self.directed {
+            // 0 unvisited, 1 on stack, 2 finished.
+            let color=Vector<long long>();
+            for i in range(0,self.nodes) {
+                color.push(0);
+            }
+            for s in range(0,self.nodes) {
+                if color.at(s)!=0 {continue;}
+                let stack=Vector<long long>();
+                let cursor=Vector<long long>();
+                color.set(s,1);
+                stack.push(s);
+                cursor.push(0);
+                while stack.length()>0 {
+                    let top=stack.length()-1;
+                    let u=stack.at(top);
+                    let ns_r=self.neighbors(u);
+                    let ns=ns_r.take();
+                    let advanced=false;
+                    while cursor.at(top)<ns.length() {
+                        let v=ns.at(cursor.at(top));
+                        cursor.set(top,
+                            cursor.at(top)+1);
+                        if color.at(v)==1 {
+                            return true;
+                        }
+                        if color.at(v)==0 {
+                            color.set(v,1);
+                            stack.push(v);
+                            cursor.push(0);
+                            advanced=true;
+                            break;
+                        }
+                    }
+                    if !advanced {
+                        color.set(u,2);
+                        let a=stack.pop();
+                        let b=cursor.pop();
+                    }
+                }
+            }
+            return false;
+        }
+        // Undirected: DFS tracking the parent edge id,
+        // so parallel edges and self-loops are cycles.
+        let seen=Vector<bool>();
+        for i in range(0,self.nodes) {seen.push(false);}
+        for s in range(0,self.nodes) {
+            if seen.at(s) {continue;}
+            seen.set(s,true);
+            let stack=Vector<long long>();
+            let parent_edge=Vector<long long>();
+            let cursor=Vector<long long>();
+            stack.push(s);
+            parent_edge.push(0-1);
+            cursor.push(0);
+            while stack.length()>0 {
+                let top=stack.length()-1;
+                let u=stack.at(top);
+                let advanced=false;
+                while cursor.at(top)
+                        <self.froms.length() {
+                    let ei=cursor.at(top);
+                    cursor.set(top,ei+1);
+                    if ei==parent_edge.at(top) {
+                        continue;
+                    }
+                    let f=self.froms.at(ei);
+                    let t=self.tos.at(ei);
+                    let v:long long=0-1;
+                    if f==u {v=t;}
+                    if t==u && f!=u {v=f;}
+                    if f==u && t==u {return true;}
+                    if v<0 {continue;}
+                    if seen.at(v) {return true;}
+                    seen.set(v,true);
+                    stack.push(v);
+                    parent_edge.push(ei);
+                    cursor.push(0);
+                    advanced=true;
+                    break;
+                }
+                if !advanced {
+                    let a=stack.pop();
+                    let b=parent_edge.pop();
+                    let c=cursor.pop();
+                }
+            }
+        }
+        return false;
+    }
+    public const function is_dag():bool {
+        return self.directed && !self.has_cycle();
+    }
+    // Kahn, smallest ready id first. Err 4 when
+    // undirected, err 2 on a cycle.
+    public const function topo_sort()
+            :Result<Vector<long long>,int> {
+        if !self.directed {
+            return Result<Vector<long long>,int>.err(4);
+        }
+        let indeg=Vector<long long>();
+        for i in range(0,self.nodes) {indeg.push(0);}
+        for i in range(0,self.tos.length()) {
+            let t=self.tos.at(i);
+            indeg.set(t,indeg.at(t)+1);
+        }
+        let taken=Vector<bool>();
+        for i in range(0,self.nodes) {taken.push(false);}
+        let out=Vector<long long>();
+        for step in range(0,self.nodes) {
+            let u:long long=0-1;
+            for i in range(0,self.nodes) {
+                if !taken.at(i) && indeg.at(i)==0 {
+                    u=i;break;
+                }
+            }
+            if u<0 {
+                return Result<Vector<long long>,int>
+                    .err(2);
+            }
+            taken.set(u,true);
+            out.push(u);
+            let ns_r=self.neighbors(u);
+            let ns=ns_r.take();
+            for i in range(0,ns.length()) {
+                let v=ns.at(i);
+                indeg.set(v,indeg.at(v)-1);
+            }
+        }
+        return Result<Vector<long long>,int>.ok(
+            move out);
+    }
+    // Weakly connected components (direction ignored),
+    // component id per node in scan order.
+    public const function connected_components()
+            :Vector<long long> {
+        let comp=Vector<long long>();
+        for i in range(0,self.nodes) {comp.push(0-1);}
+        let next_id:long long=0;
+        for s in range(0,self.nodes) {
+            if comp.at(s)>=0 {continue;}
+            let queue=Vector<long long>();
+            comp.set(s,next_id);
+            queue.push(s);
+            let head:long long=0;
+            while head<queue.length() {
+                let u=queue.at(head);
+                head=head+1;
+                for i in range(0,self.froms.length()) {
+                    let f=self.froms.at(i);
+                    let t=self.tos.at(i);
+                    let v:long long=0-1;
+                    if f==u {v=t;}
+                    if t==u {v=f;}
+                    if v>=0 && comp.at(v)<0 {
+                        comp.set(v,next_id);
+                        queue.push(v);
+                    }
+                }
+            }
+            next_id=next_id+1;
+        }
+        return move comp;
+    }
+    public const function component_count():long long {
+        let comp=self.connected_components();
+        let best:long long=0;
+        for i in range(0,comp.length()) {
+            if comp.at(i)+1>best {best=comp.at(i)+1;}
+        }
+        return best;
+    }
+    public const function is_connected():bool {
+        return self.nodes<=1
+            || self.component_count()==1;
+    }
+    // Strongly connected components (Kosaraju),
+    // component id per node. Undirected graphs get
+    // their connected components.
+    public const function scc():Vector<long long> {
+        if !self.directed {
+            return self.connected_components();
+        }
+        // Finishing order over all nodes.
+        let seen=Vector<bool>();
+        for i in range(0,self.nodes) {seen.push(false);}
+        let finish=Vector<long long>();
+        for s in range(0,self.nodes) {
+            if seen.at(s) {continue;}
+            let stack=Vector<long long>();
+            let cursor=Vector<long long>();
+            seen.set(s,true);
+            stack.push(s);
+            cursor.push(0);
+            while stack.length()>0 {
+                let top=stack.length()-1;
+                let u=stack.at(top);
+                let ns_r=self.neighbors(u);
+                let ns=ns_r.take();
+                let advanced=false;
+                while cursor.at(top)<ns.length() {
+                    let v=ns.at(cursor.at(top));
+                    cursor.set(top,cursor.at(top)+1);
+                    if !seen.at(v) {
+                        seen.set(v,true);
+                        stack.push(v);
+                        cursor.push(0);
+                        advanced=true;
+                        break;
+                    }
+                }
+                if !advanced {
+                    finish.push(u);
+                    let a=stack.pop();
+                    let b=cursor.pop();
+                }
+            }
+        }
+        let rev=self.transpose();
+        let comp=Vector<long long>();
+        for i in range(0,self.nodes) {comp.push(0-1);}
+        let next_id:long long=0;
+        let idx=finish.length()-1;
+        while idx>=0 {
+            let s=finish.at(idx);
+            idx=idx-1;
+            if comp.at(s)>=0 {continue;}
+            let queue=Vector<long long>();
+            comp.set(s,next_id);
+            queue.push(s);
+            let head:long long=0;
+            while head<queue.length() {
+                let u=queue.at(head);
+                head=head+1;
+                let ns_r=rev.neighbors(u);
+                let ns=ns_r.take();
+                for i in range(0,ns.length()) {
+                    let v=ns.at(i);
+                    if comp.at(v)<0 {
+                        comp.set(v,next_id);
+                        queue.push(v);
+                    }
+                }
+            }
+            next_id=next_id+1;
+        }
+        return move comp;
+    }
+    public const function scc_count():long long {
+        let comp=self.scc();
+        let best:long long=0;
+        for i in range(0,comp.length()) {
+            if comp.at(i)+1>best {best=comp.at(i)+1;}
+        }
+        return best;
+    }
+    public const function is_strongly_connected()
+            :bool {
+        return self.nodes<=1 || self.scc_count()==1;
+    }
+}

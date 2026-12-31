@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: MIT
+// Python threading module (0.67 tier 2) subset on pthread seam
+// primitives. Nox has no closures: a Thread target is a plain
+// function receiving one long long index (into caller statics),
+// documented divergence from Thread(target, args). Lock/RLock/
+// Event/Semaphore/BoundedSemaphore/Condition have Python
+// semantics incl. timeouts; releasing an unheld Lock is err 1
+// (RuntimeError) instead of aborting. Remainder: Barrier, Timer,
+// local(), excepthook, daemon exit semantics (daemon flag is
+// recorded; threads are joined by join()/destructor, so a live
+// daemon still blocks destruction — documented).
+import "seam.nx";
+import "time.nx";
+
+class PyThread {
+    private let target:PyThreadTarget;
+    private let index:long long;
+    private let name:String;
+    private let daemon_value:bool;
+    private let thread_id:int;
+    private let started:bool;
+    private let joined:bool;
+    public constructor(target:PyThreadTarget,index:long long,
+                       name:string) {
+        self.target=target;
+        self.index=index;
+        self.name=String.from(name);
+        self.daemon_value=false;
+        self.thread_id=-1;
+        self.started=false;
+        self.joined=false;
+    }
+    public function set_daemon(daemon:bool):void {
+        self.daemon_value=daemon;
+    }
+    public const function is_daemon():bool {return self.daemon_value;}
+    public const function get_name():String {return self.name.clone();}
+    public function start():Result<long long,int> {
+        if self.started {return Result<long long,int>.err(1);}
+        let id:int=0;
+        unsafe {id=nx2_thread_start(self.target,self.index);}
+        if id<0 {return Result<long long,int>.err(-id);}
+        self.thread_id=id;
+        self.started=true;
+        return Result<long long,int>.ok(0);
+    }
+    public function is_alive():bool {
+        if !self.started || self.joined {return false;}
+        let r:int=0;
+        unsafe {r=nx2_thread_alive(self.thread_id);}
+        return r==1;
+    }
+    public function join(timeout_ms:long long):Result<long long,int> {
+        if !self.started {return Result<long long,int>.err(1);}
+        if self.joined {return Result<long long,int>.ok(0);}
+        let r:int=0;
+        unsafe {r=nx2_thread_join(self.thread_id,timeout_ms);}
+        if r<0 {return Result<long long,int>.err(-r);}
+        self.joined=true;
+        return Result<long long,int>.ok(0);
+    }
+    public const function ident():long long {
+        return (long long)self.thread_id;
+    }
+    destructor() {
+        if self.started && !self.joined {
+            let _joined=self.join(-1);
+        }
+    }
+}
+function threading_thread(target:PyThreadTarget,index:long long,
+                          name:string):PyThread {
+    return PyThread(target,index,name);
+}
+function threading_current_ident():long long {
+    let value:long long=0;
+    unsafe {value=nx2_thread_ident();}
+    return value;
+}
+function threading_active_count():long long {
+    let value:int=0;
+    unsafe {value=nx2_thread_active();}
+    return (long long)value+1;
+}
+function pyi2_lock_new(recursive:bool):int {
+    let flag:int=0;
+    if recursive {flag=1;}
+    let id:int=0;
+    unsafe {id=nx2_lock_new(flag);}
+    return id;
+}
+function pyi2_event_new():int {
+    let id:int=0;
+    unsafe {id=nx2_event_new();}
+    return id;
+}
+function pyi2_sem_new(value:long long):int {
+    let id:int=0;
+    unsafe {id=nx2_sem_new(value);}
+    return id;
+}
+function pyi2_cond_new():int {
+    let id:int=0;
+    unsafe {id=nx2_cond_new();}
+    return id;
+}
+class PyLock {
+    private let lock_id:int;
+    private let recursive:bool;
+    private let closed:bool;
+    public constructor(recursive:bool) {
+        self.lock_id=pyi2_lock_new(recursive);
+        self.recursive=recursive;
+        self.closed=false;
+    }
+    public const function is_recursive():bool {return self.recursive;}
+    // Internal: seam handle for PyCondition.
+    public const function raw_id():int {return self.lock_id;}
+    public function acquire():Result<long long,int> {
+        return self.acquire_timeout(-1);
+    }
+    public function acquire_timeout(timeout_ms:long long):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_lock_acquire(self.lock_id,timeout_ms);}
+        if r<0 {return Result<long long,int>.err(-r);}
+        return Result<long long,int>.ok(1);
+    }
+    public function acquire_nowait():bool {
+        let r=self.acquire_timeout(0);
+        return r.is_ok();
+    }
+    public function release():Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_lock_release(self.lock_id);}
+        if r<0 {return Result<long long,int>.err(1);}
+        return Result<long long,int>.ok(0);
+    }
+    public function locked():bool {
+        if self.acquire_nowait() {
+            let _released=self.release();
+            return false;
+        }
+        return true;
+    }
+    public function close():void {
+        if !self.closed {
+            self.closed=true;
+            unsafe {nx2_lock_free(self.lock_id);}
+        }
+    }
+    destructor() {self.close();}
+}
+// Interior-mutability handles (0.79): the seam object is
+// synchronized, so the handle is Send+Sync. Moving a PyLock to
+// another thread moves the duty to release/free it exactly once.
+unsafe impl Send for PyLock;
+unsafe impl Sync for PyLock;
+function threading_lock():PyLock {return PyLock(false);}
+function threading_rlock():PyLock {return PyLock(true);}
+class PyEvent {
+    private let event_id:int;
+    private let closed:bool;
+    public constructor() {
+        self.event_id=pyi2_event_new();
+        self.closed=false;
+    }
+    public function set():void {
+        unsafe {nx2_event_set(self.event_id,1);}
+    }
+    public function clear():void {
+        unsafe {nx2_event_set(self.event_id,0);}
+    }
+    public const function is_set():bool {
+        let r:int=0;
+        unsafe {r=nx2_event_is_set(self.event_id);}
+        return r==1;
+    }
+    public function wait(timeout_ms:long long):bool {
+        let r:int=0;
+        unsafe {r=nx2_event_wait(self.event_id,timeout_ms);}
+        return r==0;
+    }
+    public function close():void {
+        if !self.closed {
+            self.closed=true;
+            unsafe {nx2_event_free(self.event_id);}
+        }
+    }
+    destructor() {self.close();}
+}
+unsafe impl Send for PyEvent;
+unsafe impl Sync for PyEvent;
+class PySemaphore {
+    private let sem_id:int;
+    private let bounded:bool;
+    private let maximum:long long;
+    private let current:long long;
+    private let guard:PyLock;
+    private let closed:bool;
+    public constructor(value:long long,bounded:bool) {
+        self.sem_id=pyi2_sem_new(value);
+        self.bounded=bounded;
+        self.maximum=value;
+        self.current=value;
+        self.guard=PyLock(false);
+        self.closed=false;
+    }
+    public function acquire(timeout_ms:long long):bool {
+        let r:int=0;
+        unsafe {r=nx2_sem_acquire(self.sem_id,timeout_ms);}
+        if r!=0 {return false;}
+        let _locked=self.guard.acquire();
+        self.current=self.current-1;
+        let _released=self.guard.release();
+        return true;
+    }
+    public function release():Result<long long,int> {
+        let _locked=self.guard.acquire();
+        if self.bounded && self.current>=self.maximum {
+            let _released=self.guard.release();
+            return Result<long long,int>.err(1);
+        }
+        self.current=self.current+1;
+        let _released=self.guard.release();
+        unsafe {nx2_sem_release(self.sem_id);}
+        return Result<long long,int>.ok(0);
+    }
+    public function close():void {
+        if !self.closed {
+            self.closed=true;
+            unsafe {nx2_sem_free(self.sem_id);}
+        }
+    }
+    destructor() {self.close();}
+}
+unsafe impl Send for PySemaphore;
+unsafe impl Sync for PySemaphore;
+function threading_semaphore(value:long long):PySemaphore {
+    return PySemaphore(value,false);
+}
+function threading_bounded_semaphore(value:long long):PySemaphore {
+    return PySemaphore(value,true);
+}
+class PyCondition {
+    private let cond_id:int;
+    private let lock_value:PyLock;
+    private let closed:bool;
+    public constructor() {
+        self.cond_id=pyi2_cond_new();
+        self.lock_value=PyLock(false);
+        self.closed=false;
+    }
+    public function acquire():Result<long long,int> {
+        return self.lock_value.acquire();
+    }
+    public function release():Result<long long,int> {
+        return self.lock_value.release();
+    }
+    // Caller must hold the condition lock (Python contract).
+    public function wait(timeout_ms:long long):bool {
+        // The seam needs the raw lock id; PyLock exposes it via
+        // the internal accessor below.
+        let r:int=0;
+        unsafe {
+            r=nx2_cond_wait(self.cond_id,
+                            self.lock_value.raw_id(),timeout_ms);
+        }
+        return r==0;
+    }
+    public function notify(count:long long):void {
+        for i in range(0,count) {
+            unsafe {nx2_cond_notify(self.cond_id,0);}
+        }
+    }
+    public function notify_all():void {
+        unsafe {nx2_cond_notify(self.cond_id,1);}
+    }
+    public function close():void {
+        if !self.closed {
+            self.closed=true;
+            unsafe {nx2_cond_free(self.cond_id);}
+        }
+    }
+    destructor() {self.close();}
+}
+unsafe impl Send for PyCondition;
+unsafe impl Sync for PyCondition;

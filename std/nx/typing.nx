@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: MIT
+// Python typing module (stdlib tier 3) runtime subset. Static
+// type checking is the Nox compiler's job; this module provides
+// the runtime pieces Python programs use: type-name tags,
+// isinstance-style checks against tags, parsing/canonicalizing
+// annotation text ("list[int]", "Optional[str]", "int | None",
+// "dict[str, int]", "Union[int, str]", "Literal['a']"), origin/
+// args extraction, cast (identity, as in Python), TypeVar and
+// NewType records. Generic alias objects, get_type_hints over
+// live classes, Protocol/TypedDict runtime checks, and
+// @runtime_checkable are remainder. Errors: Result err 1 =
+// ValueError (malformed annotation) or TypeError (failed runtime
+// check), documented per function.
+import "common.nx";
+
+enum PyTypeTag {
+    Unknown, NoneType, Bool, Int, Float, Str, Bytes,
+    List, Tuple, Dict, Set, FrozenSet, Any, Object
+}
+
+function typing_tag_name(tag:PyTypeTag):string {
+    if tag==PyTypeTag.NoneType {return "NoneType";}
+    if tag==PyTypeTag.Bool {return "bool";}
+    if tag==PyTypeTag.Int {return "int";}
+    if tag==PyTypeTag.Float {return "float";}
+    if tag==PyTypeTag.Str {return "str";}
+    if tag==PyTypeTag.Bytes {return "bytes";}
+    if tag==PyTypeTag.List {return "list";}
+    if tag==PyTypeTag.Tuple {return "tuple";}
+    if tag==PyTypeTag.Dict {return "dict";}
+    if tag==PyTypeTag.Set {return "set";}
+    if tag==PyTypeTag.FrozenSet {return "frozenset";}
+    if tag==PyTypeTag.Any {return "Any";}
+    if tag==PyTypeTag.Object {return "object";}
+    return "unknown";
+}
+function typing_tag_from_name(name:string):Result<PyTypeTag,int> {
+    let trimmed=pyi_trim(name);
+    if trimmed=="None" || trimmed=="NoneType" {
+        return Result<PyTypeTag,int>.ok(PyTypeTag.NoneType);
+    }
+    if trimmed=="bool" {return Result<PyTypeTag,int>.ok(PyTypeTag.Bool);}
+    if trimmed=="int" {return Result<PyTypeTag,int>.ok(PyTypeTag.Int);}
+    if trimmed=="float" {return Result<PyTypeTag,int>.ok(PyTypeTag.Float);}
+    if trimmed=="str" {return Result<PyTypeTag,int>.ok(PyTypeTag.Str);}
+    if trimmed=="bytes" {return Result<PyTypeTag,int>.ok(PyTypeTag.Bytes);}
+    if trimmed=="bytearray" {
+        return Result<PyTypeTag,int>.ok(PyTypeTag.Bytes);
+    }
+    if trimmed=="list" || trimmed=="List" {
+        return Result<PyTypeTag,int>.ok(PyTypeTag.List);
+    }
+    if trimmed=="tuple" || trimmed=="Tuple" {
+        return Result<PyTypeTag,int>.ok(PyTypeTag.Tuple);
+    }
+    if trimmed=="dict" || trimmed=="Dict" {
+        return Result<PyTypeTag,int>.ok(PyTypeTag.Dict);
+    }
+    if trimmed=="set" || trimmed=="Set" {
+        return Result<PyTypeTag,int>.ok(PyTypeTag.Set);
+    }
+    if trimmed=="frozenset" || trimmed=="FrozenSet" {
+        return Result<PyTypeTag,int>.ok(PyTypeTag.FrozenSet);
+    }
+    if trimmed=="Any" {return Result<PyTypeTag,int>.ok(PyTypeTag.Any);}
+    if trimmed=="object" {
+        return Result<PyTypeTag,int>.ok(PyTypeTag.Object);
+    }
+    return Result<PyTypeTag,int>.err(1);
+}
+// Tags of concrete Nox values, Python type() names.
+function typing_type_name_i64(value:long long):string {return "int";}
+function typing_type_name_double(value:double):string {return "float";}
+function typing_type_name_bool(value:bool):string {return "bool";}
+function typing_type_name_text(value:string):string {return "str";}
+
+// isinstance semantics: bool is a subclass of int in Python, so
+// a bool value matches Int/Bool/Any/object; an int value does
+// not match Bool or Float.
+function typing_isinstance_bool(value:bool,tag:PyTypeTag):bool {
+    return tag==PyTypeTag.Bool || tag==PyTypeTag.Int
+        || tag==PyTypeTag.Any || tag==PyTypeTag.Object;
+}
+function typing_isinstance_i64(value:long long,tag:PyTypeTag):bool {
+    return tag==PyTypeTag.Int || tag==PyTypeTag.Any
+        || tag==PyTypeTag.Object;
+}
+function typing_isinstance_double(value:double,tag:PyTypeTag):bool {
+    return tag==PyTypeTag.Float || tag==PyTypeTag.Any
+        || tag==PyTypeTag.Object;
+}
+function typing_isinstance_text(value:string,tag:PyTypeTag):bool {
+    return tag==PyTypeTag.Str || tag==PyTypeTag.Any
+        || tag==PyTypeTag.Object;
+}
+function typing_isinstance_list_i64(values:Vector<long long>,tag:PyTypeTag):bool {
+    return tag==PyTypeTag.List || tag==PyTypeTag.Any
+        || tag==PyTypeTag.Object;
+}
+
+// Parsed annotation: origin name ("list", "Optional", "Union",
+// "dict", a bare class name, ...), argument texts (canonical),
+// and whether None is one of the alternatives.
+class PyTypeHint {
+    private let origin:String;
+    private let arg_texts:Vector<string>;
+    private let optional:bool;
+    public constructor(origin:String,args:Vector<string>,optional:bool) {
+        self.origin=move origin;
+        self.arg_texts=move args;
+        self.optional=optional;
+    }
+    public const function clone():PyTypeHint {
+        return PyTypeHint(self.origin.clone(),self.arg_texts.clone(),
+            self.optional);
+    }
+    public const function origin_name():String {
+        return self.origin.clone();
+    }
+    public const function is_optional():bool {return self.optional;}
+    public const function args():Vector<String> {
+        let out=Vector<String>();
+        for i in range(0,self.arg_texts.length()) {
+            out.push(String.from(self.arg_texts.at(i)));
+        }
+        return move out;
+    }
+    public const function render():String {
+        if self.arg_texts.length()==0 {return self.origin.clone();}
+        let out=self.origin.clone();
+        out.append("[");
+        for i in range(0,self.arg_texts.length()) {
+            if i>0 {out.append(", ");}
+            out.append(self.arg_texts.at(i));
+        }
+        out.append("]");
+        return move out;
+    }
+    // Base tag of the origin (Unknown for user class names).
+    public const function base_tag():PyTypeTag {
+        let tag=typing_tag_from_name(self.origin.to_string());
+        if tag.is_err() {return PyTypeTag.Unknown;}
+        return tag.unwrap();
+    }
+}
+
+// Split annotation arguments on top-level commas.
+function pyi_typing_split_args(text:string):Vector<string> {
+    let out=Vector<string>();
+    let n=(long long)len(text);
+    let depth:long long=0;
+    let begin:long long=0;
+    let quote:unsigned char=0;
+    for i in range(0,n) {
+        let b=text[i];
+        if quote!=0 {
+            if b==quote {quote=0;}
+            continue;
+        }
+        if b==39 || b==34 {quote=b;continue;}
+        if b==91 || b==40 {depth=depth+1;}
+        if b==93 || b==41 {depth=depth-1;}
+        if b==44 && depth==0 {
+            out.push(pyi_trim(substr(text,begin,i)));
+            begin=i+1;
+        }
+    }
+    out.push(pyi_trim(substr(text,begin,n)));
+    return move out;
+}
+function pyi_typing_is_ident(text:string):bool {
+    let n=(long long)len(text);
+    if n==0 {return false;}
+    if pyi_is_digit(text[0]) {return false;}
+    for i in range(0,n) {
+        if !pyi_is_alnum(text[i]) && text[i]!=95 && text[i]!=46 {
+            return false;
+        }
+    }
+    return true;
+}
+// Canonicalize one annotation: whitespace normalized, typing.
+// prefixes dropped for builtin generics (List -> list), union
+// syntax X | Y rendered as Union[X, Y] with optional detection.
+// Err 1 on malformed text.
+function typing_parse_hint(text:string):Result<PyTypeHint,int> {
+    let trimmed=pyi_trim(text);
+    let n=(long long)len(trimmed);
+    if n==0 {return Result<PyTypeHint,int>.err(1);}
+    // Top-level union with | (outside brackets/quotes).
+    let depth:long long=0;
+    let quote:unsigned char=0;
+    let has_union=false;
+    for i in range(0,n) {
+        let b=trimmed[i];
+        if quote!=0 {
+            if b==quote {quote=0;}
+            continue;
+        }
+        if b==39 || b==34 {quote=b;continue;}
+        if b==91 {depth=depth+1;}
+        if b==93 {depth=depth-1;}
+        if b==124 && depth==0 {has_union=true;}
+    }
+    if depth!=0 || quote!=0 {return Result<PyTypeHint,int>.err(1);}
+    if has_union {
+        let parts=Vector<string>();
+        let begin:long long=0;
+        let inner_depth:long long=0;
+        let inner_quote:unsigned char=0;
+        for i in range(0,n) {
+            let b=trimmed[i];
+            if inner_quote!=0 {
+                if b==inner_quote {inner_quote=0;}
+                continue;
+            }
+            if b==39 || b==34 {inner_quote=b;continue;}
+            if b==91 {inner_depth=inner_depth+1;}
+            if b==93 {inner_depth=inner_depth-1;}
+            if b==124 && inner_depth==0 {
+                parts.push(pyi_trim(substr(trimmed,begin,i)));
+                begin=i+1;
+            }
+        }
+        parts.push(pyi_trim(substr(trimmed,begin,n)));
+        let args=Vector<string>();
+        let optional=false;
+        for i in range(0,parts.length()) {
+            if len(parts.at(i))==0 {
+                return Result<PyTypeHint,int>.err(1);
+            }
+            let sub=typing_parse_hint(parts.at(i));
+            if sub.is_err() {return Result<PyTypeHint,int>.err(1);}
+            let hint=sub.take();
+            let hint_origin=hint.origin_name();
+            if hint_origin.to_string()=="None" {
+                optional=true;
+            }
+            let rendered=hint.render();
+            args.push(rendered.to_string());
+        }
+        return Result<PyTypeHint,int>.ok(PyTypeHint(
+            String.from("Union"),move args,optional));
+    }
+    let bracket=pyi_find(trimmed,"[",0);
+    if bracket<0 {
+        if !pyi_typing_is_ident(trimmed) {
+            return Result<PyTypeHint,int>.err(1);
+        }
+        let origin=trimmed;
+        if pyi_starts_with(origin,"typing.") {
+            origin=substr(origin,7,(long long)len(origin));
+        }
+        // Builtin generic aliases canonicalize to lowercase.
+        if origin=="List" {origin="list";}
+        if origin=="Dict" {origin="dict";}
+        if origin=="Set" {origin="set";}
+        if origin=="FrozenSet" {origin="frozenset";}
+        if origin=="Tuple" {origin="tuple";}
+        let optional=origin=="None";
+        return Result<PyTypeHint,int>.ok(PyTypeHint(
+            String.from(origin),Vector<string>(),optional));
+    }
+    if trimmed[n-1]!=93 {return Result<PyTypeHint,int>.err(1);}
+    let origin=pyi_trim(substr(trimmed,0,bracket));
+    if !pyi_typing_is_ident(origin) {
+        return Result<PyTypeHint,int>.err(1);
+    }
+    if pyi_starts_with(origin,"typing.") {
+        origin=substr(origin,7,(long long)len(origin));
+    }
+    if origin=="List" {origin="list";}
+    if origin=="Dict" {origin="dict";}
+    if origin=="Set" {origin="set";}
+    if origin=="FrozenSet" {origin="frozenset";}
+    if origin=="Tuple" {origin="tuple";}
+    let inner=substr(trimmed,bracket+1,n-1);
+    if len(pyi_trim(inner))==0 {return Result<PyTypeHint,int>.err(1);}
+    let raw_args=pyi_typing_split_args(inner);
+    let args=Vector<string>();
+    let optional=false;
+    for i in range(0,raw_args.length()) {
+        if len(raw_args.at(i))==0 {
+            return Result<PyTypeHint,int>.err(1);
+        }
+        // Literal arguments are values, kept verbatim.
+        if origin=="Literal" {
+            args.push(raw_args.at(i));
+            continue;
+        }
+        let sub=typing_parse_hint(raw_args.at(i));
+        if sub.is_err() {return Result<PyTypeHint,int>.err(1);}
+        let hint=sub.take();
+        let hint_origin=hint.origin_name();
+        if hint_origin.to_string()=="None" {optional=true;}
+        if hint.is_optional() {optional=true;}
+        let rendered=hint.render();
+        args.push(rendered.to_string());
+    }
+    if origin=="Optional" {optional=true;}
+    return Result<PyTypeHint,int>.ok(PyTypeHint(
+        String.from(origin),move args,optional));
+}
+function typing_canonical_hint(text:string):Result<String,int> {
+    let hint=typing_parse_hint(text);
+    if hint.is_err() {return Result<String,int>.err(1);}
+    let parsed=hint.take();
+    return Result<String,int>.ok(parsed.render());
+}
+// typing.get_origin: origin for parameterized hints, none for
+// bare names (Python returns None).
+function typing_get_origin(text:string):Result<Option<String>,int> {
+    let hint=typing_parse_hint(text);
+    if hint.is_err() {return Result<Option<String>,int>.err(1);}
+    let parsed=hint.take();
+    let args=parsed.args();
+    if args.length()==0 {
+        return Result<Option<String>,int>.ok(none<String>());
+    }
+    return Result<Option<String>,int>.ok(
+        some<String>(parsed.origin_name()));
+}
+function typing_get_args(text:string):Result<Vector<String>,int> {
+    let hint=typing_parse_hint(text);
+    if hint.is_err() {return Result<Vector<String>,int>.err(1);}
+    let parsed=hint.take();
+    return Result<Vector<String>,int>.ok(parsed.args());
+}
+function typing_is_optional_hint(text:string):Result<bool,int> {
+    let hint=typing_parse_hint(text);
+    if hint.is_err() {return Result<bool,int>.err(1);}
+    let parsed=hint.take();
+    return Result<bool,int>.ok(parsed.is_optional());
+}
+
+// Runtime checks against annotation text (err 1 = TypeError on
+// mismatch or malformed annotation). Union/Optional alternatives
+// are tried in order; Any/object accept everything.
+function pyi_typing_hint_accepts(hint:PyTypeHint,tag:PyTypeTag):bool {
+    let origin_owned=hint.origin_name();
+    let origin=origin_owned.to_string();
+    if origin=="Any" || origin=="object" {return true;}
+    if origin=="Union" || origin=="Optional" {
+        let args=hint.args();
+        while args.length()>0 {
+            let arg_text=args.remove(0);
+            let sub=typing_parse_hint(arg_text.to_string());
+            if sub.is_ok() {
+                let sub_hint=sub.take();
+                if pyi_typing_hint_accepts(sub_hint.clone(),tag) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    let base=hint.base_tag();
+    if base==PyTypeTag.Unknown {return false;}
+    if tag==PyTypeTag.Bool {
+        return base==PyTypeTag.Bool || base==PyTypeTag.Int;
+    }
+    return base==tag;
+}
+function typing_check_i64(value:long long,hint_text:string):Result<long long,int> {
+    let hint=typing_parse_hint(hint_text);
+    if hint.is_err() {return Result<long long,int>.err(1);}
+    let parsed=hint.take();
+    if pyi_typing_hint_accepts(parsed.clone(),PyTypeTag.Int) {
+        return Result<long long,int>.ok(value);
+    }
+    return Result<long long,int>.err(1);
+}
+function typing_check_double(value:double,hint_text:string):Result<double,int> {
+    let hint=typing_parse_hint(hint_text);
+    if hint.is_err() {return Result<double,int>.err(1);}
+    let parsed=hint.take();
+    // Python numeric tower: int is acceptable where float is
+    // annotated, but a float value is not an int.
+    if pyi_typing_hint_accepts(parsed.clone(),PyTypeTag.Float) {
+        return Result<double,int>.ok(value);
+    }
+    return Result<double,int>.err(1);
+}
+function typing_check_bool(value:bool,hint_text:string):Result<bool,int> {
+    let hint=typing_parse_hint(hint_text);
+    if hint.is_err() {return Result<bool,int>.err(1);}
+    let parsed=hint.take();
+    if pyi_typing_hint_accepts(parsed.clone(),PyTypeTag.Bool) {
+        return Result<bool,int>.ok(value);
+    }
+    return Result<bool,int>.err(1);
+}
+function typing_check_text(value:string,hint_text:string):Result<String,int> {
+    let hint=typing_parse_hint(hint_text);
+    if hint.is_err() {return Result<String,int>.err(1);}
+    let parsed=hint.take();
+    if pyi_typing_hint_accepts(parsed.clone(),PyTypeTag.Str) {
+        return Result<String,int>.ok(String.from(value));
+    }
+    return Result<String,int>.err(1);
+}
+function typing_check_list_i64(values:Vector<long long>,hint_text:string):Result<Vector<long long>,int> {
+    let hint=typing_parse_hint(hint_text);
+    if hint.is_err() {
+        return Result<Vector<long long>,int>.err(1);
+    }
+    let parsed=hint.take();
+    let origin_owned=parsed.origin_name();
+    let origin=origin_owned.to_string();
+    if origin=="Any" || origin=="object" {
+        return Result<Vector<long long>,int>.ok(move values);
+    }
+    if origin!="list" {
+        return Result<Vector<long long>,int>.err(1);
+    }
+    let args=parsed.args();
+    if args.length()==1 {
+        let elem=args.remove(0);
+        let check=typing_check_i64(0,elem.to_string());
+        if check.is_err() {
+            return Result<Vector<long long>,int>.err(1);
+        }
+    }
+    return Result<Vector<long long>,int>.ok(move values);
+}
+// typing.cast is a runtime identity in Python.
+function typing_cast_i64(value:long long,hint_text:string):long long {
+    return value;
+}
+function typing_cast_text(value:string,hint_text:string):String {
+    return String.from(value);
+}
+
+// TypeVar / NewType records.
+class PyTypeVar {
+    private let var_name:String;
+    private let bound:String;
+    private let constraints:Vector<string>;
+    public constructor(name:string,bound:string) {
+        self.var_name=String.from(name);
+        self.bound=String.from(bound);
+        self.constraints=Vector<string>();
+    }
+    public const function clone():PyTypeVar {
+        let out=PyTypeVar(self.var_name.to_string(),
+            self.bound.to_string());
+        for i in range(0,self.constraints.length()) {
+            out.add_constraint(self.constraints.at(i));
+        }
+        return move out;
+    }
+    public function add_constraint(hint_text:string):void {
+        self.constraints.push(hint_text);
+    }
+    public const function name():String {return self.var_name.clone();}
+    public const function bound_text():String {return self.bound.clone();}
+    public const function constraint_count():long long {
+        return self.constraints.length();
+    }
+    public const function repr_text():String {
+        let out=String.from("~");
+        out.append_owned(self.var_name.clone());
+        return move out;
+    }
+}
+class PyNewType {
+    private let type_name:String;
+    private let supertype:String;
+    public constructor(name:string,supertype:string) {
+        self.type_name=String.from(name);
+        self.supertype=String.from(supertype);
+    }
+    public const function clone():PyNewType {
+        return PyNewType(self.type_name.to_string(),
+            self.supertype.to_string());
+    }
+    public const function name():String {return self.type_name.clone();}
+    public const function supertype_text():String {
+        return self.supertype.clone();
+    }
+    // NewType call is identity at runtime in Python.
+    public const function call_i64(value:long long):long long {
+        return value;
+    }
+    public const function call_text(value:string):String {
+        return String.from(value);
+    }
+}

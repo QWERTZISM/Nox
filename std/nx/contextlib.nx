@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: MIT
+// Python contextlib module (stdlib tier 3) subset, explicit
+// form. Nox has no closures or generators, so the Python
+// context-manager protocol is spelled out as enter/exit state
+// objects and Result transforms, labelled as such:
+//   * PySuppress mirrors contextlib.suppress(*exceptions): exit
+//     with a suppressed error code yields success.
+//   * PyClosing mirrors contextlib.closing(thing): an explicit
+//     close() that is idempotent; the caller performs the real
+//     resource release (no destructor hooks are faked).
+//   * PyExitStack mirrors ExitStack callback ordering: names
+//     are registered and close_all() returns them LIFO for the
+//     caller to act on (callbacks cannot be stored).
+//   * PyNullContext mirrors nullcontext(enter_result).
+//   * PyRedirectBuffer is an explicit capture buffer standing in
+//     for redirect_stdout/redirect_stderr, which need host fd
+//     control and are remainder as true redirection.
+// @contextmanager, AsyncExitStack, chdir, and suppressing by
+// exception class hierarchy are remainder; error codes are the
+// int codes used across std/nx (1 ValueError, 2 OverflowError,
+// 3 ZeroDivisionError, 4 IndexError/OSError-style failures).
+import "common.nx";
+
+class PySuppress {
+    private let codes:Vector<long long>;
+    private let entered:bool;
+    public constructor(codes:Vector<long long>) {
+        self.codes=move codes;
+        self.entered=false;
+    }
+    public const function clone():PySuppress {
+        return PySuppress(self.codes.clone());
+    }
+    public function enter():void {self.entered=true;}
+    public const function is_entered():bool {return self.entered;}
+    public const function should_suppress(code:long long):bool {
+        if code==0 {return true;}
+        for i in range(0,self.codes.length()) {
+            if self.codes.at(i)==code {return true;}
+        }
+        return false;
+    }
+    // Exit with an error code (0 = no error). Suppressed codes
+    // become ok(0); anything else propagates as err(code).
+    public function exit(code:long long):Result<long long,int> {
+        self.entered=false;
+        if self.should_suppress(code) {
+            return Result<long long,int>.ok(0);
+        }
+        return Result<long long,int>.err((int)code);
+    }
+}
+function contextlib_suppress(codes:Vector<long long>):PySuppress {
+    return PySuppress(move codes);
+}
+// Transform a Result through a suppress set: an error whose code
+// is listed becomes ok(fallback); other results pass through.
+function contextlib_suppressed<T>(result:Result<T,int>,codes:Vector<long long>,fallback:T):Result<T,int> {
+    if result.is_ok() {return move result;}
+    let code=(long long)result.unwrap_err();
+    for i in range(0,codes.length()) {
+        if codes.at(i)==code {
+            return Result<T,int>.ok(move fallback);
+        }
+    }
+    return move result;
+}
+function contextlib_suppressed_i64(result:Result<long long,int>,codes:Vector<long long>):Result<long long,int> {
+    return contextlib_suppressed<long long>(move result,move codes,0);
+}
+
+class PyClosing {
+    private let resource_name:String;
+    private let closed:bool;
+    private let entered:bool;
+    public constructor(resource_name:string) {
+        self.resource_name=String.from(resource_name);
+        self.closed=false;
+        self.entered=false;
+    }
+    public const function clone():PyClosing {
+        let out=PyClosing(self.resource_name.to_string());
+        return move out;
+    }
+    // __enter__ returns the resource (here, its name/handle text).
+    public function enter():String {
+        self.entered=true;
+        return self.resource_name.clone();
+    }
+    // Idempotent close; returns true only for the first close,
+    // which is when the caller releases the real resource.
+    public function close():bool {
+        if self.closed {return false;}
+        self.closed=true;
+        self.entered=false;
+        return true;
+    }
+    public function exit():bool {return self.close();}
+    public const function is_closed():bool {return self.closed;}
+    public const function name():String {
+        return self.resource_name.clone();
+    }
+}
+function contextlib_closing(resource_name:string):PyClosing {
+    return PyClosing(resource_name);
+}
+
+class PyNullContext {
+    private let enter_result:String;
+    public constructor(enter_result:string) {
+        self.enter_result=String.from(enter_result);
+    }
+    public const function clone():PyNullContext {
+        return PyNullContext(self.enter_result.to_string());
+    }
+    public const function enter():String {
+        return self.enter_result.clone();
+    }
+    public const function exit():long long {return 0;}
+}
+function contextlib_nullcontext(enter_result:string):PyNullContext {
+    return PyNullContext(enter_result);
+}
+
+// ExitStack ordering without callbacks: register cleanup names
+// (or enter nested PyClosing resources by name), then close_all
+// hands the names back in LIFO order for explicit cleanup.
+class PyExitStack {
+    private let names:Vector<string>;
+    private let closed:bool;
+    public constructor() {
+        self.names=Vector<string>();
+        self.closed=false;
+    }
+    public const function clone():PyExitStack {
+        let out=PyExitStack();
+        for i in range(0,self.names.length()) {
+            let _pushed=out.push(self.names.at(i));
+        }
+        return move out;
+    }
+    // Register a cleanup; err 1 if the stack is already closed
+    // (Python raises RuntimeError entering a closed stack).
+    public function push(name:string):Result<long long,int> {
+        if self.closed {return Result<long long,int>.err(1);}
+        self.names.push(name);
+        return Result<long long,int>.ok(self.names.length());
+    }
+    public function enter_closing(resource_name:string):Result<String,int> {
+        let pushed=self.push(resource_name);
+        if pushed.is_err() {return Result<String,int>.err(1);}
+        return Result<String,int>.ok(String.from(resource_name));
+    }
+    public const function length():long long {
+        return self.names.length();
+    }
+    public const function is_closed():bool {return self.closed;}
+    // Pop every registered name in LIFO order and close. A
+    // second call returns an empty list (idempotent, like
+    // ExitStack.close()).
+    public function close_all():Vector<String> {
+        let out=Vector<String>();
+        while self.names.length()>0 {
+            let name=self.names.pop();
+            out.push(String.from(name));
+        }
+        self.closed=true;
+        return move out;
+    }
+    // Transfer registrations to a fresh stack (pop_all): this
+    // stack is left empty and open, the new one owns the names.
+    public function pop_all():PyExitStack {
+        let out=PyExitStack();
+        for i in range(0,self.names.length()) {
+            let _pushed=out.push(self.names.at(i));
+        }
+        self.names.clear();
+        return move out;
+    }
+}
+function contextlib_exit_stack():PyExitStack {return PyExitStack();}
+
+// Explicit capture buffer (see header: not fd redirection).
+class PyRedirectBuffer {
+    private let buffer:String;
+    private let active:bool;
+    public constructor() {
+        self.buffer=String();
+        self.active=false;
+    }
+    public const function clone():PyRedirectBuffer {
+        let out=PyRedirectBuffer();
+        out.write(self.buffer.to_string());
+        return move out;
+    }
+    public function enter():void {self.active=true;}
+    public function exit():String {
+        self.active=false;
+        return self.getvalue();
+    }
+    public const function is_active():bool {return self.active;}
+    public function write(text:string):void {self.buffer.append(text);}
+    public const function getvalue():String {return self.buffer.clone();}
+    public function clear():void {self.buffer.clear();}
+}
+function contextlib_redirect_buffer():PyRedirectBuffer {
+    return PyRedirectBuffer();
+}

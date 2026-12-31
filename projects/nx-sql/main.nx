@@ -1,0 +1,851 @@
+// SPDX-License-Identifier: MIT
+// nx-sql: sqlite3-CLI-subset shell dogfooding
+// std/nx/sqlite3.nx over the libsqlite3 host seam.
+//
+//   nx-sql [-csv|-list] [-header|-noheader] [-batch]
+//          [DB] [SQL...]
+//   DB defaults to ":memory:" when omitted (labelled
+//   divergence: the sqlite3 CLI uses a transient disk
+//   database; ":memory:" is the same for one session).
+//   With SQL arguments each is executed in order (a
+//   leading '.' makes it a dot command, like the CLI)
+//   and stdin is not read. Without them, stdin is read
+//   line by line: dot commands when no statement is
+//   pending, otherwise SQL accumulates until a
+//   terminating ';' outside quotes/comments (CREATE
+//   TRIGGER bodies accumulate until END;). A pending
+//   statement at EOF is executed. No prompt is printed
+//   (labelled remainder; batch behaviour always, so
+//   -batch is accepted and is a no-op here).
+//
+// Dot commands: .tables [PATTERN], .schema [PATTERN],
+// .mode [list|csv], .headers on|off (also .header),
+// .separator TEXT, .nullvalue TEXT, .help,
+// .quit/.exit. Anything else is an error in the CLI's
+// wording. .tables prints names two-space separated,
+// wrapped at 80 columns (the CLI column-aligns large
+// listings; labelled divergence). .schema prints the
+// stored CREATE statements with ';' appended, in
+// creation order, PATTERN matching name or tbl_name
+// with LIKE, like the CLI.
+//
+// Output: list mode joins columns with '|' (or the
+// .separator), csv mode quotes per RFC 4180 (.mode csv
+// uses CRLF row endings, the -csv flag LF, both
+// like the CLI); NULL is
+// empty (or the .nullvalue); integers decimal; reals
+// formatted by SQLite itself via printf('%!.15g',?),
+// byte-identical to the CLI; text raw; blobs raw
+// unless they contain a NUL byte, when they print as
+// X'..' hex (labelled divergence: output goes through
+// C strings at this seam). Headers, when on, precede
+// the first row (none for an empty result, like
+// the CLI). Errors print to
+// stderr (CLI-shaped: "Parse error near line N:" /
+// "Runtime error near line N:" for stdin, "Error: in
+// prepare/step," for arguments), processing continues
+// with the next statement, and the exit code is 1 if
+// anything failed, 0 otherwise, 2 for usage errors
+// (the CLI uses 1 for usage too; labelled).
+// Import note: sqlite3+sys compose (both std:nx via
+// common/seam); std/walk.nx would not (item 13c).
+import "std:nx/sqlite3";
+import "std:nx/sys";
+
+function sql_out(text:string):void {
+    let _n=sys_stdout_write(text);
+}
+function sql_err(text:string):void {
+    let _n=sys_stderr_write(text);
+}
+
+function sql_help():void {
+    sql_out("usage: nx-sql [-csv|-list] [-header|-noheader] [-batch] [DB] [SQL...]\n");
+    sql_out("Dot commands: .tables [PATTERN] .schema [PATTERN]\n");
+    sql_out("  .mode [list|csv] .headers on|off .separator TEXT\n");
+    sql_out("  .nullvalue TEXT .help .quit\n");
+    sql_out("Exit 0 ok, 1 SQL/open error, 2 usage error.\n");
+}
+
+function sql_trimmed(text:String):String {
+    return text.strip();
+}
+
+// Whitespace-collapsed lowercase copy, for keyword
+// prefix checks.
+function sql_normalized(text:String):String {
+    let lowered=text.lower();
+    let out=String();
+    let last_space=true;
+    for i in range(0,lowered.length()) {
+        let b=lowered.byte_at(i);
+        if b==32 || b==9 || b==10 || b==13 {
+            if !last_space {
+                out.append(" ");
+                last_space=true;
+            }
+        }else {
+            out.append_byte(b);
+            last_space=false;
+        }
+    }
+    return out.strip();
+}
+
+function sql_is_trigger(text:String):bool {
+    let norm=sql_normalized(text.clone());
+    if norm.starts_with_text("create trigger ") {
+        return true;
+    }
+    if norm.starts_with_text("create temp trigger ") {
+        return true;
+    }
+    if norm.starts_with_text("create temporary trigger ") {
+        return true;
+    }
+    return false;
+}
+
+// Last [A-Za-z0-9_] word in text, lowercased.
+function sql_last_word(text:String):String {
+    let end=text.length();
+    while end>0 {
+        let b=text.byte_at(end-1);
+        if b==32 || b==9 || b==10 || b==13 {
+            end=end-1;
+        }else {
+            break;
+        }
+    }
+    let start=end;
+    while start>0 {
+        let b=text.byte_at(start-1);
+        let word_byte=(b>=65 && b<=90)
+            || (b>=97 && b<=122)
+            || (b>=48 && b<=57) || b==95;
+        if !word_byte {break;}
+        start=start-1;
+    }
+    let word=text.substring(start,end);
+    return word.lower();
+}
+
+// True when text has nothing but whitespace, comments
+// and semicolons.
+function sql_is_blank(text:String):bool {
+    let state:long long=0;  // 0 normal 5 line 6 block
+    let i:long long=0;
+    let n=text.length();
+    while i<n {
+        let b=text.byte_at(i);
+        let next:long long=-1;
+        if i+1<n {next=(long long)text.byte_at(i+1);}
+        if state==5 {
+            if b==10 {state=0;}
+            i=i+1;
+            continue;
+        }
+        if state==6 {
+            if b==42 && next==47 {
+                state=0;
+                i=i+2;
+                continue;
+            }
+            i=i+1;
+            continue;
+        }
+        if b==45 && next==45 {
+            state=5;
+            i=i+2;
+            continue;
+        }
+        if b==47 && next==42 {
+            state=6;
+            i=i+2;
+            continue;
+        }
+        if b!=32 && b!=9 && b!=10 && b!=13 && b!=59 {
+            return false;
+        }
+        i=i+1;
+    }
+    return true;
+}
+
+// Split a script on semicolons outside quotes and
+// comments. A CREATE TRIGGER statement only ends at
+// its END; so body semicolons do not split it.
+function sql_split(script:String):Vector<String> {
+    let out=Vector<String>();
+    let current=String();
+    let state:long long=0;
+    // 0 normal 1 ' 2 " 3 ` 4 [ 5 line-comment 6 block
+    let i:long long=0;
+    let n=script.length();
+    while i<n {
+        let b=script.byte_at(i);
+        let next:long long=-1;
+        if i+1<n {next=(long long)script.byte_at(i+1);}
+        if state==1 || state==2 || state==3 {
+            current.append_byte(b);
+            let quote:long long=39;
+            if state==2 {quote=34;}
+            if state==3 {quote=96;}
+            if (long long)b==quote {
+                if next==quote {
+                    current.append_byte(
+                        script.byte_at(i+1));
+                    i=i+2;
+                    continue;
+                }
+                state=0;
+            }
+            i=i+1;
+            continue;
+        }
+        if state==4 {
+            current.append_byte(b);
+            if b==93 {state=0;}
+            i=i+1;
+            continue;
+        }
+        if state==5 {
+            current.append_byte(b);
+            if b==10 {state=0;}
+            i=i+1;
+            continue;
+        }
+        if state==6 {
+            current.append_byte(b);
+            if b==42 && next==47 {
+                current.append_byte(script.byte_at(i+1));
+                state=0;
+                i=i+2;
+                continue;
+            }
+            i=i+1;
+            continue;
+        }
+        if b==39 {state=1; current.append_byte(b); i=i+1; continue;}
+        if b==34 {state=2; current.append_byte(b); i=i+1; continue;}
+        if b==96 {state=3; current.append_byte(b); i=i+1; continue;}
+        if b==91 {state=4; current.append_byte(b); i=i+1; continue;}
+        if b==45 && next==45 {
+            state=5;
+            current.append_byte(b);
+            i=i+1;
+            continue;
+        }
+        if b==47 && next==42 {
+            state=6;
+            current.append_byte(b);
+            i=i+1;
+            continue;
+        }
+        if b==59 {
+            let last_word=sql_last_word(current.clone());
+            if sql_is_trigger(current.clone())
+                && !last_word.equals_text("end") {
+                current.append_byte(b);
+                i=i+1;
+                continue;
+            }
+            out.push(current.clone());
+            current.clear();
+            i=i+1;
+            continue;
+        }
+        current.append_byte(b);
+        i=i+1;
+    }
+    if current.length()>0 {
+        out.push(current.clone());
+    }
+    return move out;
+}
+
+// A pending stdin buffer is complete when it holds at
+// least one statement and nothing but blank text
+// after the final semicolon (trigger-aware via the
+// splitter: an unfinished trigger stays one segment
+// whose tail is not blank-complete).
+function sql_complete(buffer:String):bool {
+    let parts=sql_split(buffer.clone());
+    if parts.length()==0 {return false;}
+    let last=parts.remove(parts.length()-1);
+    if sql_is_blank(last.clone()) {
+        // Ends with ';' (or is all blank, which the
+        // caller treats separately).
+        return !sql_is_blank(buffer.clone());
+    }
+    return false;
+}
+
+class SqlSession {
+    private let conn:PySqliteConnection;
+    public let mode_csv:bool;
+    public let csv_crlf:bool;  // .mode csv yes, -csv no
+    public let headers:bool;
+    public let separator:String;
+    public let nullvalue:String;
+    public let had_error:bool;
+    public constructor(conn:PySqliteConnection) {
+        self.conn=move conn;
+        self.mode_csv=false;
+        self.csv_crlf=false;
+        self.headers=false;
+        self.separator=String.from("|");
+        self.nullvalue=String();
+        self.had_error=false;
+    }
+    public function close():void {
+        self.conn.close();
+    }
+    private function report_error(phase:string,
+            line_no:long long,code:int):void {
+        self.had_error=true;
+        let message=self.conn.last_error();
+        let out=String();
+        if line_no>0 {
+            if phase=="prepare" {
+                out.append("Parse error near line ");
+            }else {
+                out.append("Runtime error near line ");
+            }
+            out.append_i64(line_no);
+            out.append(": ");
+            out.append_owned(move message);
+            if phase!="prepare" {
+                out.append(" (");
+                out.append_i64((long long)code);
+                out.append(")");
+            }
+        }else {
+            out.append("Error: in ");
+            out.append(phase);
+            out.append(", ");
+            out.append_owned(move message);
+        }
+        out.append("\n");
+        sql_err(out.to_string());
+    }
+    private function format_double(value:double):String {
+        let params=Vector<PySqlValue>();
+        params.push(sqlite_double(value));
+        let cursor_r=self.conn.execute(
+            "SELECT printf('%!.15g',?)",move params);
+        if cursor_r.is_err() {
+            let _c=cursor_r.unwrap_err();
+            return String.from("0.0");
+        }
+        let cursor=cursor_r.take();
+        let row_r=cursor.fetchone();
+        if row_r.is_err() {
+            let _c=row_r.unwrap_err();
+            cursor.close();
+            return String.from("0.0");
+        }
+        let row=row_r.take();
+        cursor.close();
+        if row.is_none() {return String.from("0.0");}
+        let values=row.take();
+        if values.length()==0 {
+            return String.from("0.0");
+        }
+        let first=values.remove(0);
+        return first.text_value.clone();
+    }
+    private function format_value(value:PySqlValue):String {
+        if value.kind==0 {
+            return self.nullvalue.clone();
+        }
+        if value.kind==1 {
+            let out=String();
+            out.append_i64(value.int_value);
+            return move out;
+        }
+        if value.kind==2 {
+            return self.format_double(value.double_value);
+        }
+        if value.kind==4 {
+            let has_nul=false;
+            for i in range(0,value.text_value.length()) {
+                if value.text_value.byte_at(i)==0 {
+                    has_nul=true;
+                }
+            }
+            if has_nul {
+                let out=String.from("X'");
+                let digits="0123456789ABCDEF";
+                for i in range(0,
+                        value.text_value.length()) {
+                    let b=(long long)value.text_value
+                        .byte_at(i);
+                    out.append_byte(
+                        (unsigned char)digits[b/16]);
+                    out.append_byte(
+                        (unsigned char)digits[b%16]);
+                }
+                out.append("'");
+                return move out;
+            }
+        }
+        return value.text_value.clone();
+    }
+    private function csv_field(text:String):String {
+        let needs=false;
+        for i in range(0,text.length()) {
+            let b=text.byte_at(i);
+            if b==44 || b==34 || b==10 || b==13 {
+                needs=true;
+            }
+        }
+        if !needs {return move text;}
+        let out=String.from("\"");
+        for i in range(0,text.length()) {
+            let b=text.byte_at(i);
+            if b==34 {out.append("\"");}
+            out.append_byte(b);
+        }
+        out.append("\"");
+        return move out;
+    }
+    private function print_fields(fields:Vector<String>):void {
+        let out=String();
+        let first=true;
+        while fields.length()>0 {
+            let field=fields.remove(0);
+            if !first {
+                if self.mode_csv {
+                    out.append(",");
+                }else {
+                    out.append_owned(
+                        self.separator.clone());
+                }
+            }
+            first=false;
+            if self.mode_csv {
+                out.append_owned(self.csv_field(move field));
+            }else {
+                out.append_owned(move field);
+            }
+        }
+        if self.mode_csv && self.csv_crlf {
+            out.append("\r\n");
+        }else {
+            out.append("\n");
+        }
+        sql_out(out.to_string());
+    }
+    // Execute one statement, printing any rows.
+    public function exec_one(sql:String,
+            line_no:long long):void {
+        let cursor_r=self.conn.execute(sql.to_string(),
+            Vector<PySqlValue>());
+        if cursor_r.is_err() {
+            let code=cursor_r.unwrap_err();
+            self.report_error("prepare",line_no,code);
+            return;
+        }
+        let cursor=cursor_r.take();
+        let header_names=cursor.description();
+        let header_pending=self.headers
+            && header_names.length()>0;
+        while true {
+            let row_r=cursor.fetchone();
+            if row_r.is_err() {
+                let code=row_r.unwrap_err();
+                self.report_error("step",line_no,code);
+                break;
+            }
+            let row=row_r.take();
+            if row.is_none() {break;}
+            if header_pending {
+                header_pending=false;
+                let names=Vector<String>();
+                for hi in range(0,header_names.length()) {
+                    let item=header_names.remove(0);
+                    names.push(item.clone());
+                    header_names.push(move item);
+                }
+                self.print_fields(move names);
+            }
+            let values=row.take();
+            let fields=Vector<String>();
+            while values.length()>0 {
+                let value=values.remove(0);
+                fields.push(self.format_value(move value));
+            }
+            self.print_fields(move fields);
+        }
+        cursor.close();
+    }
+    public function exec_script(script:String,
+            line_no:long long):void {
+        let parts=sql_split(move script);
+        while parts.length()>0 {
+            let part=parts.remove(0);
+            if sql_is_blank(part.clone()) {continue;}
+            self.exec_one(move part,line_no);
+        }
+    }
+    // First-column text rows of a query, for the dot
+    // commands. Errors are reported and yield empty.
+    private function query_texts(sql:string,
+            params:Vector<PySqlValue>,
+            line_no:long long):Vector<String> {
+        let out=Vector<String>();
+        let cursor_r=self.conn.execute(sql,move params);
+        if cursor_r.is_err() {
+            let code=cursor_r.unwrap_err();
+            self.report_error("prepare",line_no,code);
+            return move out;
+        }
+        let cursor=cursor_r.take();
+        while true {
+            let row_r=cursor.fetchone();
+            if row_r.is_err() {
+                let code=row_r.unwrap_err();
+                self.report_error("step",line_no,code);
+                break;
+            }
+            let row=row_r.take();
+            if row.is_none() {break;}
+            let values=row.take();
+            if values.length()>0 {
+                let first=values.remove(0);
+                out.push(first.text_value.clone());
+            }
+        }
+        cursor.close();
+        return move out;
+    }
+    private function dot_error(message:string):void {
+        self.had_error=true;
+        sql_err(message);
+    }
+    // Returns true when the session should quit.
+    public function dot_command(text:String,
+            line_no:long long):bool {
+        let trimmed=sql_trimmed(text.clone());
+        // Split ".name rest".
+        let split_at=trimmed.length();
+        for i in range(0,trimmed.length()) {
+            let b=trimmed.byte_at(i);
+            if b==32 || b==9 {
+                split_at=i;
+                break;
+            }
+        }
+        let name=trimmed.substring(1,split_at);
+        let rest=String();
+        if split_at<trimmed.length() {
+            let rest_raw=trimmed.substring(split_at,
+                trimmed.length());
+            let rest_trimmed=sql_trimmed(move rest_raw);
+            rest.append_owned(move rest_trimmed);
+        }
+        let command=name.lower();
+        if command.equals_text("quit")
+            || command.equals_text("exit") {
+            return true;
+        }
+        if command.equals_text("help") {
+            sql_out(".tables [PATTERN]  list tables and views\n");
+            sql_out(".schema [PATTERN]  show CREATE statements\n");
+            sql_out(".mode [list|csv]   output mode\n");
+            sql_out(".headers on|off    column headers\n");
+            sql_out(".separator TEXT    list-mode separator\n");
+            sql_out(".nullvalue TEXT    NULL display text\n");
+            sql_out(".quit              exit\n");
+            return false;
+        }
+        if command.equals_text("mode") {
+            if rest.length()==0 {
+                let out=String.from(
+                    "current output mode: ");
+                if self.mode_csv {
+                    out.append("csv");
+                }else {
+                    out.append("list");
+                }
+                out.append("\n");
+                sql_out(out.to_string());
+                return false;
+            }
+            let wanted=rest.lower();
+            if wanted.equals_text("csv") {
+                self.mode_csv=true;
+                self.csv_crlf=true;
+                return false;
+            }
+            if wanted.equals_text("list") {
+                self.mode_csv=false;
+                self.csv_crlf=false;
+                return false;
+            }
+            self.dot_error(
+                "Error: mode should be one of: ascii box column csv html insert json line list markdown qbox quote table tabs tcl\n");
+            return false;
+        }
+        if command.equals_text("headers")
+            || command.equals_text("header") {
+            let wanted=rest.lower();
+            if wanted.equals_text("on") {
+                self.headers=true;
+                return false;
+            }
+            if wanted.equals_text("off") {
+                self.headers=false;
+                return false;
+            }
+            self.dot_error(
+                "Error: .headers needs on or off\n");
+            return false;
+        }
+        if command.equals_text("separator") {
+            self.separator.clear();
+            self.separator.append_owned(move rest);
+            return false;
+        }
+        if command.equals_text("nullvalue") {
+            self.nullvalue.clear();
+            self.nullvalue.append_owned(move rest);
+            return false;
+        }
+        if command.equals_text("tables") {
+            let params=Vector<PySqlValue>();
+            let query="SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name";
+            if rest.length()>0 {
+                query="SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' AND name LIKE ? ORDER BY name";
+                params.push(sqlite_text(rest.to_string()));
+            }
+            let names=self.query_texts(query,move params,
+                line_no);
+            let line=String();
+            while names.length()>0 {
+                let item=names.remove(0);
+                if line.length()>0
+                    && line.length()+2+item.length()>80 {
+                    line.append("\n");
+                    sql_out(line.to_string());
+                    line.clear();
+                }
+                if line.length()>0 {line.append("  ");}
+                line.append_owned(move item);
+            }
+            if line.length()>0 {
+                line.append("\n");
+                sql_out(line.to_string());
+            }
+            return false;
+        }
+        if command.equals_text("schema") {
+            let params=Vector<PySqlValue>();
+            let query="SELECT name,type,sql FROM sqlite_master WHERE sql NOT NULL ORDER BY rowid";
+            if rest.length()>0 {
+                query="SELECT name,type,sql FROM sqlite_master WHERE sql NOT NULL AND (name LIKE ? OR tbl_name LIKE ?) ORDER BY rowid";
+                params.push(sqlite_text(rest.to_string()));
+                params.push(sqlite_text(rest.to_string()));
+            }
+            let names=Vector<String>();
+            let kinds=Vector<String>();
+            let bodies=Vector<String>();
+            let cursor_r=self.conn.execute(query,
+                move params);
+            if cursor_r.is_err() {
+                let code=cursor_r.unwrap_err();
+                self.report_error("prepare",line_no,code);
+                return false;
+            }
+            let cursor=cursor_r.take();
+            while true {
+                let row_r=cursor.fetchone();
+                if row_r.is_err() {
+                    let code=row_r.unwrap_err();
+                    self.report_error("step",line_no,code);
+                    break;
+                }
+                let row=row_r.take();
+                if row.is_none() {break;}
+                let values=row.take();
+                if values.length()>=3 {
+                    let name_v=values.remove(0);
+                    let kind_v=values.remove(0);
+                    let body_v=values.remove(0);
+                    names.push(name_v.text_value.clone());
+                    kinds.push(kind_v.text_value.clone());
+                    bodies.push(body_v.text_value.clone());
+                }
+            }
+            cursor.close();
+            while bodies.length()>0 {
+                let obj_name=names.remove(0);
+                let obj_kind=kinds.remove(0);
+                let body=bodies.remove(0);
+                let out=body.clone();
+                if obj_kind.equals_text("view") {
+                    let col_params=Vector<PySqlValue>();
+                    col_params.push(sqlite_text(
+                        obj_name.to_string()));
+                    let columns=self.query_texts(
+                        "SELECT name FROM pragma_table_info(?)",
+                        move col_params,line_no);
+                    out.append("\n/* ");
+                    out.append_owned(obj_name.clone());
+                    out.append("(");
+                    let first_col=true;
+                    while columns.length()>0 {
+                        let column=columns.remove(0);
+                        if !first_col {out.append(",");}
+                        first_col=false;
+                        out.append_owned(move column);
+                    }
+                    out.append(") */");
+                }
+                out.append(";\n");
+                sql_out(out.to_string());
+            }
+            return false;
+        }
+        let out=String.from(
+            "Error: unknown command or invalid arguments:  \"");
+        out.append_owned(move command);
+        out.append("\". Enter \".help\" for help\n");
+        self.had_error=true;
+        sql_err(out.to_string());
+        return false;
+    }
+}
+
+function sql_run():int {
+    let mode_csv=false;
+    let headers=false;
+    let positional=Vector<string>();
+    let only_positional=false;
+    let i:int=1;
+    while i<argc() {
+        let arg_text=arg(i);
+        i=i+1;
+        if only_positional {
+            positional.push(arg_text);
+            continue;
+        }
+        if arg_text=="--" {
+            only_positional=true;
+            continue;
+        }
+        if arg_text=="--help" || arg_text=="-help"
+            || arg_text=="-h" {
+            sql_help();
+            return 0;
+        }
+        if arg_text=="--version" || arg_text=="-version" {
+            let version=sqlite_sqlite_version();
+            let out=String.from("nx-sql 0.1.0 (SQLite ");
+            out.append_owned(move version);
+            out.append(")\n");
+            sql_out(out.to_string());
+            return 0;
+        }
+        if positional.length()==0
+            && len(arg_text)>1 && arg_text[0]==45 {
+            if arg_text=="-csv" {
+                mode_csv=true;
+                continue;
+            }
+            if arg_text=="-list" {
+                mode_csv=false;
+                continue;
+            }
+            if arg_text=="-header" {
+                headers=true;
+                continue;
+            }
+            if arg_text=="-noheader" {
+                headers=false;
+                continue;
+            }
+            if arg_text=="-batch" {
+                continue;  // always batch; see header
+            }
+            let msg=String.from("error: unknown flag ");
+            msg.append(arg_text);
+            msg.append("\n");
+            sql_err(msg.to_string());
+            sql_err("usage: nx-sql [-csv|-list] [-header|-noheader] [-batch] [DB] [SQL...]\n");
+            return 2;
+        }
+        positional.push(arg_text);
+    }
+    let db_path=":memory:";
+    if positional.length()>0 {
+        db_path=positional.remove(0);
+    }
+    let conn_r=sqlite_connect(db_path);
+    if conn_r.is_err() {
+        let code=conn_r.unwrap_err();
+        let msg=String.from(
+            "Error: unable to open database \"");
+        msg.append(db_path);
+        msg.append("\" (sqlite code ");
+        msg.append_i64((long long)code);
+        msg.append(")\n");
+        sql_err(msg.to_string());
+        return 1;
+    }
+    let session=SqlSession(conn_r.take());
+    session.mode_csv=mode_csv;
+    session.headers=headers;
+
+    if positional.length()>0 {
+        let quit=false;
+        while positional.length()>0 && !quit {
+            let unit=positional.remove(0);
+            let text=String.from(unit);
+            let trimmed=sql_trimmed(text.clone());
+            if trimmed.length()>0
+                && trimmed.byte_at(0)==46 {
+                quit=session.dot_command(move text,0);
+            }else {
+                session.exec_script(move text,0);
+            }
+        }
+    }else {
+        let buffer=String();
+        let line_no:long long=0;
+        let quit=false;
+        while !quit {
+            let line_opt=sys_stdin_readline();
+            if line_opt.is_none() {break;}
+            let line=line_opt.take();
+            line_no=line_no+1;
+            if sql_is_blank(buffer.clone()) {
+                let trimmed=sql_trimmed(line.clone());
+                if trimmed.length()>0
+                    && trimmed.byte_at(0)==46 {
+                    buffer.clear();
+                    quit=session.dot_command(
+                        move line,line_no);
+                    continue;
+                }
+            }
+            buffer.append_owned(move line);
+            buffer.append("\n");
+            if sql_complete(buffer.clone()) {
+                let script=buffer.clone();
+                buffer.clear();
+                session.exec_script(move script,line_no);
+            }
+        }
+        if !quit && !sql_is_blank(buffer.clone()) {
+            session.exec_script(buffer.clone(),line_no);
+        }
+    }
+    let failed=session.had_error;
+    session.close();
+    if failed {return 1;}
+    return 0;
+}
+
+set_exit_code(sql_run());

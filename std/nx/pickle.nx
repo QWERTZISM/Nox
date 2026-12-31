@@ -1,0 +1,646 @@
+// SPDX-License-Identifier: MIT
+// Python pickle module (0.69 tier 3) SAFE SUBSET. Python pickle
+// is code execution by design; Nox deliberately does not
+// implement GLOBAL/REDUCE/BUILD or any callable opcode. This
+// module reads/writes a data-only subset (None, bool, int,
+// float, str, bytes, list, tuple-as-list, dict with str keys)
+// using protocol 2 opcodes, interoperable with CPython for
+// those types. Any other opcode is Result err 3 (rejected,
+// never executed). Values live in a flat arena (PyPickleDoc,
+// node ids) because Nox classes cannot recursively contain
+// Vector<Self>. Errors: 1 malformed, 2 truncated, 3 forbidden
+// opcode / out-of-subset, 22 bad argument. Depth cap 100,
+// input cap 64 MiB (untrusted-input guard). Memo opcodes are
+// accepted and ignored; shared references are duplicated.
+import "common.nx";
+
+// Node kinds: 0 none, 1 bool, 2 int, 3 float, 4 text,
+// 5 bytes, 6 list, 7 dict, 8 dict entry (text=key, 1 child).
+class PyPickleDoc {
+    private let kinds:Vector<long long>;
+    private let ints:Vector<long long>;
+    private let doubles:Vector<double>;
+    private let blob:String;
+    private let text_at:Vector<long long>;
+    private let text_len:Vector<long long>;
+    private let head:Vector<long long>;
+    private let tail:Vector<long long>;
+    private let next:Vector<long long>;
+    private let root_id:long long;
+    public constructor() {
+        self.kinds=Vector<long long>();
+        self.ints=Vector<long long>();
+        self.doubles=Vector<double>();
+        self.blob=String();
+        self.text_at=Vector<long long>();
+        self.text_len=Vector<long long>();
+        self.head=Vector<long long>();
+        self.tail=Vector<long long>();
+        self.next=Vector<long long>();
+        self.root_id=-1;
+    }
+    private function node(kind:long long,int_value:long long,
+                          double_value:double,text:String):long long {
+        let id=self.kinds.length();
+        self.kinds.push(kind);
+        self.ints.push(int_value);
+        self.doubles.push(double_value);
+        self.text_at.push(self.blob.length());
+        self.text_len.push(text.length());
+        self.blob.append_owned(move text);
+        self.head.push(-1);
+        self.tail.push(-1);
+        self.next.push(-1);
+        return id;
+    }
+    public function none():long long {
+        return self.node(0,0,0.0,String());
+    }
+    public function boolean(value:bool):long long {
+        let v:long long=0;
+        if value {v=1;}
+        return self.node(1,v,0.0,String());
+    }
+    public function integer(value:long long):long long {
+        return self.node(2,value,0.0,String());
+    }
+    public function floating(value:double):long long {
+        return self.node(3,0,value,String());
+    }
+    public function text(value:String):long long {
+        return self.node(4,0,0.0,move value);
+    }
+    public function bytes(value:String):long long {
+        return self.node(5,0,0.0,move value);
+    }
+    public function list():long long {
+        return self.node(6,0,0.0,String());
+    }
+    public function dict():long long {
+        return self.node(7,0,0.0,String());
+    }
+    public function append(parent:long long,child:long long):void {
+        if self.head.at(parent)<0 {
+            self.head.set(parent,child);
+        }else {
+            self.next.set(self.tail.at(parent),child);
+        }
+        self.tail.set(parent,child);
+    }
+    public function set(dict_id:long long,key:String,
+                        child:long long):void {
+        let entry=self.node(8,0,0.0,move key);
+        self.append(entry,child);
+        self.append(dict_id,entry);
+    }
+    public function entry(key:String):long long {
+        return self.node(8,0,0.0,move key);
+    }
+    public const function clone():PyPickleDoc {
+        let out=PyPickleDoc();
+        for id in range(0,self.kinds.length()) {
+            let kind=self.kinds.at(id);
+            let created:long long=0;
+            if kind==0 {created=out.none();}
+            if kind==1 {created=out.boolean(self.ints.at(id)!=0);}
+            if kind==2 {created=out.integer(self.ints.at(id));}
+            if kind==3 {created=out.floating(self.doubles.at(id));}
+            if kind==4 {created=out.text(self.text_value(id));}
+            if kind==5 {created=out.bytes(self.text_value(id));}
+            if kind==6 {created=out.list();}
+            if kind==7 {created=out.dict();}
+            if kind==8 {created=out.entry(self.text_value(id));}
+        }
+        for id in range(0,self.kinds.length()) {
+            let child=self.head.at(id);
+            while child>=0 {
+                out.append(id,child);
+                child=self.next.at(child);
+            }
+        }
+        out.set_root(self.root_id);
+        return move out;
+    }
+    public function set_root(id:long long):void {self.root_id=id;}
+    public const function root():long long {return self.root_id;}
+    public const function node_count():long long {
+        return self.kinds.length();
+    }
+    public const function kind(id:long long):long long {
+        return self.kinds.at(id);
+    }
+    public const function int_value(id:long long):long long {
+        return self.ints.at(id);
+    }
+    public const function double_value(id:long long):double {
+        return self.doubles.at(id);
+    }
+    public const function text_value(id:long long):String {
+        return self.blob.substring(self.text_at.at(id),
+            self.text_at.at(id)+self.text_len.at(id));
+    }
+    public const function child_count(id:long long):long long {
+        let count:long long=0;
+        let child=self.head.at(id);
+        while child>=0 {count=count+1;child=self.next.at(child);}
+        return count;
+    }
+    public const function child_at(id:long long,index:long long):long long {
+        let child=self.head.at(id);
+        let i:long long=0;
+        while child>=0 && i<index {
+            child=self.next.at(child);
+            i=i+1;
+        }
+        return child;
+    }
+    public function write_node(id:long long,
+                               depth:long long):String {
+        let out=PyBuilder();
+        if depth>100 {return out.finish();}
+        let kind=self.kind(id);
+        if kind==0 {out.append("N");return out.finish();}
+        if kind==1 {
+            if self.int_value(id)!=0 {out.append_byte(136);}
+            else {out.append_byte(137);}
+            return out.finish();
+        }
+        if kind==2 {
+            let v=self.int_value(id);
+            if v>=0 && v<256 {
+                out.append("K");
+                out.append_byte((unsigned char)v);
+                return out.finish();
+            }
+            if v>=0 && v<65536 {
+                out.append("M");
+                out.append_byte((unsigned char)(v%256));
+                out.append_byte((unsigned char)(v/256));
+                return out.finish();
+            }
+            if v>=-2147483648 && v<2147483648 {
+                out.append("J");
+                let u=v;
+                if u<0 {u=u+4294967296;}
+                for i in range(0,4) {
+                    out.append_byte((unsigned char)(u%256));
+                    u=u/256;
+                }
+                return out.finish();
+            }
+            let bytes=String();
+            let remaining=v;
+            while true {
+                let byte=remaining%256;
+                if byte<0 {byte=byte+256;}
+                bytes.append_byte((unsigned char)byte);
+                remaining=(remaining-byte)/256;
+                if remaining==0 && byte<128 {break;}
+                if remaining==-1 && byte>=128 {break;}
+            }
+            out.append_byte(138);
+            out.append_byte((unsigned char)bytes.length());
+            out.append_owned(move bytes);
+            return out.finish();
+        }
+        if kind==3 {
+            out.append("G");
+            let pattern=pyi3_double_bits(self.double_value(id));
+            let raw_bytes=String();
+            let rest_bits=pattern;
+            for i in range(0,8) {
+                raw_bytes.append_byte((unsigned char)(rest_bits%256));
+                rest_bits=rest_bits/256;
+            }
+            let j:long long=7;
+            while j>=0 {out.append_byte(raw_bytes.byte_at(j));j=j-1;}
+            return out.finish();
+        }
+        if kind==4 || kind==5 {
+            let data=self.text_value(id);
+            if data.length()<256 {
+                if kind==4 {out.append_byte(140);}
+                else {out.append("C");}
+                out.append_byte((unsigned char)data.length());
+            }else {
+                if kind==4 {out.append("X");}
+                else {out.append("B");}
+                let n=data.length();
+                for i in range(0,4) {
+                    out.append_byte((unsigned char)(n%256));
+                    n=n/256;
+                }
+            }
+            out.append_owned(move data);
+            return out.finish();
+        }
+        if kind==6 {
+            out.append("](");
+            for i in range(0,self.child_count(id)) {
+                out.append_owned(self.write_node(self.child_at(id,i),depth+1));
+            }
+            out.append("e");
+            return out.finish();
+        }
+        if kind==7 {
+            out.append("}(");
+            for i in range(0,self.child_count(id)) {
+                let entry=self.child_at(id,i);
+                let key=self.text_value(entry);
+                if key.length()<256 {
+                    out.append_byte(140);
+                    out.append_byte((unsigned char)key.length());
+                }else {
+                    out.append("X");
+                    let n=key.length();
+                    for j in range(0,4) {
+                        out.append_byte((unsigned char)(n%256));
+                        n=n/256;
+                    }
+                }
+                out.append_owned(move key);
+                out.append_owned(self.write_node(self.child_at(entry,0),depth+1));
+            }
+            out.append("u");
+            return out.finish();
+        }
+        return out.finish();
+    }
+}
+function pyi3_double_bits(value:double):unsigned long long {
+    if value!=value {return 9221120237041090560;}
+    let sign:unsigned long long=0;
+    let v=value;
+    if v<0.0 || (v==0.0 && 1.0/v<0.0) {
+        sign=9223372036854775808;
+        v=-v;
+    }
+    if v>1.7976931348623157e308 {
+        return sign+9218868437227405312;
+    }
+    if v==0.0 {return sign;}
+    let exp:long long=0;
+    while v>=2.0 {v=v/2.0;exp=exp+1;}
+    while v<1.0 {v=v*2.0;exp=exp-1;}
+    if exp<-1022 {
+        // Subnormal: scale up, mantissa without implicit bit.
+        let scaled=v;
+        let e=exp;
+        while e<-1022 {scaled=scaled/2.0;e=e+1;}
+        let mantissa:unsigned long long=0;
+        let frac=scaled;
+        for i in range(0,52) {
+            frac=frac*2.0;
+            mantissa=mantissa*2;
+            if frac>=1.0 {mantissa=mantissa+1;frac=frac-1.0;}
+        }
+        return sign+mantissa;
+    }
+    let mantissa:unsigned long long=0;
+    let frac=v-1.0;
+    for i in range(0,52) {
+        frac=frac*2.0;
+        mantissa=mantissa*2;
+        if frac>=1.0 {mantissa=mantissa+1;frac=frac-1.0;}
+    }
+    let biased=(unsigned long long)(exp+1023);
+    return sign+biased*4503599627370496+mantissa;
+}
+function pyi3_bits_double(pattern:unsigned long long):double {
+    let sign=1.0;
+    if pattern>=9223372036854775808 {sign=-1.0;}
+    let exp=(long long)((pattern/4503599627370496)%2048);
+    let mantissa=pattern%4503599627370496;
+    if exp==2047 {
+        if mantissa!=0 {return 0.0/0.0;}
+        return sign*(1.0/0.0);
+    }
+    let frac=0.0;
+    let step=0.5;
+    let divisor:unsigned long long=2251799813685248;
+    let m:unsigned long long=mantissa;
+    while divisor>0 {
+        if m>=divisor {frac=frac+step;m=m-divisor;}
+        divisor=divisor/2;
+        step=step/2.0;
+    }
+    if exp==0 {
+        let value=frac;
+        let e:long long=0;
+        while e<1022 {value=value/2.0;e=e+1;}
+        return sign*value;
+    }
+    let value=1.0+frac;
+    let e=exp-1023;
+    while e>0 {value=value*2.0;e=e-1;}
+    while e<0 {value=value/2.0;e=e+1;}
+    return sign*value;
+}
+
+function pickle_dumps(doc:PyPickleDoc,root:long long):String {
+    let out=PyBuilder();
+    out.append_byte(128);
+    out.append_byte(2);
+    out.append_owned(doc.write_node(root,0));
+    out.append(".");
+    return out.finish();
+}
+function pickle_protocol():long long {return 2;}
+
+class PyPickleParser {
+    private let data:String;
+    private let pos:long long;
+    private let doc:PyPickleDoc;
+    private let stack:Vector<long long>;
+    private let marks:Vector<long long>;
+    public constructor(data:String) {
+        self.data=move data;
+        self.pos=0;
+        self.doc=PyPickleDoc();
+        self.stack=Vector<long long>();
+        self.marks=Vector<long long>();
+    }
+    private function byte():long long {
+        if self.pos>=self.data.length() {return -1;}
+        let b=(long long)self.data.byte_at(self.pos);
+        self.pos=self.pos+1;
+        return b;
+    }
+    private function take(n:long long):Result<String,int> {
+        if n<0 || self.pos+n>self.data.length() {
+            return Result<String,int>.err(2);
+        }
+        let out=self.data.substring(self.pos,self.pos+n);
+        self.pos=self.pos+n;
+        return Result<String,int>.ok(move out);
+    }
+    private function u32le():Result<long long,int> {
+        let bytes_r=self.take(4);
+        if bytes_r.is_err() {return Result<long long,int>.err(2);}
+        let bytes=bytes_r.take();
+        let v:long long=0;
+        let mul:long long=1;
+        for i in range(0,4) {
+            v=v+(long long)bytes.byte_at(i)*mul;
+            mul=mul*256;
+        }
+        return Result<long long,int>.ok(v);
+    }
+    public function parse():Result<PyPickleDoc,int> {
+        if self.data.length()>67108864 {
+            return Result<PyPickleDoc,int>.err(22);
+        }
+        while true {
+            let op=self.byte();
+            if op<0 {return Result<PyPickleDoc,int>.err(2);}
+            if op==46 {
+                if self.stack.length()!=1 {
+                    return Result<PyPickleDoc,int>.err(1);
+                }
+                self.doc.set_root(self.stack.at(0));
+                let doc=self.doc.clone();
+                return Result<PyPickleDoc,int>.ok(move doc);
+            }
+            if op==128 {
+                let proto=self.byte();
+                if proto<0 || proto>5 {
+                    return Result<PyPickleDoc,int>.err(1);
+                }
+                continue;
+            }
+            if op==78 {self.stack.push(self.doc.none());continue;}
+            if op==136 {
+                self.stack.push(self.doc.boolean(true));continue;
+            }
+            if op==137 {
+                self.stack.push(self.doc.boolean(false));continue;
+            }
+            if op==75 {
+                let b=self.byte();
+                if b<0 {return Result<PyPickleDoc,int>.err(2);}
+                self.stack.push(self.doc.integer(b));
+                continue;
+            }
+            if op==77 {
+                let lo=self.byte();
+                let hi=self.byte();
+                if lo<0 || hi<0 {
+                    return Result<PyPickleDoc,int>.err(2);
+                }
+                self.stack.push(self.doc.integer(lo+hi*256));
+                continue;
+            }
+            if op==74 {
+                let v_r=self.u32le();
+                if v_r.is_err() {
+                    return Result<PyPickleDoc,int>.err(2);
+                }
+                let v=v_r.unwrap();
+                if v>=2147483648 {v=v-4294967296;}
+                self.stack.push(self.doc.integer(v));
+                continue;
+            }
+            if op==138 || op==139 {
+                let count:long long=0;
+                if op==138 {
+                    count=self.byte();
+                    if count<0 {
+                        return Result<PyPickleDoc,int>.err(2);
+                    }
+                }else {
+                    let c_r=self.u32le();
+                    if c_r.is_err() {
+                        return Result<PyPickleDoc,int>.err(2);
+                    }
+                    count=c_r.unwrap();
+                }
+                if count>8 {
+                    return Result<PyPickleDoc,int>.err(3);
+                }
+                let bytes_r=self.take(count);
+                if bytes_r.is_err() {
+                    return Result<PyPickleDoc,int>.err(2);
+                }
+                let bytes=bytes_r.take();
+                let v:long long=0;
+                let mul:long long=1;
+                for i in range(0,count) {
+                    v=v+(long long)bytes.byte_at(i)*mul;
+                    if i<7 {mul=mul*256;}
+                }
+                if count>0 && bytes.byte_at(count-1)>=128 {
+                    let sub:long long=1;
+                    for i in range(0,count) {sub=sub*256;}
+                    v=v-sub;
+                }
+                self.stack.push(self.doc.integer(v));
+                continue;
+            }
+            if op==71 {
+                let bytes_r=self.take(8);
+                if bytes_r.is_err() {
+                    return Result<PyPickleDoc,int>.err(2);
+                }
+                let bytes=bytes_r.take();
+                let pattern:unsigned long long=0;
+                for i in range(0,8) {
+                    pattern=pattern*256+(unsigned long long)bytes.byte_at(i);
+                }
+                self.stack.push(self.doc.floating(
+                    pyi3_bits_double(pattern)));
+                continue;
+            }
+            if op==140 || op==67 || op==88 || op==66 || op==141 {
+                let kind:long long=5;
+                if op==140 || op==88 {kind=4;}
+                let count:long long=0;
+                if op==140 || op==67 {
+                    count=self.byte();
+                    if count<0 {
+                        return Result<PyPickleDoc,int>.err(2);
+                    }
+                }else {
+                    if op==141 {
+                        let lo_r=self.u32le();
+                        let hi_r=self.u32le();
+                        if lo_r.is_err() || hi_r.is_err()
+                            || hi_r.unwrap()!=0 {
+                            return Result<PyPickleDoc,int>.err(1);
+                        }
+                        count=lo_r.unwrap();
+                    }else {
+                        let c_r=self.u32le();
+                        if c_r.is_err() {
+                            return Result<PyPickleDoc,int>.err(2);
+                        }
+                        count=c_r.unwrap();
+                    }
+                }
+                let bytes_r=self.take(count);
+                if bytes_r.is_err() {
+                    return Result<PyPickleDoc,int>.err(2);
+                }
+                let bytes=bytes_r.take();
+                if kind==4 {
+                    self.stack.push(self.doc.text(move bytes));
+                }else {
+                    self.stack.push(self.doc.bytes(move bytes));
+                }
+                continue;
+            }
+            if op==93 {self.stack.push(self.doc.list());continue;}
+            if op==125 {self.stack.push(self.doc.dict());continue;}
+            if op==41 {self.stack.push(self.doc.list());continue;}
+            if op==40 {
+                if self.marks.length()>=100 {
+                    return Result<PyPickleDoc,int>.err(1);
+                }
+                self.marks.push(self.stack.length());
+                continue;
+            }
+            if op==101 {
+                let code=self.collect_list();
+                if code!=0 {return Result<PyPickleDoc,int>.err(code);}
+                continue;
+            }
+            if op==117 {
+                let code=self.collect_dict();
+                if code!=0 {return Result<PyPickleDoc,int>.err(code);}
+                continue;
+            }
+            if op==97 {
+                if self.stack.length()<2 {
+                    return Result<PyPickleDoc,int>.err(1);
+                }
+                let item=self.stack.remove(self.stack.length()-1);
+                let list=self.stack.at(self.stack.length()-1);
+                if self.doc.kind(list)!=6 {
+                    return Result<PyPickleDoc,int>.err(1);
+                }
+                self.doc.append(list,item);
+                continue;
+            }
+            if op==115 {
+                if self.stack.length()<3 {
+                    return Result<PyPickleDoc,int>.err(1);
+                }
+                let item=self.stack.remove(self.stack.length()-1);
+                let key=self.stack.remove(self.stack.length()-1);
+                let dict=self.stack.at(self.stack.length()-1);
+                if self.doc.kind(dict)!=7 || self.doc.kind(key)!=4 {
+                    return Result<PyPickleDoc,int>.err(1);
+                }
+                self.doc.set(dict,self.doc.text_value(key),item);
+                continue;
+            }
+            if op==116 || op==133 || op==134 || op==135 {
+                let count:long long=0;
+                if op==116 {
+                    if self.marks.length()==0 {
+                        return Result<PyPickleDoc,int>.err(1);
+                    }
+                    count=self.stack.length()
+                        -self.marks.at(self.marks.length()-1);
+                    self.marks.remove(self.marks.length()-1);
+                }else {count=op-132;}
+                if count<0 || count>self.stack.length() {
+                    return Result<PyPickleDoc,int>.err(1);
+                }
+                let list=self.doc.list();
+                let start=self.stack.length()-count;
+                for i in range(0,count) {
+                    self.doc.append(list,self.stack.remove(start));
+                }
+                self.stack.push(list);
+                continue;
+            }
+            if op==148 {continue;}
+            if op==113 {
+                if self.byte()<0 {
+                    return Result<PyPickleDoc,int>.err(2);
+                }
+                continue;
+            }
+            if op==114 {
+                let ignored=self.u32le();
+                if ignored.is_err() {
+                    return Result<PyPickleDoc,int>.err(2);
+                }
+                continue;
+            }
+            return Result<PyPickleDoc,int>.err(3);
+        }
+        return Result<PyPickleDoc,int>.err(1);
+    }
+    private function collect_list():int {
+        if self.marks.length()==0 {return 1;}
+        let mark=self.marks.remove(self.marks.length()-1);
+        if mark<1 || mark>self.stack.length() {return 1;}
+        let list=self.stack.at(mark-1);
+        if self.doc.kind(list)!=6 {return 1;}
+        while self.stack.length()>mark {
+            self.doc.append(list,self.stack.remove(mark));
+        }
+        return 0;
+    }
+    private function collect_dict():int {
+        if self.marks.length()==0 {return 1;}
+        let mark=self.marks.remove(self.marks.length()-1);
+        if mark<1 || mark>self.stack.length() {return 1;}
+        if (self.stack.length()-mark)%2!=0 {return 1;}
+        let dict=self.stack.at(mark-1);
+        if self.doc.kind(dict)!=7 {return 1;}
+        while self.stack.length()>mark {
+            let key=self.stack.remove(mark);
+            let item=self.stack.remove(mark);
+            if self.doc.kind(key)!=4 {return 1;}
+            self.doc.set(dict,self.doc.text_value(key),item);
+        }
+        return 0;
+    }
+}
+
+function pickle_loads(data:String):Result<PyPickleDoc,int> {
+    let parser=PyPickleParser(move data);
+    return parser.parse();
+}

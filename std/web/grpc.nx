@@ -1,0 +1,708 @@
+// SPDX-License-Identifier: MIT
+// gRPC over HTTP/2 (0.81 completeness), pure Nox on
+// std/web/http2 + std/web/protobuf. Unary, server-streaming,
+// client-streaming and bidirectional calls; message framing
+// (1-byte compressed flag + u32be length), grpc-status /
+// grpc-message trailers (percent-encoded), Trailers-Only
+// error responses, metadata (incl. -bin base64 values),
+// grpc-timeout encoding. Compression is identity only: a
+// compressed message or a non-identity grpc-encoding is
+// answered UNIMPLEMENTED, never silently mishandled.
+//
+// Shape note (labelled): calls are aggregate at the handler
+// boundary, like H2Handler. The client sends all request
+// messages (each its own DATA frame sequence) and half-
+// closes; the service returns all response messages, each
+// framed and sent as its own DATA chunk, so server-streaming
+// boundaries are real on the wire and multiplexed calls on
+// one connection interleave at frame level. A handler cannot
+// yet consume/produce messages incrementally mid-call, so
+// interactive bidi (reply before the client half-closes) is
+// not claimed. No grpc/health, reflection, retries, load
+// balancing. TLS: run the same connection over ALPN h2
+// via std:web/http_depth attach_tls (0.91); not separately
+// interop-tested for gRPC.
+import "http2.nx";
+import "protobuf.nx";
+
+function grpc_ok():long long {return 0;}
+function grpc_cancelled():long long {return 1;}
+function grpc_unknown():long long {return 2;}
+function grpc_invalid_argument():long long {return 3;}
+function grpc_deadline_exceeded():long long {return 4;}
+function grpc_not_found():long long {return 5;}
+function grpc_already_exists():long long {return 6;}
+function grpc_permission_denied():long long {return 7;}
+function grpc_resource_exhausted():long long {return 8;}
+function grpc_failed_precondition():long long {return 9;}
+function grpc_aborted():long long {return 10;}
+function grpc_out_of_range():long long {return 11;}
+function grpc_unimplemented():long long {return 12;}
+function grpc_internal():long long {return 13;}
+function grpc_unavailable():long long {return 14;}
+function grpc_data_loss():long long {return 15;}
+function grpc_unauthenticated():long long {return 16;}
+function grpc_status_name(code:long long):string {
+    if code==0 {return "OK";}
+    if code==1 {return "CANCELLED";}
+    if code==2 {return "UNKNOWN";}
+    if code==3 {return "INVALID_ARGUMENT";}
+    if code==4 {return "DEADLINE_EXCEEDED";}
+    if code==5 {return "NOT_FOUND";}
+    if code==6 {return "ALREADY_EXISTS";}
+    if code==7 {return "PERMISSION_DENIED";}
+    if code==8 {return "RESOURCE_EXHAUSTED";}
+    if code==9 {return "FAILED_PRECONDITION";}
+    if code==10 {return "ABORTED";}
+    if code==11 {return "OUT_OF_RANGE";}
+    if code==12 {return "UNIMPLEMENTED";}
+    if code==13 {return "INTERNAL";}
+    if code==14 {return "UNAVAILABLE";}
+    if code==15 {return "DATA_LOSS";}
+    if code==16 {return "UNAUTHENTICATED";}
+    return "UNKNOWN";
+}
+
+// Length-prefixed message framing. Messages are stored in a
+// length-prefixed blob (same trick as H2HeaderList) because
+// Vector<String> has no copy-out access.
+class GrpcMessages {
+    public let blob:String;
+    public let count:long long;
+    public constructor() {
+        self.blob=String();
+        self.count=0;
+    }
+    public const function length():long long {return self.count;}
+    public function add(message:String):void {
+        let entry=h2_blob_entry(String(),move message);
+        self.blob.append_owned(move entry);
+        self.count=self.count+1;
+    }
+    public const function at(i:long long):String {
+        return h2_blob_value_at(self.blob.clone(),i);
+    }
+    public function assign(other:GrpcMessages):void {
+        self.blob.clear();
+        self.blob.append_owned(other.blob.clone());
+        self.count=other.count;
+    }
+    public const function clone():GrpcMessages {
+        let out=GrpcMessages();
+        out.blob.append_owned(self.blob.clone());
+        out.count=self.count;
+        return move out;
+    }
+    // All messages in gRPC wire framing, concatenated.
+    public const function framed():String {
+        let out=String();
+        for i in range(0,self.count) {
+            let message=self.at(i);
+            let framed=grpc_frame_message(move message);
+            out.append_owned(move framed);
+        }
+        return move out;
+    }
+}
+function grpc_frame_message(payload:String):String {
+    let out=String();
+    out.append_byte(0);
+    let size=payload.length();
+    for i in range(0,4) {
+        out.append_byte((unsigned char)(
+            (size>>(24-i*8))%256));
+    }
+    out.append_owned(move payload);
+    return move out;
+}
+// Parse a complete message stream. Err: 1 truncated,
+// 2 compressed message (identity only), 3 message too large.
+function grpc_parse_messages(data:String,max_message:long long)
+        :Result<GrpcMessages,int> {
+    let out=GrpcMessages();
+    let pos:long long=0;
+    while pos<data.length() {
+        if data.length()-pos<5 {
+            return Result<GrpcMessages,int>.err(1);
+        }
+        let compressed=(long long)data.byte_at(pos);
+        if compressed!=0 {
+            return Result<GrpcMessages,int>.err(2);
+        }
+        let size=h2_u32be(data.clone(),pos+1);
+        if size>max_message {
+            return Result<GrpcMessages,int>.err(3);
+        }
+        if pos+5+size>data.length() {
+            return Result<GrpcMessages,int>.err(1);
+        }
+        out.add(data.substring(pos+5,pos+5+size));
+        pos=pos+5+size;
+    }
+    return Result<GrpcMessages,int>.ok(move out);
+}
+// Incremental parser for split feeds (streaming semantics at
+// the framing layer; the connection layer aggregates bodies).
+class GrpcFrameParser {
+    public let buffer:String;
+    public let max_message:long long;
+    public let error:long long;
+    public constructor(max_message:long long) {
+        self.buffer=String();
+        self.max_message=max_message;
+        self.error=0;
+    }
+    public function feed(data:String):void {
+        self.buffer.append_owned(move data);
+    }
+    // Next complete message, or none if more bytes are needed.
+    // On a framing error, error is set and none is returned.
+    public function next():Option<String> {
+        if self.error!=0 {return none<String>();}
+        if self.buffer.length()<5 {return none<String>();}
+        if self.buffer.byte_at(0)!=0 {
+            self.error=2;
+            return none<String>();
+        }
+        let size=h2_u32be(self.buffer.clone(),1);
+        if size>self.max_message {
+            self.error=3;
+            return none<String>();
+        }
+        if self.buffer.length()<5+size {
+            return none<String>();
+        }
+        let message=self.buffer.substring(5,5+size);
+        let rest=self.buffer.substring(5+size,
+                                       self.buffer.length());
+        self.buffer.clear();
+        self.buffer.append_owned(move rest);
+        return some<String>(move message);
+    }
+}
+
+// grpc-message percent-encoding (gRPC HTTP/2 spec: bytes
+// outside 0x20..0x7E and '%' itself are %XX).
+function grpc_percent_encode(text:String):String {
+    let digits="0123456789ABCDEF";
+    let out=String();
+    for i in range(0,text.length()) {
+        let byte=(long long)text.byte_at(i);
+        if byte>=32 && byte<=126 && byte!=37 {
+            out.append_byte((unsigned char)byte);
+        }else {
+            out.append_byte(37);
+            out.append_byte(digits[byte/16]);
+            out.append_byte(digits[byte%16]);
+        }
+    }
+    return move out;
+}
+function grpc_percent_decode(text:String):String {
+    let out=String();
+    let i:long long=0;
+    while i<text.length() {
+        let byte=(long long)text.byte_at(i);
+        if byte==37 && i+2<text.length() {
+            let hi=h2_hex_digit(text.byte_at(i+1));
+            let lo=h2_hex_digit(text.byte_at(i+2));
+            if hi>=0 && lo>=0 {
+                out.append_byte((unsigned char)(hi*16+lo));
+                i=i+3;
+                continue;
+            }
+        }
+        out.append_byte((unsigned char)byte);
+        i=i+1;
+    }
+    return move out;
+}
+// grpc-timeout: value + unit (H/M/S/m/u/n), <=8 digits.
+function grpc_timeout_header(milliseconds:long long):String {
+    let out=String();
+    if milliseconds>=3600000
+            && milliseconds%3600000==0 {
+        out.append_owned(h2_uint_text(milliseconds/3600000));
+        out.append("H");
+        return move out;
+    }
+    if milliseconds>=60000 && milliseconds%60000==0 {
+        out.append_owned(h2_uint_text(milliseconds/60000));
+        out.append("M");
+        return move out;
+    }
+    if milliseconds>=1000 && milliseconds%1000==0 {
+        out.append_owned(h2_uint_text(milliseconds/1000));
+        out.append("S");
+        return move out;
+    }
+    out.append_owned(h2_uint_text(milliseconds));
+    out.append("m");
+    return move out;
+}
+function grpc_parse_timeout(text:String):long long {
+    // Returns milliseconds, or -1. Sub-ms units round up to 1.
+    if text.length()<2 {return -1;}
+    let unit=(long long)text.byte_at(text.length()-1);
+    let number=text.substring(0,text.length()-1);
+    let value=h2_parse_uint(move number);
+    if value<0 {return -1;}
+    if unit==72 {return value*3600000;}
+    if unit==77 {return value*60000;}
+    if unit==83 {return value*1000;}
+    if unit==109 {return value;}
+    if unit==117 || unit==110 {
+        if value==0 {return 0;}
+        return 1;
+    }
+    return -1;
+}
+// Base64 for -bin metadata values (standard alphabet, padded
+// on encode; decode accepts padded and unpadded).
+function grpc_base64_encode(data:String):String {
+    let alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        ;
+    let table=String.from(alphabet);
+    table.append("abcdefghijklmnopqrstuvwxyz0123456789+/");
+    let out=String();
+    let i:long long=0;
+    while i<data.length() {
+        let remaining=data.length()-i;
+        let b0=(long long)data.byte_at(i);
+        let b1:long long=0;
+        let b2:long long=0;
+        if remaining>1 {b1=(long long)data.byte_at(i+1);}
+        if remaining>2 {b2=(long long)data.byte_at(i+2);}
+        out.append_byte(table.byte_at(b0/4));
+        out.append_byte(table.byte_at((b0%4)*16+b1/16));
+        if remaining>1 {
+            out.append_byte(table.byte_at((b1%16)*4+b2/64));
+        }else {out.append_byte(61);}
+        if remaining>2 {
+            out.append_byte(table.byte_at(b2%64));
+        }else {out.append_byte(61);}
+        i=i+3;
+    }
+    return move out;
+}
+function grpc_base64_value(byte:long long):long long {
+    if byte>=65 && byte<=90 {return byte-65;}
+    if byte>=97 && byte<=122 {return byte-71;}
+    if byte>=48 && byte<=57 {return byte+4;}
+    if byte==43 {return 62;}
+    if byte==47 {return 63;}
+    return -1;
+}
+function grpc_base64_decode(text:String):String {
+    let out=String();
+    let acc:long long=0;
+    let acc_len:long long=0;
+    for i in range(0,text.length()) {
+        let byte=(long long)text.byte_at(i);
+        if byte==61 {break;}
+        let value=grpc_base64_value(byte);
+        if value<0 {return String();}
+        acc=acc*64+value;
+        acc_len=acc_len+6;
+        if acc_len>=8 {
+            acc_len=acc_len-8;
+            out.append_byte((unsigned char)(
+                (acc>>acc_len)%256));
+            acc=acc%((1<<acc_len));
+        }
+    }
+    return move out;
+}
+
+class GrpcCall {
+    public let path:String;
+    public let metadata:H2HeaderList;
+    public let messages:GrpcMessages;
+    public constructor(path:String,metadata:H2HeaderList,
+                       messages:GrpcMessages) {
+        self.path=move path;
+        self.metadata=move metadata;
+        self.messages=move messages;
+    }
+    public const function metadata_get(name:string):String {
+        return self.metadata.get(name);
+    }
+}
+class GrpcResult {
+    public let status:long long;
+    public let message:String;
+    public let messages:GrpcMessages;
+    public let metadata:H2HeaderList;
+    public let initial_metadata:H2HeaderList;
+    public constructor(status:long long,message:String) {
+        self.status=status;
+        self.message=move message;
+        self.messages=GrpcMessages();
+        self.metadata=H2HeaderList();
+        self.initial_metadata=H2HeaderList();
+    }
+    public static function ok():GrpcResult {
+        return GrpcResult(0,String());
+    }
+    public static function error(status:long long,
+                                 message:string):GrpcResult {
+        return GrpcResult(status,String.from(message));
+    }
+    public static function single(payload:String):GrpcResult {
+        let result=GrpcResult.ok();
+        result.messages.add(move payload);
+        return move result;
+    }
+}
+class GrpcService {
+    public constructor() {}
+    public virtual function handle(call:GrpcCall):GrpcResult {
+        return GrpcResult.error(12,"unimplemented");
+    }
+}
+
+class GrpcServer<T> {
+    public let service:T;
+    public let timeout_ms:long long;
+    public let max_message:long long;
+    public let served:long long;
+    public constructor(service:T) {
+        self.service=move service;
+        self.timeout_ms=10000;
+        self.max_message=4194304;
+        self.served=0;
+    }
+    public function serve(host:string,port:long long,
+                          max_connections:long long,
+                          max_calls_per_conn:long long)
+            :long long {
+        let listener_r=h2_listen(host,port);
+        if listener_r.is_err() {
+            return -(long long)listener_r.unwrap_err();
+        }
+        let listener=listener_r.take();
+        let connections:long long=0;
+        while max_connections==0
+                || connections<max_connections {
+            let accepted=listener.accept();
+            if accepted.is_err() {
+                if connections>0 {return connections;}
+                return -(long long)accepted.unwrap_err();
+            }
+            let conn=H2Connection(accepted.take(),true);
+            let handled=self.serve_connection(
+                move conn,max_calls_per_conn);
+            connections=connections+1;
+        }
+        return connections;
+    }
+    public function serve_connection(conn:H2Connection,
+                                     max_calls:long long)
+            :long long {
+        let _timeout_set=conn.set_timeout_ms(self.timeout_ms);
+        let handshake=conn.server_handshake();
+        if handshake.is_err() {return -1;}
+        let handled:long long=0;
+        while true {
+            let done=conn.take_any_completed();
+            if done.is_some() {
+                let stream=done.take();
+                let stream_id=stream.stream_id;
+                let call_r=self.parse_call(stream.clone());
+                if call_r.is_err() {
+                    let headers=self.trailers_only_headers(
+                        (long long)call_r.unwrap_err(),
+                        String.from("bad gRPC call"),
+                        H2HeaderList());
+                    let sent=conn.send_headers(
+                        stream_id,move headers,true);
+                    if sent.is_err() {return handled;}
+                }else {
+                    let result=self.service.handle(
+                        call_r.take());
+                    if result.status!=0
+                            && result.messages.length()==0 {
+                        let headers=
+                            self.trailers_only_headers(
+                            result.status,
+                            result.message.clone(),
+                            result.metadata.clone());
+                        let sent=conn.send_headers(
+                            stream_id,move headers,true);
+                        if sent.is_err() {return handled;}
+                    }else {
+                        let headers=H2HeaderList();
+                        headers.add(":status","200");
+                        headers.add("content-type",
+                                    "application/grpc");
+                        headers.add("grpc-encoding",
+                                    "identity");
+                        for i in range(0,
+                                result.initial_metadata
+                                    .length()) {
+                            let name=result.initial_metadata
+                                .name_at(i);
+                            let value=result.initial_metadata
+                                .value_at(i);
+                            headers.add_owned(move name,
+                                              move value);
+                        }
+                        let sent=conn.send_headers(
+                            stream_id,move headers,false);
+                        if sent.is_err() {return handled;}
+                        for i in range(0,
+                                result.messages.length()) {
+                            let framed=grpc_frame_message(
+                                result.messages.at(i));
+                            let queued=conn.queue_data(
+                                stream_id,move framed,false);
+                            if queued.is_err() {
+                                return handled;
+                            }
+                        }
+                        let trailers=H2HeaderList();
+                        for i in range(0,
+                                result.metadata.length()) {
+                            let name=result.metadata
+                                .name_at(i);
+                            let value=result.metadata
+                                .value_at(i);
+                            trailers.add_owned(move name,
+                                               move value);
+                        }
+                        trailers.add_owned(
+                            String.from("grpc-status"),
+                            h2_uint_text(result.status));
+                        if result.message.length()>0 {
+                            trailers.add_owned(
+                                String.from("grpc-message"),
+                                grpc_percent_encode(
+                                    result.message.clone()));
+                        }
+                        let sent_trailers=conn.send_trailers(
+                            stream_id,move trailers);
+                        if sent_trailers.is_err() {
+                            return handled;
+                        }
+                    }
+                }
+                handled=handled+1;
+                self.served=self.served+1;
+                if max_calls>0 && handled>=max_calls {
+                    let _ignored=conn.send_goaway(0,"done");
+                    return handled;
+                }
+                continue;
+            }
+            if conn.goaway_received
+                    && conn.open_peer_streams()==0 {
+                return handled;
+            }
+            let pumped=conn.pump_once();
+            if pumped.is_err() {return handled;}
+            if pumped.unwrap()==0 {return handled;}
+        }
+        return handled;
+    }
+    private function trailers_only_headers(
+            status:long long,message:String,
+            metadata:H2HeaderList):H2HeaderList {
+        let headers=H2HeaderList();
+        headers.add(":status","200");
+        headers.add("content-type","application/grpc");
+        for i in range(0,metadata.length()) {
+            let name=metadata.name_at(i);
+            let value=metadata.value_at(i);
+            headers.add_owned(move name,move value);
+        }
+        headers.add_owned(String.from("grpc-status"),
+                          h2_uint_text(status));
+        if message.length()>0 {
+            headers.add_owned(
+                String.from("grpc-message"),
+                grpc_percent_encode(message.clone()));
+        }
+        return move headers;
+    }
+    // Validate + parse one completed stream into a call.
+    // Err status is a gRPC status to return Trailers-Only.
+    private function parse_call(stream:H2Stream)
+            :Result<GrpcCall,int> {
+        let method=stream.headers.get(":method");
+        let content_type=stream.headers.get("content-type");
+        if !method.equals_text("POST")
+                || !content_type.starts_with_text(
+                    "application/grpc") {
+            return Result<GrpcCall,int>.err(12);
+        }
+        let encoding=stream.headers.get("grpc-encoding");
+        if encoding.length()>0
+                && !encoding.equals_text("identity") {
+            return Result<GrpcCall,int>.err(12);
+        }
+        let parsed=grpc_parse_messages(stream.body.clone(),
+                                       self.max_message);
+        if parsed.is_err() {
+            let code=parsed.unwrap_err();
+            if code==2 {
+                return Result<GrpcCall,int>.err(12);
+            }
+            if code==3 {
+                return Result<GrpcCall,int>.err(8);
+            }
+            return Result<GrpcCall,int>.err(13);
+        }
+        let metadata=H2HeaderList();
+        for i in range(0,stream.headers.length()) {
+            let name=stream.headers.name_at(i);
+            if name.byte_at(0)!=58 {
+                let value=stream.headers.value_at(i);
+                metadata.add_owned(name.clone(),move value);
+            }
+        }
+        let path=stream.headers.get(":path");
+        return Result<GrpcCall,int>.ok(
+            GrpcCall(move path,move metadata,parsed.take()));
+    }
+}
+
+class GrpcClient {
+    public let conn:H2Connection;
+    public let authority:String;
+    public let max_message:long long;
+    public constructor(conn:H2Connection,authority:String) {
+        self.conn=move conn;
+        self.authority=move authority;
+        self.max_message=4194304;
+    }
+    public function close():void {self.conn.close();}
+    // One call: sends every request message as its own DATA
+    // frame sequence and half-closes, then collects the
+    // response messages + status + metadata.
+    public function call(path:string,messages:GrpcMessages,
+                         metadata:H2HeaderList)
+            :Result<GrpcResult,int> {
+        let headers=H2HeaderList();
+        headers.add(":method","POST");
+        headers.add(":scheme","http");
+        headers.add(":path",path);
+        headers.add_owned(String.from(":authority"),
+                          self.authority.clone());
+        headers.add("content-type","application/grpc");
+        headers.add("user-agent","nix-grpc/0.81");
+        headers.add("te","trailers");
+        for i in range(0,metadata.length()) {
+            let name=metadata.name_at(i);
+            let value=metadata.value_at(i);
+            headers.add_owned(move name,move value);
+        }
+        let opened=self.conn.open_stream(move headers,
+                                         String(),false);
+        if opened.is_err() {
+            return Result<GrpcResult,int>.err(
+                opened.unwrap_err());
+        }
+        let stream_id=opened.unwrap();
+        if messages.length()==0 {
+            let queued=self.conn.queue_data(stream_id,
+                                            String(),true);
+            if queued.is_err() {
+                return Result<GrpcResult,int>.err(
+                    queued.unwrap_err());
+            }
+        }
+        for i in range(0,messages.length()) {
+            let framed=grpc_frame_message(messages.at(i));
+            let last=i==messages.length()-1;
+            let queued=self.conn.queue_data(stream_id,
+                                            move framed,last);
+            if queued.is_err() {
+                return Result<GrpcResult,int>.err(
+                    queued.unwrap_err());
+            }
+        }
+        let collected=self.conn.collect(stream_id);
+        if collected.is_err() {
+            return Result<GrpcResult,int>.err(
+                collected.unwrap_err());
+        }
+        let stream=collected.take();
+        return self.decode_response(move stream);
+    }
+    public function unary(path:string,payload:String,
+                          metadata:H2HeaderList)
+            :Result<GrpcResult,int> {
+        let messages=GrpcMessages();
+        messages.add(move payload);
+        return self.call(path,move messages,move metadata);
+    }
+    private function decode_response(stream:H2Stream)
+            :Result<GrpcResult,int> {
+        let http_status=stream.status();
+        // Trailers-Only: grpc-status in initial headers.
+        let header_status=stream.headers.get("grpc-status");
+        let trailer_status=stream.trailers.get("grpc-status");
+        let status_text=trailer_status.clone();
+        let message_text=stream.trailers.get("grpc-message");
+        let metadata_source=stream.trailers.clone();
+        if trailer_status.length()==0
+                && header_status.length()>0 {
+            status_text.clear();
+            status_text.append_owned(header_status.clone());
+            message_text.clear();
+            message_text.append_owned(
+                stream.headers.get("grpc-message"));
+            metadata_source.assign(stream.headers.clone());
+        }
+        if status_text.length()==0 {
+            let result=GrpcResult.error(
+                14,"missing grpc-status");
+            result.initial_metadata.assign(
+                stream.headers.clone());
+            return Result<GrpcResult,int>.ok(move result);
+        }
+        let status=h2_parse_uint(status_text.clone());
+        if status<0 {
+            return Result<GrpcResult,int>.err(2001);
+        }
+        let decoded_message=grpc_percent_decode(
+            move message_text);
+        let result=GrpcResult(status,move decoded_message);
+        result.initial_metadata.assign(stream.headers.clone());
+        for i in range(0,metadata_source.length()) {
+            let name=metadata_source.name_at(i);
+            if name.byte_at(0)!=58
+                    && !name.equals_text("grpc-status")
+                    && !name.equals_text("grpc-message")
+                    && !name.equals_text("content-type") {
+                let value=metadata_source.value_at(i);
+                result.metadata.add_owned(name.clone(),
+                                          move value);
+            }
+        }
+        if http_status!=200 && status==0 {
+            result.status=14;
+        }
+        let parsed=grpc_parse_messages(stream.body.clone(),
+                                       self.max_message);
+        if parsed.is_err() {
+            return Result<GrpcResult,int>.err(2001);
+        }
+        result.messages.assign(parsed.take());
+        return Result<GrpcResult,int>.ok(move result);
+    }
+}
+function grpc_connect(host:string,port:long long,
+                      timeout_ms:long long)
+        :Result<GrpcClient,int> {
+    let connected=h2_connect(host,port,timeout_ms);
+    if connected.is_err() {
+        return Result<GrpcClient,int>.err(
+            connected.unwrap_err());
+    }
+    let authority=String.from(host);
+    authority.append(":");
+    authority.append_owned(h2_uint_text(port));
+    return Result<GrpcClient,int>.ok(
+        GrpcClient(connected.take(),move authority));
+}

@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: MIT
+import "outcome.nx";
+import "vector.nx";
+
+// Slice<T>: an owned, fixed-length snapshot of a
+// contiguous range of elements (item 13 tranche B,
+// slice row; clean-room Nox design, Blood not
+// executed or copied).
+//
+// Why owned-copy, labelled exactly. Nox has no
+// lifetime parameter tying a view to its owner and
+// no generic shared-owner (Rc/Arc) type a Slice
+// could hold, and a Vector<T> parameter is owned
+// (passing it consumes it), so a first-class
+// borrowed Slice<T> value that outlives the call
+// cannot be made sound in the language as it
+// stands: it would either dangle when the owner
+// drops/moves/resizes, or silently alias a
+// different owner. The sound borrowed surface that
+// does exist stays where it is: BorrowedView
+// (std/vector.nx) is a copyable index range and
+// every access goes back through the live owner
+// (v.at(view,i), v.clone(view)), which re-validates
+// the range, so a stale or forged range traps
+// instead of reading out of bounds. Its labelled
+// limits are that it observes later owner element
+// mutation, carries no owner identity (a view made
+// from one vector applied to another vector of
+// sufficient length reads that vector), and detects
+// staleness only when the owner shrinks below hi.
+//
+// Slice<T> is the complementary owned form: it
+// copies the range once at construction
+// (O(range length)) and thereafter is independent
+// of the owner in both directions -- mutating,
+// shrinking, clearing or dropping the owner never
+// changes a Slice, and set()/reverse_in_place()/
+// fill() on a Slice never touch the owner. There
+// is therefore no stale-slice state and no
+// iterator invalidation to check. The price, and
+// the exact remainder against a borrowed slice
+// surface, is: construction and sub_slice/chunks/
+// windows all copy (no zero-copy sharing of a
+// backing store, no shared-mutation aliasing, no
+// lifetime-checked borrow), chunks/windows
+// materialize a Vector<Slice<T>> instead of lazy
+// iterators, and T must be copyable and (for
+// contains/compare/min/max) comparable with ==/<,
+// because at() copies elements out exactly like
+// Vector.at: instantiating Slice<Vector<T>> or
+// another move-only element type is a compile
+// error, not a shallow copy. Move-only ranges
+// belong in Vector<T> itself (pop/remove transfer
+// out) or behind BorrowedView owner access.
+//
+// Errors: fallible operations return must-use
+// Result<_,int>, err 1 = index/range/count out of
+// bounds (negative, past the end, chunk/window
+// size <= 0, repeat count past slice_max_length()).
+// at()/set()/sub_slice() are the trapping forms
+// (panic, exit 101) mirroring Vector.at; get()/
+// first()/last() return none out of range.
+// Parameters are owned (the Nox collection idiom):
+// equals(other), starts_with(other) and friends
+// consume other; clone it first to keep it.
+// Not thread-safe; share via std/sync.nx.
+function slice_max_length():long long {
+    return 1073741824;
+}
+
+class SlicePair<T> {
+    public let first:Slice<T>;
+    public let second:Slice<T>;
+    public constructor(first:Slice<T>,second:Slice<T>) {
+        self.first=move first;
+        self.second=move second;
+    }
+}
+
+class Slice<T> {
+    private let items:Vector<T>;
+    // Takes ownership of the vector; the slice is
+    // exactly its elements, in order.
+    public constructor(items:Vector<T>) {
+        self.items=move items;
+    }
+    public static function empty():Slice<T> {
+        return Slice<T>(Vector<T>());
+    }
+    public static function from_vector(
+            items:Vector<T>):Slice<T> {
+        return Slice<T>(move items);
+    }
+    // Copy of items[lo:hi]; consumes items. err 1
+    // when the range is not 0<=lo<=hi<=length.
+    public static function from_range(items:Vector<T>,
+            lo:long long,hi:long long)
+            :Result<Slice<T>,int> {
+        if lo<0 || hi<lo || hi>items.length() {
+            return Result<Slice<T>,int>.err(1);
+        }
+        let out=Vector<T>();
+        out.reserve(hi-lo);
+        for i in range(lo,hi) {out.push(items.at(i));}
+        return Result<Slice<T>,int>.ok(Slice<T>(move out));
+    }
+    // count copies of value; err 1 when count is
+    // negative or past slice_max_length().
+    public static function repeat(value:T,count:long long)
+            :Result<Slice<T>,int> {
+        if count<0 || count>slice_max_length() {
+            return Result<Slice<T>,int>.err(1);
+        }
+        let out=Vector<T>();
+        out.reserve(count);
+        for i in range(0,count) {out.push(value);}
+        return Result<Slice<T>,int>.ok(Slice<T>(move out));
+    }
+    public const function length():long long {
+        return self.items.length();
+    }
+    // length(), not len(): len is a reserved
+    // builtin name and cannot be a method name.
+    public const function is_empty():bool {
+        return self.items.is_empty();
+    }
+    public const function indices():IndexIterator {
+        return self.items.indices();
+    }
+    // Trapping element read, like Vector.at.
+    public const function at(i:long long):T {
+        return self.items.at(i);
+    }
+    public const function get(i:long long):Option<T> {
+        return self.items.get(i);
+    }
+    public const function first():Option<T> {
+        return self.items.get(0);
+    }
+    public const function last():Option<T> {
+        if self.items.is_empty() {return none<T>();}
+        return some<T>(
+            self.items.at(self.items.length()-1));
+    }
+    // Mutates this snapshot only, never any owner
+    // the elements were copied from. Traps out of
+    // range; try_set is the Result form.
+    public function set(i:long long,value:T):void {
+        self.items.set(i,move value);
+    }
+    public function try_set(i:long long,value:T)
+            :Result<long long,int> {
+        if i<0 || i>=self.items.length() {
+            return Result<long long,int>.err(1);
+        }
+        self.items.set(i,move value);
+        return Result<long long,int>.ok(i);
+    }
+    public function swap(i:long long,j:long long)
+            :Result<long long,int> {
+        let n=self.items.length();
+        if i<0 || i>=n || j<0 || j>=n {
+            return Result<long long,int>.err(1);
+        }
+        if i!=j {
+            let tmp=self.items.at(i);
+            self.items.set(i,self.items.at(j));
+            self.items.set(j,move tmp);
+        }
+        return Result<long long,int>.ok(1);
+    }
+    public function fill(value:T):void {
+        for i in range(0,self.items.length()) {
+            self.items.set(i,value);
+        }
+    }
+    public const function clone():Slice<T> {
+        return Slice<T>(self.items.clone());
+    }
+    // A fresh vector copy; this slice is unchanged.
+    public const function to_vector():Vector<T> {
+        return self.items.clone();
+    }
+    // Transfer the elements out, leaving this slice
+    // empty. Order is preserved.
+    public function take_vector():Vector<T> {
+        let out=Vector<T>();
+        out.reserve(self.items.length());
+        self.items.reverse();
+        while self.items.length()>0 {
+            let item=self.items.pop();
+            out.push(move item);
+        }
+        return move out;
+    }
+    // ---- subranges (all copies) ----
+    public const function try_sub_slice(lo:long long,
+            hi:long long):Result<Slice<T>,int> {
+        if lo<0 || hi<lo || hi>self.items.length() {
+            return Result<Slice<T>,int>.err(1);
+        }
+        let out=Vector<T>();
+        out.reserve(hi-lo);
+        for i in range(lo,hi) {
+            out.push(self.items.at(i));
+        }
+        return Result<Slice<T>,int>.ok(Slice<T>(move out));
+    }
+    // Trapping form of try_sub_slice.
+    public const function sub_slice(lo:long long,
+            hi:long long):Slice<T> {
+        let made=self.try_sub_slice(lo,hi);
+        if made.is_err() {
+            panic("slice sub_slice out of range");
+        }
+        return made.take();
+    }
+    public const function prefix(count:long long)
+            :Result<Slice<T>,int> {
+        return self.try_sub_slice(0,count);
+    }
+    public const function suffix(count:long long)
+            :Result<Slice<T>,int> {
+        if count<0 || count>self.items.length() {
+            return Result<Slice<T>,int>.err(1);
+        }
+        return self.try_sub_slice(
+            self.items.length()-count,
+            self.items.length());
+    }
+    // Split into [0:mid] and [mid:length]; err 1
+    // when mid is outside 0..length.
+    public const function split_at(mid:long long)
+            :Result<SlicePair<T>,int> {
+        if mid<0 || mid>self.items.length() {
+            return Result<SlicePair<T>,int>.err(1);
+        }
+        let left=self.sub_slice(0,mid);
+        let right=self.sub_slice(mid,self.items.length());
+        return Result<SlicePair<T>,int>.ok(
+            SlicePair<T>(move left,move right));
+    }
+    // Non-overlapping chunks of size, last chunk
+    // possibly short; empty slice gives no chunks.
+    // err 1 when size<=0.
+    public const function chunks(size:long long)
+            :Result<Vector<Slice<T>>,int> {
+        if size<=0 {
+            return Result<Vector<Slice<T>>,int>.err(1);
+        }
+        let out=Vector<Slice<T>>();
+        let start:long long=0;
+        while start<self.items.length() {
+            let stop=start+size;
+            if stop>self.items.length() {
+                stop=self.items.length();
+            }
+            let part=self.sub_slice(start,stop);
+            out.push(move part);
+            start=stop;
+        }
+        return Result<Vector<Slice<T>>,int>.ok(move out);
+    }
+    // Like chunks, but aligned to the end: the
+    // first chunk is the short one.
+    public const function rchunks(size:long long)
+            :Result<Vector<Slice<T>>,int> {
+        if size<=0 {
+            return Result<Vector<Slice<T>>,int>.err(1);
+        }
+        let out=Vector<Slice<T>>();
+        let n=self.items.length();
+        if n==0 {
+            return Result<Vector<Slice<T>>,int>.ok(move out);
+        }
+        let first_len=n%size;
+        if first_len==0 {first_len=size;}
+        let start:long long=0;
+        let stop=first_len;
+        while start<n {
+            let part=self.sub_slice(start,stop);
+            out.push(move part);
+            start=stop;
+            stop=stop+size;
+            if stop>n {stop=n;}
+        }
+        return Result<Vector<Slice<T>>,int>.ok(move out);
+    }
+    // Overlapping windows of exactly size, in
+    // order; no windows when size>length. err 1
+    // when size<=0.
+    public const function windows(size:long long)
+            :Result<Vector<Slice<T>>,int> {
+        if size<=0 {
+            return Result<Vector<Slice<T>>,int>.err(1);
+        }
+        let out=Vector<Slice<T>>();
+        let n=self.items.length();
+        if size<=n {
+            out.reserve(n-size+1);
+            for start in range(0,n-size+1) {
+                let part=self.sub_slice(
+                    start,start+size);
+                out.push(move part);
+            }
+        }
+        return Result<Vector<Slice<T>>,int>.ok(move out);
+    }
+    // ---- order ----
+    public function reverse_in_place():void {
+        self.items.reverse();
+    }
+    public const function reversed():Slice<T> {
+        let out=self.clone();
+        out.reverse_in_place();
+        return move out;
+    }
+    // Rotate left by k positions (k taken modulo
+    // length; empty slice is a no-op). err 1 when
+    // k<0. Returns the amount actually rotated.
+    public function rotate_left(k:long long)
+            :Result<long long,int> {
+        if k<0 {return Result<long long,int>.err(1);}
+        let n=self.items.length();
+        if n<2 {return Result<long long,int>.ok(0);}
+        let amount=k%n;
+        if amount==0 {
+            return Result<long long,int>.ok(0);
+        }
+        // Triple reversal: [0:amount], [amount:n],
+        // then the whole range.
+        self.reverse_range(0,amount);
+        self.reverse_range(amount,n);
+        self.reverse_range(0,n);
+        return Result<long long,int>.ok(amount);
+    }
+    public function rotate_right(k:long long)
+            :Result<long long,int> {
+        if k<0 {return Result<long long,int>.err(1);}
+        let n=self.items.length();
+        if n<2 {return Result<long long,int>.ok(0);}
+        let amount=k%n;
+        if amount==0 {
+            return Result<long long,int>.ok(0);
+        }
+        return self.rotate_left(n-amount);
+    }
+    private function reverse_range(lo:long long,
+            hi:long long):void {
+        let i=lo;
+        let j=hi-1;
+        while i<j {
+            let tmp=self.items.at(i);
+            self.items.set(i,self.items.at(j));
+            self.items.set(j,move tmp);
+            i=i+1;
+            j=j-1;
+        }
+    }
+    // ---- search (scalar/comparable T) ----
+    public const function contains(value:T):bool {
+        return self.index_of(value)>=0;
+    }
+    // First index equal to value, or -1.
+    public const function index_of(value:T):long long {
+        for i in range(0,self.items.length()) {
+            if self.items.at(i)==value {return i;}
+        }
+        return -1;
+    }
+    // Last index equal to value, or -1.
+    public const function rindex_of(value:T):long long {
+        let i=self.items.length()-1;
+        while i>=0 {
+            if self.items.at(i)==value {return i;}
+            i=i-1;
+        }
+        return -1;
+    }
+    public const function count_of(value:T):long long {
+        let count:long long=0;
+        for i in range(0,self.items.length()) {
+            if self.items.at(i)==value {
+                count=count+1;
+            }
+        }
+        return count;
+    }
+    public const function min():Option<T> {
+        if self.items.is_empty() {return none<T>();}
+        let best=self.items.at(0);
+        for i in range(1,self.items.length()) {
+            if self.items.at(i)<best {
+                best=self.items.at(i);
+            }
+        }
+        return some<T>(move best);
+    }
+    public const function max():Option<T> {
+        if self.items.is_empty() {return none<T>();}
+        let best=self.items.at(0);
+        for i in range(1,self.items.length()) {
+            if self.items.at(i)>best {
+                best=self.items.at(i);
+            }
+        }
+        return some<T>(move best);
+    }
+    // ---- comparison (other consumed) ----
+    public const function equals(other:Slice<T>):bool {
+        if self.items.length()!=other.length() {
+            return false;
+        }
+        for i in range(0,self.items.length()) {
+            if self.items.at(i)!=other.at(i) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Lexicographic: -1, 0 or 1. A proper prefix
+    // is smaller than the longer slice.
+    public const function compare(other:Slice<T>)
+            :long long {
+        let shared=self.items.length();
+        if other.length()<shared {
+            shared=other.length();
+        }
+        for i in range(0,shared) {
+            if self.items.at(i)<other.at(i) {
+                return -1;
+            }
+            if self.items.at(i)>other.at(i) {
+                return 1;
+            }
+        }
+        if self.items.length()<other.length() {
+            return -1;
+        }
+        if self.items.length()>other.length() {
+            return 1;
+        }
+        return 0;
+    }
+    public const function starts_with(other:Slice<T>)
+            :bool {
+        if other.length()>self.items.length() {
+            return false;
+        }
+        for i in range(0,other.length()) {
+            if self.items.at(i)!=other.at(i) {
+                return false;
+            }
+        }
+        return true;
+    }
+    public const function ends_with(other:Slice<T>)
+            :bool {
+        let n=self.items.length();
+        let m=other.length();
+        if m>n {return false;}
+        for i in range(0,m) {
+            if self.items.at(n-m+i)!=other.at(i) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // ---- closure adapters ----
+    // No generic closure type exists, so the
+    // caller's named closure type is an explicit
+    // type argument (s.map<long long,Inc>(inc)),
+    // passing a closure consumes it, and generic
+    // method calls cannot chain: bind the result.
+    public const function map<U,F>(f:F):Slice<U> {
+        let out=Vector<U>();
+        out.reserve(self.items.length());
+        for i in range(0,self.items.length()) {
+            out.push(f(self.items.at(i)));
+        }
+        return Slice<U>(move out);
+    }
+    public const function filter<F>(pred:F):Slice<T> {
+        let out=Vector<T>();
+        for i in range(0,self.items.length()) {
+            let value=self.items.at(i);
+            if pred(value) {out.push(value);}
+        }
+        return Slice<T>(move out);
+    }
+    public const function any<F>(pred:F):bool {
+        for i in range(0,self.items.length()) {
+            if pred(self.items.at(i)) {return true;}
+        }
+        return false;
+    }
+    public const function all<F>(pred:F):bool {
+        for i in range(0,self.items.length()) {
+            if !pred(self.items.at(i)) {return false;}
+        }
+        return true;
+    }
+    // First index whose element satisfies pred,
+    // or -1.
+    public const function find_position<F>(pred:F)
+            :long long {
+        for i in range(0,self.items.length()) {
+            if pred(self.items.at(i)) {return i;}
+        }
+        return -1;
+    }
+    public const function fold<A,F>(init:A,f:F):A {
+        // Option-held accumulator (std/iter.nx
+        // fold shape): a bare move of acc inside
+        // the loop is rejected by the checker.
+        let acc=some<A>(move init);
+        for i in range(0,self.items.length()) {
+            acc.replace(f(acc.take(),
+                self.items.at(i)));
+        }
+        return acc.take();
+    }
+}
+
+// Copy of items[lo:hi] as a Slice; consumes items.
+// err 1 when the range is out of bounds.
+function slice_of<T>(items:Vector<T>,lo:long long,
+        hi:long long):Result<Slice<T>,int> {
+    return Slice<T>.from_range(move items,lo,hi);
+}
+// Snapshot the range a BorrowedView names in its
+// owner. Consumes the owner (clone it first to
+// keep it); a stale or forged view traps through
+// the owner's own re-validation, exactly like
+// owner.clone(view), and the returned Slice is
+// thereafter independent of the owner.
+function slice_from_view<T>(owner:Vector<T>,
+        view:BorrowedView):Slice<T> {
+    return Slice<T>(owner.clone(view));
+}
+// Concatenation copy; both inputs consumed.
+function slice_concat<T>(left:Slice<T>,right:Slice<T>)
+        :Slice<T> {
+    let out=left.to_vector();
+    out.reserve(left.length()+right.length());
+    for i in range(0,right.length()) {
+        out.push(right.at(i));
+    }
+    return Slice<T>(move out);
+}

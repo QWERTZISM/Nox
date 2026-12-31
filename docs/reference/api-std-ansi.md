@@ -1,0 +1,104 @@
+# `std/ansi.nx`
+
+Import: `import "std/ansi.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 82 top-level, 13 methods.
+
+- `function ansi_attr_bold` — `function ansi_attr_bold():long long {return 1;}`
+- `function ansi_attr_dim` — `function ansi_attr_dim():long long {return 2;}`
+- `function ansi_attr_italic` — `function ansi_attr_italic():long long {return 4;}`
+- `function ansi_attr_underline` — `function ansi_attr_underline():long long {return 8;}`
+- `function ansi_attr_blink` — `function ansi_attr_blink():long long {return 16;}`
+- `function ansi_attr_reverse` — `function ansi_attr_reverse():long long {return 32;}`
+- `function ansi_attr_hidden` — `function ansi_attr_hidden():long long {return 64;}`
+- `function ansi_attr_strike` — `function ansi_attr_strike():long long {return 128;}`
+- `function ansi_color_default` — `function ansi_color_default():long long {return 0;}`
+- `function ansi_color_ansi16` — `function ansi_color_ansi16(n:long long) :Result<long long,int> {`
+- `function ansi_color_indexed` — `function ansi_color_indexed(n:long long) :Result<long long,int> {`
+- `function ansi_color_rgb` — `function ansi_color_rgb(r:long long,g:long long, b:long long):Result<long long,int> {`
+- `function ansi_color_kind` — `function ansi_color_kind(color:long long):long long {`
+- `function ansi_color_valid` — `function ansi_color_valid(color:long long):bool {`
+- `function ansi_color_value` — `function ansi_color_value(color:long long):long long {`
+- `class AnsiStyle` — `class AnsiStyle {`
+- `function ansi_style_default` — `function ansi_style_default():AnsiStyle {`
+- `function ansii_esc` — `function ansii_esc():String {`
+- `function ansii_csi` — `function ansii_csi(final:string):String {`
+- `function ansii_csi_num` — `function ansii_csi_num(n:long long,final:string):String {`
+- `function ansii_csi_num2` — `function ansii_csi_num2(a:long long,b:long long, final:string):String {`
+- `function ansii_max1` — `function ansii_max1(n:long long):long long {`
+- `function ansi_sgr_params` — `function ansi_sgr_params(style:AnsiStyle):String {`
+- `function ansii_color_params` — `function ansii_color_params(color:long long, foreground:bool):String {`
+- `function ansi_sgr` — `function ansi_sgr(style:AnsiStyle):String {`
+- `function ansi_reset` — `function ansi_reset():String {`
+- `function ansi_wrap` — `function ansi_wrap(text:String,style:AnsiStyle):String {`
+- `function ansi_wrap_text` — `function ansi_wrap_text(text:string,style:AnsiStyle) :String {`
+- `function ansi_cursor_to` — `function ansi_cursor_to(row:long long,col:long long) :String {`
+- `function ansi_cursor_up` — `function ansi_cursor_up(n:long long):String {`
+- `function ansi_cursor_down` — `function ansi_cursor_down(n:long long):String {`
+- `function ansi_cursor_forward` — `function ansi_cursor_forward(n:long long):String {`
+- `function ansi_cursor_back` — `function ansi_cursor_back(n:long long):String {`
+- `function ansi_cursor_next_line` — `function ansi_cursor_next_line(n:long long):String {`
+- `function ansi_cursor_prev_line` — `function ansi_cursor_prev_line(n:long long):String {`
+- `function ansi_cursor_column` — `function ansi_cursor_column(col:long long):String {`
+- `function ansi_cursor_row` — `function ansi_cursor_row(row:long long):String {`
+- `function ansi_cursor_home` — `function ansi_cursor_home():String {`
+- `function ansi_save_cursor` — `function ansi_save_cursor():String {`
+- `function ansi_restore_cursor` — `function ansi_restore_cursor():String {`
+- `function ansi_save_cursor_sco` — `function ansi_save_cursor_sco():String {`
+- `function ansi_restore_cursor_sco` — `function ansi_restore_cursor_sco():String {`
+- `function ansi_cursor_hide` — `function ansi_cursor_hide():String {`
+- `function ansi_cursor_show` — `function ansi_cursor_show():String {`
+- `function ansi_cursor_shape` — `function ansi_cursor_shape(shape:long long) :Result<String,int> {`
+- `function ansi_erase_display` — `function ansi_erase_display(mode:long long) :Result<String,int> {`
+- `function ansi_erase_line` — `function ansi_erase_line(mode:long long) :Result<String,int> {`
+- `function ansi_clear_screen` — `function ansi_clear_screen():String {`
+- `function ansi_scroll_up` — `function ansi_scroll_up(n:long long):String {`
+- `function ansi_scroll_down` — `function ansi_scroll_down(n:long long):String {`
+- `function ansi_insert_lines` — `function ansi_insert_lines(n:long long):String {`
+- `function ansi_delete_lines` — `function ansi_delete_lines(n:long long):String {`
+- `function ansi_insert_chars` — `function ansi_insert_chars(n:long long):String {`
+- `function ansi_delete_chars` — `function ansi_delete_chars(n:long long):String {`
+- `function ansi_erase_chars` — `function ansi_erase_chars(n:long long):String {`
+- `function ansi_scroll_region` — `function ansi_scroll_region(top:long long, bottom:long long):String {`
+- `function ansi_scroll_region_reset` — `function ansi_scroll_region_reset():String {`
+- `function ansii_private_mode` — `function ansii_private_mode(code:long long,on:bool) :String {`
+- `function ansi_alt_screen_enter` — `function ansi_alt_screen_enter():String {`
+- `function ansi_alt_screen_leave` — `function ansi_alt_screen_leave():String {`
+- `function ansi_bracketed_paste` — `function ansi_bracketed_paste(on:bool):String {`
+- `function ansi_mouse_sgr` — `function ansi_mouse_sgr(on:bool):String {`
+- `function ansi_focus_events` — `function ansi_focus_events(on:bool):String {`
+- `function ansi_app_cursor_keys` — `function ansi_app_cursor_keys(on:bool):String {`
+- `function ansi_autowrap` — `function ansi_autowrap(on:bool):String {`
+- `function ansi_origin_mode` — `function ansi_origin_mode(on:bool):String {`
+- `function ansi_insert_mode` — `function ansi_insert_mode(on:bool):String {`
+- `function ansii_osc_sanitize` — `function ansii_osc_sanitize(payload:String):String {`
+- `function ansii_osc` — `function ansii_osc(code:long long,payload:String) :String {`
+- `function ansi_osc_title` — `function ansi_osc_title(title:String):String {`
+- `function ansi_osc_title_text` — `function ansi_osc_title_text(title:string):String {`
+- `function ansi_hyperlink_open` — `function ansi_hyperlink_open(uri:String):String {`
+- `function ansi_hyperlink_open_id` — `function ansi_hyperlink_open_id(id:String,uri:String) :String {`
+- `function ansi_hyperlink_close` — `function ansi_hyperlink_close():String {`
+- `function ansi_hyperlink` — `function ansi_hyperlink(text:String,uri:String):String {`
+- `function ansii_base64` — `function ansii_base64(data:String):String {`
+- `function ansi_osc52_copy` — `function ansi_osc52_copy(text:String):String {`
+- `class AnsiTextScanner` — `class AnsiTextScanner {`
+- `function ansi_contains_escape` — `function ansi_contains_escape(text:String):bool {`
+- `function ansi_strip` — `function ansi_strip(text:String):String {`
+- `function ansi_strip_text` — `function ansi_strip_text(text:string):String {`
+- `function ansi_truncate_styled` — `function ansi_truncate_styled(text:String, max_width:long long):String {`
+
+## Methods
+
+- `clone():AnsiStyle`
+- `is_default():bool`
+- `equals(other:AnsiStyle):bool`
+- `with_fg(fg:long long):AnsiStyle`
+- `with_bg(bg:long long):AnsiStyle`
+- `with_attrs(attrs:long long) :AnsiStyle`
+- `add_attr(bit:long long) :AnsiStyle`
+- `remove_attr(bit:long long) :AnsiStyle`
+- `length():long long`
+- `byte_at(i:long long) :unsigned char`
+- `slice(lo:long long, hi:long long):String`
+- `decode_at(at:long long) :AnsiDecode`
+- `escape_len(at:long long) :long long`

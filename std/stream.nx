@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: MIT
+// Buffered streaming file IO (0.122, tranche C): chunked
+// reader/writer over a seekable fd, so files larger than the
+// 64 MiB whole-file cap (std/fs.nx read_text, std/nx/io.nx)
+// stream in bounded memory. Host seam: nx2_fd_* in
+// std/nx_host/posix_fs.inc + win_threads_fs.inc (one syscall
+// each; all buffering/policy here). No mmap API.
+//
+// Errors are Result err = positive errno (2 ENOENT, 9 EBADF
+// for use-after-close, 22 EINVAL for bad arguments), matching
+// std/nx/socket.nx and std/nx/io.nx. An empty String from a
+// read is EOF, not an error. String arguments are consumed
+// (move-only tree idiom), including on error paths.
+// The destructor closes the fd exactly once (writer flushes
+// best-effort); call close() to observe flush/close errors.
+// Default buffer 64 KiB; explicit caps 1..256 MiB.
+import "string.nx";
+import "outcome.nx";
+
+extern function nx2_fd_open(path:string,mode:int):int;
+extern function nx2_fd_read(fd:int,addr:long long,
+    max:long long):long long;
+extern function nx2_fd_write(fd:int,addr:long long,
+    offset:long long,count:long long):long long;
+extern function nx2_fd_seek(fd:int,offset:long long,
+    whence:int):long long;
+extern function nx2_fd_sync(fd:int):int;
+extern function nx2_fd_close(fd:int):int;
+extern function nx2_fd_size(fd:int):long long;
+extern function nx2_fd_truncate(fd:int,size:long long):int;
+
+function stream_default_buffer():long long {return 65536;}
+function streami_check_cap(cap:long long):bool {
+    return cap>=1 && cap<=268435456;
+}
+
+class FileReader {
+    private let fd:int;
+    private let closed:bool;
+    private let buf:String;
+    private let buf_pos:long long;
+    private let buf_cap:long long;
+    // Offset just past the buffered bytes (next fd read).
+    private let file_pos:long long;
+    private let eof_seen:bool;
+    // Internal: use stream_open_reader[_buffered]().
+    public constructor(fd:int,cap:long long) {
+        self.fd=fd;
+        self.closed=false;
+        self.buf=String();
+        self.buf_pos=0;
+        self.buf_cap=cap;
+        self.file_pos=0;
+        self.eof_seen=false;
+    }
+    public const function is_closed():bool {return self.closed;}
+    public const function is_eof():bool {
+        return self.eof_seen
+            && self.buf_pos>=self.buf.length();
+    }
+    // Logical position of the next byte read() returns.
+    public const function tell():long long {
+        return self.file_pos
+            -(self.buf.length()-self.buf_pos);
+    }
+    // Refill an empty buffer. Ok(bytes buffered), 0 at EOF.
+    private function fill():Result<long long,int> {
+        if self.buf_pos<self.buf.length() {
+            return Result<long long,int>.ok(
+                self.buf.length()-self.buf_pos);
+        }
+        if self.eof_seen {
+            return Result<long long,int>.ok(0);
+        }
+        self.buf.clear();
+        self.buf.reserve(self.buf_cap);
+        let n:long long=0;
+        unsafe {
+            n=nx2_fd_read(self.fd,
+                (long long)addr_of(self.buf),self.buf_cap);
+        }
+        if n<0 {
+            return Result<long long,int>.err((int)(0-n));
+        }
+        self.buf_pos=0;
+        self.file_pos=self.file_pos+n;
+        if n==0 {self.eof_seen=true;}
+        return Result<long long,int>.ok(n);
+    }
+    // Next chunk of up to buffer-cap bytes; empty at EOF.
+    // This is the bounded-memory streaming primitive: peak
+    // extra memory is one chunk, independent of file size.
+    public function read_chunk():Result<String,int> {
+        if self.closed {
+            return Result<String,int>.err(9);
+        }
+        if self.buf_pos<self.buf.length() {
+            let out=self.buf.substring(self.buf_pos,
+                self.buf.length());
+            self.buf_pos=self.buf.length();
+            return Result<String,int>.ok(move out);
+        }
+        let filled=self.fill();
+        if filled.is_err() {
+            return Result<String,int>
+                .err(filled.unwrap_err());
+        }
+        if filled.unwrap()==0 {
+            return Result<String,int>.ok(String());
+        }
+        self.buf_pos=self.buf.length();
+        return Result<String,int>.ok(self.buf.take());
+    }
+    // Exactly max bytes unless EOF intervenes (empty at EOF).
+    // Allocates proportionally to max for max <= 256 MiB;
+    // use read_chunk() for unbounded streaming.
+    public function read(max:long long):Result<String,int> {
+        if self.closed {
+            return Result<String,int>.err(9);
+        }
+        if max<0 {return Result<String,int>.err(22);}
+        let out=String();
+        if max==0 {
+            return Result<String,int>.ok(move out);
+        }
+        if max<=268435456 {out.reserve(max);}
+        while out.length()<max {
+            let available=self.buf.length()-self.buf_pos;
+            if available>0 {
+                let take=max-out.length();
+                if take>available {take=available;}
+                out.append_owned(self.buf.substring(
+                    self.buf_pos,self.buf_pos+take));
+                self.buf_pos=self.buf_pos+take;
+                continue;
+            }
+            let remaining=max-out.length();
+            if remaining>=self.buf_cap && !self.eof_seen {
+                // Direct read, bypassing the buffer copy.
+                let chunk=String();
+                let want=remaining;
+                if want>268435456 {want=268435456;}
+                chunk.reserve(want);
+                let n:long long=0;
+                unsafe {
+                    n=nx2_fd_read(self.fd,
+                        (long long)addr_of(chunk),want);
+                }
+                if n<0 {
+                    return Result<String,int>
+                        .err((int)(0-n));
+                }
+                self.file_pos=self.file_pos+n;
+                if n==0 {
+                    self.eof_seen=true;
+                    break;
+                }
+                out.append_owned(move chunk);
+                continue;
+            }
+            let filled=self.fill();
+            if filled.is_err() {
+                return Result<String,int>
+                    .err(filled.unwrap_err());
+            }
+            if filled.unwrap()==0 {break;}
+        }
+        return Result<String,int>.ok(move out);
+    }
+    // One line including the trailing "\n" if present; empty
+    // at EOF. No length cap: a line grows in memory (like
+    // Python readline), so do not use on untrusted input
+    // without an outer bound.
+    public function readline():Result<String,int> {
+        if self.closed {
+            return Result<String,int>.err(9);
+        }
+        let out=String();
+        while true {
+            let available=self.buf.length()-self.buf_pos;
+            if available>0 {
+                let at=self.buf.find_byte_from(10,
+                    self.buf_pos);
+                if at>=0 {
+                    out.append_owned(self.buf.substring(
+                        self.buf_pos,at+1));
+                    self.buf_pos=at+1;
+                    return Result<String,int>.ok(move out);
+                }
+                out.append_owned(self.buf.substring(
+                    self.buf_pos,self.buf.length()));
+                self.buf_pos=self.buf.length();
+            }
+            let filled=self.fill();
+            if filled.is_err() {
+                return Result<String,int>
+                    .err(filled.unwrap_err());
+            }
+            if filled.unwrap()==0 {break;}
+        }
+        return Result<String,int>.ok(move out);
+    }
+    // whence: 0 start, 1 current logical position, 2 end.
+    // Returns the new logical position. Seeking past EOF is
+    // allowed; reads there return empty.
+    public function seek(offset:long long,whence:long long)
+            :Result<long long,int> {
+        if self.closed {
+            return Result<long long,int>.err(9);
+        }
+        if whence<0 || whence>2 {
+            return Result<long long,int>.err(22);
+        }
+        let target=offset;
+        if whence==1 {target=self.tell()+offset;}
+        if whence==2 {
+            let size=self.size();
+            if size.is_err() {
+                return Result<long long,int>
+                    .err(size.unwrap_err());
+            }
+            target=size.unwrap()+offset;
+        }
+        if target<0 {
+            return Result<long long,int>.err(22);
+        }
+        let pos:long long=0;
+        unsafe {pos=nx2_fd_seek(self.fd,target,0);}
+        if pos<0 {
+            return Result<long long,int>.err((int)(0-pos));
+        }
+        self.buf.clear();
+        self.buf_pos=0;
+        self.file_pos=pos;
+        self.eof_seen=false;
+        return Result<long long,int>.ok(pos);
+    }
+    // Regular-file size; err 29 (ESPIPE) for non-regular fds.
+    public function size():Result<long long,int> {
+        if self.closed {
+            return Result<long long,int>.err(9);
+        }
+        let n:long long=0;
+        unsafe {n=nx2_fd_size(self.fd);}
+        if n<0 {
+            return Result<long long,int>.err((int)(0-n));
+        }
+        return Result<long long,int>.ok(n);
+    }
+    // Idempotent; ok(0) when already closed.
+    public function close():Result<long long,int> {
+        if self.closed {
+            return Result<long long,int>.ok(0);
+        }
+        self.closed=true;
+        let rc:int=0;
+        unsafe {rc=nx2_fd_close(self.fd);}
+        if rc<0 {
+            return Result<long long,int>.err(0-rc);
+        }
+        return Result<long long,int>.ok(0);
+    }
+    destructor() {
+        let _ignored=self.close();
+    }
+}
+
+class FileWriter {
+    private let fd:int;
+    private let closed:bool;
+    private let buf:String;
+    private let buf_cap:long long;
+    // Fd offset after the last flush; tell() adds buffered.
+    private let pos:long long;
+    private let append_mode:bool;
+    // Internal: use stream_open_writer/appender[_buffered]().
+    public constructor(fd:int,cap:long long,
+            append_mode:bool,initial_pos:long long) {
+        self.fd=fd;
+        self.closed=false;
+        self.buf=String();
+        self.buf_cap=cap;
+        self.pos=initial_pos;
+        self.append_mode=append_mode;
+    }
+    public const function is_closed():bool {return self.closed;}
+    // Logical end position. In append mode this is exact
+    // after flush()/sync()/close(); between a seek() and the
+    // next flush the fd position is not where appended bytes
+    // will land (the OS appends at the then-current end).
+    public const function tell():long long {
+        return self.pos+self.buf.length();
+    }
+    // Write all of data (consumed), looping over short
+    // writes. Returns bytes accepted (= data length). On
+    // error some prefix may already be written; the count
+    // is not reported, so treat the file as indeterminate
+    // past the last successful flush/sync point.
+    private function write_all(data:String)
+            :Result<long long,int> {
+        let total=data.length();
+        let done:long long=0;
+        while done<total {
+            let n:long long=0;
+            unsafe {
+                n=nx2_fd_write(self.fd,
+                    (long long)addr_of(data),done,
+                    total-done);
+            }
+            if n<0 {
+                return Result<long long,int>
+                    .err((int)(0-n));
+            }
+            if n==0 {
+                return Result<long long,int>.err(5);
+            }
+            done=done+n;
+        }
+        return Result<long long,int>.ok(total);
+    }
+    private function note_flushed():void {
+        if self.append_mode {
+            let pos:long long=0;
+            unsafe {pos=nx2_fd_seek(self.fd,0,1);}
+            if pos>=0 {self.pos=pos;}
+        }
+    }
+    public function flush():Result<long long,int> {
+        if self.closed {
+            return Result<long long,int>.err(9);
+        }
+        let total=self.buf.length();
+        let done:long long=0;
+        while done<total {
+            let n:long long=0;
+            unsafe {
+                n=nx2_fd_write(self.fd,
+                    (long long)addr_of(self.buf),done,
+                    total-done);
+            }
+            if n<0 || n==0 {
+                // Keep only the unwritten tail buffered, so
+                // a retry cannot duplicate the prefix.
+                if done>0 {
+                    let rest=self.buf.substring(done,total);
+                    let old=self.buf.take();
+                    self.buf.append_owned(move rest);
+                    self.pos=self.pos+done;
+                    self.note_flushed();
+                }
+                if n==0 {
+                    return Result<long long,int>.err(5);
+                }
+                return Result<long long,int>
+                    .err((int)(0-n));
+            }
+            done=done+n;
+        }
+        self.buf.clear();
+        self.pos=self.pos+total;
+        self.note_flushed();
+        return Result<long long,int>.ok(0);
+    }
+    public function write(data:String)
+            :Result<long long,int> {
+        if self.closed {
+            return Result<long long,int>.err(9);
+        }
+        let n=data.length();
+        if n==0 {return Result<long long,int>.ok(0);}
+        if self.buf.length()+n<=self.buf_cap {
+            self.buf.append_owned(move data);
+            return Result<long long,int>.ok(n);
+        }
+        let flushed=self.flush();
+        if flushed.is_err() {
+            return Result<long long,int>
+                .err(flushed.unwrap_err());
+        }
+        if n>=self.buf_cap {
+            let written=self.write_all(move data);
+            if written.is_err() {
+                return Result<long long,int>
+                    .err(written.unwrap_err());
+            }
+            self.pos=self.pos+written.unwrap();
+            self.note_flushed();
+            return Result<long long,int>.ok(n);
+        }
+        self.buf.append_owned(move data);
+        return Result<long long,int>.ok(n);
+    }
+    public function write_text(text:string)
+            :Result<long long,int> {
+        return self.write(String.from(text));
+    }
+    // Flush, then fsync: bytes are durable on return
+    // (subject to the storage stack honouring fsync).
+    public function sync():Result<long long,int> {
+        let flushed=self.flush();
+        if flushed.is_err() {
+            return Result<long long,int>
+                .err(flushed.unwrap_err());
+        }
+        let rc:int=0;
+        unsafe {rc=nx2_fd_sync(self.fd);}
+        if rc<0 {
+            return Result<long long,int>.err(0-rc);
+        }
+        return Result<long long,int>.ok(0);
+    }
+    // Flush, then seek. In append mode the seek moves the
+    // fd position but writes still land at end-of-file.
+    public function seek(offset:long long,whence:long long)
+            :Result<long long,int> {
+        if self.closed {
+            return Result<long long,int>.err(9);
+        }
+        if whence<0 || whence>2 {
+            return Result<long long,int>.err(22);
+        }
+        let flushed=self.flush();
+        if flushed.is_err() {
+            return Result<long long,int>
+                .err(flushed.unwrap_err());
+        }
+        let target=offset;
+        if whence==1 {target=self.pos+offset;}
+        if whence==2 {
+            let size=self.size();
+            if size.is_err() {
+                return Result<long long,int>
+                    .err(size.unwrap_err());
+            }
+            target=size.unwrap()+offset;
+        }
+        if target<0 {
+            return Result<long long,int>.err(22);
+        }
+        let pos:long long=0;
+        unsafe {pos=nx2_fd_seek(self.fd,target,0);}
+        if pos<0 {
+            return Result<long long,int>.err((int)(0-pos));
+        }
+        self.pos=pos;
+        return Result<long long,int>.ok(pos);
+    }
+    public function size():Result<long long,int> {
+        if self.closed {
+            return Result<long long,int>.err(9);
+        }
+        let flushed=self.flush();
+        if flushed.is_err() {
+            return Result<long long,int>
+                .err(flushed.unwrap_err());
+        }
+        let n:long long=0;
+        unsafe {n=nx2_fd_size(self.fd);}
+        if n<0 {
+            return Result<long long,int>.err((int)(0-n));
+        }
+        return Result<long long,int>.ok(n);
+    }
+    // Flush, then set the file length (extending with zero
+    // bytes). The write position does not move.
+    public function truncate(size:long long)
+            :Result<long long,int> {
+        if self.closed {
+            return Result<long long,int>.err(9);
+        }
+        if size<0 {
+            return Result<long long,int>.err(22);
+        }
+        let flushed=self.flush();
+        if flushed.is_err() {
+            return Result<long long,int>
+                .err(flushed.unwrap_err());
+        }
+        let rc:int=0;
+        unsafe {rc=nx2_fd_truncate(self.fd,size);}
+        if rc<0 {
+            return Result<long long,int>.err(0-rc);
+        }
+        return Result<long long,int>.ok(size);
+    }
+    // Flush and close; idempotent. Returns the first error
+    // from flush or close, ok(0) on clean close.
+    public function close():Result<long long,int> {
+        if self.closed {
+            return Result<long long,int>.ok(0);
+        }
+        let flushed=self.flush();
+        self.closed=true;
+        let rc:int=0;
+        unsafe {rc=nx2_fd_close(self.fd);}
+        if flushed.is_err() {
+            return Result<long long,int>
+                .err(flushed.unwrap_err());
+        }
+        if rc<0 {
+            return Result<long long,int>.err(0-rc);
+        }
+        return Result<long long,int>.ok(0);
+    }
+    destructor() {
+        let _ignored=self.close();
+    }
+}
+
+function stream_open_reader_buffered(path:string,
+        cap:long long):Result<FileReader,int> {
+    if !streami_check_cap(cap) {
+        return Result<FileReader,int>.err(22);
+    }
+    let fd:int=0;
+    unsafe {fd=nx2_fd_open(path,0);}
+    if fd<0 {return Result<FileReader,int>.err(0-fd);}
+    let reader=FileReader(fd,cap);
+    return Result<FileReader,int>.ok(move reader);
+}
+function stream_open_reader(path:string)
+        :Result<FileReader,int> {
+    return stream_open_reader_buffered(path,
+        stream_default_buffer());
+}
+function streami_open_writer(path:string,cap:long long,
+        append_mode:bool):Result<FileWriter,int> {
+    if !streami_check_cap(cap) {
+        return Result<FileWriter,int>.err(22);
+    }
+    let mode:int=1;
+    if append_mode {mode=2;}
+    let fd:int=0;
+    unsafe {fd=nx2_fd_open(path,mode);}
+    if fd<0 {return Result<FileWriter,int>.err(0-fd);}
+    let initial:long long=0;
+    if append_mode {
+        unsafe {initial=nx2_fd_size(fd);}
+        if initial<0 {initial=0;}
+    }
+    let writer=FileWriter(fd,cap,append_mode,initial);
+    return Result<FileWriter,int>.ok(move writer);
+}
+function stream_open_writer_buffered(path:string,
+        cap:long long):Result<FileWriter,int> {
+    return streami_open_writer(path,cap,false);
+}
+function stream_open_writer(path:string)
+        :Result<FileWriter,int> {
+    return stream_open_writer_buffered(path,
+        stream_default_buffer());
+}
+function stream_open_appender_buffered(path:string,
+        cap:long long):Result<FileWriter,int> {
+    return streami_open_writer(path,cap,true);
+}
+function stream_open_appender(path:string)
+        :Result<FileWriter,int> {
+    return stream_open_appender_buffered(path,
+        stream_default_buffer());
+}

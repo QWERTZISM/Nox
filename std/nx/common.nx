@@ -1,0 +1,505 @@
+// SPDX-License-Identifier: MIT
+// Shared internals for the Python-named stdlib (std/nx/*.nx, 0.62).
+// Symbols are pyi_-prefixed and not part of the public API.
+// Hosted only: importing this module links std/host.o (nx_byte
+// triggers the host runtime object) for double formatting/parsing.
+import "../string.nx";
+import "../hashmap.nx";
+import "../outcome.nx";
+
+extern function nx_byte(i:int):int;
+extern function nx_py_format_g(value:double,precision:int):int;
+extern function nx_py_format_shortest(value:double,max_precision:int,as_float:int):int;
+extern function nx_py_parse_double(text:string):double;
+extern function nx_py_parse_consumed():int;
+extern function nx_py_parse_result():double;
+extern function nx_py_result_word(i:int):unsigned long long;
+extern function nx_py_format_python(value:double):int;
+extern function nx_py_parse_python(text:string):double;
+
+// Copy the host result buffer (nx_byte contract) into an owned String.
+// Eight bytes per extern call via nx_py_result_word (an extern cannot
+// return a string, so there is no bulk-pointer copy); the tail keeps
+// the byte loop.
+function pyi_host_text(n:int):String {
+    let s=String();
+    if n<=0 {return move s;}
+    s.reserve((long long)n);
+    let i:long long=0;
+    let total=(long long)n;
+    while i+8<=total {
+        let word:unsigned long long=0;
+        unsafe {word=nx_py_result_word((int)i);}
+        s.append_byte((unsigned char)(word%256));
+        s.append_byte((unsigned char)((word/256)%256));
+        s.append_byte((unsigned char)((word/65536)%256));
+        s.append_byte((unsigned char)((word/16777216)%256));
+        s.append_byte((unsigned char)((word/4294967296)%256));
+        s.append_byte((unsigned char)((word/1099511627776)%256));
+        s.append_byte((unsigned char)((word/281474976710656)%256));
+        s.append_byte((unsigned char)((word/72057594037927936)%256));
+        i=i+8;
+    }
+    while i<total {
+        unsafe {s.append_byte((unsigned char)nx_byte((int)i));}
+        i=i+1;
+    }
+    return move s;
+}
+
+function pyi_is_digit(b:unsigned char):bool {return b>=48 && b<=57;}
+function pyi_is_alpha(b:unsigned char):bool {
+    return (b>=65 && b<=90) || (b>=97 && b<=122);
+}
+function pyi_is_space(b:unsigned char):bool {
+    return b==32 || b==9 || b==10 || b==13 || b==11 || b==12;
+}
+function pyi_is_alnum(b:unsigned char):bool {
+    return pyi_is_alpha(b) || pyi_is_digit(b);
+}
+function pyi_lower_byte(b:unsigned char):unsigned char {
+    if b>=65 && b<=90 {return b-32+64;}
+    return b;
+}
+function pyi_upper_byte(b:unsigned char):unsigned char {
+    if b>=97 && b<=122 {return b-32;}
+    return b;
+}
+function pyi_hex_value(b:unsigned char):long long {
+    if b>=48 && b<=57 {return (long long)b-48;}
+    if b>=97 && b<=102 {return (long long)b-87;}
+    if b>=65 && b<=70 {return (long long)b-55;}
+    return -1;
+}
+// Strict UTF-8 validation for fail-closed parsers (TOML/XML,
+// formal campaign B4/B5): byte offset of the first invalid
+// sequence, or -1 when the whole input is well-formed UTF-8.
+// Rejects stray continuations, overlong forms, UTF-16
+// surrogates, code points above U+10FFFF and truncated
+// sequences; same rules as cbori_valid_utf8 (std/cbor.nx).
+function pyi_utf8_first_invalid(data:String):long long {
+    let n=data.length();
+    let i:long long=0;
+    while i<n {
+        let b=(long long)data.byte_at(i);
+        if b<128 {i=i+1;continue;}
+        let need:long long=0;
+        let cp:long long=0;
+        let min_cp:long long=0;
+        if b>=194 && b<=223 {need=1;cp=b-192;min_cp=128;}
+        if b>=224 && b<=239 {need=2;cp=b-224;min_cp=2048;}
+        if b>=240 && b<=244 {need=3;cp=b-240;min_cp=65536;}
+        if need==0 {return i;}
+        if i+need>=n {return i;}
+        for j in range(1,need+1) {
+            let c=(long long)data.byte_at(i+j);
+            if c<128 || c>191 {return i;}
+            cp=cp*64+(c-128);
+        }
+        if cp<min_cp || cp>1114111 {return i;}
+        if cp>=55296 && cp<=57343 {return i;}
+        i=i+need+1;
+    }
+    return -1;
+}
+
+// Builder over String: append_* mutate, finish() clones out and
+// clears (fields cannot be moved out of a class in Nox).
+class PyBuilder {
+    private let buf:String;
+    public constructor() {self.buf=String();}
+    public const function length():long long {return self.buf.length();}
+    public function append(text:string):void {self.buf.append(text);}
+    public function append_byte(b:unsigned char):void {self.buf.append_byte(b);}
+    public function append_owned(other:String):void {self.buf.append_owned(move other);}
+    public function append_repeat(text:string,count:long long):void {
+        self.buf.append_repeat(text,count);
+    }
+    public function append_i64(value:long long):void {
+        // 0.120: direct decimal append, no intermediate Strings.
+        self.buf.append_i64(value);
+    }
+    public function append_u64(value:unsigned long long):void {
+        self.buf.append_u64(value);
+    }
+    public function append_double(value:double):void {
+        self.buf.append_owned(pyi_double_text(value));
+    }
+    public function append_utf8(cp:long long):void {
+        // Encode one Unicode scalar; invalid values become U+FFFD,
+        // matching Python's surrogatepass-free error handling at the
+        // call sites that validate before calling.
+        let v=cp;
+        if v<0 || v>1114111 || (v>=55296 && v<=57343) {v=65533;}
+        if v<128 {self.buf.append_byte((unsigned char)v);return;}
+        if v<2048 {
+            self.buf.append_byte((unsigned char)(192+v/64));
+            self.buf.append_byte((unsigned char)(128+v%64));
+            return;
+        }
+        if v<65536 {
+            self.buf.append_byte((unsigned char)(224+v/4096));
+            self.buf.append_byte((unsigned char)(128+(v/64)%64));
+            self.buf.append_byte((unsigned char)(128+v%64));
+            return;
+        }
+        self.buf.append_byte((unsigned char)(240+v/262144));
+        self.buf.append_byte((unsigned char)(128+(v/4096)%64));
+        self.buf.append_byte((unsigned char)(128+(v/64)%64));
+        self.buf.append_byte((unsigned char)(128+v%64));
+    }
+    public function append_u64_bytes(value:unsigned long long,size:long long,big:bool):void {
+        for j in range(0,size) {
+            let shift:long long=0;
+            if big {shift=(size-1-j)*8;}else {shift=j*8;}
+            self.buf.append_byte((unsigned char)((value>>(unsigned long long)shift)%256));
+        }
+    }
+    public function finish():String {
+        // 0.120: zero-copy take() instead of clone+clear; callers
+        // are single-use builders (JSON dumps/escape/parse).
+        return self.buf.take();
+    }
+    public const function peek():String {return self.buf.clone();}
+}
+
+function pyi_u64_text(value:unsigned long long):String {
+    if value==0 {return String.from("0");}
+    let rev=String();
+    let v=value;
+    while v>0 {
+        rev.append_byte((unsigned char)(48+(long long)(v%10)));
+        v=v/10;
+    }
+    let out=String();
+    let i=rev.length()-1;
+    while i>=0 {out.append_byte(rev.byte_at(i));i=i-1;}
+    return move out;
+}
+function pyi_i64_text(value:long long):String {
+    if value>=0 {return pyi_u64_text((unsigned long long)value);}
+    // -(value+1)+1 avoids negating INT64_MIN (checked arithmetic).
+    let mag=(unsigned long long)(-(value+1))+1;
+    let out=String.from("-");
+    out.append_owned(pyi_u64_text(mag));
+    return move out;
+}
+function pyi_hex_text(value:unsigned long long,digits:long long):String {
+    let out=String();
+    let i=digits-1;
+    while i>=0 {
+        let nib=(long long)((value>>(unsigned long long)(i*4))%((unsigned long long)16));
+        if nib<10 {out.append_byte((unsigned char)(48+nib));}
+        else {out.append_byte((unsigned char)(87+nib));}
+        i=i-1;
+    }
+    return move out;
+}
+
+// Python int(text) decimal subset: surrounding whitespace, sign,
+// single underscores between digits. Error 1 = ValueError.
+function pyi_parse_i64(text:string):Result<long long,int> {
+    let n=(long long)len(text);
+    let i:long long=0;
+    while i<n && pyi_is_space(text[i]) {i=i+1;}
+    let negative=false;
+    if i<n && (text[i]==43 || text[i]==45) {negative=text[i]==45;i=i+1;}
+    let digits:long long=0;
+    let value:long long=0;
+    let prev_digit=false;
+    while i<n {
+        let b=text[i];
+        if b==95 {
+            if !prev_digit {return Result<long long,int>.err(1);}
+            prev_digit=false;i=i+1;continue;
+        }
+        if !pyi_is_digit(b) {break;}
+        let d=(long long)b-48;
+        if value<-922337203685477580 || (value==-922337203685477580 && d>8) {
+            return Result<long long,int>.err(2);
+        }
+        value=value*10-d;
+        digits=digits+1;prev_digit=true;i=i+1;
+    }
+    if digits==0 || !prev_digit {return Result<long long,int>.err(1);}
+    while i<n && pyi_is_space(text[i]) {i=i+1;}
+    if i!=n {return Result<long long,int>.err(1);}
+    if negative {return Result<long long,int>.ok(value);}
+    // value accumulated negatively, so the only magnitude a
+    // positive result cannot hold is INT64_MIN itself
+    // ("9223372036854775808"): -value would overflow-trap.
+    // (The old check compared against -922337203685477588,
+    // a value the accumulator can never hold, so that input
+    // panicked instead of returning err(2).)
+    if value<-9223372036854775807 {
+        return Result<long long,int>.err(2);
+    }
+    return Result<long long,int>.ok(-value);
+}
+function pyi_parse_u64(text:string):Result<unsigned long long,int> {
+    let r=pyi_parse_i64(text);
+    if r.is_err() {return Result<unsigned long long,int>.err(r.unwrap_err());}
+    let v=r.unwrap();
+    if v<0 {return Result<unsigned long long,int>.err(1);}
+    return Result<unsigned long long,int>.ok((unsigned long long)v);
+}
+
+// Shortest round-trip decimal, Python repr() shape: 'inf', '-inf',
+// 'nan', integral floats keep '.0', exponent form only outside
+// [1e-4, 1e16) with at least two exponent digits.
+function pyi_double_text(dvalue:double):String {
+    // One host call: shortest round-trip digits plus the Python
+    // repr() shaping (inf/nan/-0.0, '.0' on integral values,
+    // exponent form only outside [1e-4,1e16)) in nx_py_format_python,
+    // byte-identical to the transform that used to run here.
+    let n:int=0;
+    unsafe {n=nx_py_format_python(dvalue);}
+    return pyi_host_text(n);
+}
+function pyi_expand_exponent(text:String,exp:long long):String {
+    // text is like [-]d[.ddd]e[+-]XX with exp in [-4,16).
+    let epos=text.find_byte(101);
+    let mant=text.substring(0,epos);
+    let negative=mant.byte_at(0)==45;
+    let digits=String();
+    for i in range(0,mant.length()) {
+        let b=mant.byte_at(i);
+        if pyi_is_digit(b) {digits.append_byte(b);}
+    }
+    let out=String();
+    if negative {out.append("-");}
+    let point=exp+1;
+    if point<=0 {
+        out.append("0.");
+        out.append_repeat("0",-point);
+        out.append_owned(digits.clone());
+    }else {
+        if point>=digits.length() {
+            out.append_owned(digits.clone());
+            out.append_repeat("0",point-digits.length());
+            out.append(".0");
+        }else {
+            out.append_owned(digits.substring(0,point));
+            out.append(".");
+            out.append_owned(digits.substring(point,digits.length()));
+        }
+    }
+    return move out;
+}
+function pyi_parse_double_raw(text:string):double {
+    unsafe {return nx_py_parse_double(text);}
+}
+// Python float(text) subset. Error 1 = ValueError.
+function pyi_parse_double(text:string):Result<double,int> {
+    // One host call: nx_py_parse_python carries the exact validation
+    // that used to run here (trim, inf/nan spellings, underscores
+    // between digits, hex rejection) and reports consumed == len
+    // on success, -1 on failure.
+    let value:double=0.0;
+    let consumed:int=0;
+    unsafe {
+        value=nx_py_parse_python(text);
+        consumed=nx_py_parse_consumed();
+    }
+    if (long long)consumed!=(long long)len(text) {
+        return Result<double,int>.err(1);
+    }
+    return Result<double,int>.ok(value);
+}
+function pyi_ascii_lower(text:string):string {
+    let n=(long long)len(text);
+    let out=String.with_capacity(n);
+    for i in range(0,n) {out.append_byte(pyi_lower_byte(text_byte(text,i,n)));}
+    return out.to_string();
+}
+// Case-insensitive ASCII equality, no allocation (0.111:
+// PyHeaders lookups previously lowered both strings per entry).
+function pyi_ascii_ieq(a:string,b:string):bool {
+    let n=(long long)len(a);
+    if n!=(long long)len(b) {return false;}
+    for i in range(0,n) {
+        if pyi_lower_byte(text_byte(a,i,n))!=pyi_lower_byte(text_byte(b,i,n)) {
+            return false;
+        }
+    }
+    return true;
+}
+function pyi_ascii_upper(text:string):string {
+    let n=(long long)len(text);
+    let out=String.with_capacity(n);
+    for i in range(0,n) {out.append_byte(pyi_upper_byte(text_byte(text,i,n)));}
+    return out.to_string();
+}
+function pyi_trim(text:string):string {
+    let n=(long long)len(text);
+    let i:long long=0;
+    let j=n;
+    while i<j && pyi_is_space(text[i]) {i=i+1;}
+    while j>i && pyi_is_space(text[j-1]) {j=j-1;}
+    return substr(text,i,j);
+}
+function pyi_str_cmp(a:string,b:string):long long {
+    let n=(long long)len(a);
+    let m=(long long)len(b);
+    let limit=n;
+    if m<limit {limit=m;}
+    for i in range(0,limit) {
+        if a[i]!=b[i] {
+            if a[i]<b[i] {return -1;}
+            return 1;
+        }
+    }
+    if n<m {return -1;}
+    if n>m {return 1;}
+    return 0;
+}
+function pyi_starts_with(text:string,prefix:string):bool {
+    let n=(long long)len(text);
+    let m=(long long)len(prefix);
+    if m>n {return false;}
+    for i in range(0,m) {if text[i]!=prefix[i] {return false;}}
+    return true;
+}
+function pyi_ends_with(text:string,suffix:string):bool {
+    let n=(long long)len(text);
+    let m=(long long)len(suffix);
+    if m>n {return false;}
+    for i in range(0,m) {if text[n-m+i]!=suffix[i] {return false;}}
+    return true;
+}
+function pyi_find(text:string,needle:string,from:long long):long long {
+    let n=(long long)len(text);
+    let m=(long long)len(needle);
+    if m==0 {return from;}
+    let i=from;
+    while i+m<=n {
+        let j:long long=0;
+        while j<m && text[i+j]==needle[j] {j=j+1;}
+        if j==m {return i;}
+        i=i+1;
+    }
+    return -1;
+}
+function pyi_replace_all(text:string,old:string,new_text:string):String {
+    let out=String();
+    let n=(long long)len(text);
+    let m=(long long)len(old);
+    if m==0 {out.append(text);return move out;}
+    let i:long long=0;
+    while i<n {
+        let at=pyi_find(text,old,i);
+        if at<0 {out.append(substr(text,i,n));break;}
+        out.append(substr(text,i,at));
+        out.append(new_text);
+        i=at+m;
+    }
+    return move out;
+}
+
+// 32-bit wrapping arithmetic carried in u64 (checked +/* would trap
+// at 32 bits; products of two u32 values fit in u64).
+function pyi_m32(x:unsigned long long):unsigned long long {
+    return x & 4294967295;
+}
+function pyi_add32(a:unsigned long long,b:unsigned long long):unsigned long long {
+    return (a+b) & 4294967295;
+}
+function pyi_mul32(a:unsigned long long,b:unsigned long long):unsigned long long {
+    return (a*b) & 4294967295;
+}
+function pyi_rotr32(x:unsigned long long,n:unsigned long long):unsigned long long {
+    return pyi_m32((x>>n) | (x<<(32-n)));
+}
+function pyi_rotl32(x:unsigned long long,n:unsigned long long):unsigned long long {
+    return pyi_m32((x<<n) | (x>>(32-n)));
+}
+// 64-bit wrapping via 32-bit limbs, for SHA-512.
+struct PyU64 { hi:unsigned long long; lo:unsigned long long; }
+function pyi_u64(hi:unsigned long long,lo:unsigned long long):PyU64 {
+    return PyU64(hi & 4294967295,lo & 4294967295);
+}
+function pyi_add64(a:PyU64,b:PyU64):PyU64 {
+    let lo=a.lo+b.lo;
+    let carry:unsigned long long=0;
+    if lo>4294967295 {carry=1;}
+    return pyi_u64(a.hi+b.hi+carry,lo);
+}
+function pyi_xor64(a:PyU64,b:PyU64):PyU64 {
+    return PyU64(a.hi^b.hi,a.lo^b.lo);
+}
+function pyi_and64(a:PyU64,b:PyU64):PyU64 {
+    return PyU64(a.hi&b.hi,a.lo&b.lo);
+}
+function pyi_not64(a:PyU64):PyU64 {
+    return PyU64((~a.hi) & 4294967295,(~a.lo) & 4294967295);
+}
+function pyi_shr64(a:PyU64,n:unsigned long long):PyU64 {
+    if n>=32 {return PyU64(0,a.hi>>(n-32));}
+    return pyi_u64(a.hi>>n,(a.lo>>n) | (a.hi<<(32-n)));
+}
+function pyi_rotr64(a:PyU64,n:unsigned long long):PyU64 {
+    if n==32 {return PyU64(a.lo,a.hi);}
+    if n>32 {return pyi_rotr64(PyU64(a.lo,a.hi),n-32);}
+    return pyi_u64((a.hi>>n) | (a.lo<<(32-n)),(a.lo>>n) | (a.hi<<(32-n)));
+}
+
+// In-place insertion sorts (consuming: shadow the binding with the
+// result). Adequate for stdlib-scale inputs; documented in STDLIB.md.
+function pyi_sort_i64(v:Vector<long long>):Vector<long long> {
+    let n=v.length();
+    for i in range(1,n) {
+        let key=v.at(i);
+        let j=i-1;
+        while j>=0 && v.at(j)>key {v.set(j+1,v.at(j));j=j-1;}
+        v.set(j+1,key);
+    }
+    return move v;
+}
+function pyi_sort_double(v:Vector<double>):Vector<double> {
+    let n=v.length();
+    for i in range(1,n) {
+        let key=v.at(i);
+        let j=i-1;
+        while j>=0 && v.at(j)>key {v.set(j+1,v.at(j));j=j-1;}
+        v.set(j+1,key);
+    }
+    return move v;
+}
+function pyi_sort_string(v:Vector<string>):Vector<string> {
+    let n=v.length();
+    for i in range(1,n) {
+        let key=v.at(i);
+        let j=i-1;
+        while j>=0 && pyi_str_cmp(v.at(j),key)>0 {v.set(j+1,v.at(j));j=j-1;}
+        v.set(j+1,key);
+    }
+    return move v;
+}
+
+// Callback shapes (bool results are not FFI-safe callback returns).
+callback PyIntPredicate(x:long long):int;
+callback PyIntReducer(a:long long,b:long long):long long;
+callback PyIntComparator(a:long long,b:long long):int;
+
+function pyi_contains_byte(text:string,b:unsigned char):bool {
+    let n=(long long)len(text);
+    for i in range(0,n) {
+        if text_byte(text,i,n)==b {return true;}
+    }
+    return false;
+}
+function pyi_hex_digit_upper(nib:long long):unsigned char {
+    if nib<10 {return (unsigned char)(48+nib);}
+    return (unsigned char)(55+nib);
+}
+
+function pyi_hex_upper(value:unsigned long long,digits:long long):String {
+    let out=String.with_capacity(digits);
+    let i=digits-1;
+    while i>=0 {
+        let nib=(long long)((value>>(unsigned long long)(i*4))%((unsigned long long)16));
+        out.append_byte(pyi_hex_digit_upper(nib));
+        i=i-1;
+    }
+    return move out;
+}

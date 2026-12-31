@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: MIT
+// Python random module (0.62): Mersenne Twister MT19937 with
+// CPython-compatible seeding for integer seeds (init_by_array over
+// the little-endian 32-bit words of abs(seed)), so seeded sequences
+// match CPython 3.12 exactly for random(), getrandbits(),
+// randrange(), randint(), choice(), shuffle(), sample(), uniform()
+// and gauss(). Seeding from OS entropy uses os.urandom bytes.
+import "common.nx";
+import "math.nx";
+
+extern function nx_py_urandom(count:int):int;
+
+function pyi_mt_default_state():Vector<unsigned long long> {
+    let state=Vector<unsigned long long>();
+    state.push(5489);
+    for i in range(1,624) {
+        let prev=state.at(i-1);
+        let v=pyi_mul32(1812433253,prev^(prev>>30))+(unsigned long long)i;
+        state.push(v & 4294967295);
+    }
+    return move state;
+}
+class PyRandom {
+    private let state:Vector<unsigned long long>;
+    private let index:long long;
+    private let gauss_next:double;
+    private let has_gauss:bool;
+    public constructor() {
+        self.state=pyi_mt_default_state();
+        self.index=624;
+        self.gauss_next=0.0;
+        self.has_gauss=false;
+    }
+    private function init_genrand(seed:unsigned long long):void {
+        self.state.set(0,seed & 4294967295);
+        for i in range(1,624) {
+            let prev=self.state.at(i-1);
+            let v=pyi_mul32(1812433253,prev^(prev>>30))+(unsigned long long)i;
+            self.state.set(i,v & 4294967295);
+        }
+        self.index=624;
+        self.has_gauss=false;
+    }
+    public function seed(value:long long):void {self.seed_int(value);}
+    public function seed_int(seed:long long):void {
+        // CPython seed(int, version=2): key = abs(seed) in LE words.
+        let mag:unsigned long long=0;
+        if seed>=0 {mag=(unsigned long long)seed;}
+        else {mag=(unsigned long long)(-(seed+1))+1;}
+        let key=Vector<unsigned long long>();
+        if mag==0 {key.push(0);}
+        while mag>0 {
+            key.push(mag & 4294967295);
+            mag=mag>>32;
+        }
+        self.init_by_array(move key);
+    }
+    public function seed_bytes(data:String):void {
+        // Not CPython's bytes seeding (which hashes); documented
+        // divergence: words are the raw little-endian bytes.
+        let key=Vector<unsigned long long>();
+        let i:long long=0;
+        if data.length()==0 {key.push(0);}
+        while i<data.length() {
+            let word:unsigned long long=0;
+            for j in range(0,4) {
+                if i+j<data.length() {
+                    word=word+((unsigned long long)data.byte_at(i+j))<<(unsigned long long)(j*8);
+                }
+            }
+            key.push(word);
+            i=i+4;
+        }
+        self.init_by_array(move key);
+    }
+    public function seed_os():void {
+        let n:int=0;
+        unsafe {n=nx_py_urandom(32);}
+        self.seed_bytes(pyi_host_text(n));
+    }
+    private function init_by_array(key:Vector<unsigned long long>):void {
+        self.init_genrand(19650218);
+        let i:long long=1;
+        let j:long long=0;
+        let k=624;
+        if key.length()>k {k=key.length();}
+        while k>0 {
+            let prev=self.state.at(i-1);
+            let v=(self.state.at(i)^pyi_mul32(prev^(prev>>30),1664525))
+                +key.at(j)+(unsigned long long)j;
+            self.state.set(i,v & 4294967295);
+            i=i+1;j=j+1;
+            if i>=624 {self.state.set(0,self.state.at(623));i=1;}
+            if j>=key.length() {j=0;}
+            k=k-1;
+        }
+        k=623;
+        while k>0 {
+            let prev=self.state.at(i-1);
+            let v=(self.state.at(i)^pyi_mul32(prev^(prev>>30),1566083941))
+                -(unsigned long long)i;
+            self.state.set(i,v & 4294967295);
+            i=i+1;
+            if i>=624 {self.state.set(0,self.state.at(623));i=1;}
+            k=k-1;
+        }
+        self.state.set(0,2147483648);
+        self.index=624;
+        self.has_gauss=false;
+    }
+    private function twist():void {
+        for i in range(0,624) {
+            let next_i=i+1;
+            if next_i>=624 {next_i=0;}
+            let x=(self.state.at(i)&2147483648)
+                +(self.state.at(next_i)&2147483647);
+            let xa=x>>1;
+            if x%2!=0 {xa=xa^2567483615;}
+            let mid_i=i+397;
+            if mid_i>=624 {mid_i=mid_i-624;}
+            self.state.set(i,self.state.at(mid_i)^xa);
+        }
+        self.index=0;
+    }
+    public function getrandbits32():unsigned long long {
+        if self.index>=624 {self.twist();}
+        let y=self.state.at(self.index);
+        self.index=self.index+1;
+        y=y^(y>>11);
+        y=y^((y<<7)&2636928640);
+        y=y^((y<<15)&4022730752);
+        y=y^(y>>18);
+        return y & 4294967295;
+    }
+    public function getrandbits(k:long long):Result<unsigned long long,int> {
+        if k<0 || k>64 {return Result<unsigned long long,int>.err(1);}
+        if k==0 {return Result<unsigned long long,int>.ok(0);}
+        if k<=32 {
+            let v=self.getrandbits32()>>(unsigned long long)(32-k);
+            return Result<unsigned long long,int>.ok(v);
+        }
+        // CPython builds words little-endian, trimming the last.
+        let lo=self.getrandbits32();
+        let hi=self.getrandbits32()>>(unsigned long long)(64-k);
+        return Result<unsigned long long,int>.ok(lo+(hi<<32));
+    }
+    public function random():double {
+        let a=self.getrandbits32()>>5;
+        let b=self.getrandbits32()>>6;
+        return ((double)a*67108864.0+(double)b)/9007199254740992.0;
+    }
+    private function randbelow(n:unsigned long long):unsigned long long {
+        if n==0 {return 0;}
+        let bit_count:long long=0;
+        let t=n;
+        while t>0 {bit_count=bit_count+1;t=t>>1;}
+        while true {
+            let r=self.getrandbits(bit_count);
+            let v=r.unwrap();
+            if v<n {return v;}
+        }
+        return 0;
+    }
+    public function randrange(stop:long long):Result<long long,int> {
+        return self.randrange_step(0,stop,1);
+    }
+    public function randrange2(start:long long,stop:long long):Result<long long,int> {
+        return self.randrange_step(start,stop,1);
+    }
+    public function randrange_step(start:long long,stop:long long,step:long long):Result<long long,int> {
+        if step==0 {return Result<long long,int>.err(1);}
+        let width:long long=0;
+        if step>0 {
+            if start>=stop {return Result<long long,int>.err(1);}
+            width=(stop-start+step-1)/step;
+        }else {
+            if start<=stop {return Result<long long,int>.err(1);}
+            width=(start-stop-step-1)/(-step);
+        }
+        let pick=self.randbelow((unsigned long long)width);
+        return Result<long long,int>.ok(start+step*(long long)pick);
+    }
+    public function randint(a:long long,b:long long):Result<long long,int> {
+        return self.randrange_step(a,b+1,1);
+    }
+    public function uniform(a:double,b:double):double {
+        return a+(b-a)*self.random();
+    }
+    public function choice_i64(values:Vector<long long>):Result<long long,int> {
+        if values.is_empty() {return Result<long long,int>.err(1);}
+        let idx=self.randbelow((unsigned long long)values.length());
+        return Result<long long,int>.ok(values.at((long long)idx));
+    }
+    public function choice_string(values:Vector<string>):Result<string,int> {
+        if values.is_empty() {return Result<string,int>.err(1);}
+        let idx=self.randbelow((unsigned long long)values.length());
+        return Result<string,int>.ok(values.at((long long)idx));
+    }
+    public function shuffle_i64(values:Vector<long long>):Vector<long long> {
+        let i=values.length()-1;
+        while i>0 {
+            let j=(long long)self.randbelow((unsigned long long)(i+1));
+            let tmp=values.at(i);
+            values.set(i,values.at(j));
+            values.set(j,tmp);
+            i=i-1;
+        }
+        return move values;
+    }
+    public function sample_i64(values:Vector<long long>,k:long long):Result<Vector<long long>,int> {
+        let n=values.length();
+        if k<0 || k>n {return Result<Vector<long long>,int>.err(1);}
+        // CPython sample() selection-set algorithm for small k
+        // relative to n; result order matches for the common case
+        // verified in tests. For large k CPython uses a pool.
+        let out=Vector<long long>();
+        if k*3>n {
+            let pool=values.clone();
+            for i in range(0,k) {
+                let j=(long long)self.randbelow((unsigned long long)(n-i));
+                out.push(pool.at(j));
+                pool.set(j,pool.at(n-i-1));
+            }
+            return Result<Vector<long long>,int>.ok(move out);
+        }
+        let chosen=HashMap<long long,long long>();
+        while out.length()<k {
+            let j=(long long)self.randbelow((unsigned long long)n);
+            if !chosen.contains(j) {
+                chosen.put(j,1);
+                out.push(values.at(j));
+            }
+        }
+        return Result<Vector<long long>,int>.ok(move out);
+    }
+    public function gauss(mu:double,sigma:double):double {
+        if self.has_gauss {
+            self.has_gauss=false;
+            return mu+self.gauss_next*sigma;
+        }
+        let angle=self.random();
+        let radius=math_sqrt(-2.0*math_log(1.0-self.random()));
+        let z=radius*math_cos(2.0*math_pi()*angle);
+        self.gauss_next=radius*math_sin(2.0*math_pi()*angle);
+        self.has_gauss=true;
+        return mu+z*sigma;
+    }
+    public function randbytes(n:long long):Result<String,int> {
+        if n<0 {return Result<String,int>.err(1);}
+        let out=String();
+        while out.length()<n {
+            let word=self.getrandbits32();
+            for j in range(0,4) {
+                if out.length()<n {
+                    out.append_byte((unsigned char)((word>>(unsigned long long)(j*8))%256));
+                }
+            }
+        }
+        return Result<String,int>.ok(move out);
+    }
+}
+function random_random(seed:long long):double {
+    let r=PyRandom();
+    r.seed_int(seed);
+    return r.random();
+}

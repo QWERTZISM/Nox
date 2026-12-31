@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: MIT
+// JSON-RPC 2.0 (item 13 tranche C; clean-room Nox design
+// from the JSON-RPC 2.0 specification, Blood not executed
+// or copied). This extracts the protocol layer that the
+// `nx lsp` tooling previously open-coded in Python: parse
+// and validate one message (single request, notification,
+// or batch array), and serialize requests, notifications,
+// results and errors. Transport (stdio lines, LSP
+// Content-Length framing, HTTP) is the caller's job; see
+// std/mcp.nx for newline-delimited stdio.
+//
+// Validation, exactly:
+// - Unparseable JSON: one error entry, code -32700
+//   (Parse error), id null, data {"position": N} where N
+//   is the byte offset reported by std/nx/json.nx.
+// - A value that is not an object (or, inside a batch,
+//   not an object), a missing/non-string/"2.0"-unequal
+//   "jsonrpc" member, a missing/non-string/empty
+//   "method", "params" present but neither object nor
+//   array, or an "id" that is not string/integer/null:
+//   error entry, code -32600 (Invalid Request). The id is
+//   echoed when a valid id member is present, else null.
+//   Fractional-number ids are rejected (the spec says
+//   they SHOULD NOT be used; MCP forbids non-integer
+//   ids outright). Extra members are ignored, as the
+//   spec does not forbid them.
+// - An empty batch array: one -32600 error entry (spec
+//   section 6), not an empty response.
+// - A request object without "id" is a notification
+//   (has_id=false); "id":null is a request whose id is
+//   null (has_id=true), distinct from a notification.
+// Error codes -32601 (Method not found), -32602 (Invalid
+// params) and -32603 (Internal error) are produced by
+// the dispatching layer (std/mcp.nx); the constants and
+// serializers for them live here.
+//
+// Ownership: JsonRpcEntry/JsonRpcMessage are move-only;
+// consume entries with remove(0) in order (there is no
+// peek into a Vector of move-only values). Params/id/
+// error-data are owned PyJsonValue trees. Serializers
+// consume the values they embed and return owned String
+// (UTF-8 JSON, compact). No unsafe/FFI in this module.
+import "nx/json.nx";
+
+function jsonrpc_parse_error_code():long long {
+    return -32700;
+}
+function jsonrpc_invalid_request_code():long long {
+    return -32600;
+}
+function jsonrpc_method_not_found_code():long long {
+    return -32601;
+}
+function jsonrpc_invalid_params_code():long long {
+    return -32602;
+}
+function jsonrpc_internal_error_code():long long {
+    return -32603;
+}
+// Server-defined errors live in -32099..-32000.
+function jsonrpc_server_error_code():long long {
+    return -32000;
+}
+
+class JsonRpcEntry {
+    // true: this entry is a protocol error to send back
+    // (error_code/error_message/error_data/id are set).
+    // false: a validated request or notification.
+    public let is_error:bool;
+    public let method:String;
+    public let params:PyJsonValue;
+    public let has_params:bool;
+    public let id:PyJsonValue;
+    public let has_id:bool;
+    public let error_code:long long;
+    public let error_message:String;
+    public let error_data:PyJsonValue;
+    public let has_error_data:bool;
+    public constructor(is_error:bool,method:String,
+            params:PyJsonValue,has_params:bool,
+            id:PyJsonValue,has_id:bool,
+            error_code:long long,error_message:String,
+            error_data:PyJsonValue,
+            has_error_data:bool) {
+        self.is_error=is_error;
+        self.method=move method;
+        self.params=move params;
+        self.has_params=has_params;
+        self.id=move id;
+        self.has_id=has_id;
+        self.error_code=error_code;
+        self.error_message=move error_message;
+        self.error_data=move error_data;
+        self.has_error_data=has_error_data;
+    }
+    public const function is_notification():bool {
+        return !self.is_error && !self.has_id;
+    }
+    // Serialized error response for an is_error entry.
+    public function error_text():String {
+        if self.has_error_data {
+            return jsonrpc_error_data_text(
+                self.id.clone(),self.error_code,
+                self.error_message.to_string(),
+                self.error_data.clone());
+        }
+        return jsonrpc_error_text(self.id.clone(),
+            self.error_code,
+            self.error_message.to_string());
+    }
+}
+
+class JsonRpcMessage {
+    public let is_batch:bool;
+    public let entries:Vector<JsonRpcEntry>;
+    public constructor(is_batch:bool,
+            entries:Vector<JsonRpcEntry>) {
+        self.is_batch=is_batch;
+        self.entries=move entries;
+    }
+    public const function entry_count():long long {
+        return self.entries.length();
+    }
+}
+
+function jsonrpc_id_valid(id:PyJsonValue):bool {
+    // string (4), integer (2) or null (0); see header for
+    // the fractional-number decision.
+    return id.kind==0 || id.kind==2 || id.kind==4;
+}
+
+function jsonrpc_error_entry(code:long long,
+        message:string,id:PyJsonValue):JsonRpcEntry {
+    return JsonRpcEntry(true,String(),json_null(),false,
+        move id,true,code,String.from(message),
+        json_null(),false);
+}
+
+function jsonrpc_entry_from_value(value:PyJsonValue)
+        :JsonRpcEntry {
+    if value.kind!=6 {
+        return jsonrpc_error_entry(-32600,
+            "Invalid Request",json_null());
+    }
+    // Extract a valid id first so errors can echo it.
+    let id_box=some<PyJsonValue>(json_null());
+    let has_id=false;
+    let id_opt=value.get("id");
+    if id_opt.is_some() {
+        let candidate=id_opt.take();
+        if jsonrpc_id_valid(candidate.clone()) {
+            id_box.replace(move candidate);
+            has_id=true;
+        }else {
+            return jsonrpc_error_entry(-32600,
+                "Invalid Request: id must be string, integer or null",json_null());
+        }
+    }
+    let version_opt=value.get("jsonrpc");
+    if version_opt.is_none() {
+        return jsonrpc_error_entry(-32600,
+            "Invalid Request: missing jsonrpc member",
+            id_box.take());
+    }
+    let version=version_opt.take();
+    let version_text=version.as_string();
+    if version_text.is_err() {
+        let _code=version_text.unwrap_err();
+        return jsonrpc_error_entry(-32600,
+            "Invalid Request: jsonrpc must be \"2.0\"",
+            id_box.take());
+    }
+    let version_owned=version_text.take();
+    if !version_owned.equals_text("2.0") {
+        return jsonrpc_error_entry(-32600,
+            "Invalid Request: jsonrpc must be \"2.0\"",
+            id_box.take());
+    }
+    let method_opt=value.get("method");
+    if method_opt.is_none() {
+        return jsonrpc_error_entry(-32600,
+            "Invalid Request: missing method",id_box.take());
+    }
+    let method_value=method_opt.take();
+    let method_text=method_value.as_string();
+    if method_text.is_err() {
+        let _code=method_text.unwrap_err();
+        return jsonrpc_error_entry(-32600,
+            "Invalid Request: method must be a string",
+            id_box.take());
+    }
+    let method=method_text.take();
+    if method.length()==0 {
+        return jsonrpc_error_entry(-32600,
+            "Invalid Request: method must not be empty",
+            id_box.take());
+    }
+    let params_box=some<PyJsonValue>(json_null());
+    let has_params=false;
+    let params_opt=value.get("params");
+    if params_opt.is_some() {
+        let candidate=params_opt.take();
+        if candidate.kind!=5 && candidate.kind!=6 {
+            return jsonrpc_error_entry(-32600,
+                "Invalid Request: params must be object or array",id_box.take());
+        }
+        params_box.replace(move candidate);
+        has_params=true;
+    }
+    return JsonRpcEntry(false,move method,params_box.take(),
+        has_params,id_box.take(),has_id,0,String(),json_null(),
+        false);
+}
+
+// Parse one transport message. Never fails: every
+// problem becomes an is_error entry the caller sends
+// back (in batch position order).
+function jsonrpc_parse_message(text:string)
+        :JsonRpcMessage {
+    let parsed=json_loads(text);
+    if parsed.is_err() {
+        let position=parsed.unwrap_err()-1;
+        let data=json_object();
+        data.put(String.from("position"),
+            json_int(position));
+        let entries=Vector<JsonRpcEntry>();
+        entries.push(JsonRpcEntry(true,String(),
+            json_null(),false,json_null(),true,-32700,
+            String.from("Parse error"),move data,true));
+        return JsonRpcMessage(false,move entries);
+    }
+    let value=parsed.take();
+    if value.kind==5 {
+        let entries=Vector<JsonRpcEntry>();
+        if value.length()==0 {
+            entries.push(jsonrpc_error_entry(-32600,
+                "Invalid Request: empty batch",
+                json_null()));
+            return JsonRpcMessage(true,move entries);
+        }
+        for i in range(0,value.length()) {
+            let item_opt=value.at(i);
+            let item=item_opt.take();
+            entries.push(
+                jsonrpc_entry_from_value(move item));
+        }
+        return JsonRpcMessage(true,move entries);
+    }
+    let entries=Vector<JsonRpcEntry>();
+    entries.push(jsonrpc_entry_from_value(move value));
+    return JsonRpcMessage(false,move entries);
+}
+
+// ---- serializers (compact UTF-8 JSON) ----------------
+
+function jsonrpc_result_text(id:PyJsonValue,
+        result:PyJsonValue):String {
+    let out=json_object();
+    out.put(String.from("jsonrpc"),
+        json_string(String.from("2.0")));
+    out.put(String.from("id"),move id);
+    out.put(String.from("result"),move result);
+    return json_dumps_utf8(move out);
+}
+
+function jsonrpc_error_value(code:long long,
+        message:string):PyJsonValue {
+    let error=json_object();
+    error.put(String.from("code"),json_int(code));
+    error.put(String.from("message"),
+        json_string(String.from(message)));
+    return move error;
+}
+
+function jsonrpc_error_text(id:PyJsonValue,
+        code:long long,message:string):String {
+    let out=json_object();
+    out.put(String.from("jsonrpc"),
+        json_string(String.from("2.0")));
+    out.put(String.from("id"),move id);
+    out.put(String.from("error"),
+        jsonrpc_error_value(code,message));
+    return json_dumps_utf8(move out);
+}
+
+function jsonrpc_error_data_text(id:PyJsonValue,
+        code:long long,message:string,
+        data:PyJsonValue):String {
+    let error=jsonrpc_error_value(code,message);
+    error.put(String.from("data"),move data);
+    let out=json_object();
+    out.put(String.from("jsonrpc"),
+        json_string(String.from("2.0")));
+    out.put(String.from("id"),move id);
+    out.put(String.from("error"),move error);
+    return json_dumps_utf8(move out);
+}
+
+function jsonrpc_request_text(method:string,
+        params:PyJsonValue,id:PyJsonValue):String {
+    let out=json_object();
+    out.put(String.from("jsonrpc"),
+        json_string(String.from("2.0")));
+    out.put(String.from("id"),move id);
+    out.put(String.from("method"),
+        json_string(String.from(method)));
+    out.put(String.from("params"),move params);
+    return json_dumps_utf8(move out);
+}
+
+function jsonrpc_notification_text(method:string,
+        params:PyJsonValue):String {
+    let out=json_object();
+    out.put(String.from("jsonrpc"),
+        json_string(String.from("2.0")));
+    out.put(String.from("method"),
+        json_string(String.from(method)));
+    out.put(String.from("params"),move params);
+    return json_dumps_utf8(move out);
+}
+
+// Join per-entry response texts into a batch array.
+// An empty vector yields "" (send nothing: every entry
+// was a notification).
+function jsonrpc_join_batch(responses:Vector<String>)
+        :String {
+    if responses.length()==0 {return String();}
+    let out=String.from("[");
+    let first=true;
+    while responses.length()>0 {
+        if !first {out.append(",");}
+        first=false;
+        let item=responses.remove(0);
+        out.append(item.to_string());
+    }
+    out.append("]");
+    return move out;
+}

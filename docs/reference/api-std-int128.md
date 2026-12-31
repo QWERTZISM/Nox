@@ -1,0 +1,98 @@
+# `std/int128.nx`
+
+Import: `import "std/int128.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 92 top-level, 0 methods.
+
+- `struct U128` — `struct U128 { hi:unsigned long long; lo:unsigned long long; }`
+- `struct I128` — `struct I128 { hi:unsigned long long; lo:unsigned long long; }`
+- `function u128_zero` — `function u128_zero():U128 {return U128(0,0);}`
+- `function u128_one` — `function u128_one():U128 {return U128(0,1);}`
+- `function u128_max` — `function u128_max():U128 {`
+- `function i128_zero` — `function i128_zero():I128 {return I128(0,0);}`
+- `function i128_one` — `function i128_one():I128 {return I128(0,1);}`
+- `function i128_max` — `function i128_max():I128 {`
+- `function i128_min` — `function i128_min():I128 {`
+- `function u128_from_u64` — `function u128_from_u64(v:unsigned long long):U128 {`
+- `function u128_from_parts` — `function u128_from_parts(hi:unsigned long long, lo:unsigned long long):U128 {return U128(hi,lo);}`
+- `function i128_from_parts` — `function i128_from_parts(hi:unsigned long long, lo:unsigned long long):I128 {return I128(hi,lo);}`
+- `function i128_from_i64` — `function i128_from_i64(v:long long):I128 {`
+- `function i128_to_u128_bits` — `function i128_to_u128_bits(v:I128):U128 {return U128(v.hi,v.lo);}`
+- `function u128_to_i128_bits` — `function u128_to_i128_bits(v:U128):I128 {return I128(v.hi,v.lo);}`
+- `function u128_is_zero` — `function u128_is_zero(a:U128):bool {return a.hi==0 && a.lo==0;}`
+- `function i128_is_zero` — `function i128_is_zero(a:I128):bool {return a.hi==0 && a.lo==0;}`
+- `function i128_is_negative` — `function i128_is_negative(a:I128):bool {`
+- `function u128_eq` — `function u128_eq(a:U128,b:U128):bool {`
+- `function i128_eq` — `function i128_eq(a:I128,b:I128):bool {`
+- `function u128_cmp` — `function u128_cmp(a:U128,b:U128):long long {`
+- `function i128_cmp` — `function i128_cmp(a:I128,b:I128):long long {`
+- `function u128_to_u64_checked` — `function u128_to_u64_checked(a:U128) :Result<unsigned long long,int> {`
+- `function u128_to_i64_checked` — `function u128_to_i64_checked(a:U128):Result<long long,int> {`
+- `function i128_to_i64_checked` — `function i128_to_i64_checked(a:I128):Result<long long,int> {`
+- `function i128_to_u64_checked` — `function i128_to_u64_checked(a:I128) :Result<unsigned long long,int> {`
+- `function u128_to_i128_checked` — `function u128_to_i128_checked(a:U128):Result<I128,int> {`
+- `function i128_to_u128_checked` — `function i128_to_u128_checked(a:I128):Result<U128,int> {`
+- `function u128_and` — `function u128_and(a:U128,b:U128):U128 {`
+- `function u128_or` — `function u128_or(a:U128,b:U128):U128 {`
+- `function u128_xor` — `function u128_xor(a:U128,b:U128):U128 {`
+- `function u128_not` — `function u128_not(a:U128):U128 {return U128(~a.hi,~a.lo);}`
+- `function i128_and` — `function i128_and(a:I128,b:I128):I128 {`
+- `function i128_or` — `function i128_or(a:I128,b:I128):I128 {`
+- `function i128_xor` — `function i128_xor(a:I128,b:I128):I128 {`
+- `function i128_not` — `function i128_not(a:I128):I128 {return I128(~a.hi,~a.lo);}`
+- `function int128i_popcount64` — `function int128i_popcount64(v:unsigned long long):long long {`
+- `function u128_popcount` — `function u128_popcount(a:U128):long long {`
+- `function i128_popcount` — `function i128_popcount(a:I128):long long {`
+- `function u128_leading_zeros` — `function u128_leading_zeros(a:U128):long long {`
+- `function u128_trailing_zeros` — `function u128_trailing_zeros(a:U128):long long {`
+- `function u128_wrapping_add` — `function u128_wrapping_add(a:U128,b:U128):U128 {`
+- `function u128_wrapping_sub` — `function u128_wrapping_sub(a:U128,b:U128):U128 {`
+- `function u128_wrapping_neg` — `function u128_wrapping_neg(a:U128):U128 {`
+- `function i128_wrapping_add` — `function i128_wrapping_add(a:I128,b:I128):I128 {`
+- `function i128_wrapping_sub` — `function i128_wrapping_sub(a:I128,b:I128):I128 {`
+- `function i128_wrapping_neg` — `function i128_wrapping_neg(a:I128):I128 {`
+- `function int128i_mul64` — `function int128i_mul64(a:unsigned long long, b:unsigned long long):U128 {`
+- `function int128i_mul_overflows` — `function int128i_mul_overflows(a:U128,b:U128):bool {`
+- `function u128_wrapping_mul` — `function u128_wrapping_mul(a:U128,b:U128):U128 {`
+- `function i128_wrapping_mul` — `function i128_wrapping_mul(a:I128,b:I128):I128 {`
+- `function u128_add_checked` — `function u128_add_checked(a:U128,b:U128):Result<U128,int> {`
+- `function u128_sub_checked` — `function u128_sub_checked(a:U128,b:U128):Result<U128,int> {`
+- `function u128_mul_checked` — `function u128_mul_checked(a:U128,b:U128):Result<U128,int> {`
+- `function u128_neg_checked` — `function u128_neg_checked(a:U128):Result<U128,int> {`
+- `function i128_add_checked` — `function i128_add_checked(a:I128,b:I128):Result<I128,int> {`
+- `function i128_sub_checked` — `function i128_sub_checked(a:I128,b:I128):Result<I128,int> {`
+- `function int128i_magnitude` — `function int128i_magnitude(a:I128):U128 {`
+- `function i128_mul_checked` — `function i128_mul_checked(a:I128,b:I128):Result<I128,int> {`
+- `function i128_neg_checked` — `function i128_neg_checked(a:I128):Result<I128,int> {`
+- `function i128_abs_checked` — `function i128_abs_checked(a:I128):Result<I128,int> {`
+- `function int128i_shl_bits` — `function int128i_shl_bits(a:U128,n:long long):U128 {`
+- `function int128i_shr_bits` — `function int128i_shr_bits(a:U128,n:long long):U128 {`
+- `function u128_shl_checked` — `function u128_shl_checked(a:U128,n:long long) :Result<U128,int> {`
+- `function u128_shr_checked` — `function u128_shr_checked(a:U128,n:long long) :Result<U128,int> {`
+- `function u128_wrapping_shl` — `function u128_wrapping_shl(a:U128,n:long long):U128 {`
+- `function u128_wrapping_shr` — `function u128_wrapping_shr(a:U128,n:long long):U128 {`
+- `function i128_shl_checked` — `function i128_shl_checked(a:I128,n:long long) :Result<I128,int> {`
+- `function i128_shr_checked` — `function i128_shr_checked(a:I128,n:long long) :Result<I128,int> {`
+- `function i128_wrapping_shl` — `function i128_wrapping_shl(a:I128,n:long long):I128 {`
+- `function i128_wrapping_shr` — `function i128_wrapping_shr(a:I128,n:long long):I128 {`
+- `struct Int128DivMod` — `struct Int128DivMod { q:U128; r:U128; }`
+- `function int128i_divmod` — `function int128i_divmod(a:U128,b:U128):Int128DivMod {`
+- `function u128_div_checked` — `function u128_div_checked(a:U128,b:U128):Result<U128,int> {`
+- `function u128_rem_checked` — `function u128_rem_checked(a:U128,b:U128):Result<U128,int> {`
+- `function i128_div_checked` — `function i128_div_checked(a:I128,b:I128):Result<I128,int> {`
+- `function i128_rem_checked` — `function i128_rem_checked(a:I128,b:I128):Result<I128,int> {`
+- `function u128_gcd` — `function u128_gcd(a:U128,b:U128):U128 {`
+- `function u128_pow_checked` — `function u128_pow_checked(a:U128,exp:long long) :Result<U128,int> {`
+- `function i128_pow_checked` — `function i128_pow_checked(a:I128,exp:long long) :Result<I128,int> {`
+- `struct Int128SmallDiv` — `struct Int128SmallDiv { q:U128; r:unsigned long long; }`
+- `function int128i_divmod_small` — `function int128i_divmod_small(a:U128,d:unsigned long long) :Int128SmallDiv {`
+- `function u128_to_string` — `function u128_to_string(a:U128):String {`
+- `function i128_to_string` — `function i128_to_string(a:I128):String {`
+- `function u128_to_hex_string` — `function u128_to_hex_string(a:U128):String {`
+- `function i128_to_hex_string` — `function i128_to_hex_string(a:I128):String {`
+- `function int128i_parse_digits` — `function int128i_parse_digits(text:string,start:long long, limit:U128):Result<U128,int> {`
+- `function u128_from_string` — `function u128_from_string(text:string):Result<U128,int> {`
+- `function i128_from_string` — `function i128_from_string(text:string):Result<I128,int> {`
+- `function int128i_parse_hex_digits` — `function int128i_parse_hex_digits(text:string,start:long long, limit:U128):Result<U128,int> {`
+- `function u128_from_hex_string` — `function u128_from_hex_string(text:string):Result<U128,int> {`
+- `function i128_from_hex_string` — `function i128_from_hex_string(text:string):Result<I128,int> {`

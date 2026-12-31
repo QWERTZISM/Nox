@@ -1,0 +1,1108 @@
+// SPDX-License-Identifier: MIT
+// DNS wire format encode/decode (0.122 P5, Xu-queue 5.17;
+// clean-room from RFC 1035 and RFC 3597). This is the
+// message codec only: no resolver, no transport (the host
+// seam's getaddrinfo wrapper remains the resolution path).
+// Names are dotted text with \. \\ and \DDD escapes for
+// non-printable or dot bytes; the root is ".". Encoding
+// uses name compression (pointers to earlier suffixes);
+// decoding follows pointers with loop detection.
+// Record rdata is kept as raw bytes plus, for known types
+// (A, AAAA, CNAME, NS, PTR, MX, SRV, SOA, TXT), a text form
+// that the encoder can turn back into wire bytes. TXT text
+// joins character-strings without boundaries (labelled:
+// re-encoding may chunk differently). Errors: 1 malformed
+// message, 22 bad argument.
+import "nx/common.nx";
+
+function dns_type_from_name(name:string):long long {
+    let upper=pyi_ascii_upper(name);
+    if upper=="A" {return 1;}
+    if upper=="NS" {return 2;}
+    if upper=="CNAME" {return 5;}
+    if upper=="SOA" {return 6;}
+    if upper=="PTR" {return 12;}
+    if upper=="MX" {return 15;}
+    if upper=="TXT" {return 16;}
+    if upper=="AAAA" {return 28;}
+    if upper=="SRV" {return 33;}
+    if upper=="OPT" {return 41;}
+    if upper=="SVCB" {return 64;}
+    if upper=="HTTPS" {return 65;}
+    if upper=="CAA" {return 257;}
+    if upper=="ANY" {return 255;}
+    return -1;
+}
+function dns_type_name(code:long long):String {
+    if code==1 {return String.from("A");}
+    if code==2 {return String.from("NS");}
+    if code==5 {return String.from("CNAME");}
+    if code==6 {return String.from("SOA");}
+    if code==12 {return String.from("PTR");}
+    if code==15 {return String.from("MX");}
+    if code==16 {return String.from("TXT");}
+    if code==28 {return String.from("AAAA");}
+    if code==33 {return String.from("SRV");}
+    if code==41 {return String.from("OPT");}
+    if code==64 {return String.from("SVCB");}
+    if code==65 {return String.from("HTTPS");}
+    if code==257 {return String.from("CAA");}
+    let out=String.from("TYPE");
+    out.append_i64(code);
+    return move out;
+}
+function dns_class_name(code:long long):String {
+    if code==1 {return String.from("IN");}
+    if code==3 {return String.from("CH");}
+    if code==4 {return String.from("HS");}
+    if code==255 {return String.from("ANY");}
+    let out=String.from("CLASS");
+    out.append_i64(code);
+    return move out;
+}
+function dnsi_escape_label(data:String,from:long long,
+        to:long long):String {
+    let out=String();
+    for i in range(from,to) {
+        let b=data.byte_at(i);
+        if b==46 || b==92 {
+            out.append_byte(92);
+            out.append_byte(b);
+            continue;
+        }
+        if b>=33 && b<=126 {
+            out.append_byte(b);
+            continue;
+        }
+        out.append_byte(92);
+        out.append_byte((unsigned char)(48+(long long)b/100));
+        out.append_byte(
+            (unsigned char)(48+((long long)b/10)%10));
+        out.append_byte((unsigned char)(48+(long long)b%10));
+    }
+    return move out;
+}
+// Split dotted text into raw labels (unescaped bytes).
+// Returns blob+offsets via the two out vectors appended to
+// the caller's storage pattern: here a fresh pair is
+// returned as DnsLabels.
+class DnsLabels {
+    public let blob:String;
+    public let offsets:Vector<long long>;
+    public constructor(blob:String,
+            offsets:Vector<long long>) {
+        self.blob=move blob;
+        self.offsets=move offsets;
+    }
+    public const function count():long long {
+        return self.offsets.length();
+    }
+    public function label_at(i:long long):String {
+        let start=self.offsets.at(i);
+        let end=self.blob.length();
+        if i+1<self.offsets.length() {
+            end=self.offsets.at(i+1);
+        }
+        return self.blob.substring(start,end);
+    }
+}
+function dnsi_split_name(name:String)
+        :Result<DnsLabels,int> {
+    let blob=String();
+    let offsets=Vector<long long>();
+    if name.length()==0 || name.equals_text(".") {
+        return Result<DnsLabels,int>.ok(
+            DnsLabels(move blob,move offsets));
+    }
+    let n=name.length();
+    let i:long long=0;
+    let total:long long=1;
+    while i<n {
+        offsets.push(blob.length());
+        let label_start=blob.length();
+        while i<n && name.byte_at(i)!=46 {
+            let b=name.byte_at(i);
+            if b==92 {
+                if i+1>=n {
+                    return Result<DnsLabels,int>.err(22);
+                }
+                let c=name.byte_at(i+1);
+                if pyi_is_digit(c) {
+                    if i+3>=n
+                            || !pyi_is_digit(name.byte_at(i+2))
+                            || !pyi_is_digit(
+                                name.byte_at(i+3)) {
+                        return Result<DnsLabels,int>.err(22);
+                    }
+                    let v=((long long)c-48)*100
+                        +((long long)name.byte_at(i+2)-48)*10
+                        +(long long)name.byte_at(i+3)-48;
+                    if v>255 {
+                        return Result<DnsLabels,int>.err(22);
+                    }
+                    blob.append_byte((unsigned char)v);
+                    i=i+4;
+                }else {
+                    blob.append_byte(c);
+                    i=i+2;
+                }
+                continue;
+            }
+            blob.append_byte(b);
+            i=i+1;
+        }
+        let label_length=blob.length()-label_start;
+        if label_length==0 || label_length>63 {
+            return Result<DnsLabels,int>.err(22);
+        }
+        total=total+label_length+1;
+        if total>255 {
+            return Result<DnsLabels,int>.err(22);
+        }
+        if i<n && name.byte_at(i)==46 {
+            i=i+1;
+            if i==n {break;}
+            if i<n && name.byte_at(i)==46 {
+                return Result<DnsLabels,int>.err(22);
+            }
+        }
+    }
+    return Result<DnsLabels,int>.ok(
+        DnsLabels(move blob,move offsets));
+}
+function dnsi_join_labels(labels:DnsLabels):String {
+    if labels.count()==0 {return String.from(".");}
+    let out=String();
+    for i in range(0,labels.count()) {
+        let label=labels.label_at(i);
+        out.append_owned(dnsi_escape_label(
+            label.clone(),0,label.length()));
+        out.append(".");
+    }
+    return move out;
+}
+
+class DnsRecord {
+    public let name:String;
+    public let rtype:long long;
+    public let rclass:long long;
+    public let ttl:long long;
+    public let rdata:String;
+    public let text:String;
+    public let has_text:bool;
+    public constructor(name:String,rtype:long long,
+            rclass:long long,ttl:long long,rdata:String,
+            text:String,has_text:bool) {
+        self.name=move name;
+        self.rtype=rtype;
+        self.rclass=rclass;
+        self.ttl=ttl;
+        self.rdata=move rdata;
+        self.text=move text;
+        self.has_text=has_text;
+    }
+    public function clone():DnsRecord {
+        return DnsRecord(self.name.clone(),self.rtype,
+            self.rclass,self.ttl,self.rdata.clone(),
+            self.text.clone(),self.has_text);
+    }
+}
+
+class DnsMessage {
+    public let id:long long;
+    public let qr:bool;
+    public let opcode:long long;
+    public let aa:bool;
+    public let tc:bool;
+    public let rd:bool;
+    public let ra:bool;
+    public let rcode:long long;
+    private let q_names_blob:String;
+    private let q_name_offsets:Vector<long long>;
+    private let q_types:Vector<long long>;
+    private let q_classes:Vector<long long>;
+    // Records for all three sections in one store;
+    // rec_sections: 0 answer, 1 authority, 2 additional.
+    private let rec_sections:Vector<long long>;
+    private let rec_names_blob:String;
+    private let rec_name_offsets:Vector<long long>;
+    private let rec_types:Vector<long long>;
+    private let rec_classes:Vector<long long>;
+    private let rec_ttls:Vector<long long>;
+    private let rec_rdata_blob:String;
+    private let rec_rdata_offsets:Vector<long long>;
+    private let rec_text_blob:String;
+    private let rec_text_offsets:Vector<long long>;
+    private let rec_has_text:Vector<long long>;
+    public constructor(id:long long) {
+        self.id=id;
+        self.qr=false;
+        self.opcode=0;
+        self.aa=false;
+        self.tc=false;
+        self.rd=false;
+        self.ra=false;
+        self.rcode=0;
+        self.q_names_blob=String();
+        self.q_name_offsets=Vector<long long>();
+        self.q_types=Vector<long long>();
+        self.q_classes=Vector<long long>();
+        self.rec_sections=Vector<long long>();
+        self.rec_names_blob=String();
+        self.rec_name_offsets=Vector<long long>();
+        self.rec_types=Vector<long long>();
+        self.rec_classes=Vector<long long>();
+        self.rec_ttls=Vector<long long>();
+        self.rec_rdata_blob=String();
+        self.rec_rdata_offsets=Vector<long long>();
+        self.rec_text_blob=String();
+        self.rec_text_offsets=Vector<long long>();
+        self.rec_has_text=Vector<long long>();
+    }
+    public const function question_count():long long {
+        return self.q_types.length();
+    }
+    public function add_question(name:String,qtype:long long,
+            qclass:long long):void {
+        self.q_name_offsets.push(self.q_names_blob.length());
+        self.q_names_blob.append_owned(move name);
+        self.q_types.push(qtype);
+        self.q_classes.push(qclass);
+    }
+    private function blob_slice(blob:String,
+            offsets:Vector<long long>,i:long long):String {
+        let start=offsets.at(i);
+        let end=blob.length();
+        if i+1<offsets.length() {end=offsets.at(i+1);}
+        return blob.substring(start,end);
+    }
+    public function question_name(i:long long):String {
+        return self.blob_slice(self.q_names_blob.clone(),
+            self.q_name_offsets.clone(),i);
+    }
+    public const function question_type(i:long long):long long {
+        return self.q_types.at(i);
+    }
+    public const function question_class(i:long long)
+            :long long {
+        return self.q_classes.at(i);
+    }
+    public function add_record(section:long long,
+            record:DnsRecord):void {
+        self.rec_sections.push(section);
+        self.rec_name_offsets.push(
+            self.rec_names_blob.length());
+        self.rec_names_blob.append_owned(
+            record.name.clone());
+        self.rec_types.push(record.rtype);
+        self.rec_classes.push(record.rclass);
+        self.rec_ttls.push(record.ttl);
+        self.rec_rdata_offsets.push(
+            self.rec_rdata_blob.length());
+        self.rec_rdata_blob.append_owned(
+            record.rdata.clone());
+        self.rec_text_offsets.push(
+            self.rec_text_blob.length());
+        self.rec_text_blob.append_owned(record.text.clone());
+        if record.has_text {self.rec_has_text.push(1);}
+        else {self.rec_has_text.push(0);}
+    }
+    public const function record_count(section:long long)
+            :long long {
+        let count:long long=0;
+        for i in range(0,self.rec_sections.length()) {
+            if self.rec_sections.at(i)==section {
+                count=count+1;
+            }
+        }
+        return count;
+    }
+    public function record_at(section:long long,
+            index:long long):Option<DnsRecord> {
+        let seen:long long=0;
+        for i in range(0,self.rec_sections.length()) {
+            if self.rec_sections.at(i)!=section {continue;}
+            if seen==index {
+                return some<DnsRecord>(DnsRecord(
+                    self.blob_slice(
+                        self.rec_names_blob.clone(),
+                        self.rec_name_offsets.clone(),i),
+                    self.rec_types.at(i),
+                    self.rec_classes.at(i),
+                    self.rec_ttls.at(i),
+                    self.blob_slice(
+                        self.rec_rdata_blob.clone(),
+                        self.rec_rdata_offsets.clone(),i),
+                    self.blob_slice(
+                        self.rec_text_blob.clone(),
+                        self.rec_text_offsets.clone(),i),
+                    self.rec_has_text.at(i)==1));
+            }
+            seen=seen+1;
+        }
+        return none<DnsRecord>();
+    }
+    public function clone():DnsMessage {
+        let out=DnsMessage(self.id);
+        out.qr=self.qr;
+        out.opcode=self.opcode;
+        out.aa=self.aa;
+        out.tc=self.tc;
+        out.rd=self.rd;
+        out.ra=self.ra;
+        out.rcode=self.rcode;
+        for i in range(0,self.question_count()) {
+            out.add_question(self.question_name(i),
+                self.q_types.at(i),self.q_classes.at(i));
+        }
+        for section in range(0,3) {
+            for i in range(0,self.record_count(section)) {
+                let record=self.record_at(section,i);
+                out.add_record(section,record.take());
+            }
+        }
+        return move out;
+    }
+    public function to_text():String {
+        let out=String.from("id=");
+        out.append_i64(self.id);
+        if self.qr {out.append(" qr");}
+        out.append(" opcode=");
+        out.append_i64(self.opcode);
+        if self.aa {out.append(" aa");}
+        if self.tc {out.append(" tc");}
+        if self.rd {out.append(" rd");}
+        if self.ra {out.append(" ra");}
+        out.append(" rcode=");
+        out.append_i64(self.rcode);
+        out.append("\n");
+        for i in range(0,self.question_count()) {
+            out.append("Q ");
+            out.append_owned(self.question_name(i));
+            out.append(" ");
+            out.append_owned(dns_type_name(
+                self.q_types.at(i)));
+            out.append(" ");
+            out.append_owned(dns_class_name(
+                self.q_classes.at(i)));
+            out.append("\n");
+        }
+        for section in range(0,3) {
+            for i in range(0,self.record_count(section)) {
+                let found=self.record_at(section,i);
+                let record=found.take();
+                if section==0 {out.append("A ");}
+                if section==1 {out.append("NS ");}
+                if section==2 {out.append("AR ");}
+                out.append_owned(record.name.clone());
+                out.append(" ");
+                out.append_i64(record.ttl);
+                out.append(" ");
+                out.append_owned(
+                    dns_class_name(record.rclass));
+                out.append(" ");
+                out.append_owned(
+                    dns_type_name(record.rtype));
+                out.append(" ");
+                if record.has_text {
+                    out.append_owned(record.text.clone());
+                }else {
+                    out.append("\\# ");
+                    out.append_i64(record.rdata.length());
+                    out.append(" ");
+                    let digits="0123456789ABCDEF";
+                    for j in range(0,record.rdata.length()) {
+                        let b=(long long)
+                            record.rdata.byte_at(j);
+                        out.append_byte(digits[b/16]);
+                        out.append_byte(digits[b%16]);
+                    }
+                }
+                out.append("\n");
+            }
+        }
+        return move out;
+    }
+    public function encode():Result<String,int> {
+        let encoder=DnsEncoder();
+        return encoder.encode_message(self.clone());
+    }
+}
+
+class DnsEncoder {
+    private let out:String;
+    private let suffixes:Vector<string>;
+    private let offsets:Vector<long long>;
+    public constructor() {
+        self.out=String();
+        self.suffixes=Vector<string>();
+        self.offsets=Vector<long long>();
+    }
+    private function put_u16(v:long long):void {
+        self.out.append_byte((unsigned char)(v/256));
+        self.out.append_byte((unsigned char)(v%256));
+    }
+    private function put_u32(v:long long):void {
+        for j in range(0,4) {
+            let shift=(3-j)*8;
+            self.out.append_byte(
+                (unsigned char)((v>>shift)%256));
+        }
+    }
+    private function write_name(name:String)
+            :Result<long long,int> {
+        let split=dnsi_split_name(name.clone());
+        if split.is_err() {
+            return Result<long long,int>.err(22);
+        }
+        let labels=split.take();
+        let count=labels.count();
+        let i:long long=0;
+        while i<count {
+            // Suffix text from label i, for compression.
+            let suffix=String();
+            for j in range(i,count) {
+                let label=labels.label_at(j);
+                suffix.append_owned(dnsi_escape_label(
+                    label.clone(),0,label.length()));
+                suffix.append(".");
+            }
+            let suffix_text=suffix.to_string();
+            let found:long long=-1;
+            for j in range(0,self.suffixes.length()) {
+                if self.suffixes.at(j)==suffix_text {
+                    found=self.offsets.at(j);
+                    break;
+                }
+            }
+            if found>=0 {
+                self.put_u16(49152+found);
+                return Result<long long,int>.ok(0);
+            }
+            if self.out.length()<16384 {
+                self.suffixes.push(suffix_text);
+                self.offsets.push(self.out.length());
+            }
+            let label=labels.label_at(i);
+            self.out.append_byte(
+                (unsigned char)label.length());
+            self.out.append_owned(move label);
+            i=i+1;
+        }
+        self.out.append_byte(0);
+        return Result<long long,int>.ok(0);
+    }
+    private function write_rdata(record:DnsRecord)
+            :Result<long long,int> {
+        if !record.has_text {
+            self.out.append_owned(record.rdata.clone());
+            return Result<long long,int>.ok(0);
+        }
+        let text=record.text.clone();
+        if record.rtype==1 {
+            let parts=text.split_byte(46);
+            if parts.length()!=4 {
+                return Result<long long,int>.err(22);
+            }
+            for i in range(0,4) {
+                let part=parts.remove(0);
+                let value=pyi_parse_i64(part.to_string());
+                if value.is_err() || value.unwrap()<0
+                        || value.unwrap()>255 {
+                    return Result<long long,int>.err(22);
+                }
+                self.out.append_byte(
+                    (unsigned char)value.unwrap());
+            }
+            return Result<long long,int>.ok(0);
+        }
+        if record.rtype==28 {
+            let parsed=dnsi_parse_ipv6(text.clone());
+            if parsed.is_err() {
+                return Result<long long,int>.err(22);
+            }
+            self.out.append_owned(parsed.take());
+            return Result<long long,int>.ok(0);
+        }
+        if record.rtype==2 || record.rtype==5
+                || record.rtype==12 {
+            return self.write_name(move text);
+        }
+        if record.rtype==15 {
+            let space=text.find_byte(32);
+            if space<0 {
+                return Result<long long,int>.err(22);
+            }
+            let pref=text.substring(0,space);
+            let value=pyi_parse_i64(pref.to_string());
+            if value.is_err() {
+                return Result<long long,int>.err(22);
+            }
+            self.put_u16(value.unwrap());
+            return self.write_name(
+                text.substring(space+1,text.length()));
+        }
+        if record.rtype==33 {
+            let fields=dnsi_split_fields(text.clone());
+            if fields.length()!=4 {
+                return Result<long long,int>.err(22);
+            }
+            for i in range(0,3) {
+                let value=pyi_parse_i64(fields.at(i));
+                if value.is_err() {
+                    return Result<long long,int>.err(22);
+                }
+                self.put_u16(value.unwrap());
+            }
+            return self.write_name(
+                String.from(fields.at(3)));
+        }
+        if record.rtype==6 {
+            let fields=dnsi_split_fields(text.clone());
+            if fields.length()!=7 {
+                return Result<long long,int>.err(22);
+            }
+            let first=self.write_name(
+                String.from(fields.at(0)));
+            if first.is_err() {return move first;}
+            let second=self.write_name(
+                String.from(fields.at(1)));
+            if second.is_err() {return move second;}
+            for i in range(2,7) {
+                let value=pyi_parse_i64(fields.at(i));
+                if value.is_err() || value.unwrap()<0 {
+                    return Result<long long,int>.err(22);
+                }
+                self.put_u32(value.unwrap());
+            }
+            return Result<long long,int>.ok(0);
+        }
+        if record.rtype==16 {
+            let pos:long long=0;
+            if text.length()==0 {
+                self.out.append_byte(0);
+                return Result<long long,int>.ok(0);
+            }
+            while pos<text.length() {
+                let chunk=text.length()-pos;
+                if chunk>255 {chunk=255;}
+                self.out.append_byte((unsigned char)chunk);
+                self.out.append_owned(
+                    text.substring(pos,pos+chunk));
+                pos=pos+chunk;
+            }
+            return Result<long long,int>.ok(0);
+        }
+        self.out.append_owned(record.rdata.clone());
+        return Result<long long,int>.ok(0);
+    }
+    public function encode_message(message:DnsMessage)
+            :Result<String,int> {
+        if message.id<0 || message.id>65535
+                || message.opcode<0 || message.opcode>15
+                || message.rcode<0 || message.rcode>15 {
+            return Result<String,int>.err(22);
+        }
+        self.put_u16(message.id);
+        let flags:long long=message.rcode;
+        if message.qr {flags=flags+32768;}
+        flags=flags+message.opcode*2048;
+        if message.aa {flags=flags+1024;}
+        if message.tc {flags=flags+512;}
+        if message.rd {flags=flags+256;}
+        if message.ra {flags=flags+128;}
+        self.put_u16(flags);
+        self.put_u16(message.question_count());
+        self.put_u16(message.record_count(0));
+        self.put_u16(message.record_count(1));
+        self.put_u16(message.record_count(2));
+        for i in range(0,message.question_count()) {
+            let written=self.write_name(
+                message.question_name(i));
+            if written.is_err() {
+                return Result<String,int>.err(22);
+            }
+            self.put_u16(message.question_type(i));
+            self.put_u16(message.question_class(i));
+        }
+        for section in range(0,3) {
+            for i in range(0,message.record_count(section)) {
+                let found=message.record_at(section,i);
+                let record=found.take();
+                let written=self.write_name(
+                    record.name.clone());
+                if written.is_err() {
+                    return Result<String,int>.err(22);
+                }
+                self.put_u16(record.rtype);
+                self.put_u16(record.rclass);
+                self.put_u32(record.ttl);
+                // RDLENGTH placeholder, patched after.
+                let length_at=self.out.length();
+                self.put_u16(0);
+                let start=self.out.length();
+                let done=self.write_rdata(record.clone());
+                if done.is_err() {
+                    return Result<String,int>.err(
+                        done.unwrap_err());
+                }
+                let rdlength=self.out.length()-start;
+                if rdlength>65535 {
+                    return Result<String,int>.err(22);
+                }
+                self.out.set_byte(length_at,
+                    (unsigned char)(rdlength/256));
+                self.out.set_byte(length_at+1,
+                    (unsigned char)(rdlength%256));
+            }
+        }
+        return Result<String,int>.ok(self.out.clone());
+    }
+}
+function dnsi_split_fields(text:String):Vector<string> {
+    let fields=Vector<string>();
+    let i:long long=0;
+    while i<text.length() {
+        while i<text.length() && text.byte_at(i)==32 {
+            i=i+1;
+        }
+        if i>=text.length() {break;}
+        let start=i;
+        while i<text.length() && text.byte_at(i)!=32 {
+            i=i+1;
+        }
+        let field=text.substring(start,i);
+        fields.push(field.to_string());
+    }
+    return move fields;
+}
+function dnsi_parse_ipv6(text:String)
+        :Result<String,int> {
+    let double_at=text.find("::");
+    if double_at>=0 {
+        let head=text.substring(0,double_at);
+        let tail=text.substring(double_at+2,text.length());
+        if tail.find("::")>=0 {
+            return Result<String,int>.err(22);
+        }
+        return dnsi_ipv6_expand(head.clone(),tail.clone(),
+            true);
+    }
+    return dnsi_ipv6_expand(text.clone(),String(),false);
+}
+function dnsi_ipv6_expand(head:String,tail:String,
+        has_double:bool):Result<String,int> {
+    let groups=Vector<long long>();
+    let head_groups=dnsi_ipv6_groups(head.clone());
+    if head_groups.is_err() {
+        return Result<String,int>.err(22);
+    }
+    let head_values=head_groups.take();
+    for i in range(0,head_values.length()) {
+        groups.push(head_values.at(i));
+    }
+    if has_double {
+        let tail_groups=dnsi_ipv6_groups(tail.clone());
+        if tail_groups.is_err() {
+            return Result<String,int>.err(22);
+        }
+        let tail_values=tail_groups.take();
+        let missing=8-groups.length()-tail_values.length();
+        if missing<1 {
+            return Result<String,int>.err(22);
+        }
+        for i in range(0,missing) {groups.push(0);}
+        for i in range(0,tail_values.length()) {
+            groups.push(tail_values.at(i));
+        }
+    }
+    if groups.length()!=8 {
+        return Result<String,int>.err(22);
+    }
+    let out=String();
+    for i in range(0,8) {
+        out.append_byte(
+            (unsigned char)(groups.at(i)/256));
+        out.append_byte(
+            (unsigned char)(groups.at(i)%256));
+    }
+    return Result<String,int>.ok(move out);
+}
+function dnsi_ipv6_groups(text:String)
+        :Result<Vector<long long>,int> {
+    let groups=Vector<long long>();
+    if text.length()==0 {
+        return Result<Vector<long long>,int>.ok(move groups);
+    }
+    let parts=text.split_byte(58);
+    while parts.length()>0 {
+        let part=parts.remove(0);
+        if part.length()==0 || part.length()>4 {
+            return Result<Vector<long long>,int>.err(22);
+        }
+        // Embedded IPv4 in the last group is not supported
+        // on encode (labelled); decode never produces it.
+        let value:long long=0;
+        for i in range(0,part.length()) {
+            let v=pyi_hex_value(part.byte_at(i));
+            if v<0 {
+                return Result<Vector<long long>,int>.err(22);
+            }
+            value=value*16+v;
+        }
+        groups.push(value);
+    }
+    return Result<Vector<long long>,int>.ok(move groups);
+}
+function dnsi_format_ipv6(data:String,at:long long):String {
+    let groups=Vector<long long>();
+    for i in range(0,8) {
+        groups.push((long long)data.byte_at(at+i*2)*256
+            +(long long)data.byte_at(at+i*2+1));
+    }
+    // Longest run of zero groups (at least 2) becomes "::".
+    let best_start:long long=-1;
+    let best_length:long long=0;
+    let i:long long=0;
+    while i<8 {
+        if groups.at(i)==0 {
+            let j=i;
+            while j<8 && groups.at(j)==0 {j=j+1;}
+            if j-i>best_length {
+                best_length=j-i;
+                best_start=i;
+            }
+            i=j;
+        }else {
+            i=i+1;
+        }
+    }
+    if best_length<2 {best_start=-1;}
+    let out=String();
+    i=0;
+    while i<8 {
+        if i==best_start {
+            if out.length()==0 {
+                out.append("::");
+            }else {
+                if out.byte_at(out.length()-1)!=58 {
+                    out.append(":");
+                }
+                out.append(":");
+            }
+            i=i+best_length;
+            continue;
+        }
+        if out.length()>0
+                && out.byte_at(out.length()-1)!=58 {
+            out.append(":");
+        }
+        let hex=pyi_hex_text(
+            (unsigned long long)groups.at(i),4);
+        let start:long long=0;
+        while start<3 && hex.byte_at(start)==48 {
+            start=start+1;
+        }
+        out.append_owned(hex.substring(start,4));
+        i=i+1;
+    }
+    if out.length()==0 {out.append("::");}
+    return move out;
+}
+
+class DnsDecoder {
+    private let data:String;
+    private let pos:long long;
+    public constructor(data:String) {
+        self.data=move data;
+        self.pos=0;
+    }
+    private function read_u16():Result<long long,int> {
+        if self.pos+2>self.data.length() {
+            return Result<long long,int>.err(1);
+        }
+        let v=(long long)self.data.byte_at(self.pos)*256
+            +(long long)self.data.byte_at(self.pos+1);
+        self.pos=self.pos+2;
+        return Result<long long,int>.ok(v);
+    }
+    private function read_u32():Result<long long,int> {
+        if self.pos+4>self.data.length() {
+            return Result<long long,int>.err(1);
+        }
+        let v:long long=0;
+        for j in range(0,4) {
+            v=v*256+(long long)
+                self.data.byte_at(self.pos+j);
+        }
+        self.pos=self.pos+4;
+        return Result<long long,int>.ok(v);
+    }
+    // Read a possibly-compressed name at pos; advances pos
+    // past the name in the original stream.
+    private function read_name():Result<String,int> {
+        let labels_blob=String();
+        let offsets=Vector<long long>();
+        let at=self.pos;
+        let jumped=false;
+        let jumps:long long=0;
+        let total:long long=1;
+        let visited=Vector<long long>();
+        while true {
+            if at>=self.data.length() {
+                return Result<String,int>.err(1);
+            }
+            let length=(long long)self.data.byte_at(at);
+            if length==0 {
+                at=at+1;
+                break;
+            }
+            if length>=192 {
+                if at+2>self.data.length() {
+                    return Result<String,int>.err(1);
+                }
+                let target=(length-192)*256
+                    +(long long)self.data.byte_at(at+1);
+                if !jumped {
+                    self.pos=at+2;
+                    jumped=true;
+                }
+                jumps=jumps+1;
+                if jumps>128 {
+                    return Result<String,int>.err(1);
+                }
+                for j in range(0,visited.length()) {
+                    if visited.at(j)==target {
+                        return Result<String,int>.err(1);
+                    }
+                }
+                visited.push(target);
+                at=target;
+                continue;
+            }
+            if length>63 {
+                return Result<String,int>.err(1);
+            }
+            if at+1+length>self.data.length() {
+                return Result<String,int>.err(1);
+            }
+            offsets.push(labels_blob.length());
+            labels_blob.append_owned(self.data.substring(
+                at+1,at+1+length));
+            total=total+length+1;
+            if total>255 {
+                return Result<String,int>.err(1);
+            }
+            at=at+1+length;
+        }
+        if !jumped {self.pos=at;}
+        let labels=DnsLabels(move labels_blob,move offsets);
+        return Result<String,int>.ok(
+            dnsi_join_labels(move labels));
+    }
+    private function name_at(at:long long)
+            :Result<String,int> {
+        let saved=self.pos;
+        self.pos=at;
+        let name=self.read_name();
+        self.pos=saved;
+        return move name;
+    }
+    private function rdata_text(rtype:long long,
+            start:long long,length:long long)
+            :Result<String,int> {
+        let end=start+length;
+        if rtype==1 && length==4 {
+            let out=String();
+            for j in range(0,4) {
+                if j>0 {out.append(".");}
+                out.append_i64(
+                    (long long)self.data.byte_at(start+j));
+            }
+            return Result<String,int>.ok(move out);
+        }
+        if rtype==28 && length==16 {
+            return Result<String,int>.ok(
+                dnsi_format_ipv6(self.data.clone(),start));
+        }
+        if rtype==2 || rtype==5 || rtype==12 {
+            return self.name_at(start);
+        }
+        if rtype==15 && length>=3 {
+            let pref=(long long)self.data.byte_at(start)*256
+                +(long long)self.data.byte_at(start+1);
+            let name=self.name_at(start+2);
+            if name.is_err() {return move name;}
+            let out=String();
+            out.append_i64(pref);
+            out.append(" ");
+            out.append_owned(name.take());
+            return Result<String,int>.ok(move out);
+        }
+        if rtype==33 && length>=7 {
+            let out=String();
+            for j in range(0,3) {
+                if j>0 {out.append(" ");}
+                out.append_i64(
+                    (long long)self.data.byte_at(
+                        start+j*2)*256
+                    +(long long)self.data.byte_at(
+                        start+j*2+1));
+            }
+            let name=self.name_at(start+6);
+            if name.is_err() {return move name;}
+            out.append(" ");
+            out.append_owned(name.take());
+            return Result<String,int>.ok(move out);
+        }
+        if rtype==6 {
+            let mname=self.name_at(start);
+            if mname.is_err() {return move mname;}
+            // Find rname by re-reading: name_at does not
+            // report consumed length, so walk labels here.
+            let after_mname=self.skip_name(start);
+            if after_mname<0 || after_mname>=end {
+                return Result<String,int>.err(1);
+            }
+            let rname=self.name_at(after_mname);
+            if rname.is_err() {return move rname;}
+            let after_rname=self.skip_name(after_mname);
+            if after_rname<0 || after_rname+20>end {
+                return Result<String,int>.err(1);
+            }
+            let out=String();
+            out.append_owned(mname.take());
+            out.append(" ");
+            out.append_owned(rname.take());
+            for j in range(0,5) {
+                let v:long long=0;
+                for k in range(0,4) {
+                    v=v*256+(long long)self.data.byte_at(
+                        after_rname+j*4+k);
+                }
+                out.append(" ");
+                out.append_i64(v);
+            }
+            return Result<String,int>.ok(move out);
+        }
+        if rtype==16 {
+            let out=String();
+            let at=start;
+            while at<end {
+                let chunk=(long long)
+                    self.data.byte_at(at);
+                at=at+1;
+                if at+chunk>end {
+                    return Result<String,int>.err(1);
+                }
+                out.append_owned(
+                    self.data.substring(at,at+chunk));
+                at=at+chunk;
+            }
+            return Result<String,int>.ok(move out);
+        }
+        return Result<String,int>.err(1);
+    }
+    private const function skip_name(at:long long):long long {
+        let pos=at;
+        while pos<self.data.length() {
+            let length=(long long)self.data.byte_at(pos);
+            if length==0 {return pos+1;}
+            if length>=192 {return pos+2;}
+            if length>63 {return -1;}
+            pos=pos+1+length;
+        }
+        return -1;
+    }
+    public function parse():Result<DnsMessage,int> {
+        if self.data.length()<12 {
+            return Result<DnsMessage,int>.err(1);
+        }
+        let id=self.read_u16();
+        let flags=self.read_u16();
+        let qd=self.read_u16();
+        let an=self.read_u16();
+        let ns=self.read_u16();
+        let ar=self.read_u16();
+        let message=DnsMessage(id.unwrap());
+        let flag_bits=flags.unwrap();
+        message.qr=flag_bits>=32768;
+        message.opcode=(flag_bits/2048)%16;
+        message.aa=(flag_bits/1024)%2==1;
+        message.tc=(flag_bits/512)%2==1;
+        message.rd=(flag_bits/256)%2==1;
+        message.ra=(flag_bits/128)%2==1;
+        message.rcode=flag_bits%16;
+        for i in range(0,qd.unwrap()) {
+            let name=self.read_name();
+            if name.is_err() {
+                return Result<DnsMessage,int>.err(1);
+            }
+            let qtype=self.read_u16();
+            let qclass=self.read_u16();
+            if qtype.is_err() || qclass.is_err() {
+                return Result<DnsMessage,int>.err(1);
+            }
+            message.add_question(name.take(),
+                qtype.unwrap(),qclass.unwrap());
+        }
+        let counts=Vector<long long>();
+        counts.push(an.unwrap());
+        counts.push(ns.unwrap());
+        counts.push(ar.unwrap());
+        for section in range(0,3) {
+            for i in range(0,counts.at(section)) {
+                let record=self.read_record();
+                if record.is_err() {
+                    return Result<DnsMessage,int>.err(1);
+                }
+                message.add_record(section,record.take());
+            }
+        }
+        if self.pos!=self.data.length() {
+            return Result<DnsMessage,int>.err(1);
+        }
+        return Result<DnsMessage,int>.ok(move message);
+    }
+    private function read_record():Result<DnsRecord,int> {
+        let name=self.read_name();
+        if name.is_err() {
+            return Result<DnsRecord,int>.err(1);
+        }
+        let rtype=self.read_u16();
+        let rclass=self.read_u16();
+        let ttl=self.read_u32();
+        let rdlength=self.read_u16();
+        if rtype.is_err() || rclass.is_err() || ttl.is_err()
+                || rdlength.is_err() {
+            return Result<DnsRecord,int>.err(1);
+        }
+        let start=self.pos;
+        let length=rdlength.unwrap();
+        if start+length>self.data.length() {
+            return Result<DnsRecord,int>.err(1);
+        }
+        let rdata=self.data.substring(start,start+length);
+        let text_result=self.rdata_text(rtype.unwrap(),
+            start,length);
+        self.pos=start+length;
+        let has_text=text_result.is_ok();
+        let text=String();
+        if has_text {text.append_owned(text_result.take());}
+        return Result<DnsRecord,int>.ok(DnsRecord(
+            name.take(),rtype.unwrap(),rclass.unwrap(),
+            ttl.unwrap(),move rdata,move text,has_text));
+    }
+}
+function dns_parse_message(data:String)
+        :Result<DnsMessage,int> {
+    let decoder=DnsDecoder(move data);
+    return decoder.parse();
+}
+function dns_build_query(id:long long,name:String,
+        qtype:long long):Result<String,int> {
+    let message=DnsMessage(id);
+    message.rd=true;
+    message.add_question(move name,qtype,1);
+    return message.encode();
+}

@@ -1,0 +1,605 @@
+// SPDX-License-Identifier: MIT
+// Go sync parity (0.92): WaitGroup, Once, Pool, SyncMap on
+// the std/sync.nx substrate. Import "std/sync_go.nx" (it
+// re-exports std/sync.nx types by importing it).
+import "sync.nx";
+// ---- WaitGroup / Once / Pool / SyncMap (0.92, Go sync) ----
+
+// Clone-sharing handles like Mutex: clone() shares the state,
+// the last drop frees it. All are Send+Sync for Send payloads;
+// the seam lock/event make every operation thread-safe, and
+// fibers may use them too (wait() with a timeout polls in
+// slices so a fiber waiter does not block the OS thread
+// forever; an unbounded wait() from a fiber blocks the thread
+// until done, labelled like a blocking mutex across await).
+closure once send OnceJob():void;
+
+function synci_lock_acquire(lock_id:int):void {
+    let r:int=0;
+    unsafe {r=nx2_lock_acquire(lock_id,-1);}
+    if r!=0 {synci_trap();}
+}
+function synci_lock_release(lock_id:int):void {
+    unsafe {let _r=nx2_lock_release(lock_id);}
+}
+
+// Go sync.WaitGroup: add(n) before spawning, done() per
+// worker, wait() until the counter reaches zero. A negative
+// counter panics (Go panics too). Reuse after wait returns is
+// allowed once the counter is zero and no waiter remains.
+class WaitGroup {
+    private let state:long long;
+    private constructor() {self.state=0;}
+    public static function new():WaitGroup {
+        let group=WaitGroup();
+        group.state=synci_state_new(4);
+        synci_set_word(group.state,0,1);
+        synci_set_word(group.state,8,0);
+        let event_id:int=0;
+        let lock_id:int=0;
+        unsafe {
+            event_id=nx2_event_new();
+            lock_id=nx2_lock_new(0);
+        }
+        if event_id<0 || lock_id<0 {synci_trap();}
+        synci_set_word(group.state,16,(long long)event_id);
+        synci_set_word(group.state,24,(long long)lock_id);
+        return move group;
+    }
+    public const function clone():WaitGroup {
+        unsafe {let _old=nx2_atomic_add_addr(self.state,1);}
+        let group=WaitGroup();
+        group.state=self.state;
+        return move group;
+    }
+    public const function add(delta:long long):void {
+        synci_lock_acquire((int)synci_word(self.state,24));
+        let count=synci_word(self.state,8)+delta;
+        if count<0 {
+            synci_lock_release((int)synci_word(self.state,24));
+            panic("WaitGroup counter went negative");
+        }
+        synci_set_word(self.state,8,count);
+        synci_lock_release((int)synci_word(self.state,24));
+        if count==0 {
+            unsafe {
+                let _r=nx2_event_set(
+                    (int)synci_word(self.state,16),1);
+            }
+        }else {
+            unsafe {
+                let _r=nx2_event_set(
+                    (int)synci_word(self.state,16),0);
+            }
+        }
+    }
+    public const function done():void {self.add(-1);}
+    public const function count():long long {
+        synci_lock_acquire((int)synci_word(self.state,24));
+        let count=synci_word(self.state,8);
+        synci_lock_release((int)synci_word(self.state,24));
+        return count;
+    }
+    // True when the counter reached zero. timeout_ms < 0
+    // waits forever (Go Wait); a bounded wait returns false.
+    public const function wait(timeout_ms:long long):bool {
+        let deadline:long long=-1;
+        if timeout_ms>=0 {
+            deadline=time_monotonic_ns()/1000000+timeout_ms;
+        }
+        while true {
+            if self.count()==0 {return true;}
+            let slice:long long=5;
+            if deadline>=0 {
+                let left=deadline
+                    -time_monotonic_ns()/1000000;
+                if left<=0 {return self.count()==0;}
+                if left<slice {slice=left;}
+            }
+            let r:int=0;
+            unsafe {
+                r=nx2_event_wait(
+                    (int)synci_word(self.state,16),slice);
+            }
+            if r==0 && self.count()==0 {return true;}
+        }
+        return false;
+    }
+    destructor() {
+        if self.state==0 {return;}
+        let old:long long=0;
+        unsafe {old=nx2_atomic_add_addr(self.state,-1);}
+        if old==1 {
+            unsafe {
+                let _a=nx2_event_free(
+                    (int)synci_word(self.state,16));
+                let _b=nx2_lock_free(
+                    (int)synci_word(self.state,24));
+                let _c=nx2_box_free(self.state);
+            }
+        }
+    }
+}
+unsafe impl Send for WaitGroup;
+unsafe impl Sync for WaitGroup;
+
+// Go sync.Once: do(job) runs the job exactly once; concurrent
+// callers block until the first returns, later calls return
+// at once. Returns true for the caller that ran it. If the
+// job panics the process dies (0.80 panic contract; Go marks
+// the Once done and re-panics — divergence, labelled).
+class Once {
+    private let state:long long;
+    private constructor() {self.state=0;}
+    public static function new():Once {
+        let once=Once();
+        once.state=synci_state_new(3);
+        synci_set_word(once.state,0,1);
+        synci_set_word(once.state,8,0);
+        let lock_id:int=0;
+        unsafe {lock_id=nx2_lock_new(0);}
+        if lock_id<0 {synci_trap();}
+        synci_set_word(once.state,16,(long long)lock_id);
+        return move once;
+    }
+    public const function clone():Once {
+        unsafe {let _old=nx2_atomic_add_addr(self.state,1);}
+        let once=Once();
+        once.state=self.state;
+        return move once;
+    }
+    public const function done():bool {
+        synci_lock_acquire((int)synci_word(self.state,16));
+        let done=synci_word(self.state,8)!=0;
+        synci_lock_release((int)synci_word(self.state,16));
+        return done;
+    }
+    public const function do(job:OnceJob):bool {
+        synci_lock_acquire((int)synci_word(self.state,16));
+        if synci_word(self.state,8)!=0 {
+            synci_lock_release((int)synci_word(self.state,16));
+            return false;
+        }
+        job();
+        synci_set_word(self.state,8,1);
+        synci_lock_release((int)synci_word(self.state,16));
+        return true;
+    }
+    destructor() {
+        if self.state==0 {return;}
+        let old:long long=0;
+        unsafe {old=nx2_atomic_add_addr(self.state,-1);}
+        if old==1 {
+            unsafe {
+                let _a=nx2_lock_free(
+                    (int)synci_word(self.state,16));
+                let _b=nx2_box_free(self.state);
+            }
+        }
+    }
+}
+unsafe impl Send for Once;
+unsafe impl Sync for Once;
+
+// Go sync.Pool: a free-list of reusable values. get() returns
+// a pooled value or none (the caller constructs; Go's New
+// func has no typed equivalent here, labelled); put() returns
+// one for reuse, dropping (destroying) it when the pool is
+// full. Unlike Go the pool never drops values at GC — there
+// is no GC — so max_size bounds retention explicitly and
+// drain() empties it. No per-P cache: one lock, labelled.
+class Pool<T> {
+    private let state:long long;
+    private constructor() {self.state=0;}
+    public static function new(max_size:long long):Pool<T> {
+        let pool=Pool<T>();
+        pool.state=synci_state_new(8);
+        synci_set_word(pool.state,0,1);
+        let lock_id:int=0;
+        unsafe {lock_id=nx2_lock_new(0);}
+        if lock_id<0 {synci_trap();}
+        synci_set_word(pool.state,8,(long long)lock_id);
+        synci_set_word(pool.state,16,
+            synci_box_new<Vector<T>>(Vector<T>()));
+        synci_set_word(pool.state,56,max_size);
+        return move pool;
+    }
+    public const function clone():Pool<T> {
+        unsafe {let _old=nx2_atomic_add_addr(self.state,1);}
+        let pool=Pool<T>();
+        pool.state=self.state;
+        return move pool;
+    }
+    private const function lock():void {
+        synci_lock_acquire((int)synci_word(self.state,8));
+    }
+    private const function unlock():void {
+        synci_lock_release((int)synci_word(self.state,8));
+    }
+    public const function get():Option<T> {
+        self.lock();
+        let box=synci_box_fabricate<Vector<T>>(
+            synci_word(self.state,16));
+        let items=box.take();
+        let got=items.try_pop();
+        box.replace(move items);
+        synci_set_word(self.state,16,
+            synci_box_disown<Vector<T>>(move box));
+        if got.is_some() {
+            synci_set_word(self.state,24,
+                synci_word(self.state,24)+1);
+        }else {
+            synci_set_word(self.state,32,
+                synci_word(self.state,32)+1);
+        }
+        self.unlock();
+        return move got;
+    }
+    // True when pooled, false when dropped (pool full).
+    public const function put(value:T):bool {
+        self.lock();
+        let box=synci_box_fabricate<Vector<T>>(
+            synci_word(self.state,16));
+        let items=box.take();
+        let pooled=false;
+        let boxed=Option<T>();
+        boxed.replace(move value);
+        if items.length()<synci_word(self.state,56) {
+            items.push(boxed.take());
+            pooled=true;
+            synci_set_word(self.state,40,
+                synci_word(self.state,40)+1);
+        }else {
+            synci_set_word(self.state,48,
+                synci_word(self.state,48)+1);
+        }
+        box.replace(move items);
+        synci_set_word(self.state,16,
+            synci_box_disown<Vector<T>>(move box));
+        self.unlock();
+        return pooled;
+    }
+    public const function length():long long {
+        self.lock();
+        let box=synci_box_fabricate<Vector<T>>(
+            synci_word(self.state,16));
+        let items=box.take();
+        let n=items.length();
+        box.replace(move items);
+        synci_set_word(self.state,16,
+            synci_box_disown<Vector<T>>(move box));
+        self.unlock();
+        return n;
+    }
+    public const function hits():long long {
+        self.lock();
+        let n=synci_word(self.state,24);
+        self.unlock();
+        return n;
+    }
+    public const function misses():long long {
+        self.lock();
+        let n=synci_word(self.state,32);
+        self.unlock();
+        return n;
+    }
+    public const function drops():long long {
+        self.lock();
+        let n=synci_word(self.state,48);
+        self.unlock();
+        return n;
+    }
+    // Destroy every pooled value; returns how many.
+    public const function drain():long long {
+        self.lock();
+        let box=synci_box_fabricate<Vector<T>>(
+            synci_word(self.state,16));
+        let items=box.take();
+        let n=items.length();
+        box.replace(Vector<T>());
+        synci_set_word(self.state,16,
+            synci_box_disown<Vector<T>>(move box));
+        self.unlock();
+        // items drops here, destroying pooled values once.
+        if n<0 {synci_trap();}
+        return n;
+    }
+    destructor() {
+        if self.state==0 {return;}
+        let old:long long=0;
+        unsafe {old=nx2_atomic_add_addr(self.state,-1);}
+        if old==1 {
+            synci_box_destroy<Vector<T>>(
+                synci_word(self.state,16));
+            unsafe {
+                let _a=nx2_lock_free(
+                    (int)synci_word(self.state,8));
+                let _b=nx2_box_free(self.state);
+            }
+        }
+    }
+}
+unsafe impl<T:Send> Send for Pool<T>;
+unsafe impl<T:Send> Sync for Pool<T>;
+
+// Go sync.Map: concurrent map for read-mostly / disjoint-key
+// workloads. load/store/load_or_store/load_and_delete/
+// delete/swap/compare_and_swap/length/keys snapshot. Values
+// copy out, so V must be copyable at load sites (like Mutex
+// get). One lock guards parallel vectors: O(n) per operation,
+// labelled — this is the correctness shape, not Go's
+// read-optimized trie; use HashMap+Mutex for hot large maps.
+class SyncMapState<K,V> {
+    public let keys:Vector<K>;
+    public let values:Vector<V>;
+    public constructor() {
+        self.keys=Vector<K>();
+        self.values=Vector<V>();
+    }
+}
+class SyncMap<K,V> {
+    private let state:long long;
+    private constructor() {self.state=0;}
+    public static function new():SyncMap<K,V> {
+        let map=SyncMap<K,V>();
+        map.state=synci_state_new(3);
+        synci_set_word(map.state,0,1);
+        let lock_id:int=0;
+        unsafe {lock_id=nx2_lock_new(0);}
+        if lock_id<0 {synci_trap();}
+        synci_set_word(map.state,8,(long long)lock_id);
+        synci_set_word(map.state,16,
+            synci_box_new<SyncMapState<K,V>>(
+                SyncMapState<K,V>()));
+        return move map;
+    }
+    public const function clone():SyncMap<K,V> {
+        unsafe {let _old=nx2_atomic_add_addr(self.state,1);}
+        let map=SyncMap<K,V>();
+        map.state=self.state;
+        return move map;
+    }
+    private const function lock():void {
+        synci_lock_acquire((int)synci_word(self.state,8));
+    }
+    private const function unlock():void {
+        synci_lock_release((int)synci_word(self.state,8));
+    }
+    public const function load(key:K):Option<V> {
+        self.lock();
+        let box=synci_box_fabricate<SyncMapState<K,V>>(
+            synci_word(self.state,16));
+        let state=box.take();
+        let found=none<V>();
+        for i in range(0,state.keys.length()) {
+            if state.keys.at(i)==key {
+                found.replace(state.values.at(i));
+            }
+        }
+        box.replace(move state);
+        synci_set_word(self.state,16,
+            synci_box_disown<SyncMapState<K,V>>(move box));
+        self.unlock();
+        return move found;
+    }
+    public const function store(key:K,value:V):void {
+        self.lock();
+        let box=synci_box_fabricate<SyncMapState<K,V>>(
+            synci_word(self.state,16));
+        let state=box.take();
+        let boxed=Option<V>();
+        boxed.replace(move value);
+        let done=false;
+        for i in range(0,state.keys.length()) {
+            if state.keys.at(i)==key {
+                state.values.set(i,boxed.take());
+                done=true;
+                break;
+            }
+        }
+        if !done {
+            state.keys.push(key);
+            state.values.push(boxed.take());
+        }
+        box.replace(move state);
+        synci_set_word(self.state,16,
+            synci_box_disown<SyncMapState<K,V>>(move box));
+        self.unlock();
+    }
+    // Existing value (loaded=true) or the stored new one.
+    public const function load_or_store(key:K,value:V
+            ):Option<V> {
+        self.lock();
+        let box=synci_box_fabricate<SyncMapState<K,V>>(
+            synci_word(self.state,16));
+        let state=box.take();
+        let found=none<V>();
+        for i in range(0,state.keys.length()) {
+            if state.keys.at(i)==key {
+                found.replace(state.values.at(i));
+            }
+        }
+        if found.is_none() {
+            state.keys.push(key);
+            state.values.push(value);
+            found.replace(value);
+        }
+        box.replace(move state);
+        synci_set_word(self.state,16,
+            synci_box_disown<SyncMapState<K,V>>(move box));
+        self.unlock();
+        return move found;
+    }
+    public const function load_and_delete(key:K):Option<V> {
+        self.lock();
+        let box=synci_box_fabricate<SyncMapState<K,V>>(
+            synci_word(self.state,16));
+        let state=box.take();
+        let found=none<V>();
+        let kept_keys=Vector<K>();
+        let kept_values=Vector<V>();
+        for i in range(0,state.keys.length()) {
+            if state.keys.at(i)==key {
+                found.replace(state.values.at(i));
+            }else {
+                kept_keys.push(state.keys.at(i));
+                kept_values.push(state.values.at(i));
+            }
+        }
+        state.keys.clear();
+        state.values.clear();
+        for i in range(0,kept_keys.length()) {
+            state.keys.push(kept_keys.at(i));
+            state.values.push(kept_values.at(i));
+        }
+        box.replace(move state);
+        synci_set_word(self.state,16,
+            synci_box_disown<SyncMapState<K,V>>(move box));
+        self.unlock();
+        return move found;
+    }
+    public const function delete(key:K):bool {
+        let removed=self.load_and_delete(key);
+        return removed.is_some();
+    }
+    // Store and return the previous value, if any.
+    public const function swap(key:K,value:V):Option<V> {
+        self.lock();
+        let box=synci_box_fabricate<SyncMapState<K,V>>(
+            synci_word(self.state,16));
+        let state=box.take();
+        let found=none<V>();
+        let boxed=Option<V>();
+        boxed.replace(move value);
+        let done=false;
+        for i in range(0,state.keys.length()) {
+            if state.keys.at(i)==key {
+                found.replace(state.values.at(i));
+                state.values.set(i,boxed.take());
+                done=true;
+                break;
+            }
+        }
+        if !done {
+            state.keys.push(key);
+            state.values.push(boxed.take());
+        }
+        box.replace(move state);
+        synci_set_word(self.state,16,
+            synci_box_disown<SyncMapState<K,V>>(move box));
+        self.unlock();
+        return move found;
+    }
+    public const function compare_and_swap(key:K,old:V,
+                                          new_value:V):bool {
+        self.lock();
+        let box=synci_box_fabricate<SyncMapState<K,V>>(
+            synci_word(self.state,16));
+        let state=box.take();
+        let boxed=Option<V>();
+        boxed.replace(move new_value);
+        let swapped=false;
+        for i in range(0,state.keys.length()) {
+            if state.keys.at(i)==key
+                && state.values.at(i)==old {
+                state.values.set(i,boxed.take());
+                swapped=true;
+                break;
+            }
+        }
+        box.replace(move state);
+        synci_set_word(self.state,16,
+            synci_box_disown<SyncMapState<K,V>>(move box));
+        self.unlock();
+        return swapped;
+    }
+    public const function compare_and_delete(key:K,
+                                             old:V):bool {
+        self.lock();
+        let box=synci_box_fabricate<SyncMapState<K,V>>(
+            synci_word(self.state,16));
+        let state=box.take();
+        let deleted=false;
+        let kept_keys=Vector<K>();
+        let kept_values=Vector<V>();
+        for i in range(0,state.keys.length()) {
+            if state.keys.at(i)==key
+                && state.values.at(i)==old {
+                deleted=true;
+            }else {
+                kept_keys.push(state.keys.at(i));
+                kept_values.push(state.values.at(i));
+            }
+        }
+        if deleted {
+            state.keys.clear();
+            state.values.clear();
+            for i in range(0,kept_keys.length()) {
+                state.keys.push(kept_keys.at(i));
+                state.values.push(kept_values.at(i));
+            }
+        }
+        box.replace(move state);
+        synci_set_word(self.state,16,
+            synci_box_disown<SyncMapState<K,V>>(move box));
+        self.unlock();
+        return deleted;
+    }
+    public const function length():long long {
+        self.lock();
+        let box=synci_box_fabricate<SyncMapState<K,V>>(
+            synci_word(self.state,16));
+        let state=box.take();
+        let n=state.keys.length();
+        box.replace(move state);
+        synci_set_word(self.state,16,
+            synci_box_disown<SyncMapState<K,V>>(move box));
+        self.unlock();
+        return n;
+    }
+    // Snapshot of keys (Go Range equivalent; iterate the
+    // snapshot and load, values may change under you).
+    public const function keys():Vector<K> {
+        self.lock();
+        let box=synci_box_fabricate<SyncMapState<K,V>>(
+            synci_word(self.state,16));
+        let state=box.take();
+        let snapshot=Vector<K>();
+        for i in range(0,state.keys.length()) {
+            snapshot.push(state.keys.at(i));
+        }
+        box.replace(move state);
+        synci_set_word(self.state,16,
+            synci_box_disown<SyncMapState<K,V>>(move box));
+        self.unlock();
+        return move snapshot;
+    }
+    public const function clear():void {
+        self.lock();
+        let box=synci_box_fabricate<SyncMapState<K,V>>(
+            synci_word(self.state,16));
+        let state=box.take();
+        state.keys.clear();
+        state.values.clear();
+        box.replace(move state);
+        synci_set_word(self.state,16,
+            synci_box_disown<SyncMapState<K,V>>(move box));
+        self.unlock();
+    }
+    destructor() {
+        if self.state==0 {return;}
+        let old:long long=0;
+        unsafe {old=nx2_atomic_add_addr(self.state,-1);}
+        if old==1 {
+            synci_box_destroy<SyncMapState<K,V>>(
+                synci_word(self.state,16));
+            unsafe {
+                let _a=nx2_lock_free(
+                    (int)synci_word(self.state,8));
+                let _b=nx2_box_free(self.state);
+            }
+        }
+    }
+}
+unsafe impl<K:Send,V:Send> Send for SyncMap<K,V>;
+unsafe impl<K:Send,V:Send> Sync for SyncMap<K,V>;

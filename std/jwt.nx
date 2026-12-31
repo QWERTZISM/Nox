@@ -1,0 +1,976 @@
+// SPDX-License-Identifier: MIT
+// JWT HS256, scrypt, and HPKE base mode (0.122 P5,
+// Xu-queue 5.15; clean-room from RFC 7515/7519, RFC 7914,
+// and RFC 9180).
+//
+// UNAUDITED CRYPTO: these compose the tree's existing
+// pure-Nox SHA-256/HMAC, X25519, HKDF, and ChaCha20-
+// Poly1305, none of which has had an external audit.
+// Constant-time claims are source-level only (see
+// std/nx/ct.nx). Do not protect production secrets with
+// this without independent review.
+//
+// JWT: HS256 only (alg is pinned; "none" and other algs
+// are rejected). Keys should be at least 32 random bytes
+// (RFC 7518); shorter keys are accepted but labelled weak.
+// scrypt: RFC 7914 over PBKDF2-HMAC-SHA256 (already in
+// std/nx/hashlib.nx) with a pure-Nox Salsa20/8 core.
+// Argon2id (0.122 P6) runs in the host seam over system
+// libargon2 (labelled, like the compression codecs in
+// std/compress.nx; no pure-Nox Blake2b/Argon2 in tree).
+// Where the seam is unavailable (Windows, macOS,
+// bundled-libc cross links) argon2_available() is false
+// and argon2_* return err 38 rather than faking it.
+// Defaults are the RFC 9106 first recommendation:
+// t=3, m=64 MiB, p=4 lanes, 32-byte tag, version 0x13.
+// Parameter caps (fail closed, err 22, re-checked in the
+// seam): password <=4096 bytes, salt 8..128 bytes,
+// t 1..10, memory 8*lanes..1 GiB (KiB), lanes 1..16,
+// tag 16..64 bytes; verify applies the same caps to the
+// PHC parameters before the library allocates.
+// HPKE: single-shot base mode only, one suite:
+// DHKEM(X25519, HKDF-SHA256) + HKDF-SHA256 +
+// ChaCha20-Poly1305. No PSK/auth modes, no exporter, no
+// multi-message sequence numbers.
+// Errors: JWT 1 malformed, 2 bad signature, 3 wrong alg,
+// 4 expired, 5 not yet valid, 6 iat in the future,
+// 7 required claim missing/invalid (exp in timed verify),
+// 8 issuer mismatch, 9 audience mismatch (strict verify);
+// Claim policy (item 29): jwt_verify_hs256 is the
+// signature-only primitive (no time/iss/aud checks; the
+// caller owns claim policy). jwt_verify_hs256_at with
+// now>=0 requires a numeric exp. Prefer
+// jwt_verify_hs256_strict for auth: it additionally
+// requires exact iss and aud (string or array member).
+// scrypt/HPKE 1 crypto failure, 22 bad argument,
+// 38 unavailable.
+import "nx/json.nx";
+import "nx/base64.nx";
+import "nx/hashlib.nx";
+import "nx/ct.nx";
+import "nx/x25519.nx";
+import "nx/hkdf.nx";
+import "nx/chacha.nx";
+import "nx/crypto_rng.nx";
+import "nx/seam.nx";
+
+function jwti_b64url_encode(data:String):String {
+    let encoded=base64_urlsafe_b64encode(move data);
+    while encoded.length()>0
+            && encoded.byte_at(encoded.length()-1)==61 {
+        encoded.truncate(encoded.length()-1);
+    }
+    return move encoded;
+}
+function jwti_b64url_decode(text:string)
+        :Result<String,int> {
+    let n=(long long)len(text);
+    if n%4==1 {return Result<String,int>.err(1);}
+    for i in range(0,n) {
+        let b=text_byte(text,i,n);
+        let ok=pyi_is_alnum(b) || b==45 || b==95;
+        if !ok {return Result<String,int>.err(1);}
+    }
+    let padded=String.from(text);
+    while padded.length()%4!=0 {padded.append_byte(61);}
+    return base64_urlsafe_b64decode(padded.to_string());
+}
+function jwti_compact_json(value:PyJsonValue):String {
+    let out=String();
+    if value.kind==0 {out.append("null");return move out;}
+    if value.kind==1 {
+        if value.bool_value {out.append("true");}
+        else {out.append("false");}
+        return move out;
+    }
+    if value.kind==2 {
+        out.append_i64(value.int_value);
+        return move out;
+    }
+    if value.kind==3 {
+        out.append_owned(pyi_double_text(value.double_value));
+        return move out;
+    }
+    if value.kind==4 {
+        let text=value.as_string();
+        out.append_owned(
+            pyi_json_escaped(text.take(),false));
+        return move out;
+    }
+    if value.kind==5 {
+        out.append("[");
+        for i in range(0,value.length()) {
+            if i>0 {out.append(",");}
+            let child=value.at(i);
+            out.append_owned(
+                jwti_compact_json(child.take()));
+        }
+        out.append("]");
+        return move out;
+    }
+    out.append("{");
+    for i in range(0,value.length()) {
+        if i>0 {out.append(",");}
+        let key=value.key_at(i);
+        out.append_owned(
+            pyi_json_escaped(key.take(),false));
+        out.append(":");
+        let child=value.value_at(i);
+        out.append_owned(jwti_compact_json(child.take()));
+    }
+    out.append("}");
+    return move out;
+}
+function jwt_sign_hs256(claims:PyJsonValue,key:String)
+        :Result<String,int> {
+    if claims.kind!=6 || key.length()==0 {
+        return Result<String,int>.err(22);
+    }
+    let header=json_object();
+    header.put(String.from("alg"),json_string(
+        String.from("HS256")));
+    header.put(String.from("typ"),json_string(
+        String.from("JWT")));
+    let header_text=jwti_compact_json(move header);
+    let claims_text=jwti_compact_json(move claims);
+    let signing=String();
+    signing.append_owned(
+        jwti_b64url_encode(move header_text));
+    signing.append(".");
+    signing.append_owned(
+        jwti_b64url_encode(move claims_text));
+    let signature=hashlib_hmac_sha256(move key,
+        signing.clone());
+    signing.append(".");
+    signing.append_owned(jwti_b64url_encode(move signature));
+    return Result<String,int>.ok(move signing);
+}
+function jwti_split_token(token:string)
+        :Result<Vector<string>,int> {
+    let parts=Vector<string>();
+    let n=(long long)len(token);
+    let start:long long=0;
+    for i in range(0,n+1) {
+        if i==n || token[i]==46 {
+            parts.push(substr(token,start,i));
+            start=i+1;
+        }
+    }
+    if parts.length()!=3 {
+        return Result<Vector<string>,int>.err(1);
+    }
+    return Result<Vector<string>,int>.ok(move parts);
+}
+function jwt_header(token:string)
+        :Result<PyJsonValue,int> {
+    let parts=jwti_split_token(token);
+    if parts.is_err() {
+        return Result<PyJsonValue,int>.err(1);
+    }
+    let segments=parts.take();
+    let decoded=jwti_b64url_decode(segments.at(0));
+    if decoded.is_err() {
+        return Result<PyJsonValue,int>.err(1);
+    }
+    let parsed=json_loads_owned(decoded.take());
+    if parsed.is_err() {
+        return Result<PyJsonValue,int>.err(1);
+    }
+    return Result<PyJsonValue,int>.ok(parsed.take());
+}
+// Decode claims WITHOUT verifying the signature. Only for
+// inspection/routing; never trust the result for auth.
+function jwt_decode_unverified(token:string)
+        :Result<PyJsonValue,int> {
+    let parts=jwti_split_token(token);
+    if parts.is_err() {
+        return Result<PyJsonValue,int>.err(1);
+    }
+    let segments=parts.take();
+    let decoded=jwti_b64url_decode(segments.at(1));
+    if decoded.is_err() {
+        return Result<PyJsonValue,int>.err(1);
+    }
+    let parsed=json_loads_owned(decoded.take());
+    if parsed.is_err() {
+        return Result<PyJsonValue,int>.err(1);
+    }
+    return Result<PyJsonValue,int>.ok(parsed.take());
+}
+function jwti_claim_int(claims:PyJsonValue,name:string)
+        :Option<long long> {
+    let found=claims.get(name);
+    if found.is_none() {return none<long long>();}
+    let value=found.take();
+    if value.kind==2 {
+        return some<long long>(value.int_value);
+    }
+    if value.kind==3 {
+        return some<long long>((long long)value.double_value);
+    }
+    return none<long long>();
+}
+// Signature-only primitive: alg pinning + HMAC only, NO
+// exp/nbf/iat/iss/aud policy. Do not use alone for auth;
+// use jwt_verify_hs256_strict (or _at plus your own
+// iss/aud checks).
+function jwt_verify_hs256(token:string,key:String)
+        :Result<PyJsonValue,int> {
+    return jwt_verify_hs256_at(token,move key,-1,0);
+}
+// now is seconds since the epoch; now < 0 skips the
+// exp/nbf/iat checks (signature-only). With now >= 0 a
+// numeric exp claim is REQUIRED (err 7 when missing or
+// non-numeric, item 29); nbf/iat are checked when
+// present. leeway is seconds of clock skew. iss/aud are
+// not checked here; see jwt_verify_hs256_strict.
+function jwt_verify_hs256_at(token:string,key:String,
+        now:long long,leeway:long long)
+        :Result<PyJsonValue,int> {
+    let parts=jwti_split_token(token);
+    if parts.is_err() {
+        return Result<PyJsonValue,int>.err(1);
+    }
+    let segments=parts.take();
+    let header=jwt_header(token);
+    if header.is_err() {
+        return Result<PyJsonValue,int>.err(1);
+    }
+    let header_value=header.take();
+    if header_value.kind!=6 {
+        return Result<PyJsonValue,int>.err(1);
+    }
+    let alg=header_value.get("alg");
+    if alg.is_none() {
+        return Result<PyJsonValue,int>.err(3);
+    }
+    let alg_value=alg.take();
+    let alg_text=alg_value.as_string();
+    if alg_text.is_err() {
+        return Result<PyJsonValue,int>.err(3);
+    }
+    let alg_owned=alg_text.take();
+    if !alg_owned.equals_text("HS256") {
+        return Result<PyJsonValue,int>.err(3);
+    }
+    let signature=jwti_b64url_decode(segments.at(2));
+    if signature.is_err() {
+        return Result<PyJsonValue,int>.err(1);
+    }
+    let signing=String.from(segments.at(0));
+    signing.append(".");
+    signing.append(segments.at(1));
+    let expected=hashlib_hmac_sha256(move key,move signing);
+    if !ct_equal(expected.clone(),signature.take()) {
+        return Result<PyJsonValue,int>.err(2);
+    }
+    let claims=jwt_decode_unverified(token);
+    if claims.is_err() {
+        return Result<PyJsonValue,int>.err(1);
+    }
+    let claims_value=claims.take();
+    if claims_value.kind!=6 {
+        return Result<PyJsonValue,int>.err(1);
+    }
+    if now>=0 {
+        let exp=jwti_claim_int(claims_value.clone(),"exp");
+        if exp.is_none() {
+            return Result<PyJsonValue,int>.err(7);
+        }
+        if now-leeway>=exp.unwrap() {
+            return Result<PyJsonValue,int>.err(4);
+        }
+        let nbf=jwti_claim_int(claims_value.clone(),"nbf");
+        if nbf.is_some() && now+leeway<nbf.unwrap() {
+            return Result<PyJsonValue,int>.err(5);
+        }
+        let iat=jwti_claim_int(claims_value.clone(),"iat");
+        if iat.is_some() && iat.unwrap()>now+leeway {
+            return Result<PyJsonValue,int>.err(6);
+        }
+    }
+    return Result<PyJsonValue,int>.ok(move claims_value);
+}
+// Auth-grade verify (item 29): signature + required exp
+// (via _at, now must be >= 0) + exact issuer + audience.
+// issuer/audience must be non-empty (err 22 otherwise, so
+// policy cannot be silently disabled). aud may be a
+// string or an array of strings (RFC 7519); iss must be
+// a string. Err 7 missing/invalid required claim, 8 iss
+// mismatch, 9 aud mismatch.
+function jwt_verify_hs256_strict(token:string,key:String,
+        now:long long,leeway:long long,
+        issuer:string,audience:string)
+        :Result<PyJsonValue,int> {
+    if now<0 || len(issuer)==0 || len(audience)==0 {
+        return Result<PyJsonValue,int>.err(22);
+    }
+    let verified=jwt_verify_hs256_at(token,move key,now,
+                                     leeway);
+    if verified.is_err() {
+        return Result<PyJsonValue,int>.err(
+            verified.unwrap_err());
+    }
+    let claims=verified.take();
+    let iss=claims.get("iss");
+    if iss.is_none() {
+        return Result<PyJsonValue,int>.err(7);
+    }
+    let iss_value=iss.take();
+    let iss_text=iss_value.as_string();
+    if iss_text.is_err() {
+        return Result<PyJsonValue,int>.err(7);
+    }
+    let iss_owned=iss_text.take();
+    if !iss_owned.equals_text(issuer) {
+        return Result<PyJsonValue,int>.err(8);
+    }
+    let aud=claims.get("aud");
+    if aud.is_none() {
+        return Result<PyJsonValue,int>.err(7);
+    }
+    let aud_value=aud.take();
+    if aud_value.kind==4 {
+        let aud_text=aud_value.as_string();
+        if aud_text.is_err() {
+            return Result<PyJsonValue,int>.err(7);
+        }
+        let aud_owned=aud_text.take();
+        if !aud_owned.equals_text(audience) {
+            return Result<PyJsonValue,int>.err(9);
+        }
+        return Result<PyJsonValue,int>.ok(move claims);
+    }
+    if aud_value.kind==5 {
+        for i in range(0,aud_value.length()) {
+            let entry=aud_value.at(i);
+            if entry.is_some() {
+                let entry_value=entry.take();
+                let entry_text=entry_value.as_string();
+                if entry_text.is_ok() {
+                    let entry_owned=entry_text.take();
+                    if entry_owned.equals_text(audience) {
+                        return Result<PyJsonValue,int>.ok(
+                            move claims);
+                    }
+                }
+            }
+        }
+        return Result<PyJsonValue,int>.err(9);
+    }
+    return Result<PyJsonValue,int>.err(7);
+}
+
+// ---- scrypt (RFC 7914) ----
+function jwti_salsa_words(block:String)
+        :Vector<unsigned long long> {
+    let words=Vector<unsigned long long>();
+    for i in range(0,16) {
+        let v:unsigned long long=0;
+        for j in range(0,4) {
+            v=v|((unsigned long long)block.byte_at(i*4+j)
+                <<(unsigned long long)(j*8));
+        }
+        words.push(v);
+    }
+    return move words;
+}
+class Salsa208 {
+    private let x:Vector<unsigned long long>;
+    public constructor(block:String) {
+        self.x=jwti_salsa_words(move block);
+    }
+    private const function m32(v:unsigned long long)
+            :unsigned long long {
+        return v%4294967296;
+    }
+    private const function rotl(v:unsigned long long,
+            r:unsigned long long):unsigned long long {
+        let w=self.m32(v);
+        return self.m32((w<<r)|(w>>(32-r)));
+    }
+    private function quarter(a:long long,b:long long,
+            c:long long,d:long long):void {
+        let y0=self.x.at(a);
+        let y1=self.x.at(b);
+        let y2=self.x.at(c);
+        let y3=self.x.at(d);
+        let z1=y1^self.rotl(y0+y3,7);
+        let z2=y2^self.rotl(z1+y0,9);
+        let z3=y3^self.rotl(z2+z1,13);
+        let z0=y0^self.rotl(z3+z2,18);
+        self.x.set(a,self.m32(z0));
+        self.x.set(b,self.m32(z1));
+        self.x.set(c,self.m32(z2));
+        self.x.set(d,self.m32(z3));
+    }
+    public function run(original:String):String {
+        for round in range(0,4) {
+            self.quarter(0,4,8,12);
+            self.quarter(5,9,13,1);
+            self.quarter(10,14,2,6);
+            self.quarter(15,3,7,11);
+            self.quarter(0,1,2,3);
+            self.quarter(5,6,7,4);
+            self.quarter(10,11,8,9);
+            self.quarter(15,12,13,14);
+        }
+        let out=String();
+        for i in range(0,16) {
+            let orig:unsigned long long=0;
+            for j in range(0,4) {
+                orig=orig|((unsigned long long)
+                    original.byte_at(i*4+j)
+                    <<(unsigned long long)(j*8));
+            }
+            let v=self.m32(self.x.at(i)+orig);
+            for j in range(0,4) {
+                out.append_byte((unsigned char)(
+                    (v>>(unsigned long long)(j*8))%256));
+            }
+        }
+        return move out;
+    }
+}
+function jwti_salsa208(block:String):String {
+    let state=Salsa208(block.clone());
+    return state.run(move block);
+}
+function jwti_block_mix(block:String,r:long long):String {
+    let x=block.substring((2*r-1)*64,2*r*64);
+    let y_blob=String();
+    let y_offsets=Vector<long long>();
+    for i in range(0,2*r) {
+        let mixed=String();
+        for j in range(0,64) {
+            mixed.append_byte(x.byte_at(j)
+                ^block.byte_at(i*64+j));
+        }
+        x.clear();
+        x.append_owned(jwti_salsa208(move mixed));
+        y_offsets.push(y_blob.length());
+        y_blob.append_owned(x.clone());
+    }
+    let out=String();
+    for i in range(0,r) {
+        out.append_owned(y_blob.substring(
+            y_offsets.at(2*i),y_offsets.at(2*i)+64));
+    }
+    for i in range(0,r) {
+        out.append_owned(y_blob.substring(
+            y_offsets.at(2*i+1),y_offsets.at(2*i+1)+64));
+    }
+    return move out;
+}
+function jwti_romix(block:String,n:long long,
+        r:long long):String {
+    let size=128*r;
+    let v_blob=String();
+    v_blob.reserve(n*size);
+    let x=block.clone();
+    for i in range(0,n) {
+        v_blob.append_owned(x.clone());
+        let mixed=jwti_block_mix(x.clone(),r);
+        x.clear();
+        x.append_owned(move mixed);
+    }
+    for i in range(0,n) {
+        // Integerify: first 8 bytes of the last 64-byte
+        // block, little-endian; n is a power of two.
+        let base=(2*r-1)*64;
+        let low:unsigned long long=0;
+        for j in range(0,8) {
+            low=low|((unsigned long long)x.byte_at(base+j)
+                <<(unsigned long long)(j*8));
+        }
+        let index=(long long)(low%(unsigned long long)n);
+        let mixed=String();
+        for j in range(0,size) {
+            mixed.append_byte(x.byte_at(j)
+                ^v_blob.byte_at(index*size+j));
+        }
+        let next=jwti_block_mix(move mixed,r);
+        x.clear();
+        x.append_owned(move next);
+    }
+    return move x;
+}
+function scrypt(password:String,salt:String,n:long long,
+        r:long long,p:long long,dklen:long long)
+        :Result<String,int> {
+    if n<2 || r<1 || p<1 || dklen<1 {
+        return Result<String,int>.err(22);
+    }
+    let probe=n;
+    while probe%2==0 {probe=probe/2;}
+    if probe!=1 {
+        return Result<String,int>.err(22);
+    }
+    // Memory guard: V is 128*r*n bytes; cap at 1 GiB.
+    if r>1048576 || n>1073741824/(128*r) {
+        return Result<String,int>.err(22);
+    }
+    if p>1048576 {
+        return Result<String,int>.err(22);
+    }
+    // Item 28-G: cap total work/memory, not only V. The
+    // initial PBKDF2 buffer is p*128*r bytes and ROMix runs
+    // p times, so a crafted encoded hash with small n/r and
+    // p=1048576 previously forced ~128 MiB and a million
+    // ROMix passes at verify time. Bound p*128*r at
+    // 64 MiB and n*p (ROMix block operations) at 2^22,
+    // matching the argon2_verify_encoded caps' intent;
+    // RFC 7914 parameter sets stay well inside both.
+    if p>67108864/(128*r) || p>4194304/n {
+        return Result<String,int>.err(22);
+    }
+    if dklen>1048576 {
+        return Result<String,int>.err(22);
+    }
+    let initial=hashlib_pbkdf2_hmac_sha256(
+        password.clone(),salt.clone(),1,p*128*r);
+    if initial.is_err() {
+        return Result<String,int>.err(1);
+    }
+    let buffer=initial.take();
+    let mixed=String();
+    for i in range(0,p) {
+        let chunk=buffer.substring(
+            i*128*r,(i+1)*128*r);
+        mixed.append_owned(
+            jwti_romix(move chunk,n,r));
+    }
+    return hashlib_pbkdf2_hmac_sha256(
+        move password,move mixed,1,dklen);
+}
+// PHC-style encoded form:
+// $scrypt$n=<n>,r=<r>,p=<p>$<salt b64url>$<hash b64url>
+function scrypt_hash_encoded(password:String,n:long long,
+        r:long long,p:long long,dklen:long long)
+        :Result<String,int> {
+    let salt=crypto_random_bytes(16);
+    if salt.is_err() {return Result<String,int>.err(1);}
+    return scrypt_hash_encoded_with_salt(move password,
+        salt.take(),n,r,p,dklen);
+}
+function scrypt_hash_encoded_with_salt(password:String,
+        salt:String,n:long long,r:long long,p:long long,
+        dklen:long long):Result<String,int> {
+    let derived=scrypt(move password,salt.clone(),n,r,p,
+        dklen);
+    if derived.is_err() {return move derived;}
+    let out=String.from("$scrypt$n=");
+    out.append_i64(n);
+    out.append(",r=");
+    out.append_i64(r);
+    out.append(",p=");
+    out.append_i64(p);
+    out.append("$");
+    out.append_owned(jwti_b64url_encode(move salt));
+    out.append("$");
+    out.append_owned(jwti_b64url_encode(derived.take()));
+    return Result<String,int>.ok(move out);
+}
+function scrypt_verify_encoded(password:String,
+        encoded:string):Result<bool,int> {
+    if password.length()>4096 {
+        return Result<bool,int>.err(22);
+    }
+    let parts=Vector<string>();
+    let n_text=(long long)len(encoded);
+    if n_text==0 || n_text>1024 {
+        return Result<bool,int>.err(1);
+    }
+    let start:long long=0;
+    for i in range(0,n_text+1) {
+        if i==n_text || encoded[i]==36 {
+            parts.push(substr(encoded,start,i));
+            start=i+1;
+        }
+    }
+    if parts.length()!=5 || parts.at(1)!="scrypt" {
+        return Result<bool,int>.err(1);
+    }
+    let params=parts.at(2);
+    let values=Vector<long long>();
+    let fields=Vector<string>();
+    let fstart:long long=0;
+    let plen=(long long)len(params);
+    for i in range(0,plen+1) {
+        if i==plen || params[i]==44 {
+            fields.push(substr(params,fstart,i));
+            fstart=i+1;
+        }
+    }
+    if fields.length()!=3 {
+        return Result<bool,int>.err(1);
+    }
+    for i in range(0,3) {
+        let field=fields.at(i);
+        let eq:long long=-1;
+        for j in range(0,(long long)len(field)) {
+            if field[j]==61 {eq=j;}
+        }
+        if eq<0 {return Result<bool,int>.err(1);}
+        let value=pyi_parse_i64(
+            substr(field,eq+1,(long long)len(field)));
+        if value.is_err() {
+            return Result<bool,int>.err(1);
+        }
+        values.push(value.unwrap());
+    }
+    let salt=jwti_b64url_decode(parts.at(3));
+    let expected=jwti_b64url_decode(parts.at(4));
+    if salt.is_err() || expected.is_err() {
+        return Result<bool,int>.err(1);
+    }
+    let expected_bytes=expected.take();
+    let derived=scrypt(move password,salt.take(),
+        values.at(0),values.at(1),values.at(2),
+        expected_bytes.length());
+    if derived.is_err() {
+        return Result<bool,int>.err(derived.unwrap_err());
+    }
+    return Result<bool,int>.ok(
+        ct_equal(derived.take(),move expected_bytes));
+}
+// ---- Argon2id (host seam over libargon2, see header) ----
+extern function nx2_argon2_available():int;
+extern function nx2_argon2id_hash(pwd_len:long long,
+    t_cost:int,m_kib:int,lanes:int,dklen:int,
+    encoded:int):int;
+extern function nx2_argon2id_verify(pwd_len:long long):int;
+
+function argon2_available():bool {
+    let n:int=0;
+    unsafe {n=nx2_argon2_available();}
+    return n==1;
+}
+function jwti_argon2_params_ok(password:String,
+        salt:String,t_cost:long long,m_kib:long long,
+        lanes:long long,dklen:long long):bool {
+    return password.length()<=4096
+        && salt.length()>=8 && salt.length()<=128
+        && t_cost>=1 && t_cost<=10
+        && lanes>=1 && lanes<=16
+        && m_kib>=8*lanes && m_kib<=1048576
+        && dklen>=16 && dklen<=64;
+}
+function jwti_argon2_hash(password:String,salt:String,
+        t_cost:long long,m_kib:long long,lanes:long long,
+        dklen:long long,encoded:long long)
+        :Result<String,int> {
+    if !jwti_argon2_params_ok(password.clone(),salt.clone(),
+            t_cost,m_kib,lanes,dklen) {
+        return Result<String,int>.err(22);
+    }
+    // Seam staging is password||salt (see seam comment).
+    let pwd_len=password.length();
+    let staged=password.clone();
+    staged.append_owned(salt.clone());
+    pyi2_stage(move staged);
+    let n:int=0;
+    unsafe {
+        n=nx2_argon2id_hash(pwd_len,(int)t_cost,(int)m_kib,
+            (int)lanes,(int)dklen,(int)encoded);
+    }
+    if n==-38 {return Result<String,int>.err(38);}
+    if n==-22 {return Result<String,int>.err(22);}
+    if n<0 {return Result<String,int>.err(1);}
+    return Result<String,int>.ok(pyi2_out_string());
+}
+// Raw 32-byte Argon2id tag at the default parameters.
+// The salt is caller-supplied (use >=16 random bytes in
+// real use; 8 is the library minimum enforced here).
+function argon2_hash(password:String,salt:String)
+        :Result<String,int> {
+    return jwti_argon2_hash(move password,move salt,
+        3,65536,4,32,0);
+}
+function argon2_hash_params(password:String,salt:String,
+        t_cost:long long,m_kib:long long,lanes:long long,
+        dklen:long long):Result<String,int> {
+    return jwti_argon2_hash(move password,move salt,
+        t_cost,m_kib,lanes,dklen,0);
+}
+// PHC encoded form ($argon2id$v=19$m=..,t=..,p=..$..$..)
+// at the default parameters, fresh 16-byte random salt.
+function argon2_hash_encoded(password:String)
+        :Result<String,int> {
+    let salt=crypto_random_bytes(16);
+    if salt.is_err() {return Result<String,int>.err(1);}
+    return argon2_hash_encoded_with_salt(
+        move password,salt.take());
+}
+function argon2_hash_encoded_with_salt(password:String,
+        salt:String):Result<String,int> {
+    return jwti_argon2_hash(move password,move salt,
+        3,65536,4,32,1);
+}
+function argon2_hash_encoded_params(password:String,
+        salt:String,t_cost:long long,m_kib:long long,
+        lanes:long long,dklen:long long)
+        :Result<String,int> {
+    return jwti_argon2_hash(move password,move salt,
+        t_cost,m_kib,lanes,dklen,1);
+}
+// Verify a PHC encoded hash. Malformed encodings are
+// err 1; parameters over the caps in the header are
+// err 22 and are rejected here (and again in the seam)
+// before libargon2 allocates from them. Only v=19
+// Argon2id encodings are accepted.
+function argon2_verify_encoded(password:String,
+        encoded:string):Result<bool,int> {
+    if password.length()>4096 {
+        return Result<bool,int>.err(22);
+    }
+    let parts=Vector<string>();
+    let n_text=(long long)len(encoded);
+    if n_text==0 || n_text>1024 {
+        return Result<bool,int>.err(1);
+    }
+    let start:long long=0;
+    for i in range(0,n_text+1) {
+        if i==n_text || encoded[i]==36 {
+            parts.push(substr(encoded,start,i));
+            start=i+1;
+        }
+    }
+    if parts.length()!=6 || parts.at(0)!=""
+            || parts.at(1)!="argon2id"
+            || parts.at(2)!="v=19" {
+        return Result<bool,int>.err(1);
+    }
+    let params=parts.at(3);
+    let values=Vector<long long>();
+    let fields=Vector<string>();
+    let fstart:long long=0;
+    let plen=(long long)len(params);
+    for i in range(0,plen+1) {
+        if i==plen || params[i]==44 {
+            fields.push(substr(params,fstart,i));
+            fstart=i+1;
+        }
+    }
+    if fields.length()!=3 {
+        return Result<bool,int>.err(1);
+    }
+    let keys=Vector<string>();
+    keys.push("m=");
+    keys.push("t=");
+    keys.push("p=");
+    for i in range(0,3) {
+        let field=fields.at(i);
+        let key=keys.at(i);
+        if (long long)len(field)<=(long long)len(key)
+                || substr(field,0,(long long)len(key))
+                    !=key {
+            return Result<bool,int>.err(1);
+        }
+        let value=pyi_parse_i64(substr(field,
+            (long long)len(key),(long long)len(field)));
+        if value.is_err() {
+            return Result<bool,int>.err(1);
+        }
+        values.push(value.unwrap());
+    }
+    let m_kib=values.at(0);
+    let t_cost=values.at(1);
+    let lanes=values.at(2);
+    if m_kib<8 || m_kib>1048576 || t_cost<1 || t_cost>10
+            || lanes<1 || lanes>16 {
+        return Result<bool,int>.err(22);
+    }
+    // Seam staging is password||encoded (see seam comment).
+    let pwd_len=password.length();
+    let staged=password.clone();
+    staged.append(encoded);
+    pyi2_stage(move staged);
+    let rc:int=0;
+    unsafe {rc=nx2_argon2id_verify(pwd_len);}
+    if rc==0 {return Result<bool,int>.ok(true);}
+    if rc==1 {return Result<bool,int>.ok(false);}
+    if rc==-38 {return Result<bool,int>.err(38);}
+    if rc==-22 {return Result<bool,int>.err(22);}
+    return Result<bool,int>.err(1);
+}
+
+// ---- HPKE base mode (RFC 9180, one suite) ----
+class HpkeSealed {
+    public let enc:String;
+    public let ciphertext:String;
+    public constructor(enc:String,ciphertext:String) {
+        self.enc=move enc;
+        self.ciphertext=move ciphertext;
+    }
+}
+function jwti_i2osp(value:long long,length:long long)
+        :String {
+    let out=String();
+    for j in range(0,length) {
+        let shift=(length-1-j)*8;
+        out.append_byte(
+            (unsigned char)((value>>shift)%256));
+    }
+    return move out;
+}
+function jwti_hpke_suite_id():String {
+    let out=String.from("HPKE");
+    out.append_owned(jwti_i2osp(32,2));
+    out.append_owned(jwti_i2osp(1,2));
+    out.append_owned(jwti_i2osp(3,2));
+    return move out;
+}
+function jwti_kem_suite_id():String {
+    let out=String.from("KEM");
+    out.append_owned(jwti_i2osp(32,2));
+    return move out;
+}
+function jwti_labeled_extract(salt:String,label:string,
+        ikm:String,suite_id:String):String {
+    let labeled=String.from("HPKE-v1");
+    labeled.append_owned(move suite_id);
+    labeled.append(label);
+    labeled.append_owned(move ikm);
+    return hkdf_extract(move salt,move labeled);
+}
+function jwti_labeled_expand(prk:String,label:string,
+        info:String,length:long long,suite_id:String)
+        :Result<String,int> {
+    let labeled=jwti_i2osp(length,2);
+    labeled.append("HPKE-v1");
+    labeled.append_owned(move suite_id);
+    labeled.append(label);
+    labeled.append_owned(move info);
+    return hkdf_expand(move prk,move labeled,length);
+}
+function jwti_hpke_shared(dh:String,enc:String,
+        recipient_public:String):Result<String,int> {
+    let context=enc.clone();
+    context.append_owned(move recipient_public);
+    let eae_prk=jwti_labeled_extract(String(),"eae_prk",
+        move dh,jwti_kem_suite_id());
+    return jwti_labeled_expand(move eae_prk,
+        "shared_secret",move context,32,
+        jwti_kem_suite_id());
+}
+class HpkeContext {
+    public let key:String;
+    public let base_nonce:String;
+    public constructor(key:String,base_nonce:String) {
+        self.key=move key;
+        self.base_nonce=move base_nonce;
+    }
+}
+function jwti_hpke_key_schedule(shared:String,info:String)
+        :Result<HpkeContext,int> {
+    let suite=jwti_hpke_suite_id();
+    let psk_id_hash=jwti_labeled_extract(String(),
+        "psk_id_hash",String(),suite.clone());
+    let info_hash=jwti_labeled_extract(String(),
+        "info_hash",move info,suite.clone());
+    let context=String();
+    context.append_byte(0);
+    context.append_owned(move psk_id_hash);
+    context.append_owned(move info_hash);
+    let secret=jwti_labeled_extract(move shared,"secret",
+        String(),suite.clone());
+    let key=jwti_labeled_expand(secret.clone(),"key",
+        context.clone(),32,suite.clone());
+    if key.is_err() {
+        return Result<HpkeContext,int>.err(1);
+    }
+    let nonce=jwti_labeled_expand(move secret,"base_nonce",
+        move context,12,move suite);
+    if nonce.is_err() {
+        return Result<HpkeContext,int>.err(1);
+    }
+    return Result<HpkeContext,int>.ok(
+        HpkeContext(key.take(),nonce.take()));
+}
+function hpke_seal_with_ephemeral(
+        recipient_public:String,ephemeral_private:String,
+        info:String,aad:String,plaintext:String)
+        :Result<HpkeSealed,int> {
+    if recipient_public.length()!=32
+            || ephemeral_private.length()!=32 {
+        return Result<HpkeSealed,int>.err(22);
+    }
+    let enc_result=x25519_public_from_private(
+        ephemeral_private.clone());
+    if enc_result.is_err() {
+        return Result<HpkeSealed,int>.err(1);
+    }
+    let enc=enc_result.take();
+    let dh=x25519(move ephemeral_private,
+        recipient_public.clone());
+    if dh.is_err() {
+        return Result<HpkeSealed,int>.err(1);
+    }
+    let shared=jwti_hpke_shared(dh.take(),enc.clone(),
+        move recipient_public);
+    if shared.is_err() {
+        return Result<HpkeSealed,int>.err(1);
+    }
+    let context=jwti_hpke_key_schedule(shared.take(),
+        move info);
+    if context.is_err() {
+        return Result<HpkeSealed,int>.err(1);
+    }
+    let schedule=context.take();
+    let sealed=chacha20poly1305_encrypt(
+        schedule.key.clone(),schedule.base_nonce.clone(),
+        move plaintext,move aad);
+    if sealed.is_err() {
+        return Result<HpkeSealed,int>.err(1);
+    }
+    return Result<HpkeSealed,int>.ok(
+        HpkeSealed(move enc,sealed.take()));
+}
+function hpke_seal(recipient_public:String,info:String,
+        aad:String,plaintext:String)
+        :Result<HpkeSealed,int> {
+    let ephemeral=x25519_generate();
+    if ephemeral.is_err() {
+        return Result<HpkeSealed,int>.err(1);
+    }
+    let pair=ephemeral.take();
+    return hpke_seal_with_ephemeral(
+        move recipient_public,pair.private_key.clone(),
+        move info,move aad,move plaintext);
+}
+function hpke_open(recipient_private:String,enc:String,
+        info:String,aad:String,ciphertext:String)
+        :Result<String,int> {
+    if recipient_private.length()!=32
+            || enc.length()!=32 {
+        return Result<String,int>.err(22);
+    }
+    let public_result=x25519_public_from_private(
+        recipient_private.clone());
+    if public_result.is_err() {
+        return Result<String,int>.err(1);
+    }
+    let dh=x25519(move recipient_private,enc.clone());
+    if dh.is_err() {
+        return Result<String,int>.err(1);
+    }
+    let shared=jwti_hpke_shared(dh.take(),move enc,
+        public_result.take());
+    if shared.is_err() {
+        return Result<String,int>.err(1);
+    }
+    let context=jwti_hpke_key_schedule(shared.take(),
+        move info);
+    if context.is_err() {
+        return Result<String,int>.err(1);
+    }
+    let schedule=context.take();
+    let opened=chacha20poly1305_decrypt(
+        schedule.key.clone(),schedule.base_nonce.clone(),
+        move ciphertext,move aad);
+    if opened.is_err() {
+        return Result<String,int>.err(1);
+    }
+    return move opened;
+}

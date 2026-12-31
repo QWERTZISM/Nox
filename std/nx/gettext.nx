@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: MIT
+// Python gettext module (stdlib tier 3) subset: an in-memory
+// translation catalog built from string pairs, with gettext /
+// ngettext / pgettext lookup and fallback to the msgid (the
+// NullTranslations behaviour) when no entry exists. Plural-form
+// selection evaluates the standard gettext plural expression
+// ("nplurals=2; plural=(n != 1);") with a small recursive-descent
+// evaluator supporting n, integer literals, !, unary -, * / %,
+// + -, comparisons, &&, ||, and ?: with C precedence.
+// Loading .mo files, bindtextdomain/find/install global state,
+// and locale directory search are remainder; catalogs are
+// explicit values here. Errors: Result err 1 = ValueError
+// (malformed plural expression or header).
+import "common.nx";
+
+// Recursive-descent evaluator for plural expressions. State is
+// the source text, a cursor, the value of n, and an error flag.
+class PyPluralExpr {
+    private let source:String;
+    private let pos:long long;
+    private let n_value:long long;
+    private let failed:bool;
+    public constructor(source:string,n_value:long long) {
+        self.source=String.from(source);
+        self.pos=0;
+        self.n_value=n_value;
+        self.failed=false;
+    }
+    public const function clone():PyPluralExpr {
+        return PyPluralExpr(self.source.to_string(),self.n_value);
+    }
+    public const function has_failed():bool {return self.failed;}
+    public const function at_end():bool {
+        return self.pos>=self.source.length();
+    }
+    public function skip_space():void {
+        while self.pos<self.source.length()
+            && pyi_is_space(self.source.byte_at(self.pos)) {
+            self.pos=self.pos+1;
+        }
+    }
+    public function peek():long long {
+        self.skip_space();
+        if self.pos>=self.source.length() {return -1;}
+        return (long long)self.source.byte_at(self.pos);
+    }
+    public function eat(byte:long long):bool {
+        if self.peek()==byte {
+            self.pos=self.pos+1;
+            return true;
+        }
+        return false;
+    }
+    // expr := or_expr ('?' expr ':' expr)?
+    public function parse_expr():long long {
+        let value=self.parse_or();
+        if self.eat(63) {
+            let when_true=self.parse_expr();
+            if !self.eat(58) {self.failed=true;}
+            let when_false=self.parse_expr();
+            if value!=0 {return when_true;}
+            return when_false;
+        }
+        return value;
+    }
+    public function parse_or():long long {
+        let value=self.parse_and();
+        while true {
+            self.skip_space();
+            if self.pos+1<self.source.length()
+                && self.source.byte_at(self.pos)==124
+                && self.source.byte_at(self.pos+1)==124 {
+                self.pos=self.pos+2;
+                let rhs=self.parse_and();
+                if value!=0 || rhs!=0 {value=1;}
+                else {value=0;}
+            }else {break;}
+        }
+        return value;
+    }
+    public function parse_and():long long {
+        let value=self.parse_equality();
+        while true {
+            self.skip_space();
+            if self.pos+1<self.source.length()
+                && self.source.byte_at(self.pos)==38
+                && self.source.byte_at(self.pos+1)==38 {
+                self.pos=self.pos+2;
+                let rhs=self.parse_equality();
+                if value!=0 && rhs!=0 {value=1;}
+                else {value=0;}
+            }else {break;}
+        }
+        return value;
+    }
+    public function parse_equality():long long {
+        let value=self.parse_relational();
+        while true {
+            self.skip_space();
+            if self.pos+1<self.source.length()
+                && self.source.byte_at(self.pos)==61
+                && self.source.byte_at(self.pos+1)==61 {
+                self.pos=self.pos+2;
+                let rhs=self.parse_relational();
+                if value==rhs {value=1;}
+                else {value=0;}
+            }else {
+                if self.pos+1<self.source.length()
+                    && self.source.byte_at(self.pos)==33
+                    && self.source.byte_at(self.pos+1)==61 {
+                    self.pos=self.pos+2;
+                    let rhs=self.parse_relational();
+                    if value!=rhs {value=1;}
+                    else {value=0;}
+                }else {break;}
+            }
+        }
+        return value;
+    }
+    public function parse_relational():long long {
+        let value=self.parse_additive();
+        while true {
+            self.skip_space();
+            let op=self.peek();
+            if op!=60 && op!=62 {break;}
+            self.pos=self.pos+1;
+            let or_equal=self.eat(61);
+            let rhs=self.parse_additive();
+            let result=false;
+            if op==60 && or_equal {result=value<=rhs;}
+            if op==60 && !or_equal {result=value<rhs;}
+            if op==62 && or_equal {result=value>=rhs;}
+            if op==62 && !or_equal {result=value>rhs;}
+            if result {value=1;}
+            else {value=0;}
+        }
+        return value;
+    }
+    public function parse_additive():long long {
+        let value=self.parse_term();
+        while true {
+            let op=self.peek();
+            if op!=43 && op!=45 {break;}
+            self.pos=self.pos+1;
+            let rhs=self.parse_term();
+            if op==43 {value=value+rhs;}
+            else {value=value-rhs;}
+        }
+        return value;
+    }
+    public function parse_term():long long {
+        let value=self.parse_unary();
+        while true {
+            let op=self.peek();
+            if op!=42 && op!=47 && op!=37 {break;}
+            self.pos=self.pos+1;
+            let rhs=self.parse_unary();
+            if op==42 {value=value*rhs;}
+            else {
+                if rhs==0 {self.failed=true;value=0;}
+                else {
+                    if op==47 {value=value/rhs;}
+                    else {value=value%rhs;}
+                }
+            }
+        }
+        return value;
+    }
+    public function parse_unary():long long {
+        let op=self.peek();
+        if op==33 {
+            self.pos=self.pos+1;
+            let value=self.parse_unary();
+            if value==0 {return 1;}
+            return 0;
+        }
+        if op==45 {
+            self.pos=self.pos+1;
+            return -self.parse_unary();
+        }
+        if op==43 {
+            self.pos=self.pos+1;
+            return self.parse_unary();
+        }
+        return self.parse_primary();
+    }
+    public function parse_primary():long long {
+        let byte=self.peek();
+        if byte==40 {
+            self.pos=self.pos+1;
+            let value=self.parse_expr();
+            if !self.eat(41) {self.failed=true;}
+            return value;
+        }
+        if byte==110 {
+            self.pos=self.pos+1;
+            return self.n_value;
+        }
+        if byte>=48 && byte<=57 {
+            let value:long long=0;
+            while self.pos<self.source.length()
+                && pyi_is_digit(self.source.byte_at(self.pos)) {
+                value=value*10
+                    +((long long)self.source.byte_at(self.pos)-48);
+                self.pos=self.pos+1;
+            }
+            return value;
+        }
+        self.failed=true;
+        return 0;
+    }
+}
+// Evaluate a plural expression for n; err 1 if malformed.
+function gettext_plural_index(expression:string,n:long long):Result<long long,int> {
+    let parser=PyPluralExpr(expression,n);
+    let value=parser.parse_expr();
+    parser.skip_space();
+    if parser.has_failed() || !parser.at_end() {
+        return Result<long long,int>.err(1);
+    }
+    return Result<long long,int>.ok(value);
+}
+
+class PyTranslations {
+    private let domain:String;
+    private let keys:Vector<string>;
+    private let values:Vector<string>;
+    private let plural_keys:Vector<string>;
+    private let plural_forms:Vector<string>;
+    private let plural_starts:Vector<long long>;
+    private let plural_counts:Vector<long long>;
+    private let nplurals:long long;
+    private let plural_expression:String;
+    public constructor(domain:string) {
+        self.domain=String.from(domain);
+        self.keys=Vector<string>();
+        self.values=Vector<string>();
+        self.plural_keys=Vector<string>();
+        self.plural_forms=Vector<string>();
+        self.plural_starts=Vector<long long>();
+        self.plural_counts=Vector<long long>();
+        self.nplurals=2;
+        self.plural_expression=String.from("(n != 1)");
+    }
+    public const function clone():PyTranslations {
+        let out=PyTranslations(self.domain.to_string());
+        for i in range(0,self.keys.length()) {
+            out.add(self.keys.at(i),self.values.at(i));
+        }
+        for i in range(0,self.plural_keys.length()) {
+            let forms=Vector<string>();
+            let start=self.plural_starts.at(i);
+            let count=self.plural_counts.at(i);
+            for j in range(0,count) {
+                forms.push(self.plural_forms.at(start+j));
+            }
+            out.add_plural(self.plural_keys.at(i),move forms);
+        }
+        let _set=out.set_plural_forms(self.nplurals,
+            self.plural_expression.to_string());
+        return move out;
+    }
+    public const function domain_name():String {
+        return self.domain.clone();
+    }
+    public const function length():long long {
+        return self.keys.length()+self.plural_keys.length();
+    }
+    // Add or replace a singular translation.
+    public function add(msgid:string,msgstr:string):void {
+        for i in range(0,self.keys.length()) {
+            if self.keys.at(i)==msgid {
+                self.values.set(i,msgstr);
+                return;
+            }
+        }
+        self.keys.push(msgid);
+        self.values.push(msgstr);
+    }
+    // Add or replace a plural entry; forms are indexed by the
+    // plural expression result (form 0, form 1, ...).
+    public function add_plural(msgid:string,forms:Vector<string>):void {
+        for i in range(0,self.plural_keys.length()) {
+            if self.plural_keys.at(i)==msgid {
+                self.plural_keys.remove(i);
+                self.plural_starts.remove(i);
+                self.plural_counts.remove(i);
+                break;
+            }
+        }
+        self.plural_keys.push(msgid);
+        self.plural_starts.push(self.plural_forms.length());
+        self.plural_counts.push(forms.length());
+        for i in range(0,forms.length()) {
+            self.plural_forms.push(forms.at(i));
+        }
+    }
+    // Parse a Plural-Forms header value such as
+    // "nplurals=2; plural=(n != 1);". Err 1 if malformed; the
+    // previous rule is kept on error.
+    public function set_plural_forms_header(header:string):Result<long long,int> {
+        let nplurals_at=pyi_find(header,"nplurals",0);
+        // Search for "plural" only after the nplurals clause so
+        // the substring inside "nplurals" itself is not matched.
+        let semi=pyi_find(header,";",0);
+        let plural_at:long long=-1;
+        if semi>=0 {plural_at=pyi_find(header,"plural",semi);}
+        if nplurals_at<0 || plural_at<0 {
+            return Result<long long,int>.err(1);
+        }
+        let eq1=pyi_find(header,"=",nplurals_at);
+        let eq2=pyi_find(header,"=",plural_at);
+        if eq1<0 || eq2<0 || eq2<eq1 {
+            return Result<long long,int>.err(1);
+        }
+        let count_text=pyi_trim(substr(header,eq1+1,plural_at));
+        if pyi_ends_with(count_text,";") {
+            count_text=substr(count_text,0,(long long)len(count_text)-1);
+        }
+        let count=pyi_parse_i64(pyi_trim(count_text));
+        if count.is_err() || count.unwrap()<1 {
+            return Result<long long,int>.err(1);
+        }
+        let expr=pyi_trim(substr(header,eq2+1,(long long)len(header)));
+        if pyi_ends_with(expr,";") {
+            expr=substr(expr,0,(long long)len(expr)-1);
+        }
+        return self.set_plural_forms(count.unwrap(),pyi_trim(expr));
+    }
+    public function set_plural_forms(nplurals:long long,expression:string):Result<long long,int> {
+        if nplurals<1 {return Result<long long,int>.err(1);}
+        // Validate the expression against a few n values.
+        for probe in range(0,3) {
+            let check=gettext_plural_index(expression,probe);
+            if check.is_err() {return Result<long long,int>.err(1);}
+        }
+        self.nplurals=nplurals;
+        self.plural_expression.clear();
+        self.plural_expression.append(expression);
+        return Result<long long,int>.ok(nplurals);
+    }
+    public const function plural_count():long long {
+        return self.nplurals;
+    }
+    // gettext(msgid): translation or the msgid itself.
+    public const function gettext(msgid:string):String {
+        for i in range(0,self.keys.length()) {
+            if self.keys.at(i)==msgid {
+                return String.from(self.values.at(i));
+            }
+        }
+        return String.from(msgid);
+    }
+    public const function has_translation(msgid:string):bool {
+        for i in range(0,self.keys.length()) {
+            if self.keys.at(i)==msgid {return true;}
+        }
+        for i in range(0,self.plural_keys.length()) {
+            if self.plural_keys.at(i)==msgid {return true;}
+        }
+        return false;
+    }
+    // pgettext(context, msgid) uses the msgctxt\x04msgid key
+    // convention of .po/.mo catalogs.
+    public function add_context(context:string,msgid:string,msgstr:string):void {
+        let key=String.from(context);
+        key.append_byte(4);
+        key.append(msgid);
+        self.add(key.to_string(),msgstr);
+    }
+    public const function pgettext(context:string,msgid:string):String {
+        let key=String.from(context);
+        key.append_byte(4);
+        key.append(msgid);
+        for i in range(0,self.keys.length()) {
+            if self.keys.at(i)==key.to_string() {
+                return String.from(self.values.at(i));
+            }
+        }
+        return String.from(msgid);
+    }
+    // ngettext(singular, plural, n): plural-form selection with
+    // fallback to singular when n == 1, else plural (the
+    // NullTranslations rule) when no entry exists.
+    public const function ngettext(singular:string,plural:string,n:long long):String {
+        for i in range(0,self.plural_keys.length()) {
+            if self.plural_keys.at(i)==singular {
+                let index_r=gettext_plural_index(
+                    self.plural_expression.to_string(),n);
+                let index:long long=0;
+                if index_r.is_ok() {index=index_r.unwrap();}
+                if index<0 {index=0;}
+                if index>=self.plural_counts.at(i) {
+                    index=self.plural_counts.at(i)-1;
+                }
+                if index<0 {
+                    if n==1 {return String.from(singular);}
+                    return String.from(plural);
+                }
+                let start=self.plural_starts.at(i);
+                return String.from(self.plural_forms.at(start+index));
+            }
+        }
+        if n==1 {return String.from(singular);}
+        return String.from(plural);
+    }
+    // Catalog metadata text (the "" entry), if present.
+    public const function info():String {
+        return self.gettext("");
+    }
+}
+// Empty catalog: every lookup falls back (NullTranslations).
+function gettext_null_translations():PyTranslations {
+    return PyTranslations("");
+}
+function gettext_catalog(domain:string,pairs:Vector<Vector<String>>):PyTranslations {
+    let catalog=PyTranslations(domain);
+    while pairs.length()>0 {
+        let pair=pairs.remove(0);
+        if pair.length()>=2 {
+            let msgid=pair.remove(0);
+            let msgstr=pair.remove(0);
+            catalog.add(msgid.to_string(),msgstr.to_string());
+        }
+    }
+    return move catalog;
+}

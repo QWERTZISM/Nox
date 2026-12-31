@@ -1,0 +1,93 @@
+# `std/bigmath.nx`
+
+Import: `import "std/bigmath.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 11 top-level, 73 methods.
+
+- `function biginti_norm_sign` — `function biginti_norm_sign(sign:long long, limbs:Vector<long long>):long long {`
+- `class BigInt` — `class BigInt {`
+- `function biginti_is_space` — `function biginti_is_space(b:unsigned char):bool {`
+- `function biginti_digit_value` — `function biginti_digit_value(b:unsigned char):long long {`
+- `function biginti_u64_text` — `function biginti_u64_text(value:unsigned long long):String {`
+- `function biginti_parse_small_primes` — `function biginti_parse_small_primes(text:string) :Vector<long long> {`
+- `class BigIntDivMod` — `class BigIntDivMod {`
+- `function bigint_divmod_trunc` — `function bigint_divmod_trunc(a:BigInt,b:BigInt) :Result<BigIntDivMod,int> {`
+- `function bigint_divmod_floor` — `function bigint_divmod_floor(a:BigInt,b:BigInt) :Result<BigIntDivMod,int> {`
+- `function bigint_factorial` — `function bigint_factorial(n:long long):Result<BigInt,int> {`
+- `class BigRat` — `class BigRat {`
+
+## Methods
+
+- `zero():BigInt`
+- `one():BigInt`
+- `from_long(value:long long):BigInt`
+- `clone():BigInt`
+- `assign(other:BigInt):void`
+- `signum():long long`
+- `is_zero():bool`
+- `is_one():bool`
+- `is_even():bool`
+- `is_odd():bool`
+- `bit_length():long long`
+- `abs():BigInt`
+- `neg():BigInt`
+- `compare(other:BigInt):long long`
+- `equals(other:BigInt):bool`
+- `add(other:BigInt):BigInt`
+- `sub(other:BigInt):BigInt`
+- `mul(other:BigInt):BigInt`
+- `mul_long(value:long long):BigInt`
+- `add_long(value:long long):BigInt`
+- `div_floor(other:BigInt) :Result<BigInt,int>`
+- `mod_floor(other:BigInt) :Result<BigInt,int>`
+- `div_trunc(other:BigInt) :Result<BigInt,int>`
+- `mod_trunc(other:BigInt) :Result<BigInt,int>`
+- `pow(exponent:long long) :Result<BigInt,int>`
+- `powmod(exponent:BigInt,modulus:BigInt) :Result<BigInt,int>`
+- `gcd(other:BigInt):BigInt`
+- `lcm(other:BigInt):BigInt`
+- `modinv(modulus:BigInt) :Result<BigInt,int>`
+- `shl(count:long long) :Result<BigInt,int>`
+- `shr(count:long long) :Result<BigInt,int>`
+- `test_bit(index:long long):bool`
+- `to_long():Result<long long,int>`
+- `to_double():double`
+- `to_string():String`
+- `to_string_base(base:long long) :Result<String,int>`
+- `to_bytes_be(width:long long) :Result<String,int>`
+- `from_bytes_be(data:String):BigInt`
+- `is_probable_prime(rounds:long long) :bool`
+- `from_string(text:string) :Result<BigInt,int>`
+- `from_string_base(text:string, base:long long):Result<BigInt,int>`
+- `quotient():BigInt`
+- `remainder():BigInt`
+- `make(num:BigInt,den:BigInt) :Result<BigRat,int>`
+- `from_long(numerator:long long, denominator:long long):Result<BigRat,int>`
+- `from_bigint(value:BigInt):BigRat`
+- `zero():BigRat`
+- `one():BigRat`
+- `clone():BigRat`
+- `assign(other:BigRat):void`
+- `numerator():BigInt`
+- `denominator():BigInt`
+- `signum():long long`
+- `is_zero():bool`
+- `is_integer():bool`
+- `neg():BigRat`
+- `abs():BigRat`
+- `reciprocal():Result<BigRat,int>`
+- `add(other:BigRat):BigRat`
+- `sub(other:BigRat):BigRat`
+- `mul(other:BigRat):BigRat`
+- `div(other:BigRat):Result<BigRat,int>`
+- `compare(other:BigRat):long long`
+- `equals(other:BigRat):bool`
+- `pow(exponent:long long) :Result<BigRat,int>`
+- `floor():BigInt`
+- `ceil():BigInt`
+- `trunc():BigInt`
+- `round_half_even():BigInt`
+- `to_string():String`
+- `to_double():double`
+- `limit_denominator( max_denominator:BigInt):Result<BigRat,int>`
+- `from_string(text:string) :Result<BigRat,int>`

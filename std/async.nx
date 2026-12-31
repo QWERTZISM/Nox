@@ -1,0 +1,1031 @@
+// SPDX-License-Identifier: MIT
+// Async fibers (0.78; M:N scheduler + preemption 0.115;
+// sharded queues/pooling/channel fast path 0.119):
+// stackful tasks, Go-shaped but explicit. Default is one
+// worker (exact 0.78 cooperative FIFO order); set
+// async_set_workers(n) (1..64, or NX_ASYNC_WORKERS) before
+// run() for parallel workers with per-worker run deques and
+// work stealing. Preemption is on by default (10 ms
+// quantum, SIGURG, only inside compiler-generated code;
+// NX_ASYNC_PREEMPT=0 or async_set_preemption(false,10)
+// disables; the generated-code range is read from the
+// .nixgen ELF section, so stripped -O2 binaries preempt
+// too). A task is a closure once job
+// running on its own mmap stack with a guard page, taken
+// from the dispatching worker's stack cache at first
+// dispatch (lazy stack, field-bench phase 6: queued tasks
+// hold no stack; dispatch-time stack OOM cancels the task
+// before it starts, cleanup runs once, result 0) (C seam
+// nx2_async_* in std/nx_host.c, ucontext + epoll on Linux;
+// -ENOSYS labelled on Windows/macOS). There is no new spawn/go
+// syntax in 0.78: runtime.spawn(closure once [move x:T] ():void
+// { ... }) is the spawn form, so capture rules are exactly the
+// closure rules — copy/move captures may escape into a task,
+// borrow/borrow_mut captures are rejected by the compiler.
+//
+// Status codes everywhere: 0 ok, 1 cancelled, 2 timeout,
+// 3 channel closed, 4 would block (try operations), 5 deadlock
+// (join from outside), negative errno for seam failures.
+// Cancellation is cooperative: it is observed at yield, sleep,
+// channel, select, join and fd-await points. Preemption bounds
+// starvation (a CPU hog that never yields is switched out so
+// tickers/timers run) but does not kill a task that ignores
+// cancellation; there is no stack unwinding kill. Extern/FFI
+// code is not preempted. Tasks may migrate between workers:
+// captured state must be Send (checked), shared state Sync.
+// A panic (0.80) or stack-guard fault in a task kills the
+// process with the panic message naming the task id and, for
+// spawn_named tasks, its name (in-process isolation is not
+// claimed; use a subprocess or the std/web supervisor for
+// isolation). See LANGUAGE.md and SEMANTICS.md S6.11 for the
+// full contract and limits.
+import "vector.nx";
+import "option.nx";
+import "outcome.nx";
+import "string.nx";
+
+// Send/Sync (0.79): job types are declared `send`, so erasing a
+// literal into them proves every capture is Send at the spawn
+// site. The channel handle is copyable and seam-synchronized;
+// it is Send+Sync exactly when the payload is Send.
+//
+// Parked-stack copying (0.122): above 8192 live tasks a
+// shallow parked task (used stack <= 2048 bytes; channel-
+// send parks excluded, their payload lives in the sender
+// frame) has its used stack copied to the heap and its
+// stack pages returned to the OS, then restored to the
+// same address on dispatch, so a parked task costs the
+// copy instead of a resident 4 KiB page. async_set_stack_
+// copy(false) / NX_ASYNC_STACK_COPY=0 opts out; counters
+// are async_stack_copyouts/copied_tasks/copy_bytes. A raw
+// addr_of stack address must not be dereferenced by
+// another task while its owner is parked (unsafe escape
+// across a park is UB; the page faults back zeroed).
+// spawn_stack floor is 4 KiB (one page + guard; default
+// stays 64 KiB). AsyncSelectSet is the reusable borrowed
+// select: build once, select/try_select per call with no
+// Vector clone; async_select(chans.clone(), ms) remains.
+closure once send AsyncJob():void;
+closure once send AsyncJobResult():long long;
+
+extern function nx2_async_supported():int;
+extern function nx2_async_now_ms():long long;
+extern function nx2_async_current():long long;
+extern function nx2_async_live_tasks():long long;
+extern function nx2_async_switches():long long;
+extern function nx2_async_stack_bytes():long long;
+extern function nx2_async_runtime_create():int;
+extern function nx2_async_spawn(call:long long,cleanup:long long,
+    env:long long,own:long long,has_result:long long,
+    stack_kb:long long):long long;
+extern function nx2_async_run():int;
+extern function nx2_async_yield():int;
+extern function nx2_async_sleep_ms(ms:long long):int;
+extern function nx2_async_cancelled():int;
+extern function nx2_async_cancel(id:long long):int;
+extern function nx2_async_task_state(id:long long):int;
+extern function nx2_async_result(id:long long):long long;
+extern function nx2_async_join(id:long long,ms:long long):int;
+extern function nx2_async_await_fd(fd:int,events:int,
+    ms:long long):int;
+extern function nx2_async_chan_create(capacity:long long,
+    payload_size:long long,payload_tag:long long):long long;
+// Payload size AND type tag are validated in the seam
+// against the channel's creation values: a forged from_id
+// handle of a different T gets -EINVAL before any byte
+// copy, whether sizeof differs (item 5 unsafe audit) or
+// only the type differs at the same size (item 28-F; the
+// tag is the module-private async_chan_tag<T> below;
+// payload slot helpers are likewise private, item 29).
+extern function nx2_async_chan_try_send(id:long long,
+    addr:long long,payload_size:long long,
+    payload_tag:long long):int;
+extern function nx2_async_chan_try_recv(id:long long,
+    addr:long long,payload_size:long long,
+    payload_tag:long long):int;
+extern function nx2_async_chan_send(id:long long,addr:long long,
+    ms:long long,payload_size:long long,
+    payload_tag:long long):int;
+extern function nx2_async_chan_recv(id:long long,addr:long long,
+    ms:long long,payload_size:long long,
+    payload_tag:long long):int;
+extern function nx2_async_chan_close(id:long long):int;
+extern function nx2_async_chan_len(id:long long):long long;
+extern function nx2_async_chan_cap(id:long long):long long;
+extern function nx2_async_chan_closed(id:long long):int;
+extern function nx2_async_chan_destroy(id:long long):long long;
+extern function nx2_async_select_clear():int;
+extern function nx2_async_select_add(id:long long):int;
+extern function nx2_async_select_wait(ms:long long):int;
+extern function nx2_async_ptr_read(addr:long long,
+    offset:long long):long long;
+extern function nx2_async_ptr_write(addr:long long,
+    offset:long long,value:long long):int;
+extern function nx2_async_alloc(size:long long):long long;
+// Substrate registry (item 28-G, std/nx/seam.nx declares
+// the same signatures; identical externs deduplicate).
+extern function nx2_sub_register(addr:long long,size:long long,tag:long long,kind:int):int;
+extern function nx2_sub_check(addr:long long,offset:long long,kind:int):int;
+extern function nx2_sub_unregister(addr:long long,kind:int):int;
+extern function nx2_sub_claim(addr:long long,tag:long long,kind:int):int;
+extern function nx2_async_free(addr:long long):int;
+extern function nx2_async_payload_detach(box:long long,
+    slot:long long):int;
+extern function nx2_async_pipe():int;
+extern function nx2_async_pipe_write_fd():int;
+extern function nx2_async_fd_write_byte(fd:int,byte:int):int;
+extern function nx2_async_fd_read_byte(fd:int):int;
+extern function nx2_async_fd_close(fd:int):int;
+extern function nx2_async_fd_set_nonblocking(fd:int,on:int):int;
+extern function nx2_async_set_name(id:long long,name:string):int;
+extern function nx2_async_set_workers(n:long long):int;
+extern function nx2_async_workers():long long;
+extern function nx2_async_set_preemption(on:long long,
+    quantum_ms:long long):int;
+extern function nx2_async_preemption_enabled():int;
+extern function nx2_async_stat(kind:long long):long long;
+extern function nx2_async_set_stack_copy(on:long long):int;
+extern function nx2_async_worker_tasks(index:long long):long long;
+extern function nx2_async_select_cursor():long long;
+
+function async_supported():bool {
+    unsafe { return nx2_async_supported()==1; }
+}
+// Worker pool size for the next run()/join-from-outside.
+// 1 (default) is the cooperative single-thread scheduler;
+// >1 runs tasks in parallel with work stealing. Returns 0,
+// -22 invalid, -16 while the scheduler is running.
+function async_set_workers(n:long long):int {
+    unsafe { return nx2_async_set_workers(n); }
+}
+function async_workers():long long {
+    unsafe { return nx2_async_workers(); }
+}
+// Preemption on/off + quantum (1..1000 ms). Enabling
+// returns -38 when unavailable (non-Linux, bundled-libc
+// headers, no .nixgen section or mini_* symtab in the
+// binary, or SIGURG owned by the program).
+function async_set_preemption(on:bool,quantum_ms:long long):int {
+    let flag:long long=0;
+    if on {flag=1;}
+    unsafe { return nx2_async_set_preemption(flag,quantum_ms); }
+}
+function async_preemption_enabled():bool {
+    unsafe { return nx2_async_preemption_enabled()==1; }
+}
+// Scheduler counters: steal events, tasks stolen,
+// preemptions, ready tasks, global queue length.
+function async_steals():long long {
+    unsafe { return nx2_async_stat(0); }
+}
+function async_stolen_tasks():long long {
+    unsafe { return nx2_async_stat(1); }
+}
+function async_preemptions():long long {
+    unsafe { return nx2_async_stat(2); }
+}
+function async_ready_tasks():long long {
+    unsafe { return nx2_async_stat(3); }
+}
+function async_global_queue_len():long long {
+    unsafe { return nx2_async_stat(4); }
+}
+// Tasks started by worker index (0 is the run() caller).
+// Direct handoffs (parking task switched straight to the
+// front ready task, or finishing task to its joiner, with
+// no scheduler round trip: rendezvous/buffered channels,
+// select and join parks, and task completion).
+function async_direct_handoffs():long long {
+    unsafe { return nx2_async_stat(6); }
+}
+// Parked-stack copying counters: copy-outs total, tasks
+// currently copied out, heap bytes their copies hold.
+function async_stack_copyouts():long long {
+    unsafe { return nx2_async_stat(7); }
+}
+function async_stack_copied_tasks():long long {
+    unsafe { return nx2_async_stat(8); }
+}
+function async_stack_copy_bytes():long long {
+    unsafe { return nx2_async_stat(9); }
+}
+// Opt out of parked-stack copying (default on above 8192
+// live tasks; NX_ASYNC_STACK_COPY=0 also disables).
+function async_set_stack_copy(on:bool):int {
+    let flag:long long=0;
+    if on {flag=1;}
+    unsafe { return nx2_async_set_stack_copy(flag); }
+}
+function async_worker_tasks(index:long long):long long {
+    unsafe { return nx2_async_worker_tasks(index); }
+}
+function async_now_ms():long long {
+    unsafe { return nx2_async_now_ms(); }
+}
+// Saturating deadline: now+timeout_ms, or -1 for a
+// negative timeout (wait forever). A huge timeout
+// saturates at ~24.8 days (2^31-1 ms, the largest wait
+// handed to the seam, whose own now+timeout would
+// overflow in C) instead of overflowing checked
+// arithmetic (timer audit, 0.122 tranche E:
+// select/scope/context deadlines computed now+timeout
+// directly and panicked on timeouts near the ceiling).
+function async_deadline_ms(timeout_ms:long long)
+        :long long {
+    if timeout_ms<0 {return -1;}
+    let capped=timeout_ms;
+    if capped>2147483647 {capped=2147483647;}
+    return async_now_ms()+capped;
+}
+// Task id of the running task, -1 outside a task.
+function async_current_task():long long {
+    unsafe { return nx2_async_current(); }
+}
+function async_live_tasks():long long {
+    unsafe { return nx2_async_live_tasks(); }
+}
+function async_switches():long long {
+    unsafe { return nx2_async_switches(); }
+}
+// Sum of live task stack sizes (virtual, guard pages excluded).
+function async_stack_bytes():long long {
+    unsafe { return nx2_async_stack_bytes(); }
+}
+// Yield to the scheduler. Returns 1 when cancellation was
+// requested for this task, -1 outside a task.
+function async_yield():int {
+    unsafe { return nx2_async_yield(); }
+}
+// Sleep without blocking the OS thread. Outside a task this
+// blocks the calling thread (documented). 1 = cancelled.
+function async_sleep_ms(ms:long long):int {
+    unsafe { return nx2_async_sleep_ms(ms); }
+}
+function async_cancelled():bool {
+    unsafe { return nx2_async_cancelled()==1; }
+}
+// Park until fd is readable/writable (epoll, level-triggered).
+// Set the fd nonblocking first; readiness is a hint, retry the
+// operation. 0 ready, 1 cancelled, 2 timeout, negative errno.
+function async_await_readable(fd:int,timeout_ms:long long):int {
+    unsafe { return nx2_async_await_fd(fd,1,timeout_ms); }
+}
+function async_await_writable(fd:int,timeout_ms:long long):int {
+    unsafe { return nx2_async_await_fd(fd,2,timeout_ms); }
+}
+
+struct AsyncPipe { read_fd:int; write_fd:int; }
+function async_pipe():AsyncPipe {
+    let read_fd:int=0;
+    let write_fd:int=0;
+    unsafe {
+        read_fd=nx2_async_pipe();
+        write_fd=nx2_async_pipe_write_fd();
+    }
+    return AsyncPipe(read_fd,write_fd);
+}
+function async_fd_write_byte(fd:int,byte:int):int {
+    unsafe { return nx2_async_fd_write_byte(fd,byte); }
+}
+// Byte read, -1 on EOF, negative errno on failure.
+function async_fd_read_byte(fd:int):int {
+    unsafe { return nx2_async_fd_read_byte(fd); }
+}
+function async_fd_close(fd:int):int {
+    unsafe { return nx2_async_fd_close(fd); }
+}
+function async_fd_set_nonblocking(fd:int,on:bool):int {
+    let flag:int=0;
+    if on {flag=1;}
+    unsafe { return nx2_async_fd_set_nonblocking(fd,flag); }
+}
+
+// Handle to a spawned task. Copyable (one scalar); the task
+// itself is owned by the scheduler until it finishes.
+class AsyncTask {
+    public let task_id:long long;
+    public constructor(id:long long) {self.task_id=id;}
+    public const function id():long long {return self.task_id;}
+    // 0 ready, 1 running, 2 parked, 3 done, 4 done-cancelled.
+    public function state():int {
+        unsafe { return nx2_async_task_state(self.task_id); }
+    }
+    public function is_done():bool {
+        let s=self.state();
+        return s==3 || s==4;
+    }
+    public function cancel():int {
+        unsafe { return nx2_async_cancel(self.task_id); }
+    }
+    // Wait for completion. From inside a task this parks the
+    // caller; from outside it drives the scheduler. Codes:
+    // 0 done, 1 caller cancelled, 2 timeout, 5 deadlock.
+    public function join():int {
+        unsafe { return nx2_async_join(self.task_id,-1); }
+    }
+    public function join_timeout(timeout_ms:long long):int {
+        unsafe { return nx2_async_join(self.task_id,timeout_ms); }
+    }
+    // Result of a spawn_result job (0 for spawn jobs and for
+    // tasks cancelled before they started).
+    public function result():long long {
+        unsafe { return nx2_async_result(self.task_id); }
+    }
+    // Name shown in panic messages for this task (0.80).
+    // Truncated to 63 bytes by the seam; 0 ok, negative errno.
+    public function set_name(name:string):int {
+        unsafe { return nx2_async_set_name(self.task_id,name); }
+    }
+}
+
+// Decompose a closure fat record {call,cleanup,env,own} for the
+// seam and disown the local copy so the environment cleanup runs
+// exactly once, in the scheduler. Layout pinned by
+// tests/async.py (SEMANTICS S6.11).
+// Item 28-G: spawn_words is a private AsyncRuntime method,
+// not a free function: forged call/cleanup words from safe
+// code would otherwise be a code-execution primitive.
+private function async_runtime_new_id():long long {
+    unsafe { return (long long)nx2_async_runtime_create(); }
+}
+class AsyncRuntime {
+    public let runtime_id:long long;
+    private function spawn_words(call:long long,
+            cleanup:long long,env:long long,own:long long,
+            has_result:long long,
+            stack_kb:long long):long long {
+        unsafe {
+            return nx2_async_spawn(call,cleanup,env,own,
+                                   has_result,stack_kb);
+        }
+    }
+    public constructor() {
+        self.runtime_id=async_runtime_new_id();
+    }
+    public function spawn(job:AsyncJob):AsyncTask {
+        return self.spawn_stack(move job,64);
+    }
+    public function spawn_stack(job:AsyncJob,
+            stack_kb:long long):AsyncTask {
+        let task_id:long long=0;
+        unsafe {
+            let addr=(long long)addr_of(job);
+            task_id=self.spawn_words(
+                nx2_async_ptr_read(addr,0),
+                nx2_async_ptr_read(addr,8),
+                nx2_async_ptr_read(addr,16),
+                nx2_async_ptr_read(addr,24),0,stack_kb);
+            if task_id>=0 {
+                let _disowned=nx2_async_ptr_write(addr,24,0);
+            }
+        }
+        return AsyncTask(task_id);
+    }
+    // Spawn with a name shown in panic messages (0.80):
+    // "task: <id> (<name>)". The name is copied by the seam.
+    public function spawn_named(name:string,job:AsyncJob):AsyncTask {
+        let task=self.spawn(move job);
+        let rc=task.set_name(name);
+        return task;
+    }
+    public function spawn_result_named(name:string,
+            job:AsyncJobResult):AsyncTask {
+        let task=self.spawn_result(move job);
+        let rc=task.set_name(name);
+        return task;
+    }
+    public function spawn_result(job:AsyncJobResult):AsyncTask {
+        return self.spawn_result_stack(move job,64);
+    }
+    public function spawn_result_stack(job:AsyncJobResult,
+            stack_kb:long long):AsyncTask {
+        let task_id:long long=0;
+        unsafe {
+            let addr=(long long)addr_of(job);
+            task_id=self.spawn_words(
+                nx2_async_ptr_read(addr,0),
+                nx2_async_ptr_read(addr,8),
+                nx2_async_ptr_read(addr,16),
+                nx2_async_ptr_read(addr,24),1,stack_kb);
+            if task_id>=0 {
+                let _disowned=nx2_async_ptr_write(addr,24,0);
+            }
+        }
+        return AsyncTask(task_id);
+    }
+    // Drive the scheduler until every live task finishes.
+    // 0 all done, 1 deadlock (parked tasks nothing can wake),
+    // negative errno. One scheduler per process: run() also
+    // drives tasks spawned through other AsyncRuntime handles.
+    public function run():int {
+        unsafe { return nx2_async_run(); }
+    }
+    public function set_workers(n:long long):int {
+        return async_set_workers(n);
+    }
+    public function workers():long long {
+        return async_workers();
+    }
+    public function live_tasks():long long {
+        return async_live_tasks();
+    }
+}
+
+// Convenience: spawn one main job, run to completion, return
+// its result. Deadlock or seam failure returns the negated
+// status in async_main_status().
+static let async_main_status_value:long long=0;
+function async_main_status():long long {
+    return async_main_status_value;
+}
+function async_main(job:AsyncJobResult):long long {
+    let runtime=AsyncRuntime();
+    let task=runtime.spawn_result(move job);
+    let status=runtime.run();
+    async_main_status_value=(long long)status;
+    if status!=0 {return 0;}
+    return task.result();
+}
+
+// Structured scope: tasks spawned into a scope are joined
+// before the scope is destroyed. Destruction cancels remaining
+// tasks and waits for them (cooperative cancellation: a task
+// that never awaits blocks destruction, documented).
+class AsyncScope {
+    private let runtime:AsyncRuntime;
+    private let tasks:Vector<long long>;
+    public constructor(runtime:AsyncRuntime) {
+        self.runtime=runtime;
+        self.tasks=Vector<long long>();
+    }
+    public function spawn(job:AsyncJob):AsyncTask {
+        let task=self.runtime.spawn(move job);
+        self.tasks.push(task.task_id);
+        return task;
+    }
+    // Spawn with a name shown in panic messages (0.80):
+    // "task: <id> (<name>)". The name is copied by the seam.
+    public function spawn_named(name:string,job:AsyncJob):AsyncTask {
+        let task=self.spawn(move job);
+        let rc=task.set_name(name);
+        return task;
+    }
+    public function spawn_result_named(name:string,
+            job:AsyncJobResult):AsyncTask {
+        let task=self.spawn_result(move job);
+        let rc=task.set_name(name);
+        return task;
+    }
+    public function spawn_result(job:AsyncJobResult):AsyncTask {
+        let task=self.runtime.spawn_result(move job);
+        self.tasks.push(task.task_id);
+        return task;
+    }
+    public function cancel_all():void {
+        let i:long long=0;
+        while i<self.tasks.length() {
+            let task=AsyncTask(self.tasks.at(i));
+            let rc=task.cancel();
+            i=i+1;
+        }
+    }
+    // Join every task. timeout_ms < 0 waits forever. On timeout
+    // all tasks are cancelled and given the same budget again
+    // to observe cancellation and clean up; returns 2 if any
+    // task is still live after that (it keeps running; the
+    // scope does not fake completion).
+    public function join_all(timeout_ms:long long):int {
+        let deadline=async_deadline_ms(timeout_ms);
+        let rc=self.join_until(deadline);
+        if rc!=2 {return rc;}
+        self.cancel_all();
+        let grace=async_deadline_ms(timeout_ms);
+        let second=self.join_until(grace);
+        if second==0 {return 2;}
+        return second;
+    }
+    private function join_until(deadline:long long):int {
+        let i:long long=0;
+        while i<self.tasks.length() {
+            let task=AsyncTask(self.tasks.at(i));
+            if !task.is_done() {
+                let wait:long long=-1;
+                if deadline>=0 {
+                    wait=deadline-async_now_ms();
+                    if wait<0 {wait=0;}
+                }
+                let rc=task.join_timeout(wait);
+                if rc==2 {return 2;}
+                if rc!=0 {return rc;}
+            }
+            i=i+1;
+        }
+        return 0;
+    }
+    public function live_count():long long {
+        let live:long long=0;
+        let i:long long=0;
+        while i<self.tasks.length() {
+            let task=AsyncTask(self.tasks.at(i));
+            if !task.is_done() {live=live+1;}
+            i=i+1;
+        }
+        return live;
+    }
+    destructor() {
+        if self.live_count()>0 {
+            self.cancel_all();
+            let rc=self.join_until(-1);
+        }
+    }
+}
+
+// Per-instantiation type identity for channel payloads
+// (item 28-F): each monomorphised async_chan_tag<T> owns a
+// distinct static marker, so its address is a tag that is
+// equal exactly for the same canonical T (aliases such as
+// int64_t/long long share one instantiation) and distinct
+// for distinct same-size types (String vs Vector<long
+// long>, both 24 bytes).  The marker is never written; only
+// its address crosses the seam, where it is stored at
+// channel creation and checked on every transfer.  Whole-
+// program compilation gives one instantiation per T per
+// binary, which is exactly the scope a channel id can
+// travel in.  Differential-pinned in
+// tests/item28f_formal.py.
+private function async_chan_tag<T>():long long {
+    static let marker:long long=0;
+    unsafe { return (long long)addr_of(marker); }
+}
+private function async_chan_new_id<T>(capacity:long long):long long {
+    unsafe {
+        return nx2_async_chan_create(capacity,
+                                     (long long)sizeof(T),
+                                     async_chan_tag<T>());
+    }
+}
+// Typed channel. The handle is copyable (one scalar id); the
+// buffer and waiter queues live in the seam. capacity 0 is a
+// rendezvous channel (send completes only when a receiver
+// takes the value); capacity > 0 is a bounded ring buffer and
+// send parks when full (backpressure). Payload T is transferred
+// by byte copy of sizeof(T) and the sender slot is zeroed on
+// success, so T must be trivially relocatable and zero-drop
+// safe: scalars, String, Vector<T>, Option/Result of those and
+// closure fat values qualify; a class whose destructor reads
+// its fields does not (documented, SEMANTICS S6.11).
+class AsyncChannel<T> {
+    public let chan_id:long long;
+    public constructor(capacity:long long) {
+        self.chan_id=async_chan_new_id<T>(capacity);
+    }
+    public static function from_id(id:long long):AsyncChannel<T> {
+        let channel=AsyncChannel<T>(-1);
+        channel.chan_id=id;
+        return channel;
+    }
+    public function is_valid():bool {return self.chan_id>=0;}
+    // Another handle to the same channel (0.79). Needed when
+    // T is move-only: the channel value is then move-only too,
+    // so sharing it into several tasks goes through clone().
+    public function clone():AsyncChannel<T> {
+        return AsyncChannel<T>.from_id(self.chan_id);
+    }
+    public function length():long long {
+        unsafe { return nx2_async_chan_len(self.chan_id); }
+    }
+    public function capacity():long long {
+        unsafe { return nx2_async_chan_cap(self.chan_id); }
+    }
+    public function is_closed():bool {
+        unsafe { return nx2_async_chan_closed(self.chan_id)==1; }
+    }
+    public function close():int {
+        unsafe { return nx2_async_chan_close(self.chan_id); }
+    }
+    // Free the seam state. Returns payloads still buffered:
+    // their destructors cannot run from C, so drain first or
+    // they leak (labelled). Handles are stale afterwards.
+    public function destroy():long long {
+        unsafe { return nx2_async_chan_destroy(self.chan_id); }
+    }
+    // Blocking send (parks the task while full). The value is
+    // consumed on success; on cancel/timeout/closed it is
+    // dropped exactly once by this frame.
+    public function send(value:T):int {
+        return self.send_timeout(move value,-1);
+    }
+    public function send_timeout(value:T,
+            timeout_ms:long long):int {
+        let rc:int=0;
+        unsafe {
+            rc=nx2_async_chan_send(self.chan_id,
+                                   (long long)addr_of(value),timeout_ms,
+                                   (long long)sizeof(T),
+                                   async_chan_tag<T>());
+        }
+        return rc;
+    }
+    // Non-blocking send. Consumes the value even when it
+    // returns 4 (would block): check length()/capacity() first
+    // or use send_timeout when the value must survive.
+    public function try_send(value:T):int {
+        let rc:int=0;
+        unsafe {
+            rc=nx2_async_chan_try_send(self.chan_id,
+                                       (long long)addr_of(value),
+                                       (long long)sizeof(T),
+                                       async_chan_tag<T>());
+        }
+        return rc;
+    }
+    public function recv():Result<T,int> {
+        return self.recv_timeout(-1);
+    }
+    public function recv_timeout(
+            timeout_ms:long long):Result<T,int> {
+        // Payload slot from the seam allocator (pooled,
+        // 0.119): async_payload_take moves T out, then the
+        // seam detaches the descriptor and recycles the
+        // slot exactly once. The
+        // previous Nox-alloc slice + descriptor-zeroing via
+        // ptr_write was optimizer-visible UB: at -O2 the
+        // zeroing could be bypassed, double-freeing the slot
+        // (exposed by 0.80 codegen; two held recv results
+        // crashed). The seam allocates through the audit
+        // allocator when linked, so --audit-heap still tracks
+        // the slot and cleanup pairing stays consistent.
+        let slot=async_payload_slot<T>();
+        if slot<=0 {
+            if slot<0 {return Result<T,int>.err((int)slot);}
+            return Result<T,int>.err(-12);
+        }
+        let rc:int=0;
+        unsafe {
+            rc=nx2_async_chan_recv(self.chan_id,slot,timeout_ms,
+                                   (long long)sizeof(T),
+                                   async_chan_tag<T>());
+        }
+        if rc!=0 {
+            async_payload_free(slot);
+            return Result<T,int>.err(rc);
+        }
+        return Result<T,int>.ok(async_payload_take<T>(slot));
+    }
+    public function try_recv():Result<T,int> {
+        // Seam-allocated payload slot; see recv_timeout.
+        let slot=async_payload_slot<T>();
+        if slot<=0 {
+            if slot<0 {return Result<T,int>.err((int)slot);}
+            return Result<T,int>.err(-12);
+        }
+        let rc:int=0;
+        unsafe {
+            rc=nx2_async_chan_try_recv(self.chan_id,slot,
+                                       (long long)sizeof(T),
+                                       async_chan_tag<T>());
+        }
+        if rc!=0 {
+            async_payload_free(slot);
+            return Result<T,int>.err(rc);
+        }
+        return Result<T,int>.ok(async_payload_take<T>(slot));
+    }
+}
+
+unsafe impl<T:Send> Send for AsyncChannel<T>;
+unsafe impl<T:Send> Sync for AsyncChannel<T>;
+
+// One seam payload slot for T (pooled; see recv_timeout).
+// Select scans reuse a single slot across channels and
+// rescans instead of allocating per try_recv: a failed
+// try claim never writes the slot, a successful one is
+// consumed by async_payload_take exactly once.
+private function async_payload_slot<T>():long long {
+    let words=((long long)sizeof(T)+7)/8;
+    let slot:long long=0;
+    unsafe {slot=nx2_async_alloc(words*8);}
+    if slot>0 {
+        let rc:int=0;
+        unsafe {rc=nx2_sub_register(slot,words*8,
+                                    async_chan_tag<T>(),2);}
+        if rc!=0 {panic("async payload registration failed");}
+    }
+    return slot;
+}
+private function async_payload_free(slot:long long):void {
+    let rc:int=0;
+    unsafe {rc=nx2_sub_check(slot,0,2);}
+    if rc!=0 {panic("async payload slot corrupted");}
+    unsafe {
+        let _u=nx2_sub_unregister(slot,2);
+        let _f=nx2_async_free(slot);
+    }
+}
+// Reconstruct a T from a seam-allocated payload slot by
+// fabricating an Option<T> storage descriptor {ptr,1,1},
+// taking the element out, then detaching/recycling the
+// slot in the seam. Descriptor layout pinned by tests.
+private function async_payload_take<T>(slot:long long):T {
+    let claim:int=0;
+    unsafe {claim=nx2_sub_claim(slot,async_chan_tag<T>(),2);}
+    if claim!=0 {panic("async payload slot corrupted");}
+    let box=Option<T>();
+    unsafe {
+        let _a=nx2_async_ptr_write((long long)addr_of(box),0,slot);
+        let _b=nx2_async_ptr_write((long long)addr_of(box),8,1);
+        let _c=nx2_async_ptr_write((long long)addr_of(box),16,1);
+    }
+    let value=box.take();
+    unsafe {
+        let _d=nx2_async_payload_detach(
+            (long long)addr_of(box),slot);
+        let _u=nx2_sub_unregister(slot,2);
+    }
+    return move value;
+}
+
+class AsyncSelect<T> {
+    public let index:long long;
+    public let status:int;
+    public let value:Option<T>;
+    public constructor(index:long long,status:int,
+            value:Option<T>) {
+        self.index=index;
+        self.status=status;
+        self.value=move value;
+    }
+}
+// Reusable multi-way receive select set (0.122): build
+// once with push(), then select()/try_select() borrow the
+// set per call -- no Vector clone per select, unlike
+// async_select(chans.clone(), ms) which stays for compat.
+// Returns the index of the channel that delivered (status
+// 0), or status 1 cancelled / 2 timeout / 3 all closed /
+// 4 would block (try_select) with index -1. The scan start
+// rotates between scans so a busy first channel cannot
+// starve the rest. A timeout is the timer arm:
+// set.select(50) is select-with-timeout. Send-side select
+// is AsyncSendSelectSet below (0.122 tranche E). The scan
+// reuses one payload
+// slot across channels and rescans; registration is one
+// channel lock per channel in the seam. Do not push/clear
+// while another task selects on the same set.
+class AsyncSelectSet<T> {
+    private let channels:Vector<AsyncChannel<T>>;
+    public constructor() {
+        self.channels=Vector<AsyncChannel<T>>();
+    }
+    public static function from_vector(
+            channels:Vector<AsyncChannel<T>>)
+            :AsyncSelectSet<T> {
+        let set=AsyncSelectSet<T>();
+        let i:long long=0;
+        while i<channels.length() {
+            set.push(channels.at(i));
+            i=i+1;
+        }
+        return move set;
+    }
+    public function push(channel:AsyncChannel<T>):void {
+        self.channels.push(channel);
+    }
+    // Another handle to the same channel list (channel
+    // handles are copyable ids): lets a consuming free
+    // function such as select_ctx_set borrow the set.
+    public const function clone():AsyncSelectSet<T> {
+        return AsyncSelectSet<T>.from_vector(
+            self.channels.clone());
+    }
+    public const function length():long long {
+        return self.channels.length();
+    }
+    public function clear():void {self.channels.clear();}
+    // One rotating scan into the caller's slot. Status 0
+    // delivered (slot consumed by payload_take), 3 all
+    // closed, 4 nothing ready (slot untouched, reusable),
+    // negative seam errno (e.g. -22 forged same-size type
+    // tag, item 28-F) when nothing delivered: the scan
+    // still tries every channel first, so a ready channel
+    // later in the rotation wins over an error earlier.
+    private const function scan_once(slot:long long)
+            :AsyncSelect<T> {
+        let count=self.channels.length();
+        let closed_count:long long=0;
+        let first_err:int=0;
+        let at:long long=0;
+        if count>0 {
+            let cursor:long long=0;
+            unsafe {cursor=nx2_async_select_cursor();}
+            at=cursor%count;
+            if at<0 {at=at+count;}
+        }
+        let step:long long=0;
+        while step<count {
+            let channel=self.channels.at(at);
+            let rc:int=0;
+            unsafe {
+                rc=nx2_async_chan_try_recv(channel.chan_id,
+                                           slot,
+                                           (long long)sizeof(T),
+                                           async_chan_tag<T>());
+            }
+            if rc==0 {
+                let value=Option<T>();
+                value.replace(async_payload_take<T>(slot));
+                return AsyncSelect<T>(at,0,move value);
+            }
+            if rc==3 {closed_count=closed_count+1;}
+            if rc<0 && first_err==0 {first_err=rc;}
+            at=at+1;
+            if at>=count {at=0;}
+            step=step+1;
+        }
+        if count>0 && closed_count==count {
+            return AsyncSelect<T>(-1,3,Option<T>());
+        }
+        if first_err!=0 {
+            return AsyncSelect<T>(-1,first_err,Option<T>());
+        }
+        return AsyncSelect<T>(-1,4,Option<T>());
+    }
+    public const function select(timeout_ms:long long)
+            :AsyncSelect<T> {
+        let deadline=async_deadline_ms(timeout_ms);
+        let slot=async_payload_slot<T>();
+        if slot<=0 {
+            let err:int=-12;
+            if slot<0 {err=(int)slot;}
+            return AsyncSelect<T>(-1,err,Option<T>());
+        }
+        while true {
+            let got=self.scan_once(slot);
+            if got.status==0 {return move got;}
+            if got.status<0 {
+                async_payload_free(slot);
+                return move got;
+            }
+            if got.status==3 {
+                async_payload_free(slot);
+                return move got;
+            }
+            if async_cancelled() {
+                async_payload_free(slot);
+                return AsyncSelect<T>(-1,1,Option<T>());
+            }
+            let wait:long long=-1;
+            if deadline>=0 {
+                wait=deadline-async_now_ms();
+                if wait<=0 {
+                    async_payload_free(slot);
+                    return AsyncSelect<T>(-1,2,Option<T>());
+                }
+            }
+            let count=self.channels.length();
+            let wait_rc:int=0;
+            unsafe {
+                let _cleared=nx2_async_select_clear();
+                let i:long long=0;
+                while i<count {
+                    let channel=self.channels.at(i);
+                    let _added=nx2_async_select_add(
+                        channel.chan_id);
+                    i=i+1;
+                }
+                wait_rc=nx2_async_select_wait(wait);
+            }
+            if wait_rc==1 {
+                async_payload_free(slot);
+                return AsyncSelect<T>(-1,1,Option<T>());
+            }
+            if wait_rc==2 {
+                // One last scan before reporting timeout: a
+                // value may have landed with the deadline.
+                let last=self.scan_once(slot);
+                if last.status==0 {return move last;}
+                async_payload_free(slot);
+                return AsyncSelect<T>(-1,2,Option<T>());
+            }
+        }
+        async_payload_free(slot);
+        return AsyncSelect<T>(-1,2,Option<T>());
+    }
+    // Non-blocking select: status 4 when nothing is ready.
+    public const function try_select():AsyncSelect<T> {
+        let slot=async_payload_slot<T>();
+        if slot<=0 {
+            let err:int=-12;
+            if slot<0 {err=(int)slot;}
+            return AsyncSelect<T>(-1,err,Option<T>());
+        }
+        let got=self.scan_once(slot);
+        if got.status!=0 {
+            async_payload_free(slot);
+        }
+        return move got;
+    }
+}
+// The set is move-only (it owns the channel vector); it is
+// Send exactly when the payload is, so a set built outside
+// can move into a task. It is not Sync: concurrent selects
+// on one set need external synchronization.
+unsafe impl<T:Send> Send for AsyncSelectSet<T>;
+// Multi-way receive select over a channel vector (consumed;
+// pass chans.clone() to keep yours, or reuse an
+// AsyncSelectSet with no clone). Same codes as the set.
+function async_select<T:Send>(channels:Vector<AsyncChannel<T>>,
+        timeout_ms:long long):AsyncSelect<T> {
+    let set=AsyncSelectSet<T>.from_vector(move channels);
+    return set.select(timeout_ms);
+}
+function async_try_select<T:Send>(channels:Vector<AsyncChannel<T>>)
+        :AsyncSelect<T> {
+    let set=AsyncSelectSet<T>.from_vector(move channels);
+    return set.try_select();
+}
+
+// ---- Send-side select (0.122 tranche E) ----
+// AsyncSendSelectSet is the send counterpart of
+// AsyncSelectSet: one value offered to many channels,
+// delivered to the first that accepts it. Status codes
+// match the receive set: 0 sent (index set, value gone),
+// 1 cancelled, 2 timeout, 3 every channel closed,
+// 4 would block (try form); on 1/2/3/4 the value is
+// returned in the result, unconsumed, so the caller can
+// retry or drop it explicitly. The scan start rotates
+// like the receive set, so a ready first channel cannot
+// starve the rest. A failed try-send claim in the seam
+// never touches the payload slot, which is what makes
+// scanning one value across channels exact; a successful
+// claim zeroes it (channel contract).
+// Labelled seam gap: nx2_async_select_wait readiness is
+// receive-oriented (buffered count>0, or a parked
+// rendezvous sender); it does not wake a selector when
+// a receive frees the last buffered slot or a rendezvous
+// receiver parks, so a seam-parked send select could
+// miss its wakeup. Until the seam grows send-readiness
+// (std/nx_host, outside this tranche), the blocking form
+// rescans in 1 ms sleep slices -- correct and
+// cancellation/timeout-exact, at polling cost. Prefer
+// try_select_send in a select loop when latency matters.
+class AsyncSendSelect<T> { public let index:long long; public let status:int;
+    public let value:Option<T>; public constructor(index:long long,status:int, value:Option<T>) {
+        self.index=index; self.status=status; self.value=move value;
+    }
+} class AsyncSendSelectSet<T> { private let channels:Vector<AsyncChannel<T>>; public constructor() {
+        self.channels=Vector<AsyncChannel<T>>();
+    } public static function from_vector( channels:Vector<AsyncChannel<T>>)
+            :AsyncSendSelectSet<T> { let set=AsyncSendSelectSet<T>(); let i:long long=0;
+        while i<channels.length() { set.push(channels.at(i)); i=i+1;
+        } return move set;
+    } public function push(channel:AsyncChannel<T>):void { self.channels.push(channel);
+    } public const function clone():AsyncSendSelectSet<T> { return AsyncSendSelectSet<T>.from_vector(
+            self.channels.clone());
+    } public const function length():long long { return self.channels.length();
+    } public function clear():void {self.channels.clear();}
+    // One rotating scan over the payload at addr (the
+    // caller keeps owning the value; a failed claim does
+    // not touch it, a successful one zeroes it). Returns
+    // the accepting index (>=0), -4 for all closed, -5
+    // for nothing accepted, or a negative seam errno.
+    private const function scan_once(addr:long long)
+            :long long { let count=self.channels.length(); let closed_count:long long=0;
+        let at:long long=0; if count>0 { let cursor:long long=0;
+            unsafe {cursor=nx2_async_select_cursor();} at=cursor%count; if at<0 {at=at+count;}
+        } let step:long long=0; while step<count { let channel=self.channels.at(at); let rc:int=0;
+            unsafe { rc=nx2_async_chan_try_send(channel.chan_id, addr, (long long)sizeof(T), async_chan_tag<T>());
+            } if rc==0 {return at;} if rc==3 {closed_count=closed_count+1;}
+            if rc<0 {return (long long)rc;} at=at+1; if at>=count {at=0;} step=step+1;
+        } if count>0 && closed_count==count {return -4;} return -5;
+    } public const function try_select_send(value:T)
+            :AsyncSendSelect<T> { let boxed=Option<T>(); boxed.replace(move value);
+        let held=boxed.take(); let addr:long long=0; unsafe {addr=(long long)addr_of(held);}
+        let got=self.scan_once(addr); if got>=0 { return AsyncSendSelect<T>(got,0,Option<T>());
+        } boxed.replace(move held); let status=(int)got; if got==-4 {status=3;} if got==-5 {status=4;}
+        return AsyncSendSelect<T>(-1,status,move boxed);
+    } public const function select_send(value:T, timeout_ms:long long):AsyncSendSelect<T> {
+        let deadline=async_deadline_ms(timeout_ms); let boxed=Option<T>(); boxed.replace(move value);
+        while true { let held=boxed.take(); let addr:long long=0;
+            unsafe {addr=(long long)addr_of(held);} let got=self.scan_once(addr); if got>=0 {
+                return AsyncSendSelect<T>(got,0, Option<T>());
+            } boxed.replace(move held); let rc=(int)got; if got==-4 {rc=3;} if got==-5 {rc=4;}
+            if rc!=4 { return AsyncSendSelect<T>(-1,rc, move boxed);
+            } if async_cancelled() { return AsyncSendSelect<T>(-1,1, move boxed);
+            } let slice:long long=1; if deadline>=0 { let wait=deadline-async_now_ms(); if wait<=0 {
+                    return AsyncSendSelect<T>(-1,2, move boxed);
+                } if wait<slice {slice=wait;}
+            } let slept=async_sleep_ms(slice); if slept==1 { return AsyncSendSelect<T>(-1,1,
+                    move boxed);
+            }
+        } return AsyncSendSelect<T>(-1,2,move boxed);
+    }
+} unsafe impl<T:Send> Send for AsyncSendSelectSet<T>;
+// Send select over a channel vector (consumed; pass
+// chans.clone() to keep yours, or reuse a set).
+function async_select_send<T:Send>( channels:Vector<AsyncChannel<T>>,value:T,
+        timeout_ms:long long):AsyncSendSelect<T> { let set=AsyncSendSelectSet<T>.from_vector(
+        move channels); return set.select_send(move value,timeout_ms);
+} function async_try_select_send<T:Send>( channels:Vector<AsyncChannel<T>>,value:T)
+        :AsyncSendSelect<T> { let set=AsyncSendSelectSet<T>.from_vector( move channels);
+    return set.try_select_send(move value);
+}

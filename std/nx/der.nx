@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: MIT
+// ASN.1 DER encode/decode + PEM (0.112 crypto depth), pure
+// Nox. Strict decoder: definite lengths only, minimal length
+// encoding, no indefinite form, tag numbers < 31 (multi-byte
+// tags rejected), content bounds checked against the buffer.
+// That strictness is deliberate for certificate/key parsing:
+// ambiguous encodings are errors, never guesses.
+// Errors: Result err 1 = malformed DER/PEM/OID/time.
+import "../string.nx";
+import "../vector.nx";
+import "../outcome.nx";
+import "bignum.nx";
+
+class DerNode {
+    public let tag:long long;
+    public let constructed:bool;
+    public let content:String;
+    public let raw:String;
+    public let next_offset:long long;
+    public constructor(tag:long long,constructed:bool,
+            content:String,raw:String,next_offset:long long) {
+        self.tag=tag;self.constructed=constructed;
+        self.content=move content;self.raw=move raw;
+        self.next_offset=next_offset;
+    }
+}
+// Parse one TLV at offset. tag includes class bits (0x00
+// universal, 0x40 application, 0x80 context, 0xc0 private)
+// plus constructed bit stripped into `constructed`.
+function der_parse(data:String,offset:long long)
+        :Result<DerNode,int> {
+    if offset<0 || offset+2>data.length() {
+        return Result<DerNode,int>.err(1);
+    }
+    let first=(long long)data.byte_at(offset);
+    let tag=first&223;
+    let constructed=(first&32)!=0;
+    if (first&31)==31 {return Result<DerNode,int>.err(1);}
+    let pos=offset+1;
+    let len_byte=(long long)data.byte_at(pos);
+    pos=pos+1;
+    let length:long long=0;
+    if len_byte<128 {
+        length=len_byte;
+    }else {
+        let count=len_byte&127;
+        if count==0 || count>4 || pos+count>data.length() {
+            return Result<DerNode,int>.err(1);
+        }
+        if data.byte_at(pos)==0 {
+            return Result<DerNode,int>.err(1);
+        }
+        for i in range(0,count) {
+            length=length*256+(long long)data.byte_at(pos+i);
+        }
+        if length<128 {return Result<DerNode,int>.err(1);}
+        pos=pos+count;
+    }
+    if length<0 || pos+length>data.length() {
+        return Result<DerNode,int>.err(1);
+    }
+    let content=data.substring(pos,pos+length);
+    let raw=data.substring(offset,pos+length);
+    return Result<DerNode,int>.ok(DerNode(tag,constructed,
+        move content,move raw,pos+length));
+}
+// Parse a buffer that must hold exactly one TLV.
+function der_parse_exact(data:String):Result<DerNode,int> {
+    let node_r=der_parse(data.clone(),0);
+    if node_r.is_err() {return move node_r;}
+    let node=node_r.take();
+    if node.next_offset!=data.length() {
+        return Result<DerNode,int>.err(1);
+    }
+    return Result<DerNode,int>.ok(move node);
+}
+// Split constructed content into child TLVs (raw encodings).
+function der_children(content:String)
+        :Result<Vector<String>,int> {
+    let out=Vector<String>();
+    let pos:long long=0;
+    while pos<content.length() {
+        let node_r=der_parse(content.clone(),pos);
+        if node_r.is_err() {
+            return Result<Vector<String>,int>.err(1);
+        }
+        let node=node_r.take();
+        out.push(node.raw.clone());
+        pos=node.next_offset;
+    }
+    return Result<Vector<String>,int>.ok(move out);
+}
+function der_encode_length(length:long long):String {
+    let out=String();
+    if length<128 {
+        out.append_byte((unsigned char)length);
+        return move out;
+    }
+    let tmp=String();
+    let v=length;
+    while v>0 {
+        tmp.append_byte((unsigned char)(v&255));
+        v=v>>8;
+    }
+    out.append_byte((unsigned char)(128+tmp.length()));
+    let i=tmp.length()-1;
+    while i>=0 {out.append_byte(tmp.byte_at(i));i=i-1;}
+    return move out;
+}
+function der_tlv(tag:long long,content:String):String {
+    let out=String();
+    out.append_byte((unsigned char)tag);
+    out.append_owned(der_encode_length(content.length()));
+    out.append_owned(move content);
+    return move out;
+}
+function der_sequence(content:String):String {
+    return der_tlv(48,move content);
+}
+function der_set(content:String):String {
+    return der_tlv(49,move content);
+}
+function der_octet_string(content:String):String {
+    return der_tlv(4,move content);
+}
+function der_bit_string(content:String):String {
+    let body=String();
+    body.append_byte(0);
+    body.append_owned(move content);
+    return der_tlv(3,move body);
+}
+function der_null():String {
+    let out=String();out.append_byte(5);out.append_byte(0);
+    return move out;
+}
+function der_boolean(value:bool):String {
+    let body=String();
+    if value {body.append_byte(255);}else {body.append_byte(0);}
+    return der_tlv(1,move body);
+}
+function der_utf8(text:String):String {
+    return der_tlv(12,move text);
+}
+function der_printable(text:String):String {
+    return der_tlv(19,move text);
+}
+function der_ia5(text:String):String {
+    return der_tlv(22,move text);
+}
+function der_explicit(number:long long,content:String):String {
+    return der_tlv(160+number,move content);
+}
+function der_context_primitive(number:long long,content:String)
+        :String {
+    return der_tlv(128+number,move content);
+}
+// Non-negative INTEGER from a bignum.
+function der_integer_bn(value:Vector<long long>):String {
+    let bytes=bn_to_bytes_min(move value);
+    let body=String();
+    if bytes.length()>0 && bytes.byte_at(0)>=128 {
+        body.append_byte(0);
+    }
+    body.append_owned(move bytes);
+    return der_tlv(2,move body);
+}
+function der_integer_long(value:long long):String {
+    return der_integer_bn(bn_from_long(value));
+}
+// Parse INTEGER content as non-negative bignum; negative and
+// non-minimal encodings are errors.
+function der_integer_value(content:String)
+        :Result<Vector<long long>,int> {
+    if content.length()==0 {
+        return Result<Vector<long long>,int>.err(1);
+    }
+    if content.byte_at(0)>=128 {
+        return Result<Vector<long long>,int>.err(1);
+    }
+    if content.length()>1 && content.byte_at(0)==0
+            && content.byte_at(1)<128 {
+        return Result<Vector<long long>,int>.err(1);
+    }
+    return Result<Vector<long long>,int>.ok(
+        bn_from_bytes(move content));
+}
+function deri_oid_arc(text:string,start:long long,
+        stop:long long):long long {
+    let value:long long=0;
+    for i in range(start,stop) {
+        let c=(long long)text[i];
+        if c<48 || c>57 {return 0-1;}
+        value=value*10+(c-48);
+        if value>4294967295 {return 0-1;}
+    }
+    if stop==start {return 0-1;}
+    return value;
+}
+function der_oid(dotted:string):Result<String,int> {
+    let n=(long long)len(dotted);
+    let arcs=Vector<long long>();
+    let start:long long=0;
+    let i:long long=0;
+    while i<=n {
+        if i==n || dotted[i]==46 {
+            let arc=deri_oid_arc(dotted,start,i);
+            if arc<0 {return Result<String,int>.err(1);}
+            arcs.push(arc);
+            start=i+1;
+        }
+        i=i+1;
+    }
+    if arcs.length()<2 {return Result<String,int>.err(1);}
+    if arcs.at(0)>2 {return Result<String,int>.err(1);}
+    if arcs.at(0)<2 && arcs.at(1)>39 {
+        return Result<String,int>.err(1);
+    }
+    let body=String();
+    body.append_byte((unsigned char)(arcs.at(0)*40+arcs.at(1)));
+    for k in range(2,arcs.length()) {
+        let arc=arcs.at(k);
+        if arc==0 {
+            body.append_byte(0);
+        }else {
+            let tmp=String();
+            let v=arc;
+            while v>0 {
+                tmp.append_byte((unsigned char)(v&127));
+                v=v>>7;
+            }
+            let j=tmp.length()-1;
+            while j>=0 {
+                let b=(long long)tmp.byte_at(j);
+                if j!=0 {b=b|128;}
+                body.append_byte((unsigned char)b);
+                j=j-1;
+            }
+        }
+    }
+    return Result<String,int>.ok(der_tlv(6,move body));
+}
+function der_oid_value(content:String):Result<String,int> {
+    if content.length()==0 {return Result<String,int>.err(1);}
+    let first=(long long)content.byte_at(0);
+    let out=String();
+    let a0=first/40;
+    if a0>2 {a0=2;}
+    let a1=first-a0*40;
+    out.append_owned(deri_long_text(a0));
+    out.append_byte(46);
+    out.append_owned(deri_long_text(a1));
+    let pos:long long=1;
+    while pos<content.length() {
+        let value:long long=0;
+        let started=false;
+        let done=false;
+        while pos<content.length() && !done {
+            let b=(long long)content.byte_at(pos);
+            pos=pos+1;
+            if !started && b==128 {
+                return Result<String,int>.err(1);
+            }
+            started=true;
+            value=value*128+(b&127);
+            if value>4294967295 {
+                return Result<String,int>.err(1);
+            }
+            if b<128 {done=true;}
+        }
+        if !done {return Result<String,int>.err(1);}
+        out.append_byte(46);
+        out.append_owned(deri_long_text(value));
+    }
+    return Result<String,int>.ok(move out);
+}
+function deri_long_text(value:long long):String {
+    if value==0 {return String.from("0");}
+    let rev=String();
+    let v=value;
+    while v>0 {
+        rev.append_byte((unsigned char)(48+(v%10)));
+        v=v/10;
+    }
+    let out=String();
+    let i=rev.length()-1;
+    while i>=0 {out.append_byte(rev.byte_at(i));i=i-1;}
+    return move out;
+}
+// Civil date <-> epoch days (Howard Hinnant algorithms).
+function deri_days_from_civil(y0:long long,m:long long,
+        d:long long):long long {
+    let y=y0;
+    if m<=2 {y=y-1;}
+    let era:long long=0;
+    if y>=0 {era=y/400;}else {era=(y-399)/400;}
+    let yoe=y-era*400;
+    let mp=m;
+    if mp>2 {mp=mp-3;}else {mp=mp+9;}
+    let doy=(153*mp+2)/5+d-1;
+    let doe=yoe*365+yoe/4-yoe/100+doy;
+    return era*146097+doe-719468;
+}
+class DerCivil {
+    public let year:long long;
+    public let month:long long;
+    public let day:long long;
+    public let hour:long long;
+    public let minute:long long;
+    public let second:long long;
+    public constructor(year:long long,month:long long,
+            day:long long,hour:long long,minute:long long,
+            second:long long) {
+        self.year=year;self.month=month;self.day=day;
+        self.hour=hour;self.minute=minute;self.second=second;
+    }
+}
+function der_civil_from_epoch(epoch:long long):DerCivil {
+    let days=epoch/86400;
+    let secs=epoch%86400;
+    if secs<0 {secs=secs+86400;days=days-1;}
+    let z=days+719468;
+    let era:long long=0;
+    if z>=0 {era=z/146097;}else {era=(z-146096)/146097;}
+    let doe=z-era*146097;
+    let yoe=(doe-doe/1460+doe/36524-doe/146096)/365;
+    let y=yoe+era*400;
+    let doy=doe-(365*yoe+yoe/4-yoe/100);
+    let mp=(5*doy+2)/153;
+    let d=doy-(153*mp+2)/5+1;
+    let m=mp;
+    if mp<10 {m=mp+3;}else {m=mp-9;}
+    if m<=2 {y=y+1;}
+    return DerCivil(y,m,d,secs/3600,(secs%3600)/60,secs%60);
+}
+function deri_two_digits(text:String,pos:long long):long long {
+    let a=(long long)text.byte_at(pos);
+    let b=(long long)text.byte_at(pos+1);
+    if a<48 || a>57 || b<48 || b>57 {return 0-1;}
+    return (a-48)*10+(b-48);
+}
+// UTCTime (tag 23, YYMMDDHHMMSSZ, RFC 5280 window) or
+// GeneralizedTime (tag 24, YYYYMMDDHHMMSSZ) content to epoch.
+// Only the Z form is accepted; offsets are an error here.
+function der_time_value(tag:long long,content:String)
+        :Result<long long,int> {
+    let year:long long=0;
+    let pos:long long=0;
+    if tag==23 {
+        if content.length()!=13 {
+            return Result<long long,int>.err(1);
+        }
+        let yy=deri_two_digits(content.clone(),0);
+        if yy<0 {return Result<long long,int>.err(1);}
+        if yy>=50 {year=1900+yy;}else {year=2000+yy;}
+        pos=2;
+    }else {
+        if tag!=24 || content.length()!=15 {
+            return Result<long long,int>.err(1);
+        }
+        let hi=deri_two_digits(content.clone(),0);
+        let lo=deri_two_digits(content.clone(),2);
+        if hi<0 || lo<0 {return Result<long long,int>.err(1);}
+        year=hi*100+lo;
+        pos=4;
+    }
+    if content.byte_at(content.length()-1)!=90 {
+        return Result<long long,int>.err(1);
+    }
+    let month=deri_two_digits(content.clone(),pos);
+    let day=deri_two_digits(content.clone(),pos+2);
+    let hour=deri_two_digits(content.clone(),pos+4);
+    let minute=deri_two_digits(content.clone(),pos+6);
+    let second=deri_two_digits(content.clone(),pos+8);
+    if month<1 || month>12 || day<1 || day>31 || hour>23
+            || minute>59 || second>60 {
+        return Result<long long,int>.err(1);
+    }
+    let days=deri_days_from_civil(year,month,day);
+    return Result<long long,int>.ok(
+        days*86400+hour*3600+minute*60+second);
+}
+function deri_pad2(value:long long):String {
+    let out=String();
+    out.append_byte((unsigned char)(48+(value/10)%10));
+    out.append_byte((unsigned char)(48+value%10));
+    return move out;
+}
+// RFC 5280: UTCTime through 2049, GeneralizedTime from 2050.
+function der_time(epoch:long long):String {
+    let c=der_civil_from_epoch(epoch);
+    let body=String();
+    if c.year>=1950 && c.year<2050 {
+        body.append_owned(deri_pad2(c.year%100));
+        body.append_owned(deri_pad2(c.month));
+        body.append_owned(deri_pad2(c.day));
+        body.append_owned(deri_pad2(c.hour));
+        body.append_owned(deri_pad2(c.minute));
+        body.append_owned(deri_pad2(c.second));
+        body.append_byte(90);
+        return der_tlv(23,move body);
+    }
+    body.append_owned(deri_pad2(c.year/100));
+    body.append_owned(deri_pad2(c.year%100));
+    body.append_owned(deri_pad2(c.month));
+    body.append_owned(deri_pad2(c.day));
+    body.append_owned(deri_pad2(c.hour));
+    body.append_owned(deri_pad2(c.minute));
+    body.append_owned(deri_pad2(c.second));
+    body.append_byte(90);
+    return der_tlv(24,move body);
+}
+// ---- PEM ----
+function deri_b64_char(v:long long):unsigned char {
+    if v<26 {return (unsigned char)(65+v);}
+    if v<52 {return (unsigned char)(71+v);}
+    if v<62 {return (unsigned char)(v-4);}
+    if v==62 {return 43;}
+    return 47;
+}
+function deri_b64_value(b:unsigned char):long long {
+    if b>=65 && b<=90 {return (long long)b-65;}
+    if b>=97 && b<=122 {return (long long)b-71;}
+    if b>=48 && b<=57 {return (long long)b+4;}
+    if b==43 {return 62;}
+    if b==47 {return 63;}
+    return 0-1;
+}
+function pem_encode(label:string,der:String):String {
+    let out=String.from("-----BEGIN ");
+    out.append(label);
+    out.append("-----\n");
+    let col:long long=0;
+    let i:long long=0;
+    while i<der.length() {
+        let b0=(long long)der.byte_at(i);
+        let b1:long long=0;let b2:long long=0;
+        if i+1<der.length() {b1=(long long)der.byte_at(i+1);}
+        if i+2<der.length() {b2=(long long)der.byte_at(i+2);}
+        let quad=String();
+        quad.append_byte(deri_b64_char(b0/4));
+        quad.append_byte(deri_b64_char((b0%4)*16+b1/16));
+        if i+1<der.length() {
+            quad.append_byte(deri_b64_char((b1%16)*4+b2/64));
+        }else {quad.append_byte(61);}
+        if i+2<der.length() {
+            quad.append_byte(deri_b64_char(b2%64));
+        }else {quad.append_byte(61);}
+        out.append_owned(move quad);
+        col=col+4;
+        if col>=64 {out.append_byte(10);col=0;}
+        i=i+3;
+    }
+    if col>0 {out.append_byte(10);}
+    out.append("-----END ");
+    out.append(label);
+    out.append("-----\n");
+    return move out;
+}
+class PemBlock {
+    public let label:String;
+    public let der:String;
+    public let next_offset:long long;
+    public constructor(label:String,der:String,
+            next_offset:long long) {
+        self.label=move label;self.der=move der;
+        self.next_offset=next_offset;
+    }
+}
+function deri_find(text:String,needle:string,
+        from:long long):long long {
+    let nlen=(long long)len(needle);
+    let i=from;
+    while i+nlen<=text.length() {
+        let ok=true;
+        for j in range(0,nlen) {
+            if text.byte_at(i+j)!=(unsigned char)needle[j] {
+                ok=false;
+            }
+        }
+        if ok {return i;}
+        i=i+1;
+    }
+    return 0-1;
+}
+// Decode the first PEM block at or after offset. Whitespace
+// inside the base64 body is ignored; anything else invalid is
+// an error. Headers (Proc-Type etc.) are rejected.
+function pem_decode_at(text:String,offset:long long)
+        :Result<PemBlock,int> {
+    let begin=deri_find(text.clone(),"-----BEGIN ",offset);
+    if begin<0 {return Result<PemBlock,int>.err(1);}
+    let label_start=begin+11;
+    let label_end=deri_find(text.clone(),"-----",label_start);
+    if label_end<0 {return Result<PemBlock,int>.err(1);}
+    let label=text.substring(label_start,label_end);
+    let body_start=label_end+5;
+    let end_marker=String.from("-----END ");
+    end_marker.append_owned(label.clone());
+    end_marker.append("-----");
+    // find end marker by scanning with the owned label text
+    let end_at:long long=0-1;
+    let scan=body_start;
+    while scan+end_marker.length()<=text.length() {
+        let ok=true;
+        for j in range(0,end_marker.length()) {
+            if text.byte_at(scan+j)!=end_marker.byte_at(j) {
+                ok=false;
+            }
+        }
+        if ok {end_at=scan;break;}
+        scan=scan+1;
+    }
+    if end_at<0 {return Result<PemBlock,int>.err(1);}
+    let vals=Vector<long long>();
+    let pad:long long=0;
+    for i in range(body_start,end_at) {
+        let b=text.byte_at(i);
+        if b==10 || b==13 || b==32 || b==9 {
+            // whitespace
+        }else {
+            if b==61 {
+                pad=pad+1;
+                vals.push(0);
+            }else {
+                if pad>0 {return Result<PemBlock,int>.err(1);}
+                let v=deri_b64_value(b);
+                if v<0 {return Result<PemBlock,int>.err(1);}
+                vals.push(v);
+            }
+        }
+    }
+    if vals.length()%4!=0 || pad>2 {
+        return Result<PemBlock,int>.err(1);
+    }
+    let der=String();
+    let i:long long=0;
+    while i<vals.length() {
+        let v0=vals.at(i);let v1=vals.at(i+1);
+        let v2=vals.at(i+2);let v3=vals.at(i+3);
+        der.append_byte((unsigned char)(v0*4+v1/16));
+        if !(i+4==vals.length() && pad>=2) {
+            der.append_byte((unsigned char)
+                ((v1%16)*16+v2/4));
+        }
+        if !(i+4==vals.length() && pad>=1) {
+            der.append_byte((unsigned char)
+                ((v2%4)*64+v3));
+        }
+        i=i+4;
+    }
+    return Result<PemBlock,int>.ok(PemBlock(move label,move der,
+        end_at+end_marker.length()));
+}
+function pem_decode(text:String):Result<PemBlock,int> {
+    return pem_decode_at(move text,0);
+}

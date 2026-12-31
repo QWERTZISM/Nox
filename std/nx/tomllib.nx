@@ -1,0 +1,1199 @@
+// SPDX-License-Identifier: MIT
+// TOML parser + emitter (0.122 P5, Xu-queue 5.4; clean-room
+// from the TOML 1.0 specification, differential-tested
+// against Python tomllib). tomllib_loads returns the shared
+// PyJsonValue tree (object/array/string/int/double/bool).
+// Labelled representation limits: TOML datetimes (offset,
+// local, date, time) are returned as their source text in a
+// string value, because PyJsonValue has no datetime kind;
+// tomllib_dumps therefore emits them back as quoted strings,
+// not bare datetimes. inf/nan are likewise the strings
+// "inf"/"-inf"/"nan" (a stored non-finite double would
+// panic on PyJsonValue access; see parse_number).
+// Integers are i64 range (err outside).
+// Duplicate keys, table redefinition, extending inline
+// tables/static arrays, and defining a table already created
+// by dotted keys are parse errors, as in the spec.
+// tomllib_dumps is the emitter half (Python splits this into
+// tomli_w); null values have no TOML form and are err 1.
+// Parse errors are Result err = byte position + 1.
+// Input must be well-formed UTF-8; invalid sequences are
+// an error at their byte position, never rewritten.
+import "json.nx";
+
+function tomli_is_bare_key(b:unsigned char):bool {
+    return pyi_is_alnum(b) || b==95 || b==45;
+}
+function tomli_path_join(prefix:string,key:String):String {
+    let escaped=pyi_json_escaped(move key,true);
+    let out=String.from(prefix);
+    if len(prefix)>0 {out.append(".");}
+    out.append_owned(move escaped);
+    return move out;
+}
+
+class TomlParser {
+    private let text:String;
+    private let pos:long long;
+    private let depth:long long;
+    // Current table path segments (blob + offsets, since
+    // Vector<String> elements cannot be copied out).
+    private let path_blob:String;
+    private let path_offsets:Vector<long long>;
+    // Resolved-path bookkeeping for redefinition rules.
+    // Array-table elements appear as path#<index>.
+    private let defined_tables:Vector<string>;
+    private let dotted_tables:Vector<string>;
+    private let sealed_paths:Vector<string>;
+    private let array_tables:Vector<string>;
+    private let value_paths:Vector<string>;
+    private let root:Vector<PyJsonValue>;
+    private let inline_stack:Vector<PyJsonValue>;
+    public constructor(data:String) {
+        self.text=move data;
+        self.pos=0;
+        self.depth=0;
+        self.path_blob=String();
+        self.path_offsets=Vector<long long>();
+        self.defined_tables=Vector<string>();
+        self.dotted_tables=Vector<string>();
+        self.sealed_paths=Vector<string>();
+        self.array_tables=Vector<string>();
+        self.value_paths=Vector<string>();
+        self.root=Vector<PyJsonValue>();
+        self.inline_stack=Vector<PyJsonValue>();
+    }
+    private const function at_end():bool {
+        return self.pos>=self.text.length();
+    }
+    private const function peek():long long {
+        if self.at_end() {return -1;}
+        return (long long)self.text.byte_at(self.pos);
+    }
+    private const function peek_at(off:long long):long long {
+        if self.pos+off>=self.text.length() {return -1;}
+        return (long long)self.text.byte_at(self.pos+off);
+    }
+    private function error():long long {return self.pos+1;}
+    private function skip_ws():void {
+        while !self.at_end() {
+            let b=self.text.byte_at(self.pos);
+            if b==32 || b==9 {self.pos=self.pos+1;}
+            else {break;}
+        }
+    }
+    private function skip_ws_comments_newlines():void {
+        while !self.at_end() {
+            let b=self.text.byte_at(self.pos);
+            if b==32 || b==9 || b==10 || b==13 {
+                self.pos=self.pos+1;
+                continue;
+            }
+            if b==35 {
+                while !self.at_end()
+                        && self.text.byte_at(self.pos)!=10 {
+                    self.pos=self.pos+1;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+    private function expect_eol():Result<long long,long long> {
+        self.skip_ws();
+        if !self.at_end() && self.peek()==35 {
+            while !self.at_end() && self.peek()!=10 {
+                self.pos=self.pos+1;
+            }
+        }
+        if self.at_end() {
+            return Result<long long,long long>.ok(0);
+        }
+        if self.peek()==13 {self.pos=self.pos+1;}
+        if !self.at_end() && self.peek()==10 {
+            self.pos=self.pos+1;
+            return Result<long long,long long>.ok(0);
+        }
+        if self.at_end() {
+            return Result<long long,long long>.ok(0);
+        }
+        return Result<long long,long long>.err(self.error());
+    }
+    private const function has_set(set:Vector<string>,
+            path:string):bool {
+        for i in range(0,set.length()) {
+            if set.at(i)==path {return true;}
+        }
+        return false;
+    }
+    private function set_add(which:long long,path:string):void {
+        if which==0 && !self.has_set(
+                self.defined_tables.clone(),path) {
+            self.defined_tables.push(path);
+        }
+        if which==1 && !self.has_set(
+                self.dotted_tables.clone(),path) {
+            self.dotted_tables.push(path);
+        }
+        if which==2 && !self.has_set(
+                self.sealed_paths.clone(),path) {
+            self.sealed_paths.push(path);
+        }
+        if which==3 && !self.has_set(
+                self.array_tables.clone(),path) {
+            self.array_tables.push(path);
+        }
+        if which==4 && !self.has_set(
+                self.value_paths.clone(),path) {
+            self.value_paths.push(path);
+        }
+    }
+    private function path_segment(i:long long):String {
+        let start=self.path_offsets.at(i);
+        let end=self.path_blob.length();
+        if i+1<self.path_offsets.length() {
+            end=self.path_offsets.at(i+1);
+        }
+        return self.path_blob.substring(start,end);
+    }
+    private function set_path(segments:Vector<string>):void {
+        self.path_blob.clear();
+        self.path_offsets.clear();
+        for i in range(0,segments.length()) {
+            self.path_offsets.push(self.path_blob.length());
+            self.path_blob.append(segments.at(i));
+        }
+    }
+    // Insert value at segments[idx..] under node. mode:
+    // 0 = assign value (must not exist), 1 = ensure table,
+    // 2 = append array-table element, 3 = assign via dotted
+    // key (intermediates recorded as dotted tables).
+    // prefix is the resolved path of node itself.
+    private function insert(node:PyJsonValue,
+            segments:Vector<string>,idx:long long,
+            value:PyJsonValue,mode:long long,prefix:string)
+            :Result<PyJsonValue,long long> {
+        if idx>=segments.length() {
+            return Result<PyJsonValue,long long>.err(self.error());
+        }
+        if node.kind==5 {
+            // Descend into the last array-table element.
+            if node.length()==0 {
+                return Result<PyJsonValue,long long>.err(self.error());
+            }
+            let last=node.value_at(node.length()-1);
+            let elem_prefix=String.from(prefix);
+            elem_prefix.append("#");
+            elem_prefix.append_i64(node.length()-1);
+            let updated=self.insert(last.take(),
+                segments.clone(),idx,value.clone(),mode,
+                elem_prefix.to_string());
+            if updated.is_err() {return move updated;}
+            let rebuilt=json_array();
+            for i in range(0,node.length()-1) {
+                let child=node.value_at(i);
+                rebuilt.append(child.take());
+            }
+            rebuilt.append(updated.take());
+            return Result<PyJsonValue,long long>.ok(move rebuilt);
+        }
+        if node.kind!=6 {
+            return Result<PyJsonValue,long long>.err(self.error());
+        }
+        let key=segments.at(idx);
+        let child_prefix=tomli_path_join(prefix,
+            String.from(key));
+        let child_prefix_text=child_prefix.to_string();
+        let existing=node.get(key);
+        let is_final=idx==segments.length()-1;
+        if is_final {
+            return self.insert_final(move node,key,
+                move existing,move value,mode,child_prefix_text);
+        }
+        // Intermediate segment: descend, creating a table.
+        if existing.is_some() {
+            let found=existing.take();
+            if found.kind==5 {
+                if !self.has_set(self.array_tables.clone(),
+                        child_prefix_text) {
+                    return Result<PyJsonValue,long long>
+                        .err(self.error());
+                }
+            }
+            if found.kind!=6 && found.kind!=5 {
+                return Result<PyJsonValue,long long>.err(self.error());
+            }
+            if self.has_set(self.sealed_paths.clone(),
+                    child_prefix_text)
+                    || self.has_set(self.value_paths.clone(),
+                        child_prefix_text) {
+                return Result<PyJsonValue,long long>.err(self.error());
+            }
+            let updated=self.insert(move found,segments.clone(),
+                idx+1,value.clone(),mode,child_prefix_text);
+            if updated.is_err() {return move updated;}
+            node.put(String.from(key),updated.take());
+            return Result<PyJsonValue,long long>.ok(move node);
+        }
+        if mode==3 {
+            self.set_add(1,child_prefix_text);
+        }
+        let updated=self.insert(json_object(),segments.clone(),
+            idx+1,move value,mode,child_prefix_text);
+        if updated.is_err() {return move updated;}
+        node.put(String.from(key),updated.take());
+        return Result<PyJsonValue,long long>.ok(move node);
+    }
+    private function insert_final(node:PyJsonValue,key:string,
+            existing:Option<PyJsonValue>,value:PyJsonValue,
+            mode:long long,path:string)
+            :Result<PyJsonValue,long long> {
+        if mode==1 {
+            // Ensure table for a [header].
+            if existing.is_some() {
+                let found=existing.take();
+                if found.kind!=6 {
+                    return Result<PyJsonValue,long long>
+                        .err(self.error());
+                }
+                if self.has_set(self.defined_tables.clone(),
+                        path)
+                        || self.has_set(self.dotted_tables.clone(),path)
+                        || self.has_set(self.sealed_paths.clone(),path)
+                        || self.has_set(self.value_paths.clone(),path) {
+                    return Result<PyJsonValue,long long>
+                        .err(self.error());
+                }
+                self.set_add(0,path);
+                return Result<PyJsonValue,long long>.ok(move node);
+            }
+            self.set_add(0,path);
+            node.put(String.from(key),json_object());
+            return Result<PyJsonValue,long long>.ok(move node);
+        }
+        if mode==2 {
+            // Append an [[array-table]] element.
+            if existing.is_some() {
+                let found=existing.take();
+                if found.kind!=5
+                        || !self.has_set(self.array_tables.clone(),path) {
+                    return Result<PyJsonValue,long long>
+                        .err(self.error());
+                }
+                found.append(json_object());
+                node.put(String.from(key),move found);
+                return Result<PyJsonValue,long long>.ok(move node);
+            }
+            self.set_add(3,path);
+            let arr=json_array();
+            arr.append(json_object());
+            node.put(String.from(key),move arr);
+            return Result<PyJsonValue,long long>.ok(move node);
+        }
+        // Assign a value: must not already exist.
+        if existing.is_some() {
+            return Result<PyJsonValue,long long>.err(self.error());
+        }
+        self.set_add(4,path);
+        if value.kind==6 {
+            self.set_add(2,path);
+        }
+        node.put(String.from(key),move value);
+        return Result<PyJsonValue,long long>.ok(move node);
+    }
+    // ---- keys ----
+    private function parse_key_segment()
+            :Result<String,long long> {
+        self.skip_ws();
+        if self.at_end() {
+            return Result<String,long long>.err(self.error());
+        }
+        let b=self.peek();
+        if b==34 {
+            return self.parse_basic_string();
+        }
+        if b==39 {
+            return self.parse_literal_string();
+        }
+        let start=self.pos;
+        while !self.at_end()
+                && tomli_is_bare_key(self.text.byte_at(self.pos)) {
+            self.pos=self.pos+1;
+        }
+        if self.pos==start {
+            return Result<String,long long>.err(self.error());
+        }
+        return Result<String,long long>.ok(self.text.substring(start,self.pos));
+    }
+    private function parse_dotted_key()
+            :Result<Vector<string>,long long> {
+        let segments=Vector<string>();
+        while true {
+            let segment=self.parse_key_segment();
+            if segment.is_err() {
+                return Result<Vector<string>,long long>.err(segment.unwrap_err());
+            }
+            let text=segment.take();
+            segments.push(text.to_string());
+            self.skip_ws();
+            if !self.at_end() && self.peek()==46 {
+                self.pos=self.pos+1;
+                continue;
+            }
+            break;
+        }
+        return Result<Vector<string>,long long>.ok(move segments);
+    }
+    // ---- strings ----
+    private function parse_basic_string()
+            :Result<String,long long> {
+        // Opening quote at pos; not multiline (caller checks).
+        self.pos=self.pos+1;
+        let out=String();
+        while !self.at_end() {
+            let b=self.text.byte_at(self.pos);
+            if b==34 {
+                self.pos=self.pos+1;
+                return Result<String,long long>.ok(move out);
+            }
+            if b==10 || b==13 {
+                return Result<String,long long>.err(self.error());
+            }
+            if b==92 {
+                let esc=self.parse_escape();
+                if esc.is_err() {
+                    return Result<String,long long>.err(esc.unwrap_err());
+                }
+                out.append_owned(esc.take());
+                continue;
+            }
+            if b<32 && b!=9 {
+                return Result<String,long long>.err(self.error());
+            }
+            out.append_byte(b);
+            self.pos=self.pos+1;
+        }
+        return Result<String,long long>.err(self.error());
+    }
+    private function parse_escape():Result<String,long long> {
+        // pos at backslash.
+        self.pos=self.pos+1;
+        if self.at_end() {
+            return Result<String,long long>.err(self.error());
+        }
+        let b=self.text.byte_at(self.pos);
+        self.pos=self.pos+1;
+        let out=String();
+        if b==98 {out.append_byte(8);return Result<String,long long>.ok(move out);}
+        if b==116 {out.append_byte(9);return Result<String,long long>.ok(move out);}
+        if b==110 {out.append_byte(10);return Result<String,long long>.ok(move out);}
+        if b==102 {out.append_byte(12);return Result<String,long long>.ok(move out);}
+        if b==114 {out.append_byte(13);return Result<String,long long>.ok(move out);}
+        if b==101 {out.append_byte(27);return Result<String,long long>.ok(move out);}
+        if b==34 {out.append_byte(34);return Result<String,long long>.ok(move out);}
+        if b==92 {out.append_byte(92);return Result<String,long long>.ok(move out);}
+        if b==117 || b==85 {
+            let digits:long long=4;
+            if b==85 {digits=8;}
+            let cp:long long=0;
+            for j in range(0,digits) {
+                if self.at_end() {
+                    return Result<String,long long>.err(self.error());
+                }
+                let v=pyi_hex_value(self.text.byte_at(self.pos));
+                if v<0 {
+                    return Result<String,long long>.err(self.error());
+                }
+                cp=cp*16+v;
+                self.pos=self.pos+1;
+            }
+            if cp>1114111
+                    || (cp>=55296 && cp<=57343) {
+                return Result<String,long long>.err(self.error());
+            }
+            let builder=PyBuilder();
+            builder.append_utf8(cp);
+            return Result<String,long long>.ok(builder.finish());
+        }
+        return Result<String,long long>.err(self.error());
+    }
+    private function parse_literal_string()
+            :Result<String,long long> {
+        self.pos=self.pos+1;
+        let start=self.pos;
+        while !self.at_end() {
+            let b=self.text.byte_at(self.pos);
+            if b==39 {
+                let out=self.text.substring(start,self.pos);
+                self.pos=self.pos+1;
+                return Result<String,long long>.ok(move out);
+            }
+            if b==10 || b==13 || (b<32 && b!=9) {
+                return Result<String,long long>.err(self.error());
+            }
+            self.pos=self.pos+1;
+        }
+        return Result<String,long long>.err(self.error());
+    }
+    private function parse_multiline(basic:bool)
+            :Result<String,long long> {
+        // pos at first of three quotes.
+        self.pos=self.pos+3;
+        // A newline immediately after the opening delimiter
+        // is trimmed.
+        if self.peek()==13 && self.peek_at(1)==10 {
+            self.pos=self.pos+2;
+        }
+        if self.peek()==10 {self.pos=self.pos+1;}
+        let out=String();
+        let quote:long long=39;
+        if basic {quote=34;}
+        while !self.at_end() {
+            if self.peek()==quote
+                    && self.peek_at(1)==quote
+                    && self.peek_at(2)==quote {
+                // Up to two extra quotes may precede the
+                // closing delimiter as content.
+                let extra:long long=0;
+                if self.peek_at(3)==quote {extra=1;}
+                if self.peek_at(3)==quote
+                        && self.peek_at(4)==quote {
+                    extra=2;
+                }
+                for j in range(0,extra) {
+                    out.append_byte((unsigned char)quote);
+                }
+                self.pos=self.pos+3+extra;
+                return Result<String,long long>.ok(move out);
+            }
+            let b=self.text.byte_at(self.pos);
+            if basic && b==92 {
+                // Line-ending backslash trims whitespace
+                // including newlines up to the next content.
+                let save=self.pos;
+                self.pos=self.pos+1;
+                let probe=self.pos;
+                while probe<self.text.length() {
+                    let c=self.text.byte_at(probe);
+                    if c==32 || c==9 {probe=probe+1;}
+                    else {break;}
+                }
+                if probe<self.text.length()
+                        && (self.text.byte_at(probe)==10
+                            || self.text.byte_at(probe)==13) {
+                    self.pos=probe;
+                    while !self.at_end() {
+                        let c=self.text.byte_at(self.pos);
+                        if c==32 || c==9 || c==10 || c==13 {
+                            self.pos=self.pos+1;
+                        }else {break;}
+                    }
+                    continue;
+                }
+                self.pos=save;
+                let esc=self.parse_escape();
+                if esc.is_err() {
+                    return Result<String,long long>.err(esc.unwrap_err());
+                }
+                out.append_owned(esc.take());
+                continue;
+            }
+            if b<32 && b!=9 && b!=10 && b!=13 {
+                return Result<String,long long>.err(self.error());
+            }
+            out.append_byte(b);
+            self.pos=self.pos+1;
+        }
+        return Result<String,long long>.err(self.error());
+    }
+    // ---- scalar tokens: bool / number / datetime ----
+    private function parse_scalar():Result<PyJsonValue,long long> {
+        let start=self.pos;
+        while !self.at_end() {
+            let b=self.text.byte_at(self.pos);
+            if b==10 || b==13 || b==35 || b==44 || b==93
+                    || b==125 {
+                break;
+            }
+            self.pos=self.pos+1;
+        }
+        let raw=self.text.substring(start,self.pos);
+        let token=pyi_trim(raw.to_string());
+        if len(token)==0 {
+            return Result<PyJsonValue,long long>.err(self.error());
+        }
+        if token=="true" {
+            return Result<PyJsonValue,long long>.ok(json_bool(true));
+        }
+        if token=="false" {
+            return Result<PyJsonValue,long long>.ok(json_bool(false));
+        }
+        if self.looks_like_datetime(token) {
+            if self.valid_datetime(token) {
+                return Result<PyJsonValue,long long>.ok(
+                    json_string(String.from(token)));
+            }
+            return Result<PyJsonValue,long long>.err(self.error());
+        }
+        return self.parse_number(token);
+    }
+    private const function looks_like_datetime(token:string):bool {
+        let n=(long long)len(token);
+        if n>=10 && pyi_is_digit(token[0])
+                && pyi_is_digit(token[1])
+                && pyi_is_digit(token[2])
+                && pyi_is_digit(token[3]) && token[4]==45 {
+            return true;
+        }
+        if n>=8 && pyi_is_digit(token[0])
+                && pyi_is_digit(token[1]) && token[2]==58 {
+            return true;
+        }
+        return false;
+    }
+    private const function digits_at(token:string,at:long long,
+            count:long long):long long {
+        let v:long long=0;
+        for j in range(0,count) {
+            let b=token[at+j];
+            if !pyi_is_digit(b) {return -1;}
+            v=v*10+(long long)b-48;
+        }
+        return v;
+    }
+    private const function valid_datetime(token:string):bool {
+        let n=(long long)len(token);
+        let i:long long=0;
+        if n>=10 && token[4]==45 {
+            let year=self.digits_at(token,0,4);
+            let month=self.digits_at(token,5,2);
+            let day=self.digits_at(token,8,2);
+            if year<0 || month<1 || month>12
+                    || day<1 || day>31 || token[7]!=45 {
+                return false;
+            }
+            i=10;
+            if i==n {return true;}
+            if token[i]==84 || token[i]==116
+                    || token[i]==32 {
+                i=i+1;
+                if i>=n {return false;}
+            }else {
+                return false;
+            }
+        }
+        // Time hh:mm:ss[.frac][offset]
+        if i+8>n {return false;}
+        let hour=self.digits_at(token,i,2);
+        let minute=self.digits_at(token,i+3,2);
+        let second=self.digits_at(token,i+6,2);
+        if hour<0 || hour>23 || minute<0 || minute>59
+                || second<0 || second>60
+                || token[i+2]!=58 || token[i+5]!=58 {
+            return false;
+        }
+        i=i+8;
+        if i<n && token[i]==46 {
+            i=i+1;
+            let frac_start=i;
+            while i<n && pyi_is_digit(token[i]) {i=i+1;}
+            if i==frac_start {return false;}
+        }
+        if i==n {return true;}
+        if token[i]==90 || token[i]==122 {
+            return i+1==n;
+        }
+        if token[i]==43 || token[i]==45 {
+            if i+6!=n {return false;}
+            let oh=self.digits_at(token,i+1,2);
+            let om=self.digits_at(token,i+4,2);
+            return oh>=0 && oh<=23 && om>=0 && om<=59
+                && token[i+3]==58;
+        }
+        return false;
+    }
+    private function parse_number(token:string)
+            :Result<PyJsonValue,long long> {
+        let n=(long long)len(token);
+        let body=token;
+        let negative=false;
+        let offset:long long=0;
+        if n>0 && (token[0]==43 || token[0]==45) {
+            negative=token[0]==45;
+            offset=1;
+            body=substr(token,1,n);
+        }
+        if body=="inf" {
+            // Labelled: inf/nan are string values, like
+            // datetimes. PyJsonValue stores non-finite
+            // doubles as Infinity/NaN text that its own
+            // parser rejects, so a stored double inf would
+            // panic on later get()/value_at() access.
+            if negative {
+                return Result<PyJsonValue,long long>.ok(
+                        json_string(String.from("-inf")));
+            }
+            return Result<PyJsonValue,long long>.ok(json_string(String.from("inf")));
+        }
+        if body=="nan" {
+            return Result<PyJsonValue,long long>.ok(json_string(String.from("nan")));
+        }
+        // Radix integers (no sign allowed by the spec).
+        if offset==0 && n>2 && token[0]==48
+                && (token[1]==120 || token[1]==111
+                    || token[1]==98) {
+            let radix:long long=16;
+            if token[1]==111 {radix=8;}
+            if token[1]==98 {radix=2;}
+            return self.parse_radix(token,radix);
+        }
+        if !self.valid_number_shape(body) {
+            return Result<PyJsonValue,long long>.err(self.error());
+        }
+        let is_float=false;
+        for j in range(0,(long long)len(body)) {
+            let b=body[j];
+            if b==46 || b==101 || b==69 {is_float=true;}
+        }
+        let cleaned=String();
+        for j in range(0,(long long)len(token)) {
+            if token[j]!=95 {cleaned.append_byte(token[j]);}
+        }
+        if is_float {
+            let parsed=pyi_parse_double(cleaned.to_string());
+            if parsed.is_err() {
+                return Result<PyJsonValue,long long>.err(self.error());
+            }
+            return Result<PyJsonValue,long long>.ok(json_double(parsed.unwrap()));
+        }
+        let parsed=pyi_parse_i64(cleaned.to_string());
+        if parsed.is_err() {
+            return Result<PyJsonValue,long long>.err(self.error());
+        }
+        return Result<PyJsonValue,long long>.ok(json_int(parsed.unwrap()));
+    }
+    private const function valid_number_shape(body:string):bool {
+        let n=(long long)len(body);
+        if n==0 {return false;}
+        // Underscores only between digits; no leading zeros
+        // in the integer part (except zero itself, or a
+        // fraction/exponent following).
+        for j in range(0,n) {
+            let b=body[j];
+            if b==95 {
+                if j==0 || j+1>=n {return false;}
+                if !pyi_is_digit(body[j-1])
+                        || !pyi_is_digit(body[j+1]) {
+                    return false;
+                }
+            }
+            if !pyi_is_digit(b) && b!=95 && b!=46
+                    && b!=101 && b!=69 && b!=43 && b!=45 {
+                return false;
+            }
+        }
+        if n>1 && body[0]==48 && pyi_is_digit(body[1]) {
+            return false;
+        }
+        if n>2 && body[0]==48 && body[1]==95 {
+            return false;
+        }
+        // At most one dot and one exponent marker, digits on
+        // both sides of each.
+        let dots:long long=0;
+        let exps:long long=0;
+        for j in range(0,n) {
+            let b=body[j];
+            if b==46 {
+                dots=dots+1;
+                if j==0 || j+1>=n {return false;}
+                if !pyi_is_digit(body[j-1])
+                        || !pyi_is_digit(body[j+1]) {
+                    return false;
+                }
+            }
+            if b==101 || b==69 {
+                exps=exps+1;
+                if j==0 || j+1>=n {return false;}
+                if !pyi_is_digit(body[j-1]) {return false;}
+                let k=j+1;
+                if body[k]==43 || body[k]==45 {k=k+1;}
+                if k>=n || !pyi_is_digit(body[k]) {
+                    return false;
+                }
+            }
+            if (b==43 || b==45) && j>0
+                    && body[j-1]!=101 && body[j-1]!=69 {
+                return false;
+            }
+        }
+        return dots<=1 && exps<=1;
+    }
+    private function parse_radix(token:string,radix:long long)
+            :Result<PyJsonValue,long long> {
+        let n=(long long)len(token);
+        let value:unsigned long long=0;
+        let digits:long long=0;
+        let prev_digit=false;
+        for j in range(2,n) {
+            let b=token[j];
+            if b==95 {
+                if !prev_digit {
+                    return Result<PyJsonValue,long long>.err(self.error());
+                }
+                prev_digit=false;
+                continue;
+            }
+            let v=pyi_hex_value(b);
+            if v<0 || v>=radix {
+                return Result<PyJsonValue,long long>.err(self.error());
+            }
+            if value>(9223372036854775807
+                    -(unsigned long long)v)
+                    /(unsigned long long)radix {
+                return Result<PyJsonValue,long long>.err(self.error());
+            }
+            value=value*(unsigned long long)radix
+                +(unsigned long long)v;
+            digits=digits+1;
+            prev_digit=true;
+        }
+        if digits==0 || !prev_digit {
+            return Result<PyJsonValue,long long>.err(self.error());
+        }
+        return Result<PyJsonValue,long long>.ok(json_int((long long)value));
+    }
+    // ---- compound values ----
+    private function parse_value():Result<PyJsonValue,long long> {
+        self.skip_ws();
+        if self.at_end() {
+            return Result<PyJsonValue,long long>.err(self.error());
+        }
+        if self.depth>128 {
+            return Result<PyJsonValue,long long>.err(self.error());
+        }
+        let b=self.peek();
+        if b==34 {
+            if self.peek_at(1)==34 && self.peek_at(2)==34 {
+                let text=self.parse_multiline(true);
+                if text.is_err() {
+                    return Result<PyJsonValue,long long>.err(text.unwrap_err());
+                }
+                return Result<PyJsonValue,long long>.ok(json_string(text.take()));
+            }
+            let text=self.parse_basic_string();
+            if text.is_err() {
+                return Result<PyJsonValue,long long>.err(text.unwrap_err());
+            }
+            return Result<PyJsonValue,long long>.ok(json_string(text.take()));
+        }
+        if b==39 {
+            if self.peek_at(1)==39 && self.peek_at(2)==39 {
+                let text=self.parse_multiline(false);
+                if text.is_err() {
+                    return Result<PyJsonValue,long long>.err(text.unwrap_err());
+                }
+                return Result<PyJsonValue,long long>.ok(json_string(text.take()));
+            }
+            let text=self.parse_literal_string();
+            if text.is_err() {
+                return Result<PyJsonValue,long long>.err(text.unwrap_err());
+            }
+            return Result<PyJsonValue,long long>.ok(json_string(text.take()));
+        }
+        if b==91 {return self.parse_array();}
+        if b==123 {return self.parse_inline_table();}
+        return self.parse_scalar();
+    }
+    private function parse_array():Result<PyJsonValue,long long> {
+        self.pos=self.pos+1;
+        let out=json_array();
+        self.depth=self.depth+1;
+        while true {
+            self.skip_ws_comments_newlines();
+            if self.at_end() {
+                self.depth=self.depth-1;
+                return Result<PyJsonValue,long long>.err(self.error());
+            }
+            if self.peek()==93 {
+                self.pos=self.pos+1;
+                break;
+            }
+            let value=self.parse_value();
+            if value.is_err() {
+                self.depth=self.depth-1;
+                return move value;
+            }
+            out.append(value.take());
+            self.skip_ws_comments_newlines();
+            if !self.at_end() && self.peek()==44 {
+                self.pos=self.pos+1;
+                continue;
+            }
+            if !self.at_end() && self.peek()==93 {
+                self.pos=self.pos+1;
+                break;
+            }
+            self.depth=self.depth-1;
+            return Result<PyJsonValue,long long>.err(self.error());
+        }
+        self.depth=self.depth-1;
+        return Result<PyJsonValue,long long>.ok(move out);
+    }
+    private function parse_inline_table()
+            :Result<PyJsonValue,long long> {
+        self.pos=self.pos+1;
+        self.inline_stack.push(json_object());
+        self.depth=self.depth+1;
+        self.skip_ws();
+        if !self.at_end() && self.peek()==125 {
+            self.pos=self.pos+1;
+            self.depth=self.depth-1;
+            let out=self.inline_stack.remove(self.inline_stack.length()-1);
+            return Result<PyJsonValue,long long>.ok(move out);
+        }
+        while true {
+            if !self.at_end()
+                    && (self.peek()==10 || self.peek()==13) {
+                self.depth=self.depth-1;
+                return Result<PyJsonValue,long long>.err(self.error());
+            }
+            let key=self.parse_dotted_key();
+            if key.is_err() {
+                self.depth=self.depth-1;
+                return Result<PyJsonValue,long long>.err(key.unwrap_err());
+            }
+            self.skip_ws();
+            if self.at_end() || self.peek()!=61 {
+                self.depth=self.depth-1;
+                return Result<PyJsonValue,long long>.err(self.error());
+            }
+            self.pos=self.pos+1;
+            let value=self.parse_value();
+            if value.is_err() {
+                self.depth=self.depth-1;
+                return move value;
+            }
+            // Insert into the inline table with duplicate
+            // detection, reusing insert() in dotted mode.
+            // Bookkeeping paths here are local to the table
+            // (prefixed with a marker that cannot collide
+            // with document paths).
+            let segments=key.take();
+            let current=self.inline_stack.remove(self.inline_stack.length()-1);
+            let inserted=self.insert(move current,
+                segments.clone(),0,value.take(),3,
+                " inline");
+            if inserted.is_err() {
+                self.depth=self.depth-1;
+                return move inserted;
+            }
+            self.inline_stack.push(inserted.take());
+            self.skip_ws();
+            if !self.at_end() && self.peek()==44 {
+                self.pos=self.pos+1;
+                self.skip_ws();
+                continue;
+            }
+            if !self.at_end() && self.peek()==125 {
+                self.pos=self.pos+1;
+                break;
+            }
+            self.depth=self.depth-1;
+            return Result<PyJsonValue,long long>.err(self.error());
+        }
+        self.depth=self.depth-1;
+        let out=self.inline_stack.remove(self.inline_stack.length()-1);
+        return Result<PyJsonValue,long long>.ok(move out);
+    }
+    // ---- document ----
+    public function parse_document()
+            :Result<PyJsonValue,long long> {
+        // TOML documents are UTF-8 (spec): reject invalid
+        // sequences anywhere (strings, keys, comments)
+        // instead of silently rewriting bytes (B4).
+        let invalid=pyi_utf8_first_invalid(self.text.clone());
+        if invalid>=0 {
+            return Result<PyJsonValue,long long>
+                .err(invalid+1);
+        }
+        self.root.push(json_object());
+        while true {
+            self.skip_ws();
+            if self.at_end() {break;}
+            let b=self.peek();
+            if b==10 || b==13 || b==35 {
+                let eol=self.expect_eol();
+                if eol.is_err() {
+                    return Result<PyJsonValue,long long>.err(eol.unwrap_err());
+                }
+                continue;
+            }
+            if b==91 {
+                let header=self.parse_header();
+                if header.is_err() {
+                    return Result<PyJsonValue,long long>.err(header.unwrap_err());
+                }
+                continue;
+            }
+            let key=self.parse_dotted_key();
+            if key.is_err() {
+                return Result<PyJsonValue,long long>.err(key.unwrap_err());
+            }
+            self.skip_ws();
+            if self.at_end() || self.peek()!=61 {
+                return Result<PyJsonValue,long long>.err(self.error());
+            }
+            self.pos=self.pos+1;
+            let value=self.parse_value();
+            if value.is_err() {return move value;}
+            let eol=self.expect_eol();
+            if eol.is_err() {
+                return Result<PyJsonValue,long long>.err(eol.unwrap_err());
+            }
+            // Full path = current table path + key segments.
+            let segments=Vector<string>();
+            for i in range(0,self.path_offsets.length()) {
+                let segment=self.path_segment(i);
+                segments.push(segment.to_string());
+            }
+            let key_segments=key.take();
+            for i in range(0,key_segments.length()) {
+                segments.push(key_segments.at(i));
+            }
+            let mode:long long=0;
+            if key_segments.length()>1 {mode=3;}
+            let current=self.root.remove(0);
+            let inserted=self.insert(move current,
+                segments.clone(),0,value.take(),mode,"");
+            if inserted.is_err() {return move inserted;}
+            self.root.push(inserted.take());
+        }
+        let finished=self.root.remove(0);
+        return Result<PyJsonValue,long long>.ok(move finished);
+    }
+    private function parse_header()
+            :Result<long long,long long> {
+        let is_array=false;
+        self.pos=self.pos+1;
+        if !self.at_end() && self.peek()==91 {
+            is_array=true;
+            self.pos=self.pos+1;
+        }
+        let key=self.parse_dotted_key();
+        if key.is_err() {
+            return Result<long long,long long>.err(key.unwrap_err());
+        }
+        self.skip_ws();
+        if self.at_end() || self.peek()!=93 {
+            return Result<long long,long long>.err(self.error());
+        }
+        self.pos=self.pos+1;
+        if is_array {
+            if self.at_end() || self.peek()!=93 {
+                return Result<long long,long long>.err(self.error());
+            }
+            self.pos=self.pos+1;
+        }
+        let eol=self.expect_eol();
+        if eol.is_err() {
+            return Result<long long,long long>.err(eol.unwrap_err());
+        }
+        let segments=key.take();
+        let mode:long long=1;
+        if is_array {mode=2;}
+        let current=self.root.remove(0);
+        let inserted=self.insert(move current,
+            segments.clone(),0,json_object(),mode,"");
+        if inserted.is_err() {
+            return Result<long long,long long>.err(inserted.unwrap_err());
+        }
+        self.root.push(inserted.take());
+        self.set_path(segments.clone());
+        return Result<long long,long long>.ok(0);
+    }
+}
+function tomllib_loads(text:string)
+        :Result<PyJsonValue,long long> {
+    let parser=TomlParser(String.from(text));
+    return parser.parse_document();
+}
+function tomllib_loads_owned(text:String)
+        :Result<PyJsonValue,long long> {
+    let parser=TomlParser(move text);
+    return parser.parse_document();
+}
+
+// ---- emitter ----
+function tomli_bare_key_ok(key:String):bool {
+    if key.length()==0 {return false;}
+    for i in range(0,key.length()) {
+        if !tomli_is_bare_key(key.byte_at(i)) {
+            return false;
+        }
+    }
+    return true;
+}
+function tomli_key_text(key:String):String {
+    if tomli_bare_key_ok(key.clone()) {
+        return move key;
+    }
+    return pyi_json_escaped(move key,false);
+}
+function tomli_value_text(value:PyJsonValue)
+        :Result<String,int> {
+    if value.kind==1 {
+        if value.bool_value {
+            return Result<String,int>.ok(String.from("true"));
+        }
+        return Result<String,int>.ok(String.from("false"));
+    }
+    if value.kind==2 {
+        let out=String();
+        out.append_i64(value.int_value);
+        return Result<String,int>.ok(move out);
+    }
+    if value.kind==3 {
+        return Result<String,int>.ok(pyi_double_text(value.double_value));
+    }
+    if value.kind==4 {
+        let text=value.as_string();
+        return Result<String,int>.ok(pyi_json_escaped(text.take(),false));
+    }
+    if value.kind==5 {
+        let out=String.from("[");
+        for i in range(0,value.length()) {
+            if i>0 {out.append(", ");}
+            let child=value.at(i);
+            let text=tomli_value_text(child.take());
+            if text.is_err() {return move text;}
+            out.append_owned(text.take());
+        }
+        out.append("]");
+        return Result<String,int>.ok(move out);
+    }
+    if value.kind==6 {
+        let out=String.from("{");
+        for i in range(0,value.length()) {
+            if i>0 {out.append(", ");}
+            let key=value.key_at(i);
+            out.append_owned(tomli_key_text(key.take()));
+            out.append(" = ");
+            let child=value.value_at(i);
+            let text=tomli_value_text(child.take());
+            if text.is_err() {return move text;}
+            out.append_owned(text.take());
+        }
+        out.append("}");
+        return Result<String,int>.ok(move out);
+    }
+    return Result<String,int>.err(1);
+}
+function tomli_is_table_array(value:PyJsonValue):bool {
+    if value.kind!=5 || value.length()==0 {return false;}
+    for i in range(0,value.length()) {
+        let child=value.at(i);
+        let child_value=child.take();
+        if child_value.kind!=6 {return false;}
+    }
+    return true;
+}
+class TomlEmitter {
+    private let out:String;
+    private let failed:bool;
+    public constructor() {
+        self.out=String();
+        self.failed=false;
+    }
+    public function finish():Result<String,int> {
+        if self.failed {
+            return Result<String,int>.err(1);
+        }
+        return Result<String,int>.ok(self.out.clone());
+    }
+    public function emit_table(value:PyJsonValue,
+            path:string):void {
+        // Scalars and plain arrays first.
+        for i in range(0,value.length()) {
+            let child=value.value_at(i);
+            let child_value=child.take();
+            if child_value.kind==6 {continue;}
+            if tomli_is_table_array(child_value.clone()) {
+                continue;
+            }
+            let key=value.key_at(i);
+            self.out.append_owned(tomli_key_text(key.take()));
+            self.out.append(" = ");
+            let text=tomli_value_text(move child_value);
+            if text.is_err() {self.failed=true;return;}
+            self.out.append_owned(text.take());
+            self.out.append("\n");
+        }
+        // Then sub-tables and arrays of tables.
+        for i in range(0,value.length()) {
+            let child=value.value_at(i);
+            let child_value=child.take();
+            let key=value.key_at(i);
+            let key_text=tomli_key_text(key.take());
+            let child_path=String.from(path);
+            if len(path)>0 {child_path.append(".");}
+            child_path.append_owned(key_text.clone());
+            if child_value.kind==6 {
+                if self.out.length()>0 {
+                    self.out.append("\n");
+                }
+                self.out.append("[");
+                self.out.append_owned(child_path.clone());
+                self.out.append("]\n");
+                self.emit_table(move child_value,
+                    child_path.to_string());
+                continue;
+            }
+            if tomli_is_table_array(child_value.clone()) {
+                for j in range(0,child_value.length()) {
+                    if self.out.length()>0 {
+                        self.out.append("\n");
+                    }
+                    self.out.append("[[");
+                    self.out.append_owned(child_path.clone());
+                    self.out.append("]]\n");
+                    let elem=child_value.at(j);
+                    self.emit_table(elem.take(),
+                        child_path.to_string());
+                }
+            }
+        }
+    }
+}
+function tomllib_dumps(value:PyJsonValue)
+        :Result<String,int> {
+    if value.kind!=6 {
+        return Result<String,int>.err(1);
+    }
+    // Guard: a tree containing non-finite doubles cannot be
+    // walked with value_at() (it would panic re-parsing the
+    // stored Infinity/NaN text). Scan the dumps text outside
+    // string literals and fail cleanly instead.
+    let dumped=json_dumps(value.clone());
+    let i:long long=0;
+    while i<dumped.length() {
+        let b=dumped.byte_at(i);
+        if b==34 {
+            i=i+1;
+            while i<dumped.length()
+                    && dumped.byte_at(i)!=34 {
+                if dumped.byte_at(i)==92 {i=i+1;}
+                i=i+1;
+            }
+            i=i+1;
+            continue;
+        }
+        if b==73 || b==78 {
+            return Result<String,int>.err(1);
+        }
+        i=i+1;
+    }
+    let emitter=TomlEmitter();
+    emitter.emit_table(move value,"");
+    return emitter.finish();
+}

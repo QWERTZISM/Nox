@@ -1,0 +1,1199 @@
+// SPDX-License-Identifier: MIT
+// Web server (0.68): epoll reactor + SO_REUSEPORT workers under a
+// supervisor (WEB.md). Handler trap kills only that worker; limits:
+// header/body caps, read deadline, max connections 503, keep-alive cap.
+import "http_parse.nx";
+import "pprof.nx";
+import "../nx/socket.nx";
+import "../nx/subprocess.nx";
+import "../nx/gzip.nx";
+import "../fs.nx";
+import "../nx/os.nx";
+import "observability.nx";
+
+extern function nx2_sock_set_reuseport(fd:int,on:int):int; extern function nx2_reactor_create():int; extern function nx2_reactor_add(ep:int,fd:int,events:int):int;
+extern function nx2_reactor_mod(ep:int,fd:int,events:int):int; extern function nx2_reactor_del(ep:int,fd:int):int; extern function nx2_reactor_wait(ep:int,timeout_ms:long long):int;
+extern function nx2_reactor_close(ep:int):int; extern function nx2_signal_install(sig:int):int; extern function nx2_signal_pending():int;
+extern function nx2_signal_pid(pid:long long,sig:int):int; extern function nx2_rlimit_nofile(soft:long long):int; extern function nx2_trim_clean_pages():long long;
+// Drop resident clean pages + heap top; NX_WEB_NO_TRIM opts out.
+// Returns KiB dropped, negative errno/-38 off Linux.
+function web_trim_clean_pages():long long {
+    unsafe { return nx2_trim_clean_pages(); }
+}
+class WebServerConfig {
+    public let host:String;
+    public let port:long long;
+    // Worker processes under web_serve_supervised (0.116):
+    // 0 = single-process mode (serve in the current process,
+    // no supervisor, no recycle, panic exits the process);
+    // 1 = one worker (supervised when recycle is enabled,
+    // in-process when max_requests_per_worker<=0); >=2 =
+    // supervised SO_REUSEPORT workers with panic isolation
+    // and restart. Negative is rejected with -22 (EINVAL).
+    // Full contract in WEB.md / supervisor.nx.
+    public let workers:long long;
+    public let max_connections:long long;
+    public let max_header_bytes:long long;
+    public let max_body_bytes:long long;
+    public let read_timeout_ms:long long;
+    public let idle_timeout_ms:long long;
+    public let max_keepalive_requests:long long;
+    public let reuseport:bool;
+    public let max_requests_per_worker:long long;
+    // 0.91 Go net/http Server timeouts (0 disables each):
+    // read_header_timeout_ms bounds first byte -> complete
+    // headers (408 + close); read_timeout_ms bounds the whole
+    // request read from first byte; write_timeout_ms bounds
+    // dispatch start -> response fully written (pending
+    // writes past the deadline are closed); idle_timeout_ms
+    // bounds keep-alive idle between requests (silent close).
+    // shutdown_timeout_ms bounds graceful-shutdown draining
+    // after SIGINT/SIGTERM (0 = drain without a deadline).
+    public let read_header_timeout_ms:long long;
+    public let write_timeout_ms:long long;
+    public let shutdown_timeout_ms:long long;
+    public constructor() {
+        self.host=String.from("127.0.0.1");
+        self.port=8080;
+        self.workers=1;
+        self.max_connections=10000;
+        self.max_header_bytes=65536;
+        self.max_body_bytes=10485760;
+        self.read_timeout_ms=10000;
+        self.idle_timeout_ms=60000;
+        self.max_keepalive_requests=1000;
+        self.reuseport=false;
+        self.max_requests_per_worker=20000;
+        self.read_header_timeout_ms=10000;
+        self.write_timeout_ms=30000;
+        self.shutdown_timeout_ms=5000;
+    }
+}
+
+class WebConn {
+    public let socket_value:PySocket;
+    public let fd:long long;
+    public let buffer:String;
+    public let out:String;
+    public let out_pos:long long;
+    public let state:long long;
+    public let deadline_ms:long long;
+    public let requests:long long;
+    public let remote:String;
+    public let close_after_write:bool;
+    public let route_id:long long;
+    public let ws_path:String;
+    // 0.91 timeout phases: 0 idle (awaiting first byte),
+    // 1 reading headers, 2 reading body. Deadlines are
+    // monotonic ms, 0 = disabled.
+    public let phase:long long;
+    public let header_deadline_ms:long long;
+    public let read_deadline_ms:long long;
+    public let write_deadline_ms:long long;
+    // 0.120: reactor mask currently registered (0 = none);
+    // conn_keep skips epoll_ctl(MOD) when unchanged.
+    public let registered_events:long long;
+    public constructor(socket_value:PySocket,fd:long long,remote:String,
+                       deadline_ms:long long) {
+        self.socket_value=move socket_value;
+        self.fd=fd;
+        self.buffer=String();
+        self.out=String();
+        self.out_pos=0;
+        self.state=0;
+        self.deadline_ms=deadline_ms;
+        self.requests=0;
+        self.remote=move remote;
+        self.close_after_write=false;
+        self.route_id=-1;
+        self.ws_path=String();
+        self.phase=0;
+        self.header_deadline_ms=0;
+        self.read_deadline_ms=0;
+        self.write_deadline_ms=0;
+        self.registered_events=0;
+    }
+    public function begin_request(header_timeout:long long,
+                                  read_timeout:long long):void {
+        if self.phase==0 && self.state==0 {
+            let now=web_now_ms();
+            self.phase=1;
+            if header_timeout>0 {
+                self.header_deadline_ms=now+header_timeout;
+            }
+            if read_timeout>0 {
+                self.read_deadline_ms=now+read_timeout;
+            }
+        }
+    }
+}
+
+function web_now_ms():long long {
+    return time_monotonic_ns()/1000000;
+}
+class WebServer<T> {
+    public let app:T;
+    public let config:WebServerConfig;
+    public let conns:Vector<WebConn>;
+    public let fds:Vector<long long>;
+    public let index:HashMap<long long,long long>;
+    public let ep:int;
+    public let served:long long;
+    public let recycling:bool;
+    public let shutting_down:bool;
+    public let shutdown_deadline_ms:long long;
+    public let started_ms:long long;
+    public let dispatched:long long;
+    public let status_2xx:long long;
+    public let status_3xx:long long;
+    public let status_4xx:long long;
+    public let status_5xx:long long;
+    public let recycle_deadline_ms:long long;
+    public let recycle_limit:long long;
+    public let recycle_close_at_ms:long long;
+    public let last_reap_ms:long long;
+    public let date_cache_sec:long long;
+    public let date_cache_text:String;
+    // Static-file cache (0.121, field-bench phase 7): without
+    // it every static request re-read the file byte-by-byte
+    // (web_read_file) and SHA-256ed it for the ETag, ~3.6x
+    // slower than Go ServeFile at 16 KiB. Entries are
+    // validated per request by os_stat (size+mtime+mtime_ns),
+    // so a changed file is re-read on the next request.
+    // Bodies live in one blob String with offset/length
+    // metadata (Vector<String> has no copy-out access).
+    // Bounded: 128 entries / 32 MiB blob / 8 MiB per file,
+    // clear-all eviction. Per worker process.
+    public let static_paths:Vector<string>;
+    public let static_etags:Vector<string>;
+    public let static_sizes:Vector<long long>;
+    public let static_mtimes:Vector<long long>;
+    public let static_mtime_ns:Vector<long long>;
+    public let static_offsets:Vector<long long>;
+    public let static_blob:String;
+    public constructor(app:T,config:WebServerConfig) {
+        self.app=move app;
+        self.config=move config;
+        self.conns=Vector<WebConn>();
+        self.fds=Vector<long long>();
+        self.index=HashMap<long long,long long>();
+        self.ep=-1;
+        self.served=0;
+        self.recycling=false;
+        self.shutting_down=false;
+        self.shutdown_deadline_ms=0;
+        self.started_ms=web_now_ms();
+        self.dispatched=0;
+        self.status_2xx=0;
+        self.status_3xx=0;
+        self.status_4xx=0;
+        self.status_5xx=0;
+        self.recycle_deadline_ms=0;
+        // Stagger recycle thresholds per worker process
+        // (pid hash, +/-25%) so workers do not all drain
+        // and close their listeners at the same moment;
+        // the survivors accept reconnects meanwhile.
+        self.recycle_limit=0;
+        self.recycle_close_at_ms=0;
+        self.last_reap_ms=0;
+        self.date_cache_sec=0;
+        self.date_cache_text=String();
+        self.static_paths=Vector<string>();
+        self.static_etags=Vector<string>();
+        self.static_sizes=Vector<long long>();
+        self.static_mtimes=Vector<long long>();
+        self.static_mtime_ns=Vector<long long>();
+        self.static_offsets=Vector<long long>();
+        self.static_blob=String();
+    }
+public function date_text():string {
+    let now=(long long)time_time();
+    if now!=self.date_cache_sec {
+        self.date_cache_sec=now;
+        self.date_cache_text.clear();
+        self.date_cache_text.append_owned(pyi2_http_date(now));
+    }
+    return self.date_cache_text.to_string();
+}
+public function dispatch(ctx:WebContext):WebContext {
+    ctx.started_ms=web_now_ms();
+    // Request context (0.92): deadline from the app timeout,
+    // ambient for middleware/handler, cancelled on return.
+    // 0.111 fast path: no observability opt-ins -> one root
+    // cancellable context, no obs config/span/clones.
+    let obs_on=self.app.metrics_enabled
+        || self.app.health_enabled || self.app.tracing_enabled
+        || self.app.slog_access_log;
+    let pair=context_cancel_root();
+    if self.app.request_timeout_ms>0 {
+        pair.assign(context_with_timeout(
+            context_background(),self.app.request_timeout_ms));
+    }
+    ctx.request_ctx.assign(pair.ctx.clone());
+    let had_current=context_has_current();
+    if !obs_on {
+        if had_current {
+            let previous=context_current();
+            let ambient=context_set_current(pair.ctx.clone());
+            let ctx2=self.dispatch_chain(move ctx,0);
+            let won=pair.cancel.cancel();
+            let restored=context_set_current(
+                previous.clone());
+            return self.dispatch_count(move ctx2);
+        }
+        context_install_current(pair.ctx.clone());
+        let ctx2=self.dispatch_chain(move ctx,0);
+        let won=pair.cancel.cancel();
+        context_clear_current();
+        return self.dispatch_count(move ctx2);
+    }
+    let previous=context_current();
+    let obs_config=WebObsConfig();
+    obs_config.metrics_enabled=self.app.metrics_enabled;
+    obs_config.health_enabled=self.app.health_enabled;
+    obs_config.tracing_enabled=self.app.tracing_enabled;
+    obs_config.slog_access_log=self.app.slog_access_log;
+    obs_config.service_name=self.app.service_name.to_string();
+    let obs_started=web_obs_start(obs_config.clone(),move ctx,
+                                  pair.ctx.clone());
+    let span=obs_started.span.clone();
+    let tracing=obs_started.tracing;
+    let obs_endpoint=obs_started.obs_endpoint;
+    let ambient=context_set_current(
+        obs_started.request_ctx.clone());
+    let ctx2=self.dispatch_chain(obs_started.take_ctx(),0);
+    let won=pair.cancel.cancel();
+    if had_current {
+        let restored=context_set_current(previous.clone());
+    }else {
+        context_clear_current();
+    }
+    let counted=self.dispatch_count(move ctx2);
+    let elapsed_ms=web_now_ms()-counted.started_ms;
+    return web_obs_finish(obs_config.clone(),move counted,
+        span.clone(),tracing,obs_endpoint,elapsed_ms);
+}
+public function dispatch_count(ctx:WebContext):WebContext {
+    self.dispatched=self.dispatched+1;
+    if ctx.status>=200 && ctx.status<300 {
+        self.status_2xx=self.status_2xx+1;
+    }
+    if ctx.status>=300 && ctx.status<400 {
+        self.status_3xx=self.status_3xx+1;
+    }
+    if ctx.status>=400 && ctx.status<500 {
+        self.status_4xx=self.status_4xx+1;
+    }
+    if ctx.status>=500 {self.status_5xx=self.status_5xx+1;}
+    return move ctx;
+}
+// Middleware onion (0.91): before hooks in registration
+// order, after hooks in reverse; short-circuit still runs
+// the after hooks of entered middleware.
+public function dispatch_chain(ctx:WebContext,
+                               index:long long):WebContext {
+    if index>=self.app.middleware_ids.length() {
+        return self.dispatch_inner(move ctx);
+    }
+    let middleware_id=self.app.middleware_ids.at(index);
+    let ctx2=self.app.handle_middleware_before(
+        move ctx,middleware_id);
+    if ctx2.responded || ctx2.upgrade!=0 {
+        return self.app.handle_middleware_after(
+            move ctx2,middleware_id);
+    }
+    let ctx3=self.dispatch_chain(move ctx2,index+1);
+    return self.app.handle_middleware_after(
+        move ctx3,middleware_id);
+}
+public function dispatch_inner(ctx:WebContext):WebContext {
+    let started=web_now_ms();
+    if self.app.cors_origin.length()>0 {
+        ctx.response_headers.set("Access-Control-Allow-Origin",
+                                 self.app.cors_origin.to_string());
+        ctx.response_headers.set(
+            "Access-Control-Allow-Methods",
+            "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+        ctx.response_headers.set("Access-Control-Allow-Headers",
+                                 "Content-Type, Authorization");
+        if ctx.method.equals_text("OPTIONS") {
+            ctx.respond(204,"text/plain",String());
+            return move ctx;
+        }
+    }
+    if self.app.rate_limit_per_minute>0
+            && !self.app.rate_allowed(ctx.remote.to_string()) {
+        ctx.json_error(429,"rate limit exceeded");
+        return move ctx;
+    }
+    if self.app.auth_token.length()>0
+        && !ctx.path.equals_text("/health")
+        && !(self.app.health_enabled
+            && web_is_health_path(ctx.path.to_string())) {
+        let expected=String.from("Bearer ");
+        expected.append_owned(self.app.auth_token.clone());
+        let given=ctx.headers.get_or("Authorization","");
+        if !secrets_compare_digest(expected.clone(),
+                                   given.clone()) {
+            ctx.json_error(401,"unauthorized");
+            return move ctx;
+        }
+    }
+    if self.app.pprof_enabled
+        && ctx.path.starts_with_text("/debug/pprof") {
+        return self.dispatch_pprof(move ctx);
+    }
+    if self.app.health_enabled
+            && web_is_health_path(ctx.path.to_string()) {
+        return web_obs_health(move ctx);
+    }
+    if self.app.metrics_enabled
+            && ctx.path.equals_text("/metrics") {
+        return web_obs_metrics(move ctx);
+    }
+    if self.app.static_root.length()>0
+        && ctx.method.equals_text("GET")
+        && ctx.path.starts_with_text(self.app.static_prefix.to_string()) {
+        let ctx2=self.serve_static(move ctx);
+        if ctx2.responded {return move ctx2;}
+        return self.dispatch_routes(move ctx2,started);
+    }
+    return self.dispatch_routes(move ctx,started);
+}
+public function dispatch_pprof(ctx:WebContext):WebContext {
+    return web_pprof_dispatch(move ctx,self.dispatched,
+        self.status_2xx,self.status_3xx,self.status_4xx,
+        self.status_5xx,self.conns.length(),
+        web_now_ms()-self.started_ms);
+}
+public function dispatch_routes(ctx:WebContext,
+                                started:long long):WebContext {
+    let ctx2=self.app.match(move ctx);
+    let matched=ctx2.status;
+    ctx2.status=200;
+    if matched==404 {
+        ctx2.json_error(404,"not found");
+        return self.dispatch_log(move ctx2,started);
+    }
+    if matched==405 {
+        ctx2.json_error(405,"method not allowed");
+        return self.dispatch_log(move ctx2,started);
+    }
+    let ctx3=self.app.handle_route(move ctx2);
+    if !ctx3.responded && ctx3.upgrade==0 {
+        ctx3.json_error(500,"handler did not respond");
+    }
+    return self.dispatch_log(move ctx3,started);
+}
+public function dispatch_log(ctx:WebContext,
+                             started:long long):WebContext {
+    if self.app.log_requests {
+        let elapsed=web_now_ms()-started;
+        let line=String.from("web ");
+        line.append_owned(ctx.method.clone());
+        line.append(" ");
+        line.append_owned(ctx.path.clone());
+        line.append(" ");
+        line.append_owned(pyi_i64_text(ctx.status));
+        line.append(" ");
+        line.append_owned(pyi_i64_text(elapsed));
+        line.append("ms");
+        print(line.to_string());
+    }
+    return move ctx;
+}
+public function serve_static(ctx:WebContext):WebContext {
+    let relative=ctx.path.substring(self.app.static_prefix.length(),
+                                    ctx.path.length());
+    if relative.find("..",0)>=0 {
+        ctx.json_error(403,"forbidden");
+        return move ctx;
+    }
+    let full=self.app.static_root.clone();
+    full.append("/");
+    full.append_owned(relative.clone());
+    // Item 29: a symlink inside the static root must not
+    // escape it (file or directory link). Canonicalize
+    // root and target with all links resolved and require
+    // containment; serve the canonical path so cache,
+    // stat and read all name the same file. Links that
+    // stay inside the root keep working.
+    let root_canon=web_canonical_path(
+        self.app.static_root.to_string());
+    let full_canon=web_canonical_path(full.to_string());
+    if root_canon.is_err() || full_canon.is_err() {
+        ctx.json_error(403,"forbidden");
+        return move ctx;
+    }
+    let root_text=root_canon.take();
+    let canon_text=full_canon.take();
+    let prefix=root_text.clone();
+    if !prefix.equals_text("/") {prefix.append("/");}
+    if !canon_text.starts_with_text(prefix.to_string()) {
+        ctx.json_error(403,"forbidden");
+        return move ctx;
+    }
+    let full_text=canon_text.to_string();
+    let stat_r=os_stat(full_text);
+    if stat_r.is_err() {return move ctx;}
+    let stat=stat_r.take();
+    if !stat.is_file {return move ctx;}
+    // Cache hit: same path, size and mtime as when read.
+    for i in range(0,self.static_paths.length()) {
+        if self.static_paths.at(i)==full_text
+                && self.static_sizes.at(i)==stat.size
+                && self.static_mtimes.at(i)==stat.mtime
+                && self.static_mtime_ns.at(i)==stat.mtime_ns {
+            let etag=String.from(self.static_etags.at(i));
+            ctx.response_headers.set("ETag",etag.to_string());
+            ctx.response_headers.set("Cache-Control",
+                                     "public, max-age=3600");
+            let given=ctx.headers.get_or("If-None-Match","");
+            if given.equals_owned(etag.clone()) {
+                ctx.respond(304,"text/plain",String());
+                return move ctx;
+            }
+            let offset=self.static_offsets.at(i);
+            let bytes=self.static_blob.substring(
+                offset,offset+stat.size);
+            ctx.respond(200,web_content_type(full_text),
+                        move bytes);
+            return move ctx;
+        }
+    }
+    let data=web_read_file(full_text);
+    if data.is_err() {return move ctx;}
+    let bytes=data.take();
+    let etag=String.from("\"");
+    etag.append_owned(hashlib_sha256_hex(bytes.clone()));
+    etag.append("\"");
+    // Insert only when the read matches the stat we
+    // validated against (file did not change mid-read)
+    // and the entry fits the cache bounds.
+    if bytes.length()==stat.size && stat.size<=8388608 {
+        if self.static_paths.length()>=128
+                || self.static_blob.length()+stat.size>33554432 {
+            self.static_paths.clear();
+            self.static_etags.clear();
+            self.static_sizes.clear();
+            self.static_mtimes.clear();
+            self.static_mtime_ns.clear();
+            self.static_offsets.clear();
+            self.static_blob.clear();
+        }
+        self.static_paths.push(full_text);
+        self.static_etags.push(etag.to_string());
+        self.static_sizes.push(stat.size);
+        self.static_mtimes.push(stat.mtime);
+        self.static_mtime_ns.push(stat.mtime_ns);
+        self.static_offsets.push(self.static_blob.length());
+        self.static_blob.append_owned(bytes.clone());
+    }
+    ctx.response_headers.set("ETag",etag.to_string());
+    ctx.response_headers.set("Cache-Control","public, max-age=3600");
+    let given=ctx.headers.get_or("If-None-Match","");
+    if given.equals_owned(etag.clone()) {
+        ctx.respond(304,"text/plain",String());
+        return move ctx;
+    }
+    ctx.respond(200,web_content_type(full_text),
+                move bytes);
+    return move ctx;
+}
+
+// Serve one worker process until SIGINT/SIGTERM. Returns 0 on
+// graceful shutdown, negative errno on setup failure.
+// workers<0 is rejected (-22); workers==0 is single-process
+// mode (0.116): recycle and reuseport are disabled here too,
+// so direct WebServer use gets the same contract as
+// web_serve_supervised.
+public function serve():long long {
+    if self.config.workers<0 {return -22;}
+    self.recycle_limit=self.config.max_requests_per_worker;
+    if self.config.workers==0 {self.recycle_limit=0;}
+    if self.recycle_limit>=4 {
+        let span=self.recycle_limit/2;
+        let hash=(os_getpid()*2654435761)%span;
+        self.recycle_limit=self.recycle_limit-span/2+hash;
+    }
+    let raised:int=0;
+    unsafe {raised=nx2_rlimit_nofile(self.config.max_connections+1024);}
+    let sock_r=socket_socket(socket_AF_INET(),socket_SOCK_STREAM());
+    if sock_r.is_err() {return -(long long)sock_r.unwrap_err();}
+    let listener=sock_r.take();
+    let _reuse=listener.setsockopt(socket_SOL_SOCKET(),
+                                  socket_SO_REUSEADDR(),1);
+    if self.config.reuseport && self.config.workers!=0 {
+        let r:int=0;
+        unsafe {r=nx2_sock_set_reuseport((int)listener.fileno(),1);}
+        if r<0 {return (long long)r;}
+    }
+    let bound=listener.bind(self.config.host.to_string(),self.config.port);
+    if bound.is_err() {return -(long long)bound.unwrap_err();}
+    let listening=listener.listen(4096);
+    if listening.is_err() {
+        return -(long long)listening.unwrap_err();
+    }
+    let _nonblocking=listener.setblocking(false);
+    let listener_fd=listener.fileno();
+    let ep:int=0;
+    unsafe {self.ep=nx2_reactor_create();}
+    if self.ep<0 {return (long long)self.ep;}
+    let added:int=0;
+    unsafe {
+        added=nx2_reactor_add(self.ep,(int)listener.fileno(),1);
+        nx2_signal_install(2);
+        nx2_signal_install(15);
+    }
+    
+    
+    let listener_box=some<PySocket>(move listener);
+    // Base RSS: startup touched the whole import graph and
+    // every library's relocation tables; drop clean pages
+    // before idling in the reactor (handler pages refault
+    // once on first request).
+    let _trimmed=web_trim_clean_pages();
+    let running=true;
+    while running {
+        let ready:int=0;
+        unsafe {ready=nx2_reactor_wait(self.ep,200);}
+        let signal:int=0;
+        unsafe {signal=nx2_signal_pending();}
+        if signal!=0 {
+            if self.shutting_down {
+                running=false;
+                break;
+            }
+            // Graceful shutdown (0.91, Go Server.Shutdown):
+            // stop accepting, close idle connections in reap,
+            // drain in-flight requests and pending writes
+            // until shutdown_timeout_ms (0 = no deadline); a
+            // second signal forces immediate exit.
+            self.shutting_down=true;
+            if self.config.shutdown_timeout_ms>0 {
+                self.shutdown_deadline_ms=web_now_ms()
+                    +self.config.shutdown_timeout_ms;
+            }
+            let removed:int=0;
+            unsafe {removed=nx2_reactor_del(
+                self.ep,(int)listener_fd);}
+            let listener_now=listener_box.take();
+            listener_now.close();
+            listener_box.replace(move listener_now);
+        }
+        if self.shutting_down && self.conns.length()==0 {
+            running=false;
+            break;
+        }
+        if self.shutting_down
+                && self.shutdown_deadline_ms>0
+                && web_now_ms()>self.shutdown_deadline_ms {
+            running=false;
+            break;
+        }
+        if self.recycling && self.recycle_deadline_ms==0 {
+            // Worker recycle drain (0.111): stop accepting so
+            // new connections land on other workers, keep
+            // serving existing keep-alive connections with
+            // Connection: close on their next response, and
+            // force-close only after the drain deadline.
+            // Previously reap closed every connection at
+            // once, resetting in-flight keep-alive requests.
+            let drain=self.config.shutdown_timeout_ms;
+            if drain<5000 {drain=5000;}
+            self.recycle_deadline_ms=web_now_ms()+drain;
+            let supervisor=os_getenv_or(
+                "NIX_WEB_SUPERVISOR_PID","");
+            if supervisor.length()>0 {
+                let parsed=pyi_parse_i64(
+                    supervisor.to_string());
+                if parsed.is_ok() && parsed.unwrap()>0 {
+                    let sent:int=0;
+                    unsafe {sent=nx2_signal_pid(
+                        parsed.unwrap(),10);}
+                }
+            }
+            // Grace period: keep accepting (one request per
+            // connection, Connection: close) while the
+            // supervisor spawns the replacement, then close
+            // the listener and drain what remains.
+            self.recycle_close_at_ms=web_now_ms()+500;
+        }
+        if self.recycling && self.recycle_close_at_ms>0
+                && web_now_ms()>=self.recycle_close_at_ms {
+            self.recycle_close_at_ms=0;
+            if !self.shutting_down {
+                // Drain the accept backlog first: closing a
+                // listener with queued connections resets
+                // them. Accepted conns drain normally.
+                let pending=listener_box.take();
+                let drained=self.accept_all(move pending);
+                let removed:int=0;
+                unsafe {removed=nx2_reactor_del(
+                    self.ep,(int)listener_fd);}
+                drained.close();
+                listener_box.replace(move drained);
+            }
+        }
+        if self.recycling && self.recycle_close_at_ms==0
+                && self.conns.length()==0 {
+            running=false;
+            break;
+        }
+        if ready>0 {
+            let events=web_parse_events(pyi2_out_string());
+            let ei:long long=0;
+            while ei+1<events.length() {
+                let fd=events.at(ei);
+                let mask=events.at(ei+1);
+                ei=ei+2;
+                if fd==listener_fd && !self.shutting_down
+                        && (!self.recycling
+                            || self.recycle_close_at_ms>0) {
+                    let current=listener_box.take();
+                    listener_box.replace(
+                        self.accept_all(move current));
+                }else {
+                    if fd!=listener_fd {
+                        self.conn_event(fd,mask);
+                    }
+                }
+            }
+        }
+        // Reap at most every 25 ms (0.111): deadlines are
+        // second-scale; rotating every connection through
+        // the index hashmap on every reactor wakeup was a
+        // top hot spot. Shutdown/recycle reap immediately.
+        let now_ms=web_now_ms();
+        if self.shutting_down || self.recycling
+                || now_ms-self.last_reap_ms>=25 {
+            self.last_reap_ms=now_ms;
+            self.reap();
+        }
+    }
+    // Drained, deadline exceeded, or second signal: force
+    // close whatever remains.
+    while self.conns.length()>0 {
+        let conn=self.conns.swap_remove(0);
+        let fd=self.fds.swap_remove(0);
+        conn.socket_value.close();
+    }
+    let closed:int=0;
+    unsafe {closed=nx2_reactor_close(self.ep);}
+    let final_listener=listener_box.take();
+    final_listener.close();
+    return 0;
+}
+public function accept_all(listener:PySocket):PySocket {
+    while true {
+        let peer_r=listener.accept();
+        if peer_r.is_err() {break;}
+        let peer=peer_r.take();
+        let _nb=peer.setblocking(false);
+        let _nodelay=peer.setsockopt(socket_IPPROTO_TCP(),
+                                    socket_TCP_NODELAY(),1);
+        let remote=String.from("unknown");
+        let peer_name=peer.getpeername();
+        if peer_name.is_ok() {
+            let addr=peer_name.take();
+            remote.clear();
+            remote.append_owned(addr.host.clone());
+        }
+        if self.conns.length()>=self.config.max_connections {
+            let busy=web_error_bytes(503,"server busy");
+            let _sent=peer.sendall(move busy);
+            peer.close();
+            continue;
+        }
+        let fd=peer.fileno();
+        let first_timeout=self.config.read_header_timeout_ms;
+        if first_timeout<=0 {
+            first_timeout=self.config.read_timeout_ms;
+        }
+        let first_deadline:long long=0;
+        if first_timeout>0 {
+            first_deadline=web_now_ms()+first_timeout;
+        }
+        let conn=WebConn(move peer,fd,move remote,
+                         first_deadline);
+        let added:int=0;
+        unsafe {added=nx2_reactor_add(self.ep,(int)fd,1);}
+        if added==0 {conn.registered_events=1;}
+        self.index.put(fd,self.conns.length());
+        self.conns.push(move conn);
+        self.fds.push(fd);
+    }
+    return move listener;
+}
+public function conn_close(fd:long long):void {
+    let at=self.index.get(fd);
+    if at.is_none() {return;}
+    let position=at.unwrap();
+    let removed:int=0;
+    unsafe {removed=nx2_reactor_del(self.ep,(int)fd);}
+    self.index.remove(fd);
+    let conn=self.conns.swap_remove(position);
+    let dropped=self.fds.swap_remove(position);
+    conn.socket_value.close();
+    if position<self.conns.length() {
+        self.index.put(self.fds.at(position),position);
+    }
+}
+public function conn_event(fd:long long,
+                               mask:long long):void {
+    let at=self.index.get(fd);
+    if at.is_none() {return;}
+    let position=at.unwrap();
+    let conn=self.conns.swap_remove(position);
+    let dropped=self.fds.swap_remove(position);
+    // 0.120: do not index.remove(fd) here. HashMap.remove
+    // rebuilds the whole slot table (O(connections) per
+    // request); the entry is stale only until conn_keep,
+    // whose put is then a value replacement. Nothing reads
+    // the index for this fd in between (single-threaded
+    // reactor; readable/dispatch never touch it), and
+    // conn_keep's close branch removes it so a reused fd
+    // never hits a stale mapping.
+    if position<self.conns.length() {
+        self.index.put(self.fds.at(position),position);
+    }
+    if mask%2==1 || mask>=4 {
+        let result=self.readable(move conn);
+        self.conn_finish(fd,move result);
+        return;
+    }
+    self.conn_finish(fd,some<WebConn>(move conn));
+}
+public function conn_finish(fd:long long,
+                            result:Option<WebConn>):void {
+    if result.is_some() {
+        let current=result.take();
+        if current.out_pos<current.out.length() {
+            let flushed=self.flush(move current);
+            if flushed.is_some() {
+                let done=flushed.take();
+                if done.out_pos>=done.out.length()
+                        && done.buffer.length()>0
+                        && done.state==0 {
+                    let result=self.readable(move done);
+                    self.conn_keep(fd,move result);
+                    return;
+                }
+                self.conn_keep(fd,some<WebConn>(move done));
+                return;
+            }
+            self.conn_keep(fd,none<WebConn>());
+            return;
+        }
+        self.conn_keep(fd,some<WebConn>(move current));
+        return;
+    }
+    self.conn_keep(fd,none<WebConn>());
+}
+public function conn_keep(fd:long long,
+                          result:Option<WebConn>):void {
+    if result.is_some() {
+        let kept=result.take();
+        let events:long long=1;
+        if kept.out_pos<kept.out.length() {events=3;}
+        // 0.120: level-triggered registration; skipping a
+        // no-change MOD cannot lose readiness. Update only
+        // on success so a failed MOD retries next event.
+        if events!=kept.registered_events {
+            let modded:int=0;
+            unsafe {modded=nx2_reactor_mod(self.ep,(int)fd,(int)events);}
+            if modded==0 {kept.registered_events=events;}
+        }
+        self.index.put(fd,self.conns.length());
+        self.conns.push(move kept);
+        self.fds.push(fd);
+    }else {
+        self.index.remove(fd);
+        let removed:int=0;
+        unsafe {removed=nx2_reactor_del(self.ep,(int)fd);}
+    }
+}
+public function flush(conn:WebConn):Option<WebConn> {
+    while conn.out_pos<conn.out.length() {
+        // Zero-copy send (0.113): seam sends directly from
+        // the conn.out descriptor at out_pos; no substring,
+        // no staging copy, and partial sends keep the
+        // remainder in place for the next writable event
+        // (drain correctness). Capacity survives clear().
+        let sent:int=0;
+        unsafe {
+            sent=nx2_sock_send_from_addr(
+                (int)conn.socket_value.fileno(),
+                (long long)addr_of(conn.out),conn.out_pos);
+        }
+        if sent<0 {
+            if sent==-11 {return some<WebConn>(move conn);}
+            return none<WebConn>();
+        }
+        if sent==0 {return none<WebConn>();}
+        conn.out_pos=conn.out_pos+(long long)sent;
+    }
+    conn.out.clear();
+    conn.out_pos=0;
+    conn.write_deadline_ms=0;
+    if conn.close_after_write {return none<WebConn>();}
+    if conn.state==0 {
+        conn.phase=0;
+        conn.header_deadline_ms=0;
+        conn.read_deadline_ms=0;
+        if self.config.idle_timeout_ms>0 {
+            conn.deadline_ms=web_now_ms()
+                +self.config.idle_timeout_ms;
+        }else {
+            conn.deadline_ms=0;
+        }
+    }
+    return some<WebConn>(move conn);
+}
+public function readable(conn:WebConn):Option<WebConn> {
+    while true {
+        let chunk_r=conn.socket_value.recv(65536);
+        if chunk_r.is_err() {
+            let err=chunk_r.unwrap_err();
+            if err==11 {break;}
+            return none<WebConn>();
+        }
+        let chunk=chunk_r.take();
+        if chunk.length()==0 {return none<WebConn>();}
+        let chunk_length=chunk.length();
+        conn.buffer.append_owned(move chunk);
+        conn.begin_request(self.config.read_header_timeout_ms,self.config.read_timeout_ms);
+        if conn.buffer.length()
+            >self.config.max_header_bytes
+            +self.config.max_body_bytes+65536 {
+            conn.out.append_owned(web_error_bytes(413,
+                                                  "too large"));
+            conn.close_after_write=true;
+            return self.flush(move conn);
+        }
+        if chunk_length<65536 {break;}
+    }
+    if conn.state==1 {
+        return self.ws_readable(move conn);
+    }
+    if conn.buffer.length()>0 {
+        conn.begin_request(self.config.read_header_timeout_ms,self.config.read_timeout_ms);
+    }
+    while true {
+        let blank=WebContext(String(),String(),String(),
+                             PyHeaders(),String(),String());
+        // Zero-copy buffer handoff (0.113): take() moves the
+        // connection buffer into the parser; leftover (whole
+        // buffer on need-more/error, pipelined tail on success)
+        // moves back. No per-request buffer clone/substring.
+        let ctx=web_parse_request(conn.buffer.take(),
+                              self.config.max_header_bytes,
+                              self.config.max_body_bytes,
+                              conn.remote.clone(),move blank);
+        let consumed=ctx.status;
+        ctx.status=200;
+        conn.buffer.append_owned(ctx.leftover.take());
+        if consumed==0 {
+            // Deadlines run from first byte (begin_request),
+            // never slide on partial data: slowloris bound.
+            if ctx.head_complete {conn.phase=2;}
+            return some<WebConn>(move conn);
+        }
+        if consumed<0 {
+            conn.out.append_owned(web_error_bytes(-consumed,
+                                                  "bad request"));
+            conn.close_after_write=true;
+            return self.flush(move conn);
+        }
+        conn.requests=conn.requests+1;
+        self.served=self.served+1;
+        if self.recycle_limit>0
+            && self.served>=self.recycle_limit {
+            self.recycling=true;
+        }
+        let keep_alive=conn.requests
+                <self.config.max_keepalive_requests
+            && !self.recycling && !self.shutting_down;
+        if keep_alive {
+            let connection=ctx.headers.get("Connection");
+            if connection.is_some() {
+                let value=connection.take();
+                if web_contains_ci(move value,"close") {
+                    keep_alive=false;
+                }
+            }
+        }
+        if self.config.write_timeout_ms>0 {
+            conn.write_deadline_ms=web_now_ms()
+                +self.config.write_timeout_ms;
+        }
+        let ctx2=self.dispatch(move ctx);
+        if ctx2.upgrade==1 {
+            return self.ws_upgrade(move conn,move ctx2);
+        }
+        if ctx2.upgrade==2 {
+            let ctx3=self.app.handle_sse(move ctx2);
+            // SSE fast path (0.111): handle_sse queues a
+            // finite event batch, so frame it with
+            // Content-Length and keep the connection alive
+            // like a normal response instead of forcing a
+            // fresh TCP connection per event batch. Clients
+            // that sent Connection: close (or a draining
+            // worker) still get close framing.
+            let total=ctx3.sse_buffer.length();
+            for i in range(0,ctx3.sse_events.length()) {
+                total=total+(long long)len(
+                    ctx3.sse_events.at(i));
+            }
+            let head=String.from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n");
+            if keep_alive {
+                head.append("Content-Length: ");
+                head.append_owned(pyi_i64_text(total));
+                head.append("\r\nConnection: keep-alive\r\n\r\n");
+            }else {
+                head.append("Connection: close\r\n\r\n");
+            }
+            conn.out.append_owned(move head);
+            conn.out.append_owned(ctx3.sse_buffer.take());
+            for i in range(0,ctx3.sse_events.length()) {
+                conn.out.append(ctx3.sse_events.at(i));
+            }
+            if !keep_alive {
+                conn.close_after_write=true;
+                return self.flush(move conn);
+            }
+            let flushed=self.flush(move conn);
+            if flushed.is_none() {return none<WebConn>();}
+            let conn2=flushed.take();
+            if conn2.buffer.length()==0 {
+                return some<WebConn>(move conn2);
+            }
+            return self.readable(move conn2);
+        }
+        let ctx3=web_maybe_gzip(move ctx2);
+        conn.out.append_owned(web_response_bytes_dated(
+            move ctx3,keep_alive,self.date_text()));
+        let flushed=self.flush(move conn);
+        if flushed.is_none() {return none<WebConn>();}
+        let conn2=flushed.take();
+        if !keep_alive
+                && conn2.out_pos>=conn2.out.length() {
+            return none<WebConn>();
+        }
+        if !keep_alive {conn2.close_after_write=true;}
+        if conn2.buffer.length()==0 {
+            return some<WebConn>(move conn2);
+        }
+        return self.readable(move conn2);
+    }
+    return some<WebConn>(move conn);
+}
+public function reap():void {
+    let now=web_now_ms();
+    let total=self.conns.length();
+    // remove(0)+push is a true rotation visiting every
+    // connection once; swap_remove(0)+push skipped some
+    // connections on every pass (same bug as supervisor).
+    for k in range(0,total) {
+        if self.conns.length()==0 {break;}
+        let conn=self.conns.remove(0);
+        let fd=self.fds.remove(0);
+        self.reap_one(move conn,fd,now);
+    }
+    // Rotation changed every position; rebuild the fd index
+    // from the final order (reap_one's put is provisional).
+    for i in range(0,self.fds.length()) {
+        self.index.put(self.fds.at(i),i);
+    }
+}
+public function reap_one(conn:WebConn,fd:long long,
+                         now:long long):void {
+    let expired=false;
+    let send_408=false;
+    if conn.state==0 && conn.out_pos<conn.out.length()
+            && conn.write_deadline_ms>0
+            && now>conn.write_deadline_ms {
+        expired=true;
+    }
+    if conn.state==0 && conn.phase==1
+            && conn.header_deadline_ms>0
+            && now>conn.header_deadline_ms {
+        expired=true;
+        send_408=true;
+    }
+    if conn.state==0 && conn.phase>=1
+            && conn.read_deadline_ms>0
+            && now>conn.read_deadline_ms {
+        expired=true;
+        send_408=true;
+    }
+    if conn.state==0 && conn.phase==0
+            && conn.deadline_ms>0 && now>conn.deadline_ms {
+        expired=true;
+    }
+    if self.shutting_down && conn.state==0 && conn.phase==0
+            && conn.out_pos>=conn.out.length() {
+        expired=true;
+    }
+    if self.shutting_down && conn.state==1 {
+        // Hijacked (WebSocket) connections are not drained,
+        // matching Go Shutdown; they close at shutdown start.
+        expired=true;
+    }
+    if self.recycling && self.recycle_deadline_ms>0
+            && now>self.recycle_deadline_ms
+            && (conn.state==1
+                || (conn.phase==0 && conn.buffer.length()==0
+                    && conn.out_pos>=conn.out.length())) {
+        // Drain deadline closes idle/websocket connections;
+        // an in-flight request still completes (its response
+        // carries Connection: close, then the conn closes).
+        expired=true;
+    }
+    if expired {
+        self.index.remove(fd);
+        let removed:int=0;
+        unsafe {removed=nx2_reactor_del(self.ep,(int)fd);}
+        if send_408 && conn.out_pos>=conn.out.length() {
+            let body=web_error_bytes(408,"request timeout");
+            let _sent=conn.socket_value.send(move body);
+        }
+        conn.socket_value.close();
+        return;
+    }
+    self.index.put(fd,self.conns.length());
+    self.conns.push(move conn);
+    self.fds.push(fd);
+}
+// WebSocket (RFC 6455 subset): text/binary frames, ping/pong,
+// close; no fragmentation/extensions (labelled in WEB.md).
+public function ws_upgrade(conn:WebConn,
+                               ctx:WebContext):Option<WebConn> {
+    let key=ctx.headers.get_or("Sec-WebSocket-Key","");
+    if key.length()==0 {
+        ctx.json_error(400,"missing websocket key");
+        conn.out.append_owned(web_response_bytes(move ctx,false));
+        conn.close_after_write=true;
+        return self.flush(move conn);
+    }
+    let accept_source=key.clone();
+    accept_source.append("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let digest=hashlib_sha1(move accept_source);
+    let accept=base64_b64encode(move digest);
+    let head=String.from("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ");
+    head.append_owned(move accept);
+    head.append("\r\n\r\n");
+    conn.out.append_owned(move head);
+    conn.state=1;
+    conn.route_id=ctx.route_id;
+    conn.ws_path.clear();
+    conn.ws_path.append_owned(ctx.path.clone());
+    let flushed=self.flush(move conn);
+    if flushed.is_none() {return none<WebConn>();}
+    let conn2=flushed.take();
+    if conn2.buffer.length()>0 {
+        return self.ws_readable(move conn2);
+    }
+    return some<WebConn>(move conn2);
+}
+public function ws_readable(conn:WebConn):Option<WebConn> {
+    while true {
+        if conn.buffer.length()<2 {return some<WebConn>(move conn);}
+        let b0=(long long)conn.buffer.byte_at(0);
+        let b1=(long long)conn.buffer.byte_at(1);
+        let opcode=b0%16;
+        let masked=b1>=128;
+        let length=b1%128;
+        let offset:long long=2;
+        if length==126 {
+            if conn.buffer.length()<4 {return some<WebConn>(move conn);}
+            length=(long long)conn.buffer.byte_at(2)*256
+                +(long long)conn.buffer.byte_at(3);
+            offset=4;
+        }else {
+            if length==127 {
+                if conn.buffer.length()<10 {return some<WebConn>(move conn);}
+                length=0;
+                for i in range(2,10) {
+                    length=length*256
+                        +(long long)conn.buffer.byte_at(i);
+                }
+                offset=10;
+            }
+        }
+        if length>1048576 {return none<WebConn>();}
+        let mask_offset=offset;
+        if masked {offset=offset+4;}
+        if conn.buffer.length()<offset+length {return some<WebConn>(move conn);}
+        let payload=String();
+        for i in range(0,length) {
+            let byte=conn.buffer.byte_at(offset+i);
+            if masked {
+                let mask_byte=conn.buffer
+                    .byte_at(mask_offset+i%4);
+                byte=(unsigned char)((long long)byte
+                                     ^ (long long)mask_byte);
+            }
+            payload.append_byte(byte);
+        }
+        let rest=conn.buffer.substring(offset+length,
+                                       conn.buffer.length());
+        conn.buffer.clear();
+        conn.buffer.append_owned(move rest);
+        if opcode==8 {
+            conn.out.append_owned(web_ws_frame(8,String()));
+            conn.close_after_write=true;
+            return self.flush(move conn);
+        }
+        if opcode==9 {
+            conn.out.append_owned(web_ws_frame(10,payload.clone()));
+            let flushed=self.flush(move conn);
+            if flushed.is_none() {return none<WebConn>();}
+            let conn2=flushed.take();
+            return self.ws_readable(move conn2);
+        }
+        if opcode==1 || opcode==2 {
+            let ctx=WebContext(String.from("GET"),
+                               conn.ws_path.clone(),String(),
+                               PyHeaders(),String(),
+                               conn.remote.clone());
+            ctx.route_id=conn.route_id;
+            let reply=self.app.handle_ws_message(move ctx,payload.clone());
+            if reply.length()>0 {
+                conn.out.append_owned(web_ws_frame(1,move reply));
+                let flushed=self.flush(move conn);
+                if flushed.is_none() {return none<WebConn>();}
+                let conn2=flushed.take();
+                return self.ws_readable(move conn2);
+            }
+            return self.ws_readable(move conn);
+        }
+    }
+    return some<WebConn>(move conn);
+}
+}
+function web_ws_frame(opcode:long long,payload:String):String {
+    let frame=String();
+    frame.append_byte((unsigned char)(128+opcode));
+    let length=payload.length();
+    if length<126 {
+        frame.append_byte((unsigned char)length);
+    }else {
+        if length<65536 {
+            frame.append_byte(126);
+            frame.append_byte((unsigned char)(length/256));
+            frame.append_byte((unsigned char)(length%256));
+        }else {
+            frame.append_byte(127);
+            for shift in range(0,8) {
+                let power:long long=1;
+                for k in range(0,7-shift) {power=power*256;}
+                frame.append_byte(
+                    (unsigned char)(length/power%256));
+            }
+        }
+    }
+    frame.append_owned(move payload);
+    return move frame;
+}
+

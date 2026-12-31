@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MIT
+// Structured concurrency scopes + must-consume
+// obligations (0.122 tranche E), over the existing
+// fiber runtime: AsyncScope/ErrGroup already join and
+// first-error-cancel; ScopedTasks adds the missing
+// pieces as one contract -- results in spawn order, an
+// optional deadline, spawn-after-wait rejection, and a
+// destructor that cancels and joins, so no task
+// outlives its scope even when wait() is forgotten.
+// Jobs are ErrJob/ErrJobCtx (long long code, 0 = ok);
+// the first non-zero code cancels siblings through the
+// scope context, exactly as ErrGroup. A panic in a job
+// kills the process (0.80), it is not a result code.
+// Cancellation is cooperative: a job that never awaits
+// blocks wait()/destruction (documented, as AsyncScope).
+// Destroying a scope whose tasks have not started yet
+// (spawned from outside, runtime not run) joins from
+// outside the scheduler -- call wait() after run(), or
+// keep the scope inside a task, as with ErrGroup.
+import "async.nx"; import "context.nx"; import "context_async.nx"; import "errgroup.nx";
+import "sync_go.nx"; import "vector.nx";
+
+class ScopedOutcome { public let first_error:long long;
+    // One code per spawned job, in spawn order. A job
+    // that never ran (scope cancelled first) reports the
+    // scope context error (1 cancelled / 2 deadline).
+    public let results:Vector<long long>; public constructor(first_error:long long,
+            results:Vector<long long>) { self.first_error=first_error; self.results=move results;
+    } public const function task_count():long long { return self.results.length();
+    } public const function all_ok():bool { return self.first_error==0;
+    }
+}
+
+class ScopedTasks { private let group:ErrGroup; private let results:SyncMap<long long,long long>;
+    private let spawned:long long; private let waited:bool; private constructor(group:ErrGroup) {
+        self.group=move group; self.results=SyncMap<long long,long long>.new(); self.spawned=0;
+        self.waited=false;
+    } public static function new(runtime:AsyncRuntime)
+            :ScopedTasks { return ScopedTasks(ErrGroup.new(runtime));
+    } public static function with_context(parent:Context, runtime:AsyncRuntime):ScopedTasks {
+        return ScopedTasks(ErrGroup.with_context( move parent,runtime));
+    }
+    // Scope with a deadline: jobs observing the scope
+    // context see err 2 when it passes; wait() still
+    // joins every job. Timeout saturates (context.nx).
+    public static function with_timeout(parent:Context, runtime:AsyncRuntime,timeout_ms:long long)
+            :ScopedTasks { let pair=context_with_timeout(move parent, timeout_ms);
+        return ScopedTasks(ErrGroup.with_context( pair.ctx.clone(),runtime));
+    } public const function context():Context { return self.group.context();
+    } public const function task_count():long long { return self.spawned;
+    }
+    // Bound concurrent jobs (ErrGroup.set_limit): with a
+    // limit, spawn() parks the calling fiber while full.
+    public function set_limit(limit:long long):void { self.group.set_limit(limit);
+    } public function cancel():void {self.group.cancel_all();}
+    // Spawn a job; returns its result index, or -1 when
+    // the scope was already waited on (job dropped, not
+    // run -- spawning into a finished scope is a bug the
+    // -1 makes visible instead of a detached task).
+    public function spawn(job:ErrJob):long long { if self.waited {return -1;} let index=self.spawned;
+        self.spawned=self.spawned+1; let results=self.results.clone(); let boxed=Option<ErrJob>();
+        boxed.replace(move job); self.group.go(closure once
+            [move boxed:Option<ErrJob>, move results:SyncMap<long long,long long>,
+             copy index:long long]():long long { let inner=boxed.take(); let code=inner();
+            results.store(index,code); return code;
+        }); return index;
+    } public function spawn_ctx(job:ErrJobCtx):long long { if self.waited {return -1;}
+        let index=self.spawned; self.spawned=self.spawned+1; let results=self.results.clone();
+        let boxed=Option<ErrJobCtx>(); boxed.replace(move job); self.group.go_ctx(closure once
+            [move boxed:Option<ErrJobCtx>, move results:SyncMap<long long,long long>,
+             copy index:long long]
+            (ctx:Context):long long { let inner=boxed.take(); let code=inner(ctx.clone());
+            results.store(index,code); return code;
+        }); return index;
+    }
+    // Non-blocking spawn under a limit: -1 when full or
+    // already waited (job dropped, not run).
+    public function try_spawn(job:ErrJob):long long { if self.waited {return -1;}
+        let index=self.spawned; let results=self.results.clone(); let boxed=Option<ErrJob>();
+        boxed.replace(move job); let started=self.group.try_go(closure once
+            [move boxed:Option<ErrJob>, move results:SyncMap<long long,long long>,
+             copy index:long long]():long long { let inner=boxed.take(); let code=inner();
+            results.store(index,code); return code;
+        }); if !started {return -1;} self.spawned=self.spawned+1; return index;
+    }
+    // Join every job and collect results in spawn order.
+    // Idempotent: a second wait() returns the same
+    // outcome shape without re-joining.
+    public function wait():ScopedOutcome { let first=self.group.wait(); self.waited=true;
+        let out=Vector<long long>(); let group_ctx=self.group.context(); let ctx_err=group_ctx.err();
+        for i in range(0,self.spawned) { let found=self.results.load(i); if found.is_some() {
+                out.push(found.unwrap());
+            }else {if ctx_err!=0 { out.push(ctx_err);
+            }else { out.push(first);
+            }}
+        } return ScopedOutcome(first,move out);
+    } destructor() { if !self.waited && self.spawned>0 { self.group.cancel_all();
+            let _outcome=self.wait();
+        }
+    }
+}
+
+// ---- Must-consume obligations (3.10) ----
+// Narrow stdlib pattern, runtime-enforced: an
+// Obligation<T> must be consumed (consume() takes the
+// value out) or explicitly discharged (discharge()
+// drops it on purpose); dropping it armed panics with
+// its name. Moving the obligation transfers the duty.
+// This is the same shape as ScopedTasks above (wait or
+// the destructor joins) and complements must-use
+// Result (SEMANTICS S6.24, compile-time). Labelled
+// limit: there is no generic compile-time must-consume
+// checker hook -- that needs a frontend annotation in
+// bootstrap/, outside this tranche, and a checker that
+// cannot see through moves/captures would false-positive
+// on exactly the transfer patterns above; runtime
+// enforcement at drop is exact instead. The panic is a
+// process panic (101), not a recoverable error.
+class Obligation<T> { private let value:Option<T>; private let armed:bool; private let name:String;
+    public constructor(value:T,name:string) { self.value=some<T>(move value); self.armed=true;
+        self.name=String.from(name);
+    } public const function is_armed():bool { return self.armed;
+    } public const function name_text():String { return self.name.clone();
+    }
+    // Take the value out: the obligation is fulfilled.
+    public function consume():T { assert(self.armed,"obligation already discharged"); self.armed=false;
+        return self.value.take();
+    }
+    // Drop the value on purpose: the explicit escape
+    // hatch, visible at the call site.
+    public function discharge():void { self.armed=false; let dropped=self.value.take();
+    } destructor() { if self.armed { panic("obligation not consumed");
+        }
+    }
+} function obligation_new<T>(value:T,name:string)
+        :Obligation<T> { return Obligation<T>(move value,name);
+}

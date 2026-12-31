@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MIT
+// Profile service (local proof, Nox Bootstrap 0.122.0):
+// bounded-concurrency HTTP service on std:web/web, modelled on
+// projects/web-api/main.nx. Run: ./profile-service [port]
+// [workers] [max_connections]   (defaults 18080, 2, 16)
+//
+// Bounds, all enforced by std/web/server.nx, not by this file:
+//  - workers: supervised SO_REUSEPORT worker processes when
+//    >=2; 1 with recycle disabled serves in-process; 0 is
+//    single-process. Handlers run synchronously on a worker,
+//    so at most `workers` handlers execute at once; further
+//    connections wait in the reactor / listen backlog.
+//  - max_connections (per worker): a connection accepted while
+//    the worker already holds that many is answered
+//    503 "server busy" and closed (backpressure by rejection,
+//    no unbounded queue).
+//  - read_header/read/write/idle timeouts bound slow clients;
+//    shutdown_timeout_ms bounds SIGINT/SIGTERM draining:
+//    stop accepting, close idle, drain in-flight, second
+//    signal forces exit. See README.md for what was proven.
+import "std:web/web";
+import "std:nx/time";
+import "src/client.nx";
+
+class ProfileApp extends WebApp {
+    public constructor() {super();}
+    public override function handle_route(ctx:WebContext):WebContext {
+        if ctx.route_id==1 {
+            ctx.text(200,"ok");
+            return move ctx;
+        }
+        if ctx.route_id==2 {
+            // /work?ms=N -- bounded synthetic latency (0..2000)
+            // for deadline / drain tests. Sleeping here blocks
+            // this worker's reactor: that is the documented
+            // synchronous-handler model, not async offload.
+            let ms=ctx.query_or("ms","0");
+            let parsed=pyi_parse_i64(ms.to_string());
+            let want:long long=0;
+            if parsed.is_ok() {want=parsed.unwrap();}
+            if want<0 {want=0;}
+            if want>2000 {want=2000;}
+            if want>0 {
+                let slept=time_sleep((double)want/1000.0);
+                if slept.is_err() {
+                    ctx.text(500,"sleep failed");
+                    return move ctx;
+                }
+            }
+            let body=String.from("worked ms=");
+            body.append_owned(pyi_i64_text(want));
+            ctx.text(200,body.to_string());
+            return move ctx;
+        }
+        if ctx.route_id==3 {
+            let id=ctx.param_or("id","0");
+            let body=String.from("echo:");
+            body.append_owned(id.clone());
+            ctx.text(200,body.to_string());
+            return move ctx;
+        }
+        ctx.text(404,"not found");
+        return move ctx;
+    }
+}
+
+// One binary: a client mode word as argv[1] runs the client
+// (client.nx); anything else is the server port. Supervised
+// workers re-exec with the server argv, never a mode word.
+let client_mode=false;
+let bad_arg=false;
+if argc()>1 {
+    if arg(1)=="load" || arg(1)=="deadline" || arg(1)=="hold" {
+        client_mode=true;
+    }else {
+        let parsed=pyi_parse_i64(arg(1));
+        if parsed.is_err() {bad_arg=true;}
+    }
+}
+if bad_arg {
+    print("usage: profile-service [port] [workers]",
+          "[max_connections] | load|deadline|hold ...");
+    set_exit_code(2);
+}
+if !bad_arg && client_mode {
+    set_exit_code((int)profile_client_main());
+}
+if !bad_arg && !client_mode {
+    let app=ProfileApp();
+    app.get("/health",1);
+    app.get("/work",2);
+    app.get("/echo/:id",3);
+    app.log_requests=false;
+    app.request_timeout_ms=10000;
+
+    let config=WebServerConfig();
+    config.port=18080;
+    config.workers=2;
+    config.max_connections=16;
+    if argc()>1 {
+        let parsed=pyi_parse_i64(arg(1));
+        if parsed.is_ok() {config.port=parsed.unwrap();}
+    }
+    if argc()>2 {
+        let parsed=pyi_parse_i64(arg(2));
+        if parsed.is_ok() {config.workers=parsed.unwrap();}
+    }
+    if argc()>3 {
+        let parsed=pyi_parse_i64(arg(3));
+        if parsed.is_ok() {config.max_connections=parsed.unwrap();}
+    }
+    // config.host defaults to 127.0.0.1 (loopback only).
+    config.read_header_timeout_ms=5000;
+    config.read_timeout_ms=5000;
+    config.write_timeout_ms=5000;
+    config.idle_timeout_ms=5000;
+    config.max_keepalive_requests=100;
+    config.shutdown_timeout_ms=3000;
+    // No worker recycle during profiling: recycling would restart
+    // workers mid-measurement (workers>=2 stays supervised).
+    config.max_requests_per_worker=0;
+    config.reuseport=config.workers>1;
+
+    if !web_is_worker() {
+        print("profile-service listening 127.0.0.1 port",config.port,
+              "workers",config.workers,
+              "max_connections_per_worker",config.max_connections,
+              "shutdown_timeout_ms",config.shutdown_timeout_ms);
+    }
+    let code:long long=0;
+    if web_is_worker() {
+        code=web_serve_worker<ProfileApp>(move app,move config);
+    }else {
+        code=web_serve_supervised<ProfileApp>(move app,move config);
+    }
+    print("profile-service exit",code);
+    set_exit_code((int)code);
+}

@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: MIT
+// Image codecs (0.122 P6-I, items 5.9/5.10), pure Nox,
+// no host seam. Decoders normalize to RGBA8 (width*height*4
+// bytes, row-major). Errors: err 1 = invalid/truncated, err 2 = size cap (64 Mpx, as png_decode), err 3 =
+// unsupported feature (labelled below, never faked). GIF (87a/89a): LZW decode, global/local palettes,
+// interlace, graphic-control transparency; FIRST frame only, composed on a transparent logical-screen canvas
+// (disposal/animation compositing NOT done; gif_frame_count
+// counts frames without decoding). Encoder: exact palette
+// (<=256 colours incl. one transparent slot, alpha<128 is transparent, other alpha is dropped to opaque), real
+// dictionary LZW; >256 colours is err 3 (no quantization). BMP: BITMAPCOREHEADER + BITMAPINFOHEADER-and-later,
+// uncompressed BI_RGB at 1/4/8bpp palette and 24/32bpp, bottom-up and top-down. BI_RLE/BI_BITFIELDS and OS/2
+// variants beyond core header are err 3. 32bpp alpha is taken as stored. Encoder writes 24 or 32bpp INFOHEADER.
+// JPEG: baseline/extended-sequential Huffman DCT decode (SOF0/SOF1, 8-bit, 1 or 3 components, sampling up to
+// 4x4, restart markers, Adobe APP14 RGB transform), nearest-neighbour chroma upsampling (libjpeg's fancy
+// upsampling differs slightly at chroma edges), float IDCT. Progressive (SOF2), arithmetic, lossless, 12-bit,
+// 4-component CMYK/YCCK and non-interleaved scans are err 3; jpeg_info still parses their headers.
+// WebP: RIFF/VP8/VP8L/VP8X header parse only (dimensions,
+// alpha/animation flags, frame count) -- pixel decode is NOT implemented and webp_decode returns err 3.
+import "string.nx"; import "vector.nx"; import "outcome.nx";
+class RgbaImage { public let width:long long; public let height:long long; public let pixels:String;
+public constructor(width:long long,height:long long, pixels:String) { self.width=width; self.height=height;
+self.pixels=move pixels; } }
+// Reader/builder classes: String parameters move, so byte access goes through an owning reader (const
+// methods borrow self) and output through a builder.
+class IciReader { private let d:String; public constructor(d:String) {self.d=move d;}
+public const function length():long long { return self.d.length(); }
+public const function byte(i:long long):long long { return (long long)self.d.byte_at(i); }
+public const function le16(i:long long):long long { return self.byte(i)|(self.byte(i+1)<<8); }
+public const function le32(i:long long):long long { return self.le16(i)|(self.le16(i+2)<<16); }
+public const function be16(i:long long):long long { return (self.byte(i)<<8)|self.byte(i+1); }
+public const function i32le(i:long long):long long { let v=self.le32(i); if v>=2147483648 {return v-4294967296;}
+return v; } public const function substring(a:long long, b:long long):String { return self.d.substring(a,b); }
+// Skip GIF data sub-blocks; pos after terminator or -1.
+public const function skip_sub(pos:long long):long long { let q=pos; while true {
+if q>=self.d.length() {return -1;} let size=self.byte(q); q=q+1; if size==0 {return q;} q=q+size;
+if q>self.d.length() {return -1;} } return -1; } } class IciOut { private let s:String;
+public constructor() {self.s=String();} public function reserve(n:long long):void { self.s.reserve(n); }
+public const function length():long long { return self.s.length(); } public function byte(v:long long):void {
+self.s.append_byte((unsigned char)(v%256)); } public function put_le16(v:long long):void { self.byte(v);
+self.byte(v>>8); } public function put_le32(v:long long):void { self.put_le16(v%65536);
+self.put_le16((v>>16)%65536); } public function append(text:string):void { self.s.append(text); }
+public function append_owned(x:String):void { self.s.append_owned(move x); }
+public function take():String {return self.s.take();} }
+function ici_check_dims(w:long long,h:long long):long long { if w<1 || h<1 {return 1;}
+if w>67108864 || h>67108864 || w>67108864/h {return 2;} return 0; } function ici_zeros(n:long long):String {
+let s=String(); s.reserve(n); for i in range(0,n) {s.append_byte(0);} return move s; }
+function ici_clamp(v:long long):long long { if v<0 {return 0;} if v>255 {return 255;} return v; }
+// ---------------- GIF ---------------- LZW-decode comp (concatenated sub-block payload) into
+// exactly expected palette indices.
+function ici_gif_lzw(comp:String,min_code:long long, expected:long long):Result<String,int> {
+if min_code<2 || min_code>8 { return Result<String,int>.err(1); } let clear=1<<min_code; let eoi=clear+1;
+let prefix=Vector<long long>(); let suffix=Vector<long long>(); let elen=Vector<long long>();
+for i in range(0,4096) { prefix.push(-1); suffix.push(0); elen.push(0); } let out=String();
+out.reserve(expected); let stack=Vector<long long>(); let pos:long long=0; let acc:long long=0;
+let nbits:long long=0; let next_code=eoi+1; let code_size=min_code+1; let prev:long long=-1;
+for i in range(0,clear) { suffix.set(i,i); elen.set(i,1); } while out.length()<expected {
+while nbits<code_size { if pos>=comp.length() { return Result<String,int>.err(1); }
+acc=acc|(((long long)comp.byte_at(pos))<<nbits); pos=pos+1; nbits=nbits+8; } let code=acc&((1<<code_size)-1);
+acc=acc>>code_size; nbits=nbits-code_size; if code==clear { next_code=eoi+1; code_size=min_code+1; prev=-1;
+continue; } if code==eoi {break;} if prev<0 { if code>=clear { return Result<String,int>.err(1); }
+out.append_byte((unsigned char)code); prev=code; continue; } if code>next_code {
+return Result<String,int>.err(1); }
+// First index of the string this code expands to.
+let walk=code; if code==next_code {walk=prev;} while prefix.at(walk)>=0 {walk=prefix.at(walk);}
+let first=suffix.at(walk); if next_code<4096 { prefix.set(next_code,prev); suffix.set(next_code,first);
+elen.set(next_code,elen.at(prev)+1); next_code=next_code+1; if next_code==(1<<code_size) && code_size<12 {
+code_size=code_size+1; } }
+// Emit expansion of code (KwKwK: prev + first).
+stack.clear(); let emit=code; if code>=next_code-1 && elen.at(code)==0 { stack.push(first); emit=prev; }
+let cur=emit; while cur>=0 { stack.push(suffix.at(cur)); cur=prefix.at(cur); } while stack.length()>0 {
+let v=stack.pop(); if out.length()<expected { out.append_byte((unsigned char)v); } } prev=code; }
+if out.length()!=expected { return Result<String,int>.err(1); } return Result<String,int>.ok(move out); }
+function gif_decode(raw:String):Result<RgbaImage,int> { let data=IciReader(move raw); let n=data.length();
+if n<13 {return Result<RgbaImage,int>.err(1);} let magic=data.substring(0,6); if !magic.equals_text("GIF87a")
+&& !magic.equals_text("GIF89a") { return Result<RgbaImage,int>.err(1); } let width=data.le16(6);
+let height=data.le16(8); let dim_err=ici_check_dims(width,height);
+if dim_err!=0 {return Result<RgbaImage,int>.err( (int)dim_err);} let packed=data.byte(10); let pos:long long=13;
+let gct=String(); if (packed&128)!=0 { let gct_size=3*(1<<((packed&7)+1)); if pos+gct_size>n {
+return Result<RgbaImage,int>.err(1); } gct.append_owned(data.substring(pos,pos+gct_size)); pos=pos+gct_size; }
+let trans_index:long long=-1; while pos<n { let marker=data.byte(pos); if marker==59 {break;} if marker==33 {
+if pos+2>n {return Result<RgbaImage,int>.err(1);} let label=data.byte(pos+1); if label==249 {
+if pos+8>n || data.byte(pos+2)!=4 { return Result<RgbaImage,int>.err(1); } let gce_packed=data.byte(pos+3);
+if (gce_packed&1)!=0 { trans_index=data.byte(pos+6); }else { trans_index=-1; } pos=pos+8; }else {
+let next=data.skip_sub(pos+2); if next<0 { return Result<RgbaImage,int>.err(1); } pos=next; } continue; }
+if marker!=44 { return Result<RgbaImage,int>.err(1); } if pos+10>n {return Result<RgbaImage,int>.err(1);}
+let ix=data.le16(pos+1); let iy=data.le16(pos+3); let iw=data.le16(pos+5); let ih=data.le16(pos+7);
+let ipacked=data.byte(pos+9); pos=pos+10; if iw<1 || ih<1 || ix+iw>width || iy+ih>height {
+return Result<RgbaImage,int>.err(1); } let palette=gct.clone(); if (ipacked&128)!=0 {
+let lct_size=3*(1<<((ipacked&7)+1)); if pos+lct_size>n { return Result<RgbaImage,int>.err(1); } palette.clear();
+palette.append_owned( data.substring(pos,pos+lct_size)); pos=pos+lct_size; } if palette.length()==0 || pos>=n {
+return Result<RgbaImage,int>.err(1); } let min_code=data.byte(pos); pos=pos+1; let comp=String(); while true {
+if pos>=n {return Result<RgbaImage,int>.err(1);} let size=data.byte(pos); pos=pos+1; if size==0 {break;}
+if pos+size>n || comp.length()+size>268435456 { return Result<RgbaImage,int>.err(1); }
+comp.append_owned(data.substring(pos,pos+size)); pos=pos+size; }
+let idx_r=ici_gif_lzw(move comp,min_code,iw*ih); if idx_r.is_err() { return Result<RgbaImage,int>.err(
+idx_r.unwrap_err()); } let indices=idx_r.take(); let pixels=ici_zeros(width*height*4);
+let interlaced=(ipacked&64)!=0;
+// Interlace pass row order: starts/steps.
+let starts=[0,4,2,1]; let steps=[8,8,4,2]; let src_row:long long=0; let passes:long long=1;
+if interlaced {passes=4;} for pass in range(0,passes) { let y=starts.at(pass); if !interlaced {y=0;}
+let step=steps.at(pass); if !interlaced {step=1;} while y<ih { for x in range(0,iw) {
+let idx=((long long)indices.byte_at(src_row*iw+x)); if idx==trans_index {continue;}
+if idx*3+2>=palette.length() { return Result<RgbaImage,int>.err(1); } let dst=((iy+y)*width+(ix+x))*4;
+pixels.set_byte(dst, palette.byte_at(idx*3)); pixels.set_byte(dst+1, palette.byte_at(idx*3+1));
+pixels.set_byte(dst+2, palette.byte_at(idx*3+2)); pixels.set_byte(dst+3,255); } src_row=src_row+1; y=y+step; } }
+return Result<RgbaImage,int>.ok( RgbaImage(width,height,move pixels)); } return Result<RgbaImage,int>.err(1); }
+// Count image descriptors without decoding (err 1 if the block structure is truncated/invalid).
+function gif_frame_count(raw:String):Result<long long,int> { let data=IciReader(move raw); let n=data.length();
+if n<13 {return Result<long long,int>.err(1);} let magic=data.substring(0,6); if !magic.equals_text("GIF87a")
+&& !magic.equals_text("GIF89a") { return Result<long long,int>.err(1); } let packed=data.byte(10);
+let pos:long long=13; if (packed&128)!=0 { pos=pos+3*(1<<((packed&7)+1)); } let frames:long long=0;
+while pos<n { let marker=data.byte(pos); if marker==59 { return Result<long long,int>.ok(frames); }
+if marker==33 { if pos+2>n { return Result<long long,int>.err(1); } let next=data.skip_sub(pos+2);
+if next<0 {return Result<long long,int>.err(1);} pos=next; continue; } if marker!=44 || pos+10>n {
+return Result<long long,int>.err(1); } frames=frames+1; let ipacked=data.byte(pos+9); pos=pos+10;
+if (ipacked&128)!=0 { pos=pos+3*(1<<((ipacked&7)+1)); } if pos>=n {return Result<long long,int>.err(1);}
+pos=pos+1; let next=data.skip_sub(pos); if next<0 {return Result<long long,int>.err(1);} pos=next; }
+return Result<long long,int>.err(1); }
+// Dictionary LZW encode of palette indices.
+function ici_gif_lzw_encode(indices:String,min_code:long long) :String { let clear=1<<min_code; let eoi=clear+1;
+// Open-addressing table keyed by (prefix<<8)|suffix.
+let table_key=Vector<long long>(); let table_val=Vector<long long>(); for i in range(0,8192) {
+table_key.push(-1); table_val.push(-1); } let out=String(); let acc:long long=0; let nbits:long long=0;
+let next_code=eoi+1; let code_size=min_code+1;
+// Emit clear first.
+acc=acc|(clear<<nbits); nbits=nbits+code_size; while nbits>=8 { out.append_byte((unsigned char)(acc%256));
+acc=acc>>8; nbits=nbits-8; } let prefix:long long=-1; for i in range(0,indices.length()) {
+let suffix=((long long)indices.byte_at(i)); if prefix<0 { prefix=suffix; continue; } let key=(prefix<<8)|suffix;
+let slot=(key*2654435761)%8192; if slot<0 {slot=0-slot;} let found:long long=-1; while table_key.at(slot)>=0 {
+if table_key.at(slot)==key { found=table_val.at(slot); break; } slot=(slot+1)%8192; } if found>=0 {
+prefix=found; continue; }
+// Emit prefix, then add (prefix,suffix).
+acc=acc|(prefix<<nbits); nbits=nbits+code_size; while nbits>=8 { out.append_byte((unsigned char)(acc%256));
+acc=acc>>8; nbits=nbits-8; } if next_code<4096 { table_key.set(slot,key); table_val.set(slot,next_code);
+next_code=next_code+1;
+// Encoder is one entry ahead of the decoder: grow when the next assignable code no longer
+// fits, mirroring ici_gif_lzw's growth point.
+if next_code-1==(1<<code_size) && code_size<12 { code_size=code_size+1; } }else {
+// Dictionary full: emit clear, reset.
+acc=acc|(clear<<nbits); nbits=nbits+code_size; while nbits>=8 { out.append_byte((unsigned char)(acc%256));
+acc=acc>>8; nbits=nbits-8; } for j in range(0,8192) {table_key.set(j,-1);} next_code=eoi+1;
+code_size=min_code+1; } prefix=suffix; } if prefix>=0 { acc=acc|(prefix<<nbits); nbits=nbits+code_size;
+while nbits>=8 { out.append_byte((unsigned char)(acc%256)); acc=acc>>8; nbits=nbits-8; } } acc=acc|(eoi<<nbits);
+nbits=nbits+code_size; while nbits>0 { out.append_byte((unsigned char)(acc%256)); acc=acc>>8; nbits=nbits-8; }
+return move out; } function gif_encode_rgba(width:long long,height:long long, rgba:String):Result<String,int> {
+let dim_err=ici_check_dims(width,height); if dim_err!=0 { return Result<String,int>.err((int)dim_err); }
+if rgba.length()!=width*height*4 { return Result<String,int>.err(1); }
+// Exact palette; transparent slot first if needed.
+let palette=String(); let indices=String(); indices.reserve(width*height); let trans_index:long long=-1;
+for i in range(0,width*height) { if ((long long)rgba.byte_at(i*4+3))<128 { trans_index=0; break; } }
+if trans_index==0 { palette.append_byte(0); palette.append_byte(0); palette.append_byte(0); }
+for i in range(0,width*height) { if ((long long)rgba.byte_at(i*4+3))<128 { indices.append_byte(0); continue; }
+let r=((long long)rgba.byte_at(i*4)); let g=((long long)rgba.byte_at(i*4+1));
+let b=((long long)rgba.byte_at(i*4+2)); let found:long long=-1; for p in range(0,palette.length()/3) {
+if ((long long)palette.byte_at(p*3))==r && ((long long)palette.byte_at(p*3+1))==g
+&& ((long long)palette.byte_at(p*3+2))==b { found=p; break; } } if found<0 { if palette.length()/3>=256 {
+return Result<String,int>.err(3); } found=palette.length()/3; palette.append_byte((unsigned char)r);
+palette.append_byte((unsigned char)g); palette.append_byte((unsigned char)b); }
+indices.append_byte((unsigned char)found); } let colors=palette.length()/3; let pal_bits:long long=1;
+while (1<<pal_bits)<colors {pal_bits=pal_bits+1;} let pal_size=1<<pal_bits; while palette.length()<pal_size*3 {
+palette.append_byte(0); } let min_code=pal_bits; if min_code<2 {min_code=2;}
+let comp=ici_gif_lzw_encode(move indices,min_code); let out=IciOut(); out.append("GIF89a"); out.put_le16(width);
+out.put_le16(height); out.byte((240|(pal_bits-1))); out.byte(0); out.byte(0); out.append_owned(move palette);
+if trans_index==0 { out.byte(33); out.byte(249); out.byte(4); out.byte(1); out.put_le16(0); out.byte(0);
+out.byte(0); } out.byte(44); out.put_le16(0); out.put_le16(0); out.put_le16(width); out.put_le16(height);
+out.byte(0); out.byte(min_code); let pos:long long=0; while pos<comp.length() { let take=comp.length()-pos;
+if take>255 {take=255;} out.byte(take); out.append_owned(comp.substring(pos,pos+take)); pos=pos+take; }
+out.byte(0); out.byte(59); return Result<String,int>.ok(out.take()); }
+// ---------------- BMP ----------------
+function bmp_decode(raw:String):Result<RgbaImage,int> { let data=IciReader(move raw); let n=data.length();
+if n<18 || data.byte(0)!=66 || data.byte(1)!=77 { return Result<RgbaImage,int>.err(1); }
+let data_off=data.le32(10); let dib=data.le32(14); let width:long long=0; let height:long long=0;
+let bpp:long long=0; let top_down=false; let palette=String(); let pal_entry:long long=4; if dib==12 {
+if n<26 {return Result<RgbaImage,int>.err(1);} width=data.le16(18); height=data.le16(20); if data.le16(22)!=1 {
+return Result<RgbaImage,int>.err(1); } bpp=data.le16(24); pal_entry=3; }else { if dib<40 || 14+dib>n {
+return Result<RgbaImage,int>.err(3); } width=data.i32le(18); let raw_h=data.i32le(22); if raw_h<0 {
+top_down=true; height=0-raw_h; }else { height=raw_h; } if data.le16(26)!=1 {
+return Result<RgbaImage,int>.err(1); } bpp=data.le16(28); if data.le32(30)!=0 {
+return Result<RgbaImage,int>.err(3); } } let dim_err=ici_check_dims(width,height); if dim_err!=0 {
+return Result<RgbaImage,int>.err((int)dim_err); } if bpp!=1 && bpp!=4 && bpp!=8 && bpp!=24 && bpp!=32 {
+return Result<RgbaImage,int>.err(3); } if bpp<=8 { let colors=1<<bpp; if dib>=40 { let used=data.le32(46);
+if used>0 && used<colors {colors=used;} } let pal_off=14+dib; if pal_off+colors*pal_entry>n {
+return Result<RgbaImage,int>.err(1); } palette.append_owned(data.substring( pal_off,pal_off+colors*pal_entry));
+} let stride=((bpp*width+31)/32)*4; if data_off<0 || data_off+stride*height>n {
+return Result<RgbaImage,int>.err(1); } let pixels=String(); pixels.reserve(width*height*4);
+for y in range(0,height) { let src_y=height-1-y; if top_down {src_y=y;} let row=data_off+src_y*stride;
+for x in range(0,width) { let r:long long=0; let g:long long=0; let b:long long=0; let a:long long=255;
+if bpp==24 || bpp==32 { let i=row+x*(bpp/8); b=data.byte(i); g=data.byte(i+1); r=data.byte(i+2);
+if bpp==32 {a=data.byte(i+3);} }else { let idx:long long=0; if bpp==8 { idx=data.byte(row+x); } if bpp==4 {
+let byte=data.byte(row+x/2); if x%2==0 {idx=byte>>4;} else {idx=byte&15;} } if bpp==1 {
+let byte=data.byte(row+x/8); idx=(byte>>(7-(x%8)))&1; } if idx*pal_entry+2>=palette.length() {
+return Result<RgbaImage,int>.err(1); } b=((long long)palette.byte_at(idx*pal_entry));
+g=((long long)palette.byte_at(idx*pal_entry+1)); r=((long long)palette.byte_at(idx*pal_entry+2)); }
+pixels.append_byte((unsigned char)r); pixels.append_byte((unsigned char)g);
+pixels.append_byte((unsigned char)b); pixels.append_byte((unsigned char)a); } } return Result<RgbaImage,int>.ok(
+RgbaImage(width,height,move pixels)); }
+// bpp 24 (alpha dropped) or 32 (alpha stored), bottom-up.
+function bmp_encode_rgba(width:long long,height:long long, rgba:String,bpp:long long):Result<String,int> {
+let dim_err=ici_check_dims(width,height); if dim_err!=0 { return Result<String,int>.err((int)dim_err); }
+if rgba.length()!=width*height*4 || (bpp!=24 && bpp!=32) { return Result<String,int>.err(1); }
+let stride=((bpp*width+31)/32)*4; let image_size=stride*height; let out=IciOut(); out.reserve(54+image_size);
+out.append("BM"); out.put_le32(54+image_size); out.put_le32(0); out.put_le32(54); out.put_le32(40);
+out.put_le32(width); out.put_le32(height); out.put_le16(1); out.put_le16(bpp); out.put_le32(0);
+out.put_le32(image_size); out.put_le32(2835); out.put_le32(2835); out.put_le32(0); out.put_le32(0);
+for y in range(0,height) { let src_y=height-1-y; let row_start=out.length(); for x in range(0,width) {
+let i=(src_y*width+x)*4; out.byte(((long long)rgba.byte_at(i+2))); out.byte(((long long)rgba.byte_at(i+1)));
+out.byte(((long long)rgba.byte_at(i))); if bpp==32 {out.byte(((long long)rgba.byte_at(i+3)));} }
+while out.length()-row_start<stride { out.byte(0); } } return Result<String,int>.ok(out.take()); }
+// ---------------- JPEG ----------------
+class JpegInfo { public let width:long long; public let height:long long; public let components:long long;
+public let precision:long long; public let sof:long long; public let progressive:bool;
+public let restart_interval:long long; public constructor(width:long long,height:long long,
+components:long long,precision:long long, sof:long long,progressive:bool, restart_interval:long long) {
+self.width=width; self.height=height; self.components=components; self.precision=precision; self.sof=sof;
+self.progressive=progressive; self.restart_interval=restart_interval; } }
+function ici_vec_fill(n:long long,v:long long) :Vector<long long> { let out=Vector<long long>();
+for i in range(0,n) {out.push(v);} return move out; } function ici_jpeg_zigzag():Vector<long long> {
+return [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5, 12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,
+35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51, 58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]; }
+// cos(k*pi/16) for any k>=0, table + symmetry.
+function ici_jpeg_cos(k:long long):double { let t=[1.0,0.9807852804032304,0.9238795325112867,
+0.8314696123025452,0.7071067811865476, 0.5555702330196022,0.3826834323650898, 0.19509032201612825,0.0];
+let r=k%32; if r<=8 {return t.at(r);} if r<16 {return 0.0-t.at(16-r);} if r==16 {return -1.0;}
+if r<24 {return 0.0-t.at(r-16);} return t.at(32-r); } class IciJpeg { private let data:IciReader;
+private let width:long long; private let height:long long; private let precision:long long;
+private let sof:long long; private let components:long long; private let restart:long long;
+private let adobe:long long; private let scan_ns:long long; private let scan_pos:long long;
+private let quant:Vector<long long>; private let quant_set:Vector<long long>; private let huff_sym:String;
+private let huff_off:Vector<long long>; private let huff_min:Vector<long long>;
+private let huff_max:Vector<long long>; private let huff_val:Vector<long long>;
+private let comp_id:Vector<long long>; private let comp_h:Vector<long long>;
+private let comp_v:Vector<long long>; private let comp_tq:Vector<long long>;
+private let comp_dc:Vector<long long>; private let comp_ac:Vector<long long>;
+private let comp_pred:Vector<long long>; private let plane_w:Vector<long long>;
+private let plane_h:Vector<long long>; private let plane_off:Vector<long long>; private let planes:String;
+private let pos:long long; private let acc:long long; private let nbits:long long; private let marker:long long;
+public constructor(raw:String) { self.data=IciReader(move raw); self.width=0; self.height=0; self.precision=0;
+self.sof=-1; self.components=0; self.restart=0; self.adobe=-1; self.scan_ns=0; self.scan_pos=-1;
+self.quant=ici_vec_fill(256,0); self.quant_set=ici_vec_fill(4,0); self.huff_sym=String();
+self.huff_off=ici_vec_fill(8,-1); self.huff_min=ici_vec_fill(128,0); self.huff_max=ici_vec_fill(128,-1);
+self.huff_val=ici_vec_fill(128,0); self.comp_id=Vector<long long>(); self.comp_h=Vector<long long>();
+self.comp_v=Vector<long long>(); self.comp_tq=Vector<long long>(); self.comp_dc=Vector<long long>();
+self.comp_ac=Vector<long long>(); self.comp_pred=Vector<long long>(); self.plane_w=Vector<long long>();
+self.plane_h=Vector<long long>(); self.plane_off=Vector<long long>(); self.planes=String(); self.pos=0;
+self.acc=0; self.nbits=0; self.marker=-1; } private function is_sof(m:long long):bool {
+return m==192 || m==193 || m==194 || m==195 || m==197 || m==198 || m==199 || m==201
+|| m==202 || m==203 || m==205 || m==206 || m==207; } public function parse_headers():Result<JpegInfo,int> {
+let n=self.data.length(); if n<4 || self.data.byte(0)!=255 || self.data.byte(1)!=216 {
+return Result<JpegInfo,int>.err(1); } let pos:long long=2; while pos+1<n { if self.data.byte(pos)!=255 {
+return Result<JpegInfo,int>.err(1); } while pos<n && self.data.byte(pos)==255 { pos=pos+1; }
+if pos>=n {return Result<JpegInfo,int>.err(1);} let m=self.data.byte(pos); pos=pos+1; if m==217 || m==1 {break;}
+if m>=208 && m<=215 { return Result<JpegInfo,int>.err(1); } if pos+2>n {return Result<JpegInfo,int>.err(1);}
+let seg_len=self.data.be16(pos); if seg_len<2 || pos+seg_len>n { return Result<JpegInfo,int>.err(1); }
+let seg=pos+2; let seg_end=pos+seg_len; if m==219 { let q=seg; while q<seg_end { let pq=self.data.byte(q)>>4;
+let tq=self.data.byte(q)&15; q=q+1; if tq>3 || (pq!=0 && pq!=1) { return Result<JpegInfo,int>.err(1); }
+let zig=ici_jpeg_zigzag(); for k in range(0,64) { let v:long long=0; if pq==0 { if q>=seg_end {
+return Result<JpegInfo,int> .err(1); } v=self.data.byte(q); q=q+1; }else { if q+2>seg_end {
+return Result<JpegInfo,int> .err(1); } v=self.data.be16(q); q=q+2; } self.quant.set( tq*64+zig.at(k),v); }
+self.quant_set.set(tq,1); } } if m==196 { let q=seg; while q<seg_end { let tc=self.data.byte(q)>>4;
+let th=self.data.byte(q)&15; q=q+1; if tc>1 || th>3 || q+16>seg_end { return Result<JpegInfo,int>.err(1); }
+let table=tc*4+th; let total:long long=0; for k in range(0,16) { total=total+self.data.byte(q+k); }
+if q+16+total>seg_end || total>256 { return Result<JpegInfo,int>.err(1); } self.huff_off.set(
+table,self.huff_sym.length()); for k in range(0,total) { self.huff_sym.append_byte( (unsigned char)
+self.data.byte(q+16+k)); } let code:long long=0; let idx:long long=0; for l in range(0,16) {
+let count=self.data.byte(q+l); if count>0 { self.huff_min.set( table*16+l,code); self.huff_val.set(
+table*16+l,idx); self.huff_max.set( table*16+l,code+count-1); idx=idx+count; }else {
+self.huff_max.set(table*16+l,-1); } code=(code+count)<<1; } q=q+16+total; } } if m==221 { if seg_len<4 {
+return Result<JpegInfo,int>.err(1); } self.restart=self.data.be16(seg); } if m==238 && seg_len>=14 {
+let tag=self.data.substring(seg,seg+5); if tag.equals_text("Adobe") { self.adobe=self.data.byte(seg+11); } }
+if self.is_sof(m) { if seg_len<8 { return Result<JpegInfo,int>.err(1); } self.sof=m;
+self.precision=self.data.byte(seg); self.height=self.data.be16(seg+1); self.width=self.data.be16(seg+3);
+self.components=self.data.byte(seg+5); if self.components<1 || self.components>4
+|| seg+6+self.components*3>seg_end { return Result<JpegInfo,int>.err(1); } self.comp_id.clear();
+self.comp_h.clear(); self.comp_v.clear(); self.comp_tq.clear(); self.comp_dc.clear(); self.comp_ac.clear();
+self.comp_pred.clear(); for c in range(0,self.components) { let at=seg+6+c*3;
+self.comp_id.push(self.data.byte(at)); self.comp_h.push( self.data.byte(at+1)>>4); self.comp_v.push(
+self.data.byte(at+1)&15); self.comp_tq.push(self.data.byte(at+2)); self.comp_dc.push(-1); self.comp_ac.push(-1);
+self.comp_pred.push(0); } } if m==218 { if seg_len<6 { return Result<JpegInfo,int>.err(1); }
+self.scan_ns=self.data.byte(seg); if seg+1+self.scan_ns*2+3>seg_end { return Result<JpegInfo,int>.err(1); }
+for s in range(0,self.scan_ns) { let cid=self.data.byte(seg+1+s*2); let tt=self.data.byte(seg+2+s*2);
+for c in range(0,self.components) { if self.comp_id.at(c)==cid { self.comp_dc.set(c,tt>>4);
+self.comp_ac.set(c,tt&15); } } } self.scan_pos=seg_end; break; } pos=seg_end; } if self.sof<0 {
+return Result<JpegInfo,int>.err(1); } return Result<JpegInfo,int>.ok(JpegInfo(
+self.width,self.height,self.components, self.precision,self.sof,self.sof==194, self.restart)); }
+// Next entropy byte, -1 at a marker/end (marker set).
+private function entropy_byte():long long { let n=self.data.length(); if self.pos>=n {return -1;}
+let b=self.data.byte(self.pos); self.pos=self.pos+1; if b!=255 {return b;}
+while self.pos<n && self.data.byte(self.pos)==255 { self.pos=self.pos+1; } if self.pos>=n {return -1;}
+let next=self.data.byte(self.pos); self.pos=self.pos+1; if next==0 {return 255;} self.marker=next; return -1; }
+private function fill(need:long long):bool { while self.nbits<need { let b=self.entropy_byte();
+if b<0 {return false;} self.acc=(self.acc<<8)|b; self.nbits=self.nbits+8; } return true; }
+private function read_bits(count:long long) :Result<long long,int> {
+if count==0 {return Result<long long,int>.ok(0);} if !self.fill(count) { return Result<long long,int>.err(1); }
+let shift=self.nbits-count; let v=(self.acc>>shift)&((1<<count)-1); self.nbits=shift; if shift==0 {self.acc=0;}
+else {self.acc=self.acc&((1<<shift)-1);} return Result<long long,int>.ok(v); }
+private function huff_decode(table:long long) :Result<long long,int> { if self.huff_off.at(table)<0 {
+return Result<long long,int>.err(3); } let code:long long=0; for l in range(0,16) { let bit_r=self.read_bits(1);
+if bit_r.is_err() { return Result<long long,int>.err(1); } code=(code<<1)|bit_r.unwrap();
+let max_code=self.huff_max.at(table*16+l); if max_code>=0 && code<=max_code {
+let idx=self.huff_val.at(table*16+l) +(code-self.huff_min.at(table*16+l));
+let sym=(long long)self.huff_sym.byte_at( self.huff_off.at(table)+idx); return Result<long long,int>.ok(sym); }
+} return Result<long long,int>.err(1); } private function receive_extend(count:long long)
+:Result<long long,int> { if count==0 {return Result<long long,int>.ok(0);}
+if count>16 {return Result<long long,int>.err(1);} let v_r=self.read_bits(count); if v_r.is_err() {
+return Result<long long,int>.err(1); } let v=v_r.unwrap(); if v<(1<<(count-1)) { v=v-((1<<count)-1); }
+return Result<long long,int>.ok(v); } private function decode_block(comp:long long,
+bx:long long,by:long long):Result<long long,int> { let coef=Vector<long long>();
+for i in range(0,64) {coef.push(0);} let tq=self.comp_tq.at(comp);
+let cat_r=self.huff_decode(self.comp_dc.at(comp)); if cat_r.is_err() { return Result<long long,int>.err(
+cat_r.unwrap_err()); } let diff_r=self.receive_extend(cat_r.unwrap()); if diff_r.is_err() {
+return Result<long long,int>.err(1); } self.comp_pred.set(comp, self.comp_pred.at(comp)+diff_r.unwrap());
+coef.set(0,self.comp_pred.at(comp) *self.quant.at(tq*64)); let zig=ici_jpeg_zigzag(); let k:long long=1;
+while k<64 { let rs_r=self.huff_decode( 4+self.comp_ac.at(comp)); if rs_r.is_err() {
+return Result<long long,int>.err( rs_r.unwrap_err()); } let rs=rs_r.unwrap(); let run=rs>>4; let size=rs&15;
+if size==0 { if run!=15 {break;} k=k+16; continue; } k=k+run; if k>=64 { return Result<long long,int>.err(1); }
+let v_r=self.receive_extend(size); if v_r.is_err() { return Result<long long,int>.err(1); } let at=zig.at(k);
+coef.set(at,v_r.unwrap() *self.quant.at(tq*64+at)); k=k+1; }
+// Float IDCT, separable, 0.5 factor per pass.
+let tmp=Vector<double>(); for i in range(0,64) {tmp.push(0.0);} for y in range(0,8) { for x in range(0,8) {
+let sum:double=0.0; for u in range(0,8) { let cu:double=1.0; if u==0 {cu=0.7071067811865476;} sum=sum+cu
+*(double)coef.at(y*8+u) *ici_jpeg_cos((2*x+1)*u); } tmp.set(y*8+x,sum*0.5); } } let pw=self.plane_w.at(comp);
+let base=self.plane_off.at(comp); for y in range(0,8) { for x in range(0,8) { let sum:double=0.0;
+for v in range(0,8) { let cv:double=1.0; if v==0 {cv=0.7071067811865476;} sum=sum+cv*tmp.at(v*8+x)
+*ici_jpeg_cos((2*y+1)*v); } let value=(long long)(sum*0.5+128.5); if sum*0.5+128.0<0.0 {
+value=(long long)(sum*0.5+127.5); } self.planes.set_byte( base+(by*8+y)*pw+bx*8+x,
+(unsigned char)ici_clamp(value)); } } return Result<long long,int>.ok(0); }
+public function decode():Result<RgbaImage,int> { let info_r=self.parse_headers(); if info_r.is_err() {
+return Result<RgbaImage,int>.err( info_r.unwrap_err()); } if self.sof!=192 && self.sof!=193 {
+return Result<RgbaImage,int>.err(3); } if self.precision!=8 || self.scan_pos<0
+|| self.scan_ns!=self.components { return Result<RgbaImage,int>.err(3); }
+if self.components!=1 && self.components!=3 { return Result<RgbaImage,int>.err(3); }
+let dim_err=ici_check_dims(self.width,self.height); if dim_err!=0 {
+return Result<RgbaImage,int>.err((int)dim_err); } let hmax:long long=1; let vmax:long long=1;
+for c in range(0,self.components) { let h=self.comp_h.at(c); let v=self.comp_v.at(c);
+if h<1 || h>4 || v<1 || v>4 || self.comp_tq.at(c)>3 || self.quant_set.at( self.comp_tq.at(c))==0
+|| self.comp_dc.at(c)<0 || self.comp_dc.at(c)>3 || self.comp_ac.at(c)<0 || self.comp_ac.at(c)>3 {
+return Result<RgbaImage,int>.err(3); } if h>hmax {hmax=h;} if v>vmax {vmax=v;} }
+let mcus_x=(self.width+hmax*8-1)/(hmax*8); let mcus_y=(self.height+vmax*8-1)/(vmax*8); let total:long long=0;
+for c in range(0,self.components) { let pw=mcus_x*self.comp_h.at(c)*8; let ph=mcus_y*self.comp_v.at(c)*8;
+self.plane_w.push(pw); self.plane_h.push(ph); self.plane_off.push(total); total=total+pw*ph; }
+if total>536870912 { return Result<RgbaImage,int>.err(2); } self.planes.clear();
+self.planes.append_owned(ici_zeros(total)); self.pos=self.scan_pos; self.acc=0; self.nbits=0; self.marker=-1;
+let mcu_count:long long=0; let total_mcus=mcus_x*mcus_y; for my in range(0,mcus_y) { for mx in range(0,mcus_x) {
+for c in range(0,self.components) { for by in range(0,self.comp_v.at(c)) { for bx in range(
+0,self.comp_h.at(c)) { let r=self.decode_block(c, mx*self.comp_h.at(c)+bx, my*self.comp_v.at(c)+by);
+if r.is_err() { return Result<RgbaImage,int> .err(r.unwrap_err()); } } } } mcu_count=mcu_count+1;
+if self.restart>0 && mcu_count%self.restart==0 && mcu_count<total_mcus { self.acc=0; self.nbits=0;
+let m=self.marker; self.marker=-1; if m<0 {
+// Read FF Dn directly.
+let n=self.data.length(); if self.pos+1>=n || self.data.byte( self.pos)!=255 { return Result<RgbaImage,int>
+.err(1); } while self.pos<n && self.data.byte( self.pos)==255 { self.pos=self.pos+1; } if self.pos>=n {
+return Result<RgbaImage,int> .err(1); } m=self.data.byte(self.pos); self.pos=self.pos+1; } let want=208
++((mcu_count/self.restart-1)%8); if m!=want { return Result<RgbaImage,int>.err(1); }
+for c in range(0,self.components) { self.comp_pred.set(c,0); } } } } let pixels=String();
+pixels.reserve(self.width*self.height*4); for y in range(0,self.height) { for x in range(0,self.width) {
+let s0:long long=0; let s1:long long=0; let s2:long long=0; for c in range(0,self.components) {
+let sx=(x*self.comp_h.at(c))/hmax; let sy=(y*self.comp_v.at(c))/vmax; if sx>=self.plane_w.at(c) {
+sx=self.plane_w.at(c)-1; } if sy>=self.plane_h.at(c) { sy=self.plane_h.at(c)-1; }
+let v=(long long)self.planes.byte_at( self.plane_off.at(c) +sy*self.plane_w.at(c)+sx); if c==0 {s0=v;}
+if c==1 {s1=v;} if c==2 {s2=v;} } let r=s0; let g=s0; let b=s0; if self.components==3 { if self.adobe==0 { r=s0;
+g=s1; b=s2; }else { let cb=(double)(s1-128); let cr=(double)(s2-128); r=ici_clamp((long long)(
+(double)s0+1.402*cr+0.5)); g=ici_clamp((long long)( (double)s0-0.344136*cb -0.714136*cr+0.5));
+b=ici_clamp((long long)( (double)s0+1.772*cb+0.5)); } } pixels.append_byte((unsigned char)r);
+pixels.append_byte((unsigned char)g); pixels.append_byte((unsigned char)b); pixels.append_byte(255); } }
+return Result<RgbaImage,int>.ok(RgbaImage( self.width,self.height,move pixels)); } }
+function jpeg_info(raw:String):Result<JpegInfo,int> { let j=IciJpeg(move raw); return j.parse_headers(); }
+function jpeg_decode(raw:String):Result<RgbaImage,int> { let j=IciJpeg(move raw); return j.decode(); }
+// ---------------- WebP (header parse only) ----------------
+class WebpInfo { public let width:long long; public let height:long long;
+// 0 = VP8 lossy, 1 = VP8L lossless, 2 = VP8X extended.
+public let kind:long long; public let has_alpha:bool; public let has_animation:bool;
+public let frames:long long; public constructor(width:long long,height:long long, kind:long long,has_alpha:bool,
+has_animation:bool,frames:long long) { self.width=width; self.height=height; self.kind=kind;
+self.has_alpha=has_alpha; self.has_animation=has_animation; self.frames=frames; } }
+function webp_info(raw:String):Result<WebpInfo,int> { let data=IciReader(move raw); let n=data.length();
+if n<20 {return Result<WebpInfo,int>.err(1);} let riff=data.substring(0,4); let webp=data.substring(8,12);
+if !riff.equals_text("RIFF") || !webp.equals_text("WEBP") { return Result<WebpInfo,int>.err(1); }
+if data.le32(4)+8>n { return Result<WebpInfo,int>.err(1); } let width:long long=0; let height:long long=0;
+let kind:long long=-1; let has_alpha=false; let has_animation=false; let frames:long long=0;
+let pos:long long=12; while pos+8<=n { let fourcc=data.substring(pos,pos+4); let size=data.le32(pos+4);
+let seg=pos+8; if size<0 || seg+size>n { return Result<WebpInfo,int>.err(1); } if fourcc.equals_text("VP8X") {
+if size<10 {return Result<WebpInfo,int>.err(1);} let flags=data.byte(seg); if (flags&16)!=0 {has_alpha=true;}
+if (flags&2)!=0 {has_animation=true;} width=data.byte(seg+4) |(data.byte(seg+5)<<8) |(data.byte(seg+6)<<16);
+width=width+1; height=data.byte(seg+7) |(data.byte(seg+8)<<8) |(data.byte(seg+9)<<16); height=height+1; kind=2;
+} if fourcc.equals_text("VP8 ") { if size<10 || data.byte(seg+3)!=157 || data.byte(seg+4)!=1
+|| data.byte(seg+5)!=42 { return Result<WebpInfo,int>.err(1); } if kind<0 { kind=0;
+width=data.le16(seg+6)&16383; height=data.le16(seg+8)&16383; } if frames==0 {frames=1;} }
+if fourcc.equals_text("VP8L") { if size<5 || data.byte(seg)!=47 { return Result<WebpInfo,int>.err(1); }
+let vbits=data.le32(seg+1); if (vbits>>29)!=0 { return Result<WebpInfo,int>.err(3); }
+if (vbits&(1<<28))!=0 {has_alpha=true;} if kind<0 { kind=1; width=(vbits&16383)+1; height=((vbits>>14)&16383)+1;
+} if frames==0 {frames=1;} } if fourcc.equals_text("ALPH") {has_alpha=true;} if fourcc.equals_text("ANIM") {
+has_animation=true; } if fourcc.equals_text("ANMF") { has_animation=true; frames=frames+1; }
+pos=seg+size+(size%2); } if kind<0 || width<1 || height<1 { return Result<WebpInfo,int>.err(1); }
+let dim_err=ici_check_dims(width,height); if dim_err!=0 { return Result<WebpInfo,int>.err((int)dim_err); }
+if frames==0 {frames=1;} return Result<WebpInfo,int>.ok(WebpInfo(
+width,height,kind,has_alpha,has_animation,frames)); }
+// Pixel decode is not implemented (labelled): valid headers return err 3, invalid input err 1/2 as above.
+function webp_decode(raw:String):Result<RgbaImage,int> { let info_r=webp_info(move raw); if info_r.is_err() {
+return Result<RgbaImage,int>.err( info_r.unwrap_err()); } return Result<RgbaImage,int>.err(3); }

@@ -1,0 +1,634 @@
+// SPDX-License-Identifier: MIT
+// Runtime helpers for LP64 Linux. Only requested helpers enter the module.
+function emit_text_runtime():void {
+    abi_memcpy();
+    abi_memchr();
+    // Monotonic zeroed chunks keep strings stable and supply the trailing NUL.
+    // Workers get independent allocation cursors and publish blocks atomically.
+    let storage_class="internal global ";
+    if threads_used {storage_class="internal thread_local global ";}
+    emit_ir(join("@text.left = ",storage_class,"i64 0"));
+    emit_ir(join("@text.next = ",storage_class,"ptr null"));
+    emit_ir("@text.empty = internal constant i8 0");
+    emit_ir("@text.head = internal global ptr null");
+    emit_ir("define internal ptr @text.copy(ptr %a, i64 %na, ptr %b, i64 %nb) {");
+    emit_ir("entry:");
+    emit_ir("  %len = add i64 %na, %nb");
+    emit_ir("  %wrap = icmp ult i64 %len, %na");
+    emit_ir("  %size = add i64 %len, 1");
+    emit_ir("  %tail = icmp ugt i64 %len, 9223372036854775798");
+    emit_ir("  %bad = or i1 %wrap, %tail");
+    emit_ir("  br i1 %bad, label %trapsize, label %checkempty");
+    emit_ir("checkempty:");
+    emit_ir("  %zero = icmp eq i64 %len, 0");
+    emit_ir("  br i1 %zero, label %emptyresult, label %reserve");
+    emit_ir("emptyresult:");
+    emit_ir("  ret ptr @text.empty");
+    emit_ir("reserve:");
+    emit_ir("  %left = load i64, ptr @text.left");
+    emit_ir("  %fits = icmp ule i64 %size, %left");
+    emit_ir("  br i1 %fits, label %copy, label %alloc");
+    emit_ir("alloc:");
+    emit_ir("  %large = icmp ugt i64 %size, 1048568");
+    emit_ir("  %cap = select i1 %large, i64 %size, i64 1048568");
+    emit_ir("  %bytes = add i64 %cap, 8");
+    emit_ir(join("  %base = call ptr @",abi_name("calloc"),"(i64 1, i64 %bytes)"));
+    emit_ir("  %failed = icmp eq ptr %base, null");
+    emit_ir("  br i1 %failed, label %trapalloc, label %link");
+    emit_ir("link:");
+    if threads_used {
+        // Publish a completed list link. Only main removes nodes after joins.
+        emit_ir("  %prev = load atomic ptr, ptr @text.head monotonic, align 4");
+        emit_ir("  store ptr %prev, ptr %base");
+        emit_ir("  %pair = cmpxchg ptr @text.head, ptr %prev, ptr %base release monotonic");
+        emit_ir("  %won = extractvalue { ptr, i1 } %pair, 1");
+        emit_ir("  br i1 %won, label %linked, label %link");
+        emit_ir("linked:");
+    }else {
+        emit_ir("  %prev = load ptr, ptr @text.head");
+        emit_ir("  store ptr %prev, ptr %base");
+        emit_ir("  store ptr %base, ptr @text.head");
+    }
+    emit_ir("  %start = getelementptr i8, ptr %base, i64 8");
+    emit_ir("  br i1 %large, label %fill, label %install");
+    emit_ir("install:");
+    emit_ir("  store ptr %start, ptr @text.next");
+    emit_ir("  store i64 %cap, ptr @text.left");
+    emit_ir("  br label %copy");
+    emit_ir("copy:");
+    emit_ir("  %chunk = load ptr, ptr @text.next");
+    emit_ir("  %available = load i64, ptr @text.left");
+    emit_ir("  %remain = sub i64 %available, %size");
+    emit_ir("  %next = getelementptr i8, ptr %chunk, i64 %size");
+    emit_ir("  store ptr %next, ptr @text.next");
+    emit_ir("  store i64 %remain, ptr @text.left");
+    emit_ir("  br label %fill");
+    emit_ir("fill:");
+    if threads_used {emit_ir("  %data = phi ptr [%chunk, %copy], [%start, %linked]");}
+    else {emit_ir("  %data = phi ptr [%chunk, %copy], [%start, %link]");}
+    emit_ir(join("  call ptr @",abi_name("memcpy"),"(ptr %data, ptr %a, i64 %na)"));
+    emit_ir("  %empty = icmp eq i64 %nb, 0");
+    emit_ir("  br i1 %empty, label %done, label %second");
+    emit_ir("second:");
+    emit_ir("  %other = getelementptr i8, ptr %data, i64 %na");
+    emit_ir(join("  call ptr @",abi_name("memcpy"),"(ptr %other, ptr %b, i64 %nb)"));
+    emit_ir("  br label %done");
+    emit_ir("done:");
+    emit_ir("  ret ptr %data");
+    emit_ir("trapsize:");
+    panic_call_runtime("text size overflow","text.copy");
+    emit_ir("trapalloc:");
+    panic_call_runtime("allocation failure","text.copy");
+    emit_ir("}");
+    panic_register_symbol("text.copy","text.copy");
+    panic_register_symbol("text.release","text.release");
+    emit_ir("define internal void @text.release() {");
+    emit_ir("entry:");
+    emit_ir("  br label %next");
+    emit_ir("next:");
+    emit_ir("  %p = load ptr, ptr @text.head");
+    emit_ir("  %done = icmp eq ptr %p, null");
+    emit_ir("  br i1 %done, label %exit, label %pop");
+    emit_ir("pop:");
+    emit_ir("  %prev = load ptr, ptr %p");
+    emit_ir("  store ptr %prev, ptr @text.head");
+    emit_ir(join("  call void @",heap_symbol("free"),"(ptr %p)"));
+    emit_ir("  br label %next");
+    emit_ir("exit:");
+    emit_ir("  ret void");
+    emit_ir("}");
+}
+function emit_file_runtime():void {
+    emit_ir("declare ptr @fopen(ptr,ptr)");
+    emit_ir("declare i32 @ferror(ptr)");
+    emit_ir("declare i32 @fclose(ptr)");
+    abi_fread();
+    abi_fwrite();
+    emit_ir("@file.rb = private constant [3 x i8] c\"rb\\00\"");
+    emit_ir("@file.wb = private constant [3 x i8] c\"wb\\00\"");
+    panic_register_symbol("file.transfer","file.transfer");
+    emit_ir("define internal i64 @file.transfer(ptr %path, ptr %buf, i64 %len, i1 %write) {");
+    emit_ir("entry:");
+    emit_ir("  %mode = select i1 %write, ptr @file.wb, ptr @file.rb");
+    emit_ir("  %file = call ptr @fopen(ptr %path, ptr %mode)");
+    emit_ir("  %null = icmp eq ptr %file, null");
+    emit_ir("  br i1 %null, label %failed, label %opened");
+    emit_ir("failed:");
+    emit_ir("  ret i64 -1");
+    emit_ir("opened:");
+    emit_ir("  br i1 %write, label %save, label %load");
+    emit_ir("save:");
+    emit_ir(join("  %w = call i64 @",abi_name("fwrite"),"(ptr %buf,i64 1,i64 %len,ptr %file)"));
+    emit_ir("  br label %end");
+    emit_ir("load:");
+    emit_ir(join("  %r = call i64 @",abi_name("fread"),"(ptr %buf,i64 1,i64 %len,ptr %file)"));
+    emit_ir("  br label %end");
+    emit_ir("end:");
+    emit_ir("  %n = phi i64 [%w, %save], [%r, %load]");
+    emit_ir("  %err = call i32 @ferror(ptr %file)");
+    emit_ir("  %close = call i32 @fclose(ptr %file)");
+    emit_ir("  %bad = icmp ne i32 %err, 0");
+    emit_ir("  %short = icmp ne i64 %n, %len");
+    emit_ir("  %partial = and i1 %write, %short");
+    emit_ir("  %io = or i1 %bad, %partial");
+    emit_ir("  %lost = icmp ne i32 %close, 0");
+    emit_ir("  %result = select i1 %io, i64 -2, i64 %n");
+    emit_ir("  %final = select i1 %lost, i64 -3, i64 %result");
+    emit_ir("  ret i64 %final");
+    emit_ir("}");
+}
+
+// Keep internal counts wide. At the ARMv7 C ABI boundary reject
+// narrowing overflow before calling libc and widen returned sizes.
+// 32-bit-pointer ABI flag (armv7 and wasm32; see select_target).
+// Item 19 embedded (workstream A): arm32 now also covers the
+// tiny freestanding targets (avr/msp430/cortex-m) as the
+// "not a 64-bit-pointer target" flag (long/size handling in
+// hosted decls); ptr16 marks the 16-bit-pointer subset
+// (avr/msp430) whose size_t/uintptr_t/ptrdiff_t are 16-bit,
+// and tiny_target marks all three freestanding-only targets.
+static let arm32:bool=false;
+static let ptr16:bool=false;
+static let tiny_target:bool=false;
+static let custom_heap:bool=false;
+function heap_symbol(name:string):string {
+    if custom_heap {return concat("nix_rt_",name);}
+    return name;
+}
+function abi_name(name:string):string {
+    if arm32 {return concat("abi.",name);}
+    if name=="calloc" || name=="realloc" {return heap_symbol(name);}
+    return name;
+}
+function abi_calloc():void {
+    if !arm32 {emit_ir(join("declare ptr @",heap_symbol("calloc"),"(i64,i64)"));return;}
+    emit_ir(join("declare ptr @",heap_symbol("calloc"),"(i32,i32)"));
+    emit_ir("define internal ptr @abi.calloc(i64 %a0, i64 %a1) {");
+    emit_ir("entry:");
+    emit_ir("  %bad0 = icmp ugt i64 %a0, 2147483647");
+    emit_ir("  br i1 %bad0, label %trap, label %fit0");
+    emit_ir("fit0:");
+    emit_ir("  %n0 = trunc i64 %a0 to i32");
+    emit_ir("  %bad1 = icmp ugt i64 %a1, 2147483647");
+    emit_ir("  br i1 %bad1, label %trap, label %fit1");
+    emit_ir("fit1:");
+    emit_ir("  %n1 = trunc i64 %a1 to i32");
+    emit_ir(join("  %r = call ptr @",heap_symbol("calloc"),"(i32 %n0, i32 %n1)"));
+    emit_ir("  ret ptr %r");
+    emit_ir("trap:");
+    panic_call_runtime("runtime argument out of range","abi");
+    emit_ir("}");
+}
+function abi_realloc():void {
+    if !arm32 {emit_ir(join("declare ptr @",heap_symbol("realloc"),"(ptr,i64)"));return;}
+    emit_ir(join("declare ptr @",heap_symbol("realloc"),"(ptr,i32)"));
+    emit_ir("define internal ptr @abi.realloc(ptr %a0, i64 %a1) {");
+    emit_ir("entry:");
+    emit_ir("  %bad1 = icmp ugt i64 %a1, 2147483647");
+    emit_ir("  br i1 %bad1, label %trap, label %fit1");
+    emit_ir("fit1:");
+    emit_ir("  %n1 = trunc i64 %a1 to i32");
+    emit_ir(join("  %r = call ptr @",heap_symbol("realloc"),"(ptr %a0, i32 %n1)"));
+    emit_ir("  ret ptr %r");
+    emit_ir("trap:");
+    panic_call_runtime("runtime argument out of range","abi");
+    emit_ir("}");
+}
+function abi_strlen():void {
+    if !arm32 {emit_ir("declare i64 @strlen(ptr)");return;}
+    emit_ir("declare i32 @strlen(ptr)");
+    emit_ir("define internal i64 @abi.strlen(ptr %a0) {");
+    emit_ir("entry:");
+    emit_ir("  %r = call i32 @strlen(ptr %a0)");
+    emit_ir("  %wide = zext i32 %r to i64");
+    emit_ir("  ret i64 %wide");
+    emit_ir("}");
+}
+function abi_memcpy():void {
+    if !arm32 {emit_ir("declare ptr @memcpy(ptr,ptr,i64)");return;}
+    emit_ir("declare ptr @memcpy(ptr,ptr,i32)");
+    emit_ir("define internal ptr @abi.memcpy(ptr %a0, ptr %a1, i64 %a2) {");
+    emit_ir("entry:");
+    emit_ir("  %bad2 = icmp ugt i64 %a2, 4294967295");
+    emit_ir("  br i1 %bad2, label %trap, label %fit2");
+    emit_ir("fit2:");
+    emit_ir("  %n2 = trunc i64 %a2 to i32");
+    emit_ir("  %r = call ptr @memcpy(ptr %a0, ptr %a1, i32 %n2)");
+    emit_ir("  ret ptr %r");
+    emit_ir("trap:");
+    panic_call_runtime("runtime argument out of range","abi");
+    emit_ir("}");
+}
+function abi_memchr():void {
+    if !arm32 {emit_ir("declare ptr @memchr(ptr,i32,i64)");return;}
+    emit_ir("declare ptr @memchr(ptr,i32,i32)");
+    emit_ir("define internal ptr @abi.memchr(ptr %a0, i32 %a1, i64 %a2) {");
+    emit_ir("entry:");
+    emit_ir("  %bad2 = icmp ugt i64 %a2, 4294967295");
+    emit_ir("  br i1 %bad2, label %trap, label %fit2");
+    emit_ir("fit2:");
+    emit_ir("  %n2 = trunc i64 %a2 to i32");
+    emit_ir("  %r = call ptr @memchr(ptr %a0, i32 %a1, i32 %n2)");
+    emit_ir("  ret ptr %r");
+    emit_ir("trap:");
+    panic_call_runtime("runtime argument out of range","abi");
+    emit_ir("}");
+}
+function abi_fread():void {
+    if !arm32 {emit_ir("declare i64 @fread(ptr,i64,i64,ptr)");return;}
+    emit_ir("declare i32 @fread(ptr,i32,i32,ptr)");
+    emit_ir("define internal i64 @abi.fread(ptr %a0, i64 %a1, i64 %a2, ptr %a3) {");
+    emit_ir("entry:");
+    emit_ir("  %bad1 = icmp ugt i64 %a1, 4294967295");
+    emit_ir("  br i1 %bad1, label %trap, label %fit1");
+    emit_ir("fit1:");
+    emit_ir("  %n1 = trunc i64 %a1 to i32");
+    emit_ir("  %bad2 = icmp ugt i64 %a2, 4294967295");
+    emit_ir("  br i1 %bad2, label %trap, label %fit2");
+    emit_ir("fit2:");
+    emit_ir("  %n2 = trunc i64 %a2 to i32");
+    emit_ir("  %r = call i32 @fread(ptr %a0, i32 %n1, i32 %n2, ptr %a3)");
+    emit_ir("  %wide = zext i32 %r to i64");
+    emit_ir("  ret i64 %wide");
+    emit_ir("trap:");
+    panic_call_runtime("runtime argument out of range","abi");
+    emit_ir("}");
+}
+function abi_fwrite():void {
+    if !arm32 {emit_ir("declare i64 @fwrite(ptr,i64,i64,ptr)");return;}
+    emit_ir("declare i32 @fwrite(ptr,i32,i32,ptr)");
+    emit_ir("define internal i64 @abi.fwrite(ptr %a0, i64 %a1, i64 %a2, ptr %a3) {");
+    emit_ir("entry:");
+    emit_ir("  %bad1 = icmp ugt i64 %a1, 4294967295");
+    emit_ir("  br i1 %bad1, label %trap, label %fit1");
+    emit_ir("fit1:");
+    emit_ir("  %n1 = trunc i64 %a1 to i32");
+    emit_ir("  %bad2 = icmp ugt i64 %a2, 4294967295");
+    emit_ir("  br i1 %bad2, label %trap, label %fit2");
+    emit_ir("fit2:");
+    emit_ir("  %n2 = trunc i64 %a2 to i32");
+    emit_ir("  %r = call i32 @fwrite(ptr %a0, i32 %n1, i32 %n2, ptr %a3)");
+    emit_ir("  %wide = zext i32 %r to i64");
+    emit_ir("  ret i64 %wide");
+    emit_ir("trap:");
+    panic_call_runtime("runtime argument out of range","abi");
+    emit_ir("}");
+}
+
+// Panic runtime (0.80), emitted once at the end of compile()
+// only when a panic site exists, so panic-free programs keep
+// byte-identical IR. Hosted: print to stderr, optional task
+// context (weak seam symbols, present only when the async
+// runtime is linked), optional nix_panic_handler hook, optional
+// backtrace symbolized against the embedded symbol table
+// (@nix.panic.symbols, so internal/stripped functions still
+// name), then _Exit(101). NIX_BACKTRACE=0 disables, =full
+// shows up to 64 frames with addresses including this runtime,
+// anything else (including unset) shows up to 16 caller frames.
+// Freestanding: call the hook if defined/linked, then trap
+// (halt); no hosted assumptions. Reentrant panic traps.
+function panic_const(name:string,text:string):void {
+    emit_ir(join(join("@nix.panic.",name," = private constant ["),
+        join(number((long long)len(text)+1)," x i8] c\"",
+        join(panic_escape(text),"\\00\"","")),""));
+}
+function panic_fields():void {
+    emit_ir("  %rp = getelementptr {ptr,ptr,i64,i64,ptr}, ptr %site, i32 0, i32 0");
+    emit_ir("  %reason = load ptr, ptr %rp");
+    emit_ir("  %fp = getelementptr {ptr,ptr,i64,i64,ptr}, ptr %site, i32 0, i32 1");
+    emit_ir("  %file = load ptr, ptr %fp");
+    emit_ir("  %lp = getelementptr {ptr,ptr,i64,i64,ptr}, ptr %site, i32 0, i32 2");
+    emit_ir("  %line = load i64, ptr %lp");
+    emit_ir("  %cp = getelementptr {ptr,ptr,i64,i64,ptr}, ptr %site, i32 0, i32 3");
+    emit_ir("  %col = load i64, ptr %cp");
+    emit_ir("  %np = getelementptr {ptr,ptr,i64,i64,ptr}, ptr %site, i32 0, i32 4");
+    emit_ir("  %func = load ptr, ptr %np");
+}
+function emit_panic_runtime():void {
+    if !panic_used {return;}
+    let windows=starts_with(target_triple,"x86_64-pc-windows");
+    let macos=starts_with(target_triple,"x86_64-apple") ||
+        starts_with(target_triple,"arm64-apple");
+    // wasm32: no weak-symbol backtrace/task seam (an undefined
+    // weak would become a host import the WASI/browser host
+    // cannot satisfy); panic prints the message, reports the
+    // backtrace unavailable, and _Exit(101) via proc_exit.
+    let wasm=starts_with(target_triple,"wasm32");
+    if !panic_hook_defined {
+        // Weak default hook: a strong definition in another
+        // unit overrides it at link time, and freestanding
+        // objects keep zero undefined symbols.
+        emit_ir("define weak void @nix_panic_handler(ptr,ptr,i64,i64,ptr,ptr) nounwind { ret void }");
+    }
+    if freestanding {
+        emit_ir("define internal void @nix.panic(ptr %site, ptr %msg) noreturn nounwind {");
+        emit_ir("entry:");
+        panic_fields();
+        emit_ir("  call void @nix_panic_handler(ptr %reason, ptr %file, i64 %line, i64 %col, ptr %func, ptr %msg)");
+        emit_ir("  call void @llvm.trap()");
+        emit_ir("  unreachable");
+        emit_ir("}");
+        return;
+    }
+    panic_const("head","panic: ");
+    panic_const("colon",": ");
+    panic_const("nl","\n");
+    panic_const("atfmt","  at %s:%lld:%lld in %s\n");
+    panic_const("atrt","  at %s in %s\n");
+    panic_const("taskfmt","  task: %lld");
+    panic_const("taskname"," (%s)");
+    panic_const("envname","NIX_BACKTRACE");
+    panic_const("bthead","stack backtrace:\n");
+    panic_const("btunavail","stack backtrace: unavailable on this target\n");
+    panic_const("framefmt","  %lld: %s (+0x%llx)\n");
+    panic_const("framefull","  %lld: %s (+0x%llx) [%p]\n");
+    panic_const("frameunk","  %lld: <unknown> [%p]\n");
+    panic_const("trunc","  ... (set NIX_BACKTRACE=full for more)\n");
+    panic_const("truncfull","  ... (truncated at 64 frames)\n");
+    panic_const("unknown","<unknown>");
+    emit_ir("@nix.panic.active = internal global i32 0");
+    if !print_used && !fmt_used {
+        emit_ir("declare i32 @fputs(ptr,ptr)");
+        emit_ir("declare i32 @fprintf(ptr,ptr,...)");
+        emit_ir("declare i32 @fflush(ptr)");
+        if windows {emit_ir("declare ptr @__acrt_iob_func(i32)");}
+        else {if macos {emit_ir("@__stderrp = external global ptr");}
+        else {emit_ir("@stderr = external global ptr");}}
+    }
+    emit_ir("declare ptr @getenv(ptr)");
+    if windows {emit_ir("declare void @_exit(i32) noreturn");}
+    else {emit_ir("declare void @_Exit(i32) noreturn");}
+    if !windows && !wasm {
+        emit_ir("declare extern_weak i32 @backtrace(ptr,i32)");
+        emit_ir("declare extern_weak i64 @nx2_panic_task_id()");
+        emit_ir("declare extern_weak ptr @nx2_panic_task_name()");
+    }
+    emit_ir("define internal void @nix.panic(ptr %site, ptr %msg) noreturn {");
+    emit_ir("entry:");
+    emit_ir("  %buf = alloca [64 x ptr]");
+    emit_ir("  %mode = alloca i32");
+    emit_ir("  %count = alloca i64");
+    emit_ir("  %start = alloca i64");
+    emit_ir("  %limit = alloca i64");
+    emit_ir("  %index = alloca i64");
+    emit_ir("  %symindex = alloca i64");
+    emit_ir("  %bestaddr = alloca i64");
+    emit_ir("  %bestname = alloca ptr");
+    emit_ir("  %old = atomicrmw xchg ptr @nix.panic.active, i32 1 seq_cst");
+    emit_ir("  %again = icmp ne i32 %old, 0");
+    emit_ir("  br i1 %again, label %reentry, label %report");
+    emit_ir("reentry:");
+    emit_ir("  call void @llvm.trap()");
+    emit_ir("  unreachable");
+    emit_ir("report:");
+    if windows {
+        emit_ir("  %err = call ptr @__acrt_iob_func(i32 2)");
+    }else {if macos {
+        emit_ir("  %err = load ptr, ptr @__stderrp");
+    }else {
+        emit_ir("  %err = load ptr, ptr @stderr");
+    }}
+    panic_fields();
+    emit_ir("  call i32 @fputs(ptr @nix.panic.head, ptr %err)");
+    emit_ir("  %r0 = load i8, ptr %reason");
+    emit_ir("  %hasr = icmp ne i8 %r0, 0");
+    emit_ir("  br i1 %hasr, label %reasonprint, label %msgcheck");
+    emit_ir("reasonprint:");
+    emit_ir("  call i32 @fputs(ptr %reason, ptr %err)");
+    emit_ir("  br label %msgcheck");
+    emit_ir("msgcheck:");
+    emit_ir("  %hasm = icmp ne ptr %msg, null");
+    emit_ir("  br i1 %hasm, label %msgcolon, label %nlprint");
+    emit_ir("msgcolon:");
+    emit_ir("  br i1 %hasr, label %colonprint, label %msgprint");
+    emit_ir("colonprint:");
+    emit_ir("  call i32 @fputs(ptr @nix.panic.colon, ptr %err)");
+    emit_ir("  br label %msgprint");
+    emit_ir("msgprint:");
+    emit_ir("  call i32 @fputs(ptr %msg, ptr %err)");
+    emit_ir("  br label %nlprint");
+    emit_ir("nlprint:");
+    emit_ir("  call i32 @fputs(ptr @nix.panic.nl, ptr %err)");
+    emit_ir("  %hasline = icmp ne i64 %line, 0");
+    emit_ir("  br i1 %hasline, label %atfull, label %atrt");
+    emit_ir("atfull:");
+    emit_ir("  call i32 (ptr,ptr,...) @fprintf(ptr %err, ptr @nix.panic.atfmt, ptr %file, i64 %line, i64 %col, ptr %func)");
+    emit_ir("  br label %taskcheck");
+    emit_ir("atrt:");
+    emit_ir("  call i32 (ptr,ptr,...) @fprintf(ptr %err, ptr @nix.panic.atrt, ptr %file, ptr %func)");
+    emit_ir("  br label %taskcheck");
+    panic_emit_task_env(windows || wasm);
+    panic_emit_bt_head(windows || wasm);
+    panic_emit_done(windows);
+}
+// Task context, hook call, NIX_BACKTRACE parsing (split from
+// emit_panic_runtime for the L009 function-size cap; emission
+// order is unchanged).
+function panic_emit_task_env(windows:bool):void {
+    emit_ir("taskcheck:");
+    if !windows {
+        emit_ir("  %hastask = icmp ne ptr @nx2_panic_task_id, null");
+        emit_ir("  br i1 %hastask, label %taskid, label %hookcheck");
+        emit_ir("taskid:");
+        emit_ir("  %tid = call i64 @nx2_panic_task_id()");
+        emit_ir("  %intask = icmp sge i64 %tid, 0");
+        emit_ir("  br i1 %intask, label %taskprint, label %hookcheck");
+        emit_ir("taskprint:");
+        emit_ir("  call i32 (ptr,ptr,...) @fprintf(ptr %err, ptr @nix.panic.taskfmt, i64 %tid)");
+        emit_ir("  %hasnamefn = icmp ne ptr @nx2_panic_task_name, null");
+        emit_ir("  br i1 %hasnamefn, label %taskname, label %tasknl");
+        emit_ir("taskname:");
+        emit_ir("  %tname = call ptr @nx2_panic_task_name()");
+        emit_ir("  %hasname = icmp ne ptr %tname, null");
+        emit_ir("  br i1 %hasname, label %taskname2, label %tasknl");
+        emit_ir("taskname2:");
+        emit_ir("  %tn0 = load i8, ptr %tname");
+        emit_ir("  %named = icmp ne i8 %tn0, 0");
+        emit_ir("  br i1 %named, label %taskname3, label %tasknl");
+        emit_ir("taskname3:");
+        emit_ir("  call i32 (ptr,ptr,...) @fprintf(ptr %err, ptr @nix.panic.taskname, ptr %tname)");
+        emit_ir("  br label %tasknl");
+        emit_ir("tasknl:");
+        emit_ir("  call i32 @fputs(ptr @nix.panic.nl, ptr %err)");
+        emit_ir("  br label %hookcheck");
+    }else {
+        emit_ir("  br label %hookcheck");
+    }
+    emit_ir("hookcheck:");
+    emit_ir("  call void @nix_panic_handler(ptr %reason, ptr %file, i64 %line, i64 %col, ptr %func, ptr %msg)");
+    emit_ir("  br label %envcheck");
+    emit_ir("envcheck:");
+    emit_ir("  store i32 1, ptr %mode");
+    emit_ir("  %envv = call ptr @getenv(ptr @nix.panic.envname)");
+    emit_ir("  %hasenv = icmp ne ptr %envv, null");
+    emit_ir("  br i1 %hasenv, label %envparse, label %btcheck");
+    emit_ir("envparse:");
+    emit_ir("  %e0 = load i8, ptr %envv");
+    emit_ir("  %iszero = icmp eq i8 %e0, 48");
+    emit_ir("  br i1 %iszero, label %envzero, label %envfull");
+    emit_ir("envzero:");
+    emit_ir("  %e1p = getelementptr i8, ptr %envv, i64 1");
+    emit_ir("  %e1 = load i8, ptr %e1p");
+    emit_ir("  %zeroend = icmp eq i8 %e1, 0");
+    emit_ir("  br i1 %zeroend, label %envset0, label %btcheck");
+    emit_ir("envset0:");
+    emit_ir("  store i32 0, ptr %mode");
+    emit_ir("  br label %btcheck");
+    emit_ir("envfull:");
+    emit_ir("  %isf = icmp eq i8 %e0, 102");
+    emit_ir("  br i1 %isf, label %envfull2, label %btcheck");
+    emit_ir("envfull2:");
+    emit_ir("  %f1p = getelementptr i8, ptr %envv, i64 1");
+    emit_ir("  %f1 = load i8, ptr %f1p");
+    emit_ir("  %isu = icmp eq i8 %f1, 117");
+    emit_ir("  br i1 %isu, label %envfull3, label %btcheck");
+    emit_ir("envfull3:");
+    emit_ir("  %f2p = getelementptr i8, ptr %envv, i64 2");
+    emit_ir("  %f2 = load i8, ptr %f2p");
+    emit_ir("  %isl = icmp eq i8 %f2, 108");
+    emit_ir("  br i1 %isl, label %envfull4, label %btcheck");
+    emit_ir("envfull4:");
+    emit_ir("  %f3p = getelementptr i8, ptr %envv, i64 3");
+    emit_ir("  %f3 = load i8, ptr %f3p");
+    emit_ir("  %isl2 = icmp eq i8 %f3, 108");
+    emit_ir("  br i1 %isl2, label %envfull5, label %btcheck");
+    emit_ir("envfull5:");
+    emit_ir("  %f4p = getelementptr i8, ptr %envv, i64 4");
+    emit_ir("  %f4 = load i8, ptr %f4p");
+    emit_ir("  %fullend = icmp eq i8 %f4, 0");
+    emit_ir("  br i1 %fullend, label %envset2, label %btcheck");
+    emit_ir("envset2:");
+    emit_ir("  store i32 2, ptr %mode");
+    emit_ir("  br label %btcheck");
+}
+function panic_emit_bt_head(windows:bool):void {
+    emit_ir("btcheck:");
+    emit_ir("  %modev = load i32, ptr %mode");
+    emit_ir("  %btoff = icmp eq i32 %modev, 0");
+    emit_ir("  br i1 %btoff, label %done, label %btavail");
+    emit_ir("btavail:");
+    if windows {
+        emit_ir("  br label %btunavail");
+    }else {
+        emit_ir("  %hasbt = icmp ne ptr @backtrace, null");
+        emit_ir("  br i1 %hasbt, label %capture, label %btunavail");
+    }
+    emit_ir("btunavail:");
+    emit_ir("  call i32 @fputs(ptr @nix.panic.btunavail, ptr %err)");
+    emit_ir("  br label %done");
+    if !windows {
+        emit_ir("capture:");
+        emit_ir("  %n32 = call i32 @backtrace(ptr %buf, i32 64)");
+        emit_ir("  %n = sext i32 %n32 to i64");
+        emit_ir("  store i64 %n, ptr %count");
+        emit_ir("  call i32 @fputs(ptr @nix.panic.bthead, ptr %err)");
+        emit_ir("  %isfull = icmp eq i32 %modev, 2");
+        emit_ir("  %startv = select i1 %isfull, i64 0, i64 1");
+        emit_ir("  store i64 %startv, ptr %start");
+        emit_ir("  %span = select i1 %isfull, i64 64, i64 16");
+        emit_ir("  %want = add i64 %startv, %span");
+        emit_ir("  %over = icmp sgt i64 %want, %n");
+        emit_ir("  %limitv = select i1 %over, i64 %n, i64 %want");
+        emit_ir("  store i64 %limitv, ptr %limit");
+        emit_ir("  store i64 %startv, ptr %index");
+        emit_ir("  br label %frameloop");
+        emit_ir("frameloop:");
+        emit_ir("  %i = load i64, ptr %index");
+        emit_ir("  %lim = load i64, ptr %limit");
+        emit_ir("  %more = icmp slt i64 %i, %lim");
+        emit_ir("  br i1 %more, label %frameblk, label %truncnote");
+        emit_ir("frameblk:");
+        emit_ir("  %slot = getelementptr ptr, ptr %buf, i64 %i");
+        emit_ir("  %frameaddr = load ptr, ptr %slot");
+        emit_ir("  %frameint = ptrtoint ptr %frameaddr to i64");
+        emit_ir("  store i64 0, ptr %bestaddr");
+        emit_ir("  store ptr @nix.panic.unknown, ptr %bestname");
+        emit_ir("  store i64 0, ptr %symindex");
+        emit_ir("  br label %symloop");
+        emit_ir("symloop:");
+        emit_ir("  %j = load i64, ptr %symindex");
+        emit_ir(join("  %symmore = icmp slt i64 %j, ",
+            number(panic_symbol_count),""));
+        emit_ir("  br i1 %symmore, label %symcheck, label %frameprint");
+        emit_ir("symcheck:");
+        if panic_symbol_count>0 {
+            emit_ir("  %symentry = getelementptr {ptr,ptr}, ptr @nix.panic.symbols, i64 %j");
+            emit_ir("  %addrp = getelementptr {ptr,ptr}, ptr %symentry, i32 0, i32 0");
+            emit_ir("  %addr = load ptr, ptr %addrp");
+            emit_ir("  %addrint = ptrtoint ptr %addr to i64");
+            emit_ir("  %below = icmp ule i64 %addrint, %frameint");
+            emit_ir("  %best = load i64, ptr %bestaddr");
+            emit_ir("  %closer = icmp ugt i64 %addrint, %best");
+            emit_ir("  %take = and i1 %below, %closer");
+            emit_ir("  br i1 %take, label %symtake, label %symnext");
+            emit_ir("symtake:");
+            emit_ir("  %namep = getelementptr {ptr,ptr}, ptr %symentry, i32 0, i32 1");
+            emit_ir("  %sname = load ptr, ptr %namep");
+            emit_ir("  store i64 %addrint, ptr %bestaddr");
+            emit_ir("  store ptr %sname, ptr %bestname");
+            emit_ir("  br label %symnext");
+            emit_ir("symnext:");
+        }
+        emit_ir("  %jnext = add i64 %j, 1");
+        emit_ir("  store i64 %jnext, ptr %symindex");
+        emit_ir("  br label %symloop");
+        emit_ir("frameprint:");
+        emit_ir("  %bestaddrv = load i64, ptr %bestaddr");
+        emit_ir("  %offset = sub i64 %frameint, %bestaddrv");
+        emit_ir("  %known = icmp ne i64 %bestaddrv, 0");
+        emit_ir("  %near = icmp ule i64 %offset, 268435456");
+        emit_ir("  %endint = ptrtoint ptr @nix.panic.end to i64");
+        emit_ir("  %beforeend = icmp ult i64 %frameint, %endint");
+        emit_ir("  %resolved0 = and i1 %known, %near");
+        emit_ir("  %resolved = and i1 %resolved0, %beforeend");
+        emit_ir("  %startnow = load i64, ptr %start");
+        emit_ir("  %shown = sub i64 %i, %startnow");
+        emit_ir("  br i1 %resolved, label %frameknown, label %frameunknown");
+        emit_ir("frameknown:");
+        emit_ir("  %bestnamev = load ptr, ptr %bestname");
+        emit_ir("  %fullmode = icmp eq i32 %modev, 2");
+        emit_ir("  br i1 %fullmode, label %framefullprint, label %frameshortprint");
+        emit_ir("frameshortprint:");
+        emit_ir("  call i32 (ptr,ptr,...) @fprintf(ptr %err, ptr @nix.panic.framefmt, i64 %shown, ptr %bestnamev, i64 %offset)");
+        emit_ir("  br label %framenext");
+        emit_ir("framefullprint:");
+        emit_ir("  call i32 (ptr,ptr,...) @fprintf(ptr %err, ptr @nix.panic.framefull, i64 %shown, ptr %bestnamev, i64 %offset, ptr %frameaddr)");
+        emit_ir("  br label %framenext");
+        emit_ir("frameunknown:");
+        emit_ir("  call i32 (ptr,ptr,...) @fprintf(ptr %err, ptr @nix.panic.frameunk, i64 %shown, ptr %frameaddr)");
+        emit_ir("  br label %framenext");
+        emit_ir("framenext:");
+        emit_ir("  %inext = add i64 %i, 1");
+        emit_ir("  store i64 %inext, ptr %index");
+        emit_ir("  br label %frameloop");
+        emit_ir("truncnote:");
+        emit_ir("  %total = load i64, ptr %count");
+        emit_ir("  %lim2 = load i64, ptr %limit");
+        emit_ir("  %truncated = icmp sgt i64 %total, %lim2");
+        emit_ir("  br i1 %truncated, label %truncprint, label %done");
+        emit_ir("truncprint:");
+        emit_ir("  %fullmode2 = icmp eq i32 %modev, 2");
+        emit_ir("  br i1 %fullmode2, label %truncfullprint, label %truncshortprint");
+        emit_ir("truncshortprint:");
+        emit_ir("  call i32 @fputs(ptr @nix.panic.trunc, ptr %err)");
+        emit_ir("  br label %done");
+        emit_ir("truncfullprint:");
+        emit_ir("  call i32 @fputs(ptr @nix.panic.truncfull, ptr %err)");
+        emit_ir("  br label %done");
+    }
+}
+function panic_emit_done(windows:bool):void {
+    emit_ir("done:");
+    emit_ir("  call i32 @fflush(ptr null)");
+    if windows {emit_ir("  call void @_exit(i32 101)");}
+    else {emit_ir("  call void @_Exit(i32 101)");}
+    emit_ir("  unreachable");
+    emit_ir("}");
+    // End sentinel: frames at/after this address are foreign
+    // (host seam/libc linked after user code) and print unknown
+    // instead of misattributing to the last user symbol.
+    emit_ir("define internal void @nix.panic.end() {");
+    emit_ir("entry:");
+    emit_ir("  ret void");
+    emit_ir("}");
+}

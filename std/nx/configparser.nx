@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: MIT
+// Python configparser module (0.67 tier 2) subset: INI parsing
+// with [section] headers, key=value / key: value, ; and #
+// full-line comments, DEFAULT fallback, case-insensitive keys
+// (Python optionxform lowercases), %(name)s interpolation,
+// getint/getfloat/getboolean, write_string/write. Errors:
+// Result err 1 parse error (line in last_error()), 2 missing
+// section/key (NoSectionError/NoOptionError), errno for files.
+// Remainder: multiline values, inline comments, strict duplicate
+// detection (last wins here), converters.
+import "io.nx";
+import "common2.nx";
+
+class PyConfigParser {
+    private let sections_list:Vector<string>;
+    private let entry_sections:Vector<string>;
+    private let entry_keys:Vector<string>;
+    private let entry_values:Vector<string>;
+    private let error_text:String;
+    public constructor() {
+        self.sections_list=Vector<string>();
+        self.entry_sections=Vector<string>();
+        self.entry_keys=Vector<string>();
+        self.entry_values=Vector<string>();
+        self.error_text=String();
+    }
+    public const function last_error():String {
+        return self.error_text.clone();
+    }
+    public function add_section(name:string):void {
+        if !self.has_section(name) {
+            self.sections_list.push(name);
+        }
+    }
+    public const function has_section(name:string):bool {
+        if name=="DEFAULT" {return true;}
+        for i in range(0,self.sections_list.length()) {
+            if self.sections_list.at(i)==name {return true;}
+        }
+        return false;
+    }
+    public const function sections():Vector<String> {
+        let out=Vector<String>();
+        for i in range(0,self.sections_list.length()) {
+            if self.sections_list.at(i)!="DEFAULT" {
+                out.push(String.from(self.sections_list.at(i)));
+            }
+        }
+        return move out;
+    }
+    public function set(section:string,key:string,value:string):void {
+        self.add_section(section);
+        let lowered=pyi_ascii_lower(key);
+        for i in range(0,self.entry_keys.length()) {
+            if self.entry_sections.at(i)==section
+                && self.entry_keys.at(i)==lowered {
+                self.entry_values.set(i,value);
+                return;
+            }
+        }
+        self.entry_sections.push(section);
+        self.entry_keys.push(lowered);
+        self.entry_values.push(value);
+    }
+    public function set_default(key:string,value:string):void {
+        self.set("DEFAULT",key,value);
+    }
+    private const function raw_get(section:string,
+                                   key:string):Option<String> {
+        let lowered=pyi_ascii_lower(key);
+        for i in range(0,self.entry_keys.length()) {
+            if self.entry_sections.at(i)==section
+                && self.entry_keys.at(i)==lowered {
+                return some<String>(
+                    String.from(self.entry_values.at(i)));
+            }
+        }
+        if section!="DEFAULT" {
+            return self.raw_get("DEFAULT",key);
+        }
+        return none<String>();
+    }
+    public const function has_option(section:string,key:string):bool {
+        let value=self.raw_get(section,key);
+        return value.is_some();
+    }
+    public const function options(section:string):Vector<String> {
+        let out=Vector<String>();
+        let seen=Vector<string>();
+        for i in range(0,self.entry_keys.length()) {
+            let entry_section=self.entry_sections.at(i);
+            if entry_section==section || entry_section=="DEFAULT" {
+                let key=self.entry_keys.at(i);
+                let duplicate=false;
+                for j in range(0,seen.length()) {
+                    if seen.at(j)==key {duplicate=true;}
+                }
+                if !duplicate {
+                    seen.push(key);
+                    out.push(String.from(key));
+                }
+            }
+        }
+        return move out;
+    }
+    public const function get_raw(section:string,
+                                  key:string):Result<String,int> {
+        if !self.has_section(section) {
+            return Result<String,int>.err(2);
+        }
+        let value=self.raw_get(section,key);
+        if value.is_none() {return Result<String,int>.err(2);}
+        return Result<String,int>.ok(value.take());
+    }
+    public const function get(section:string,
+                              key:string):Result<String,int> {
+        let raw=self.get_raw(section,key);
+        if raw.is_err() {return move raw;}
+        let text=raw.take();
+        return self.interpolate(section,text.to_string(),0);
+    }
+    private const function interpolate(section:string,text:string,
+                                       depth:long long):Result<String,int> {
+        if depth>10 {return Result<String,int>.err(1);}
+        let out=String();
+        let n=(long long)len(text);
+        let i:long long=0;
+        while i<n {
+            if text[i]==37 && i+1<n && text[i+1]==37 {
+                out.append_byte(37);
+                i=i+2;
+                continue;
+            }
+            if text[i]==37 && i+1<n && text[i+1]==40 {
+                let close=pyi_find(text,")s",i);
+                if close<0 {return Result<String,int>.err(1);}
+                let name=substr(text,i+2,close);
+                let value=self.raw_get(section,name);
+                if value.is_none() {
+                    return Result<String,int>.err(2);
+                }
+                let value_text=value.take();
+                let expanded=self.interpolate(section,
+                    value_text.to_string(),depth+1);
+                if expanded.is_err() {return move expanded;}
+                out.append_owned(expanded.take());
+                i=close+2;
+                continue;
+            }
+            out.append_byte(text[i]);
+            i=i+1;
+        }
+        return Result<String,int>.ok(move out);
+    }
+    public const function getint(section:string,
+                                 key:string):Result<long long,int> {
+        let value=self.get(section,key);
+        if value.is_err() {
+            return Result<long long,int>.err(value.unwrap_err());
+        }
+        let text=value.take();
+        return pyi_parse_i64(text.to_string());
+    }
+    public const function getfloat(section:string,
+                                   key:string):Result<double,int> {
+        let value=self.get(section,key);
+        if value.is_err() {
+            return Result<double,int>.err(value.unwrap_err());
+        }
+        let text=value.take();
+        return pyi_parse_double(text.to_string());
+    }
+    public const function getboolean(section:string,
+                                     key:string):Result<bool,int> {
+        let value=self.get(section,key);
+        if value.is_err() {
+            return Result<bool,int>.err(value.unwrap_err());
+        }
+        let text=value.take();
+        let lower=pyi_ascii_lower(pyi_trim(text.to_string()));
+        if lower=="true" || lower=="yes" || lower=="on"
+            || lower=="1" {
+            return Result<bool,int>.ok(true);
+        }
+        if lower=="false" || lower=="no" || lower=="off"
+            || lower=="0" {
+            return Result<bool,int>.ok(false);
+        }
+        return Result<bool,int>.err(1);
+    }
+    public function remove_option(section:string,key:string):bool {
+        let lowered=pyi_ascii_lower(key);
+        for i in range(0,self.entry_keys.length()) {
+            if self.entry_sections.at(i)==section
+                && self.entry_keys.at(i)==lowered {
+                self.entry_sections.remove(i);
+                self.entry_keys.remove(i);
+                self.entry_values.remove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+    public function remove_section(name:string):bool {
+        let found=false;
+        let i:long long=0;
+        while i<self.sections_list.length() {
+            if self.sections_list.at(i)==name {
+                self.sections_list.remove(i);
+                found=true;
+            }else {i=i+1;}
+        }
+        let j:long long=0;
+        while j<self.entry_keys.length() {
+            if self.entry_sections.at(j)==name {
+                self.entry_sections.remove(j);
+                self.entry_keys.remove(j);
+                self.entry_values.remove(j);
+            }else {j=j+1;}
+        }
+        return found;
+    }
+    public function read_string(text:string):Result<long long,int> {
+        let lines=pyi2_lines(text);
+        let current="DEFAULT";
+        let in_section=false;
+        for index in range(0,lines.length()) {
+            let line=pyi_trim(lines.at(index));
+            if len(line)==0 {continue;}
+            if line[0]==59 || line[0]==35 {continue;}
+            if line[0]==91 {
+                if line[len(line)-1]!=93 {
+                    self.error_text.clear();
+                    self.error_text.append("missing section header");
+                    return Result<long long,int>.err(1);
+                }
+                current=pyi_trim(substr(line,1,(long long)len(line)-1));
+                if len(current)==0 {
+                    return Result<long long,int>.err(1);
+                }
+                self.add_section(current);
+                in_section=true;
+                continue;
+            }
+            let eq=pyi_find(line,"=",0);
+            let colon=pyi_find(line,":",0);
+            let split=eq;
+            if split<0 || (colon>=0 && colon<split) {split=colon;}
+            if split<=0 {
+                self.error_text.clear();
+                self.error_text.append("parsing error: ");
+                self.error_text.append(line);
+                return Result<long long,int>.err(1);
+            }
+            if !in_section {
+                self.error_text.clear();
+                self.error_text.append(
+                    "file contains no section headers");
+                return Result<long long,int>.err(1);
+            }
+            let key=pyi_trim(substr(line,0,split));
+            let value=pyi_trim(substr(line,split+1,
+                (long long)len(line)));
+            self.set(current,key,value);
+        }
+        return Result<long long,int>.ok(0);
+    }
+    public function read(path:string):Result<long long,int> {
+        let text_r=io_open_read_text(path);
+        if text_r.is_err() {
+            return Result<long long,int>.err(text_r.unwrap_err());
+        }
+        let text=text_r.take();
+        return self.read_string(text.to_string());
+    }
+    public const function write_string():String {
+        let out=String();
+        for s in range(0,self.sections_list.length()) {
+            let section=self.sections_list.at(s);
+            out.append("[");
+            out.append(section);
+            out.append("]\n");
+            for i in range(0,self.entry_keys.length()) {
+                if self.entry_sections.at(i)==section {
+                    out.append(self.entry_keys.at(i));
+                    out.append(" = ");
+                    out.append(self.entry_values.at(i));
+                    out.append("\n");
+                }
+            }
+            out.append("\n");
+        }
+        return move out;
+    }
+    public const function write(path:string):Result<long long,int> {
+        let text=self.write_string();
+        return io_open_write_text(path,text.to_string());
+    }
+}
+function configparser_parser():PyConfigParser {
+    return PyConfigParser();
+}

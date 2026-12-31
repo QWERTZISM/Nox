@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: MIT
+// Trie map (item 13 tranche D, Blood trie row;
+// clean-room Nox design, Blood not executed). A byte
+// trie over string keys (UTF-8 text works bytewise;
+// ordering is byte order, which for UTF-8 equals
+// code-point order) mapping to values of any type,
+// including move-only V: insert transfers ownership
+// in, take/remove transfer it out, get/get_or copy out
+// and are therefore copyable-V only (the frontend
+// copy-out guard rejects them for move-only V, like
+// BTreeMap.get in std/btree.nx).
+//
+// Structure: nodes and edges live in flat arenas
+// (the compiler rejects self-referential generic
+// records). Each node holds a first-edge index into
+// a sibling list kept sorted by byte, a terminal
+// flag, a value slot, and the number of keys in its
+// subtree -- the subtree count is what makes
+// prefix_count O(prefix length) instead of a walk.
+// keys_with_prefix walks the subtree in byte order,
+// so results are sorted, and stops at the caller's
+// limit (limit <= 0 means no limit). remove prunes
+// dead leaf nodes back up the path; pruned arena
+// slots are marked dead and not reused, so
+// node_count() reports live nodes while arena size
+// can grow across insert/remove churn until clear()
+// -- labelled, there is no compact() in this module.
+// The empty key is a real key (stored at the root).
+// Keys are legacy `string`, so they cannot contain
+// NUL; the *_owned forms take String and convert
+// through to_string(), which truncates at the first
+// NUL -- labelled, use string keys for exactness.
+// Longest-prefix lookup (longest_prefix_of) is the
+// routing-table operation the matrix mentioned: it
+// finds the longest stored key that prefixes a
+// query, in O(query length). There is no IP-address
+// parsing or CIDR layer here; that subset is a
+// remainder, as is radix/path compression (this is
+// a plain byte trie, one node per byte), fuzzy or
+// edit-distance search, and persistence. Not
+// thread-safe; share via std/sync.nx.
+import "string.nx";
+import "outcome.nx";
+import "vector.nx";
+
+// Internal boxed value; peek copies out and is only
+// called from get/get_or (copyable V, see header).
+class TrieValue<V> {
+    private let boxed:Option<V>;
+    public constructor(value:V) {
+        self.boxed=some<V>(move value);
+    }
+    public function peek():V {
+        let value=self.boxed.take();
+        return self.boxed.get_or_insert(move value);
+    }
+    public function take_value():V {
+        return self.boxed.take();
+    }
+}
+
+function triei_root_longs(value:long long)
+        :Vector<long long> {
+    let out=Vector<long long>();
+    out.push(value);
+    return move out;
+}
+function triei_root_bools(value:bool):Vector<bool> {
+    let out=Vector<bool>();
+    out.push(value);
+    return move out;
+}
+
+class Trie<V> {
+    // Node arena.
+    private let node_edge:Vector<long long>;
+    // Always empty; aligns the frontend copy-out
+    // guard's field-position heuristic (field 1 is
+    // Vector<V>, as in std/btree.nx) so get/get_or
+    // call sites on move-only V are rejected instead
+    // of compiling into a double-free through peek.
+    private let phantom:Vector<V>;
+    private let node_terminal:Vector<bool>;
+    private let node_slot:Vector<long long>;
+    private let node_keys:Vector<long long>;
+    private let node_alive:Vector<bool>;
+    // Edge arena (sibling lists sorted by byte).
+    private let edge_byte:Vector<long long>;
+    private let edge_child:Vector<long long>;
+    private let edge_next:Vector<long long>;
+    private let edge_alive:Vector<bool>;
+    // Dense values with back-pointer to their node.
+    private let values:Vector<TrieValue<V>>;
+    private let value_node:Vector<long long>;
+    private let key_count:long long;
+    private let live_nodes:long long;
+    public constructor() {
+        self.node_edge=triei_root_longs(0-1);
+        self.phantom=Vector<V>();
+        self.node_terminal=triei_root_bools(false);
+        self.node_slot=triei_root_longs(0-1);
+        self.node_keys=triei_root_longs(0);
+        self.node_alive=triei_root_bools(true);
+        self.edge_byte=Vector<long long>();
+        self.edge_child=Vector<long long>();
+        self.edge_next=Vector<long long>();
+        self.edge_alive=Vector<bool>();
+        self.values=Vector<TrieValue<V>>();
+        self.value_node=Vector<long long>();
+        self.key_count=0;
+        self.live_nodes=1;
+    }
+    private function new_node():long long {
+        self.node_edge.push(0-1);
+        self.node_terminal.push(false);
+        self.node_slot.push(0-1);
+        self.node_keys.push(0);
+        self.node_alive.push(true);
+        self.live_nodes=self.live_nodes+1;
+        return self.node_edge.length()-1;
+    }
+    public const function length():long long {
+        return self.key_count;
+    }
+    public const function is_empty():bool {
+        return self.key_count==0;
+    }
+    public const function node_count():long long {
+        return self.live_nodes;
+    }
+    // Child node of `node` along byte b, or -1.
+    private const function find_child(node:long long,
+            b:long long):long long {
+        let e=self.node_edge.at(node);
+        while e>=0 {
+            if self.edge_byte.at(e)==b {
+                return self.edge_child.at(e);
+            }
+            if self.edge_byte.at(e)>b {return 0-1;}
+            e=self.edge_next.at(e);
+        }
+        return 0-1;
+    }
+    // Edge index of the b-edge from node, or -1.
+    private const function find_edge(node:long long,
+            b:long long):long long {
+        let e=self.node_edge.at(node);
+        while e>=0 {
+            if self.edge_byte.at(e)==b {return e;}
+            if self.edge_byte.at(e)>b {return 0-1;}
+            e=self.edge_next.at(e);
+        }
+        return 0-1;
+    }
+    // Create (or return) the child along byte b,
+    // keeping the sibling list sorted.
+    private function ensure_child(node:long long,
+            b:long long):long long {
+        let prev:long long=0-1;
+        let e=self.node_edge.at(node);
+        while e>=0 && self.edge_byte.at(e)<b {
+            prev=e;
+            e=self.edge_next.at(e);
+        }
+        if e>=0 && self.edge_byte.at(e)==b {
+            return self.edge_child.at(e);
+        }
+        let child=self.new_node();
+        self.edge_byte.push(b);
+        self.edge_child.push(child);
+        self.edge_next.push(e);
+        self.edge_alive.push(true);
+        let new_edge=self.edge_byte.length()-1;
+        if prev<0 {
+            self.node_edge.set(node,new_edge);
+        } else {
+            self.edge_next.set(prev,new_edge);
+        }
+        return child;
+    }
+    // Node for key, or -1. When path is non-null in
+    // spirit: callers that need the path walk again.
+    private const function walk(key:string):long long {
+        let data=String.from(key);
+        let node:long long=0;
+        for i in range(0,data.length()) {
+            let b=(long long)data.byte_at(i);
+            node=self.find_child(node,b);
+            if node<0 {return 0-1;}
+        }
+        return node;
+    }
+    // Insert or replace; true when the key is new.
+    public function insert(key:string,value:V):bool {
+        let data=String.from(key);
+        let path=Vector<long long>();
+        let node:long long=0;
+        path.push(node);
+        for i in range(0,data.length()) {
+            let b=(long long)data.byte_at(i);
+            node=self.ensure_child(node,b);
+            path.push(node);
+        }
+        let is_new=!self.node_terminal.at(node);
+        if is_new {
+            self.node_terminal.set(node,true);
+            self.key_count=self.key_count+1;
+            for i in range(0,path.length()) {
+                let n=path.at(i);
+                self.node_keys.set(n,
+                    self.node_keys.at(n)+1);
+            }
+            self.node_slot.set(node,
+                self.values.length());
+            self.values.push(
+                TrieValue<V>(move value));
+            self.value_node.push(node);
+        } else {
+            let slot=self.node_slot.at(node);
+            let old=self.values.swap_remove(slot);
+            self.values.push(
+                TrieValue<V>(move value));
+            // The moved-in last value now sits at
+            // `slot`; the new value is at the end.
+            if slot!=self.values.length()-1 {
+                let moved_node=self.value_node.at(
+                    self.value_node.length()-1);
+                self.node_slot.set(moved_node,slot);
+                self.value_node.set(slot,moved_node);
+                self.value_node.set(
+                    self.value_node.length()-1,node);
+                self.node_slot.set(node,
+                    self.values.length()-1);
+            }
+        }
+        return is_new;
+    }
+    public function insert_owned(key:String,value:V)
+            :bool {
+        return self.insert(key.to_string(),move value);
+    }
+    public const function contains(key:string):bool {
+        let node=self.walk(key);
+        if node<0 {return false;}
+        return self.node_terminal.at(node);
+    }
+    // Copy a terminal node's value out, restoring
+    // its exact dense position. Copyable V only;
+    // called solely from the guarded copy-out
+    // methods below (get/get_or/longest_prefix_value),
+    // whose call sites the frontend guard rejects
+    // for move-only V.
+    private function peek_at(node:long long):V {
+        let slot=self.node_slot.at(node);
+        let boxed=self.values.swap_remove(slot);
+        let copied=boxed.peek();
+        self.values.push(move boxed);
+        if slot!=self.values.length()-1 {
+            let moved_node=self.value_node.at(
+                self.value_node.length()-1);
+            self.node_slot.set(moved_node,slot);
+            self.value_node.set(slot,moved_node);
+            self.value_node.set(
+                self.value_node.length()-1,node);
+            self.node_slot.set(node,
+                self.values.length()-1);
+        }
+        return move copied;
+    }
+    // Copy-out lookup (copyable V only, see header).
+    public function get(key:string):Option<V> {
+        let node=self.walk(key);
+        if node<0 || !self.node_terminal.at(node) {
+            return none<V>();
+        }
+        return some<V>(self.peek_at(node));
+    }
+    public function get_or(key:string,fallback:V):V {
+        let node=self.walk(key);
+        if node<0 || !self.node_terminal.at(node) {
+            return move fallback;
+        }
+        return self.peek_at(node);
+    }
+    // Remove and transfer the value out; prunes dead
+    // nodes along the path. take() is the move-only
+    // safe spelling; remove() below is the same
+    // operation for copyable V (the frontend copy-out
+    // guard rejects remove() call sites on move-only
+    // V, like BTreeMap.remove in std/btree.nx).
+    public function take(key:string):Option<V> {
+        let data=String.from(key);
+        let path=Vector<long long>();
+        let node:long long=0;
+        path.push(node);
+        for i in range(0,data.length()) {
+            let b=(long long)data.byte_at(i);
+            node=self.find_child(node,b);
+            if node<0 {return none<V>();}
+            path.push(node);
+        }
+        if !self.node_terminal.at(node) {
+            return none<V>();
+        }
+        self.node_terminal.set(node,false);
+        self.key_count=self.key_count-1;
+        for i in range(0,path.length()) {
+            let n=path.at(i);
+            self.node_keys.set(n,self.node_keys.at(n)-1);
+        }
+        let slot=self.node_slot.at(node);
+        self.node_slot.set(node,0-1);
+        let boxed=self.values.swap_remove(slot);
+        let last_node=self.value_node.pop();
+        if slot<self.values.length() {
+            // A different value moved into `slot`.
+            self.node_slot.set(last_node,slot);
+            self.value_node.set(slot,last_node);
+        }
+        // Prune from the leaf up while nodes are dead
+        // ends (not terminal, no live children).
+        let depth=path.length()-1;
+        while depth>0 {
+            let n=path.at(depth);
+            if self.node_terminal.at(n)
+                    || self.node_edge.at(n)>=0 {
+                break;
+            }
+            let parent=path.at(depth-1);
+            let b=(long long)data.byte_at(depth-1);
+            self.unlink_edge(parent,b);
+            self.node_alive.set(n,false);
+            self.live_nodes=self.live_nodes-1;
+            depth=depth-1;
+        }
+        return some<V>(boxed.take_value());
+    }
+    private function unlink_edge(node:long long,
+            b:long long):void {
+        let prev:long long=0-1;
+        let e=self.node_edge.at(node);
+        while e>=0 {
+            if self.edge_byte.at(e)==b {
+                let nxt=self.edge_next.at(e);
+                if prev<0 {
+                    self.node_edge.set(node,nxt);
+                } else {
+                    self.edge_next.set(prev,nxt);
+                }
+                self.edge_alive.set(e,false);
+                return;
+            }
+            prev=e;
+            e=self.edge_next.at(e);
+        }
+    }
+    public function remove(key:string):Option<V> {
+        return self.take(key);
+    }
+    public function clear():void {
+        self.node_edge.clear();
+        self.node_terminal.clear();
+        self.node_slot.clear();
+        self.node_keys.clear();
+        self.node_alive.clear();
+        self.edge_byte.clear();
+        self.edge_child.clear();
+        self.edge_next.clear();
+        self.edge_alive.clear();
+        self.values.clear();
+        self.value_node.clear();
+        self.key_count=0;
+        self.live_nodes=0;
+        let root=self.new_node();
+    }
+    // Keys having prefix (the prefix itself counts).
+    public const function prefix_count(prefix:string)
+            :long long {
+        let node=self.walk(prefix);
+        if node<0 {return 0;}
+        return self.node_keys.at(node);
+    }
+    public const function starts_with(prefix:string)
+            :bool {
+        return self.prefix_count(prefix)>0;
+    }
+    // Sorted keys with prefix, at most limit of them
+    // (limit <= 0: all). Iterative DFS over the
+    // sorted sibling lists, so output is byte order.
+    public const function keys_with_prefix(
+            prefix:string,limit:long long)
+            :Vector<string> {
+        let out=Vector<string>();
+        let node=self.walk(prefix);
+        if node<0 {return move out;}
+        if self.node_terminal.at(node) {
+            out.push(prefix);
+            if limit>0 && out.length()>=limit {
+                return move out;
+            }
+        }
+        // Frames: node + next edge to visit; path
+        // holds the bytes below the prefix.
+        let stack_node=Vector<long long>();
+        let stack_edge=Vector<long long>();
+        let path=Vector<long long>();
+        stack_node.push(node);
+        stack_edge.push(self.node_edge.at(node));
+        while stack_node.length()>0 {
+            let top=stack_node.length()-1;
+            let e=stack_edge.at(top);
+            if e<0 {
+                let a=stack_node.pop();
+                let b=stack_edge.pop();
+                if path.length()>0 {
+                    let c=path.pop();
+                }
+                continue;
+            }
+            stack_edge.set(top,self.edge_next.at(e));
+            let child=self.edge_child.at(e);
+            path.push(self.edge_byte.at(e));
+            if self.node_terminal.at(child) {
+                let key=String.from(prefix);
+                for i in range(0,path.length()) {
+                    key.append_byte((unsigned char)
+                        path.at(i));
+                }
+                out.push(key.to_string());
+                if limit>0 && out.length()>=limit {
+                    return move out;
+                }
+            }
+            stack_node.push(child);
+            stack_edge.push(self.node_edge.at(child));
+        }
+        return move out;
+    }
+    public const function keys():Vector<string> {
+        return self.keys_with_prefix("",0);
+    }
+    // Longest stored key that is a prefix of text.
+    public const function longest_prefix_of(text:string)
+            :Option<string> {
+        let data=String.from(text);
+        let node:long long=0;
+        let best:long long=0-1;
+        if self.node_terminal.at(node) {best=0;}
+        for i in range(0,data.length()) {
+            let b=(long long)data.byte_at(i);
+            node=self.find_child(node,b);
+            if node<0 {break;}
+            if self.node_terminal.at(node) {
+                best=i+1;
+            }
+        }
+        if best<0 {return none<string>();}
+        let found=data.substring(0,best);
+        return some<string>(found.to_string());
+    }
+    // Value at the longest stored prefix of text
+    // (copyable V only, like get).
+    public function longest_prefix_value(text:string)
+            :Option<V> {
+        let key_opt=self.longest_prefix_of(text);
+        if key_opt.is_none() {return none<V>();}
+        let node=self.walk(key_opt.unwrap());
+        return some<V>(self.peek_at(node));
+    }
+}

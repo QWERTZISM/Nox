@@ -1,0 +1,1153 @@
+// SPDX-License-Identifier: MIT
+// Protocol Buffers depth layer (item 13 tranche D):
+// strict/canonical wire validation, UTF-8 string-field
+// validation, schema-guided nested validation, unknown-
+// field splitting, packed+unpacked repeated access,
+// oneof last-one-wins, deterministic maps, message
+// merge semantics, well-known types (Timestamp,
+// Duration, Any, wrappers, FieldMask, Empty) and the
+// proto3 JSON mapping for 64-bit integers and bytes.
+// Built on std/web/protobuf.nx (PbWriter/PbReader/
+// PbField); that module is unchanged.
+//
+// Error codes extend the protobuf module's: 1 truncated,
+// 2 varint overflow, 3 invalid wire type, 4 field number
+// 0/out of range, 5 length overrun, 6 group error, plus
+// 7 reserved field number (19000..19999), 8 non-canonical
+// varint/length (strict mode only: ordinary parsers must
+// accept non-minimal varints, and pd_validate with
+// strict_canonical=false does), 9 invalid UTF-8,
+// 10 nesting depth exceeded, 11 field-count limit,
+// 12 well-known-type value out of range, 13 malformed
+// map entry, 15 invalid JSON-mapping text, 17 wire type
+// does not match the schema expectation.
+//
+// Labelled limits: no reflection/schema registry, no
+// Struct/Value/ListValue, no text-format, no editions
+// feature resolution, groups are preserved/validated
+// but never produced for new fields (deprecated).
+// Map entries always carry key and value fields, even
+// at default values: valid wire, deterministic, but
+// byte-different from encoders that omit defaults
+// inside entries. No protoc/google.protobuf interop
+// was available in the build VM (checked, labelled).
+import "web/protobuf.nx";
+
+function pd_err_name(code:long long):string {
+    if code==1 {return "truncated";}
+    if code==2 {return "varint-overflow";}
+    if code==3 {return "invalid-wire-type";}
+    if code==4 {return "invalid-field-number";}
+    if code==5 {return "length-overrun";}
+    if code==6 {return "group-error";}
+    if code==7 {return "reserved-field-number";}
+    if code==8 {return "non-canonical-varint";}
+    if code==9 {return "invalid-utf8";}
+    if code==10 {return "depth-exceeded";}
+    if code==11 {return "too-many-fields";}
+    if code==12 {return "wkt-out-of-range";}
+    if code==13 {return "malformed-map-entry";}
+    if code==15 {return "invalid-json-mapping";}
+    if code==17 {return "wire-type-mismatch";}
+    return "unknown";
+}
+// Overflow-safe u64 bit-pattern -> i64. (The web
+// module's pb_bits_i64 underflows for negative values;
+// this local version is used by all depth code and by
+// nx-proto generated codecs.)
+function pd_bits_i64(value_bits:unsigned long long)
+        :long long {
+    let max_pos:unsigned long long=9223372036854775807;
+    if value_bits<max_pos+1 {
+        return (long long)value_bits;
+    }
+    if value_bits==max_pos+1 {
+        return -9223372036854775807-1;
+    }
+    let mag:unsigned long long=
+        18446744073709551615-value_bits+1;
+    return -(long long)mag;
+}
+function pd_field_reserved(field:long long):bool {
+    return field>=19000 && field<=19999;
+}
+function pd_varint_len(value:unsigned long long):long long {
+    let n:long long=1;
+    let v=value;
+    while v>=128 {v=v/128;n=n+1;}
+    return n;
+}
+class PdVarint {
+    public let value:unsigned long long;
+    public let length:long long;
+    public constructor(value:unsigned long long,
+                       length:long long) {
+        self.value=value;
+        self.length=length;
+    }
+    public const function clone():PdVarint {
+        return PdVarint(self.value,self.length);
+    }
+}
+// Decode one varint at pos. With strict_canonical, a
+// non-minimal encoding is err 8. A 10-byte varint whose
+// last byte exceeds 1 is err 2 (overflow), matching
+// PbReader; running off the end is err 1.
+function pd_decode_varint(data:String,pos:long long,
+        strict_canonical:bool):Result<PdVarint,int> {
+    let result:unsigned long long=0;
+    let shift:unsigned long long=0;
+    for i in range(0,10) {
+        if pos+i>=data.length() {
+            return Result<PdVarint,int>.err(1);
+        }
+        let b=(unsigned long long)data.byte_at(pos+i);
+        if i==9 && b>1 {
+            return Result<PdVarint,int>.err(2);
+        }
+        result=result+((b%128)<<shift);
+        if b<128 {
+            if strict_canonical
+                    && pd_varint_len(result)!=i+1 {
+                return Result<PdVarint,int>.err(8);
+            }
+            return Result<PdVarint,int>.ok(
+                PdVarint(result,i+1));
+        }
+        shift=shift+7;
+    }
+    return Result<PdVarint,int>.err(2);
+}
+function pd_is_canonical_varint(data:String):bool {
+    let decoded=pd_decode_varint(data.clone(),0,true);
+    if decoded.is_err() {return false;}
+    let value=decoded.take();
+    return value.length==data.length();
+}
+
+// Full wire walk. Returns the top-level field count.
+// Groups must nest correctly and end with the matching
+// field number (stricter than PbReader.skip, which does
+// not check the end-group number). max_fields<=0 means
+// no field-count limit. Reserved field numbers are
+// always rejected here (pb_decode_all accepts them;
+// schema parsers must never assign them).
+function pd_validate(data:String,strict_canonical:bool,
+        max_fields:long long):Result<long long,int> {
+    let pos:long long=0;
+    let fields:long long=0;
+    let group_stack=Vector<long long>();
+    while pos<data.length() {
+        let tag_r=pd_decode_varint(data.clone(),pos,
+                                   strict_canonical);
+        if tag_r.is_err() {
+            return Result<long long,int>.err(
+                tag_r.unwrap_err());
+        }
+        let tag=tag_r.take();
+        pos=pos+tag.length;
+        let field=(long long)(tag.value/8);
+        let wire=(long long)(tag.value%8);
+        if field==0 || field>536870911 {
+            return Result<long long,int>.err(4);
+        }
+        if pd_field_reserved(field) {
+            return Result<long long,int>.err(7);
+        }
+        if wire==6 || wire==7 {
+            return Result<long long,int>.err(3);
+        }
+        if wire==4 {
+            if group_stack.length()==0 {
+                return Result<long long,int>.err(6);
+            }
+            let open=group_stack.pop();
+            if open!=field {
+                return Result<long long,int>.err(6);
+            }
+            continue;
+        }
+        if group_stack.length()==0 {
+            fields=fields+1;
+            if max_fields>0 && fields>max_fields {
+                return Result<long long,int>.err(11);
+            }
+        }
+        if wire==3 {
+            group_stack.push(field);
+            if group_stack.length()>100 {
+                return Result<long long,int>.err(10);
+            }
+            continue;
+        }
+        if wire==0 {
+            let v=pd_decode_varint(data.clone(),pos,
+                                   strict_canonical);
+            if v.is_err() {
+                return Result<long long,int>.err(
+                    v.unwrap_err());
+            }
+            let decoded_v=v.take();
+            pos=pos+decoded_v.length;
+            continue;
+        }
+        if wire==1 {
+            if data.length()-pos<8 {
+                return Result<long long,int>.err(1);
+            }
+            pos=pos+8;
+            continue;
+        }
+        if wire==5 {
+            if data.length()-pos<4 {
+                return Result<long long,int>.err(1);
+            }
+            pos=pos+4;
+            continue;
+        }
+        // wire == 2
+        let len_r=pd_decode_varint(data.clone(),pos,
+                                   strict_canonical);
+        if len_r.is_err() {
+            return Result<long long,int>.err(
+                len_r.unwrap_err());
+        }
+        let len_v=len_r.take();
+        pos=pos+len_v.length;
+        if len_v.value>(unsigned long long)(
+                data.length()-pos) {
+            return Result<long long,int>.err(5);
+        }
+        pos=pos+(long long)len_v.value;
+    }
+    if group_stack.length()>0 {
+        return Result<long long,int>.err(1);
+    }
+    return Result<long long,int>.ok(fields);
+}
+
+// Canonical form here: minimal varints/lengths and
+// non-decreasing field numbers (deterministic
+// serialization order). Map-entry key order is
+// schema-dependent and handled by PdMap.encode.
+function pd_is_canonical(data:String):bool {
+    let valid=pd_validate(data.clone(),true,0);
+    if valid.is_err() {return false;}
+    let decoded=pb_decode_all(data.clone());
+    if decoded.is_err() {return false;}
+    let fields=decoded.take();
+    let previous:long long=0;
+    while fields.length()>0 {
+        let f=fields.remove(0);
+        if f.field<previous {return false;}
+        previous=f.field;
+    }
+    return true;
+}
+function pdi_clone_fields(fields:Vector<PbField>)
+        :Vector<PbField> {
+    let out=Vector<PbField>();
+    let n=fields.length();
+    for i in range(0,n) {
+        let f=fields.remove(0);
+        out.push(f.clone());
+        fields.push(move f);
+    }
+    return move out;
+}
+// Stable sort by field number, minimal varints, group
+// interiors canonicalized recursively. Repeated-field
+// relative order is preserved (stable).
+function pd_canonicalize(data:String)
+        :Result<String,int> {
+    let valid=pd_validate(data.clone(),false,0);
+    if valid.is_err() {
+        return Result<String,int>.err(valid.unwrap_err());
+    }
+    let decoded=pb_decode_all(data.clone());
+    if decoded.is_err() {
+        return Result<String,int>.err(
+            decoded.unwrap_err());
+    }
+    let fields=decoded.take();
+    // Canonicalize group interiors first.
+    let n=fields.length();
+    for i in range(0,n) {
+        let f=fields.remove(0);
+        if f.wire==3 {
+            let inner=pd_canonicalize(f.bytes.clone());
+            if inner.is_err() {
+                return Result<String,int>.err(
+                    inner.unwrap_err());
+            }
+            let rebuilt=PbField(f.field,3,0,0,inner.take());
+            drop(f);
+            fields.push(move rebuilt);
+        }else {
+            fields.push(move f);
+        }
+    }
+    // Bubble sort, stable: swap adjacent out-of-order.
+    let count=fields.length();
+    for pass in range(0,count) {
+        for i in range(0,count-1-pass) {
+            // Rotate the pair at i,i+1 to the front by
+            // rebuilding: simpler and counts are small.
+            let rebuilt=Vector<PbField>();
+            for j in range(0,i) {
+                rebuilt.push(fields.remove(0));
+            }
+            let a=fields.remove(0);
+            let b=fields.remove(0);
+            if a.field>b.field {
+                rebuilt.push(move b);
+                rebuilt.push(move a);
+            }else {
+                rebuilt.push(move a);
+                rebuilt.push(move b);
+            }
+            while fields.length()>0 {
+                rebuilt.push(fields.remove(0));
+            }
+            fields.clear();
+            while rebuilt.length()>0 {
+                fields.push(rebuilt.remove(0));
+            }
+        }
+    }
+    return Result<String,int>.ok(
+        pb_encode_fields(move fields));
+}
+
+// ---- UTF-8 (RFC 3629: no overlongs, no surrogates,
+// nothing above U+10FFFF) ----
+function pd_utf8_valid(data:String):bool {
+    let i:long long=0;
+    while i<data.length() {
+        let b=(long long)data.byte_at(i);
+        if b<128 {i=i+1;continue;}
+        let need:long long=0;
+        let value:long long=0;
+        let minimum:long long=0;
+        if b>=194 && b<=223 {
+            need=2;value=b-192;minimum=128;
+        }
+        if b>=224 && b<=239 {
+            need=3;value=b-224;minimum=2048;
+        }
+        if b>=240 && b<=244 {
+            need=4;value=b-240;minimum=65536;
+        }
+        if need==0 || i+need>data.length() {return false;}
+        for j in range(1,need) {
+            let cont=(long long)data.byte_at(i+j);
+            if cont<128 || cont>191 {return false;}
+            value=value*64+(cont-128);
+        }
+        if value<minimum || value>1114111 {return false;}
+        if value>=55296 && value<=57343 {return false;}
+        i=i+need;
+    }
+    return true;
+}
+function pdi_in_list(list:Vector<long long>,
+                     value:long long):bool {
+    for i in range(0,list.length()) {
+        if list.at(i)==value {return true;}
+    }
+    return false;
+}
+// Schema-guided validation: listed string fields must
+// be length-delimited valid UTF-8, listed message
+// fields must be length-delimited and recursively
+// valid to max_depth. Other fields are only wire-
+// checked (unknown fields included).
+function pd_validate_typed(data:String,
+        string_fields:Vector<long long>,
+        message_fields:Vector<long long>,
+        max_depth:long long):Result<long long,int> {
+    if max_depth<0 {
+        return Result<long long,int>.err(10);
+    }
+    let decoded=pb_decode_all(data.clone());
+    if decoded.is_err() {
+        return Result<long long,int>.err(
+            decoded.unwrap_err());
+    }
+    let fields=decoded.take();
+    let count=fields.length();
+    while fields.length()>0 {
+        let f=fields.remove(0);
+        let is_string=pdi_in_list(string_fields.clone(),
+                                  f.field);
+        let is_message=pdi_in_list(message_fields.clone(),
+                                   f.field);
+        if (is_string || is_message) && f.wire!=2 {
+            return Result<long long,int>.err(17);
+        }
+        if is_string && !pd_utf8_valid(f.bytes.clone()) {
+            return Result<long long,int>.err(9);
+        }
+        if is_message {
+            if max_depth==0 {
+                return Result<long long,int>.err(10);
+            }
+            let inner=pd_validate_typed(f.bytes.clone(),
+                string_fields.clone(),
+                message_fields.clone(),max_depth-1);
+            if inner.is_err() {return move inner;}
+        }
+    }
+    return Result<long long,int>.ok(count);
+}
+function pd_validate_string_fields(data:String,
+        string_fields:Vector<long long>)
+        :Result<long long,int> {
+    return pd_validate_typed(data.clone(),
+        string_fields.clone(),Vector<long long>(),0);
+}
+
+// ---- unknown fields / field access ----
+class PdSplit {
+    public let known:Vector<PbField>;
+    public let unknown:Vector<PbField>;
+    public constructor() {
+        self.known=Vector<PbField>();
+        self.unknown=Vector<PbField>();
+    }
+    public function unknown_clone():Vector<PbField> {
+        let out=Vector<PbField>();
+        let n=self.unknown.length();
+        for i in range(0,n) {
+            let f=self.unknown.remove(0);
+            out.push(f.clone());
+            self.unknown.push(move f);
+        }
+        return move out;
+    }
+    public function known_clone():Vector<PbField> {
+        let out=Vector<PbField>();
+        let n=self.known.length();
+        for i in range(0,n) {
+            let f=self.known.remove(0);
+            out.push(f.clone());
+            self.known.push(move f);
+        }
+        return move out;
+    }
+}
+function pd_split_unknown(fields:Vector<PbField>,
+        known_numbers:Vector<long long>):PdSplit {
+    let out=PdSplit();
+    let n=fields.length();
+    for i in range(0,n) {
+        let f=fields.remove(0);
+        if pdi_in_list(known_numbers.clone(),f.field) {
+            out.known.push(f.clone());
+        }else {
+            out.unknown.push(f.clone());
+        }
+        fields.push(move f);
+    }
+    return move out;
+}
+function pd_unknown_bytes(data:String,
+        known_numbers:Vector<long long>)
+        :Result<String,int> {
+    let decoded=pb_decode_all(data.clone());
+    if decoded.is_err() {
+        return Result<String,int>.err(
+            decoded.unwrap_err());
+    }
+    let split=pd_split_unknown(decoded.take(),
+                               known_numbers.clone());
+    return Result<String,int>.ok(
+        pb_encode_fields(split.unknown_clone()));
+}
+function pd_count_field(fields:Vector<PbField>,
+                        number:long long):long long {
+    let count:long long=0;
+    let n=fields.length();
+    for i in range(0,n) {
+        let f=fields.remove(0);
+        if f.field==number {count=count+1;}
+        fields.push(move f);
+    }
+    return count;
+}
+function pd_last_field(fields:Vector<PbField>,
+        number:long long):Option<PbField> {
+    let found=none<PbField>();
+    let n=fields.length();
+    for i in range(0,n) {
+        let f=fields.remove(0);
+        if f.field==number {
+            found.replace(f.clone());
+        }
+        fields.push(move f);
+    }
+    return move found;
+}
+
+// ---- repeated numeric: packed and unpacked both
+// accepted on decode regardless of the declared form
+// (proto3 parsers must accept both) ----
+function pd_repeated_varints(fields:Vector<PbField>,
+        number:long long)
+        :Result<Vector<unsigned long long>,int> {
+    let out=Vector<unsigned long long>();
+    let n=fields.length();
+    for i in range(0,n) {
+        let f=fields.remove(0);
+        if f.field==number {
+            if f.wire==0 {
+                out.push(f.varint);
+            }else {
+                if f.wire==2 {
+                    let packed=PbReader.packed_varints(
+                        f.bytes.clone());
+                    if packed.is_err() {
+                        return Result<
+                            Vector<unsigned long long>,
+                            int>.err(packed.unwrap_err());
+                    }
+                    let values=packed.take();
+                    for j in range(0,values.length()) {
+                        out.push(values.at(j));
+                    }
+                }else {
+                    return Result<
+                        Vector<unsigned long long>,
+                        int>.err(17);
+                }
+            }
+        }
+        fields.push(move f);
+    }
+    return Result<Vector<unsigned long long>,int>.ok(
+        move out);
+}
+function pdi_packed_fixed(data:String,wire:long long)
+        :Result<Vector<unsigned long long>,int> {
+    if wire==1 {
+        return PbReader.packed_fixed64(data.clone());
+    }
+    return PbReader.packed_fixed32(data.clone());
+}
+function pd_repeated_fixed(fields:Vector<PbField>,
+        number:long long,wire:long long)
+        :Result<Vector<unsigned long long>,int> {
+    let out=Vector<unsigned long long>();
+    let n=fields.length();
+    for i in range(0,n) {
+        let f=fields.remove(0);
+        if f.field==number {
+            if f.wire==wire {
+                out.push(f.fixed);
+            }else {
+                if f.wire==2 {
+                    let packed=pdi_packed_fixed(
+                        f.bytes.clone(),wire);
+                    if packed.is_err() {
+                        return Result<
+                            Vector<unsigned long long>,
+                            int>.err(packed.unwrap_err());
+                    }
+                    let values=packed.take();
+                    for j in range(0,values.length()) {
+                        out.push(values.at(j));
+                    }
+                }else {
+                    return Result<
+                        Vector<unsigned long long>,
+                        int>.err(17);
+                }
+            }
+        }
+        fields.push(move f);
+    }
+    return Result<Vector<unsigned long long>,int>.ok(
+        move out);
+}
+function pd_repeated_fixed32(fields:Vector<PbField>,
+        number:long long)
+        :Result<Vector<unsigned long long>,int> {
+    return pd_repeated_fixed(move fields,
+                             number,5);
+}
+function pd_repeated_fixed64(fields:Vector<PbField>,
+        number:long long)
+        :Result<Vector<unsigned long long>,int> {
+    return pd_repeated_fixed(move fields,
+                             number,1);
+}
+function pd_encode_repeated_varints(field:long long,
+        values:Vector<unsigned long long>,
+        packed:bool):String {
+    let writer=PbWriter();
+    if packed {
+        writer.packed_varints(field,values.clone());
+    }else {
+        for i in range(0,values.length()) {
+            writer.uint64_field(field,values.at(i));
+        }
+    }
+    return writer.finish();
+}
+function pd_encode_repeated_fixed(field:long long,
+        values:Vector<unsigned long long>,
+        wire:long long,packed:bool):String {
+    let writer=PbWriter();
+    if packed {
+        if wire==1 {
+            writer.packed_fixed64(field,values.clone());
+        }else {
+            writer.packed_fixed32(field,values.clone());
+        }
+    }else {
+        for i in range(0,values.length()) {
+            if wire==1 {
+                writer.fixed64_field(field,values.at(i));
+            }else {
+                writer.fixed32_field(field,values.at(i));
+            }
+        }
+    }
+    return writer.finish();
+}
+
+// ---- oneof: last one wins on decode; only the case
+// member is encoded, even at its default value ----
+class PdOneof {
+    public let members:Vector<long long>;
+    public let case_field:long long;
+    public constructor(members:Vector<long long>) {
+        self.members=members.clone();
+        self.case_field=0;
+    }
+    public const function clone():PdOneof {
+        let out=PdOneof(self.members.clone());
+        out.case_field=self.case_field;
+        return move out;
+    }
+    public function set_case(field:long long):bool {
+        if !pdi_in_list(self.members.clone(),field) {
+            return false;
+        }
+        self.case_field=field;
+        return true;
+    }
+    public function clear():void {self.case_field=0;}
+    public const function which():long long {
+        return self.case_field;
+    }
+    public const function is_set():bool {
+        return self.case_field!=0;
+    }
+    public const function is_member(
+            field:long long):bool {
+        return pdi_in_list(self.members.clone(),field);
+    }
+}
+function pd_oneof_last(fields:Vector<PbField>,
+        members:Vector<long long>):long long {
+    let last:long long=0;
+    let n=fields.length();
+    for i in range(0,n) {
+        let f=fields.remove(0);
+        if pdi_in_list(members.clone(),f.field) {
+            last=f.field;
+        }
+        fields.push(move f);
+    }
+    return last;
+}
+// Keep non-members plus only the last member occurrence,
+// in original order: the field list a oneof message
+// re-encodes from after decode.
+function pd_oneof_prune(fields:Vector<PbField>,
+        members:Vector<long long>):Vector<PbField> {
+    let last_index:long long=-1;
+    let n=fields.length();
+    for i in range(0,n) {
+        let f=fields.remove(0);
+        if pdi_in_list(members.clone(),f.field) {
+            last_index=i;
+        }
+        fields.push(move f);
+    }
+    let out=Vector<PbField>();
+    for i in range(0,n) {
+        let f=fields.remove(0);
+        let member=pdi_in_list(members.clone(),f.field);
+        if !member || i==last_index {
+            out.push(f.clone());
+        }
+        fields.push(move f);
+    }
+    return move out;
+}
+
+// ---- maps: deterministic (key-sorted) encoding,
+// duplicate keys last-one-wins on decode/absorb.
+// Key kinds: 0 string, 1 int64 (also int32/sint/enum
+// keys after conversion by the caller), 2 uint64,
+// 3 bool. Value is stored as the raw entry payload, so
+// unknown fields inside an entry survive verbatim. ----
+function pd_map_key_string():long long {return 0;}
+function pd_map_key_int():long long {return 1;}
+function pd_map_key_uint():long long {return 2;}
+function pd_map_key_bool():long long {return 3;}
+function pdi_entry_fields(entry:String)
+        :Result<Vector<PbField>,int> {
+    let decoded=pb_decode_all(entry.clone());
+    if decoded.is_err() {
+        return Result<Vector<PbField>,int>.err(13);
+    }
+    return move decoded;
+}
+function pdi_entry_key_string(entry:String):String {
+    let decoded=pdi_entry_fields(entry.clone());
+    if decoded.is_err() {return String();}
+    let last=pd_last_field(decoded.take(),1);
+    if last.is_none() {return String();}
+    let f=last.take();
+    if f.wire!=2 {return String();}
+    return f.bytes.clone();
+}
+function pdi_entry_key_varint(entry:String)
+        :unsigned long long {
+    let decoded=pdi_entry_fields(entry.clone());
+    if decoded.is_err() {return 0;}
+    let last=pd_last_field(decoded.take(),1);
+    if last.is_none() {return 0;}
+    let f=last.take();
+    if f.wire!=0 {return 0;}
+    return f.varint;
+}
+function pdi_bytes_compare(a:String,b:String):long long {
+    let n=a.length();
+    if b.length()<n {n=b.length();}
+    for i in range(0,n) {
+        let x=(long long)a.byte_at(i);
+        let y=(long long)b.byte_at(i);
+        if x<y {return -1;}
+        if x>y {return 1;}
+    }
+    if a.length()<b.length() {return -1;}
+    if a.length()>b.length() {return 1;}
+    return 0;
+}
+function pdi_entry_compare(kind:long long,a:String,
+                           b:String):long long {
+    if kind==0 {
+        return pdi_bytes_compare(
+            pdi_entry_key_string(a.clone()),
+            pdi_entry_key_string(b.clone()));
+    }
+    if kind==1 {
+        let x=pd_bits_i64(pdi_entry_key_varint(a.clone()));
+        let y=pd_bits_i64(pdi_entry_key_varint(b.clone()));
+        if x<y {return -1;}
+        if x>y {return 1;}
+        return 0;
+    }
+    let x=pdi_entry_key_varint(a.clone());
+    let y=pdi_entry_key_varint(b.clone());
+    if x<y {return -1;}
+    if x>y {return 1;}
+    return 0;
+}
+class PdMap {
+    public let kind:long long;
+    public let entries:Vector<String>;
+    public constructor(kind:long long) {
+        self.kind=kind;
+        self.entries=Vector<String>();
+    }
+    public const function length():long long {
+        return self.entries.length();
+    }
+    public function clear():void {self.entries.clear();}
+    public function clone():PdMap {
+        let out=PdMap(self.kind);
+        let n=self.entries.length();
+        for i in range(0,n) {
+            let entry=self.entries.remove(0);
+            out.entries.push(entry.clone());
+            self.entries.push(move entry);
+        }
+        return move out;
+    }
+    public function assign(other:PdMap):void {
+        self.kind=other.kind;
+        self.entries.clear();
+        let copy=other.clone();
+        while copy.entries.length()>0 {
+            self.entries.push(copy.entries.remove(0));
+        }
+    }
+    private function same_key(entry:String,
+                              other:String):bool {
+        return pdi_entry_compare(self.kind,entry.clone(),
+                                 other.clone())==0;
+    }
+    // Insert/replace by key (last one wins). Err 13 on a
+    // malformed entry payload.
+    public function set_entry(entry:String)
+            :Result<long long,int> {
+        let check=pdi_entry_fields(entry.clone());
+        if check.is_err() {
+            return Result<long long,int>.err(13);
+        }
+        let kept=Vector<String>();
+        let replaced=false;
+        while self.entries.length()>0 {
+            let old=self.entries.remove(0);
+            if self.same_key(old.clone(),entry.clone()) {
+                drop(old);
+                if !replaced {
+                    kept.push(entry.clone());
+                    replaced=true;
+                }
+            }else {
+                kept.push(move old);
+            }
+        }
+        if !replaced {kept.push(entry.clone());}
+        while kept.length()>0 {
+            self.entries.push(kept.remove(0));
+        }
+        return Result<long long,int>.ok(self.length());
+    }
+    private function build_entry_s(key:String):PbWriter {
+        let writer=PbWriter();
+        writer.string_field(1,key.clone());
+        return move writer;
+    }
+    private function build_entry_v(
+            key:unsigned long long):PbWriter {
+        let writer=PbWriter();
+        writer.uint64_field(1,key);
+        return move writer;
+    }
+    public function put_s_varint(key:String,
+            value:unsigned long long):void {
+        let writer=self.build_entry_s(key.clone());
+        writer.uint64_field(2,value);
+        let done=self.set_entry(writer.finish());
+        if done.is_err() {return;}
+    }
+    public function put_s_len(key:String,
+                              value:String):void {
+        let writer=self.build_entry_s(key.clone());
+        writer.bytes_field(2,value.clone());
+        let done=self.set_entry(writer.finish());
+        if done.is_err() {return;}
+    }
+    public function put_s_fixed32(key:String,
+            value:unsigned long long):void {
+        let writer=self.build_entry_s(key.clone());
+        writer.fixed32_field(2,value);
+        let done=self.set_entry(writer.finish());
+        if done.is_err() {return;}
+    }
+    public function put_s_fixed64(key:String,
+            value:unsigned long long):void {
+        let writer=self.build_entry_s(key.clone());
+        writer.fixed64_field(2,value);
+        let done=self.set_entry(writer.finish());
+        if done.is_err() {return;}
+    }
+    public function put_i_varint(key:long long,
+            value:unsigned long long):void {
+        let writer=self.build_entry_v(pb_i64_bits(key));
+        writer.uint64_field(2,value);
+        let done=self.set_entry(writer.finish());
+        if done.is_err() {return;}
+    }
+    public function put_i_len(key:long long,
+                              value:String):void {
+        let writer=self.build_entry_v(pb_i64_bits(key));
+        writer.bytes_field(2,value.clone());
+        let done=self.set_entry(writer.finish());
+        if done.is_err() {return;}
+    }
+    public function put_u_varint(
+            key:unsigned long long,
+            value:unsigned long long):void {
+        let writer=self.build_entry_v(key);
+        writer.uint64_field(2,value);
+        let done=self.set_entry(writer.finish());
+        if done.is_err() {return;}
+    }
+    public function put_u_len(key:unsigned long long,
+                              value:String):void {
+        let writer=self.build_entry_v(key);
+        writer.bytes_field(2,value.clone());
+        let done=self.set_entry(writer.finish());
+        if done.is_err() {return;}
+    }
+    private function find_entry_s(key:String)
+            :Option<String> {
+        let probe=self.build_entry_s(key.clone());
+        let probe_bytes=probe.finish();
+        let found=none<String>();
+        let n=self.entries.length();
+        for i in range(0,n) {
+            let entry=self.entries.remove(0);
+            if self.same_key(entry.clone(),
+                             probe_bytes.clone()) {
+                found.replace(entry.clone());
+            }
+            self.entries.push(move entry);
+        }
+        return move found;
+    }
+    private function find_entry_v(
+            key:unsigned long long):Option<String> {
+        let probe=self.build_entry_v(key);
+        let probe_bytes=probe.finish();
+        let found=none<String>();
+        let n=self.entries.length();
+        for i in range(0,n) {
+            let entry=self.entries.remove(0);
+            if self.same_key(entry.clone(),
+                             probe_bytes.clone()) {
+                found.replace(entry.clone());
+            }
+            self.entries.push(move entry);
+        }
+        return move found;
+    }
+    public function has_s(key:String):bool {
+        let found=self.find_entry_s(key.clone());
+        return found.is_some();
+    }
+    public function has_i(key:long long):bool {
+        let found=self.find_entry_v(pb_i64_bits(key));
+        return found.is_some();
+    }
+    public function has_u(key:unsigned long long):bool {
+        let found=self.find_entry_v(key);
+        return found.is_some();
+    }
+    private function value_field(entry:String)
+            :Option<PbField> {
+        let decoded=pdi_entry_fields(entry.clone());
+        if decoded.is_err() {return none<PbField>();}
+        return pd_last_field(decoded.take(),2);
+    }
+    private function get_varint_of(
+            found:Option<String>)
+            :Option<unsigned long long> {
+        if found.is_none() {
+            return none<unsigned long long>();
+        }
+        let field=self.value_field(found.take());
+        if field.is_none() {
+            return some<unsigned long long>(0);
+        }
+        let f=field.take();
+        if f.wire!=0 {
+            return none<unsigned long long>();
+        }
+        return some<unsigned long long>(f.varint);
+    }
+    private function get_len_of(found:Option<String>)
+            :Option<String> {
+        if found.is_none() {return none<String>();}
+        let field=self.value_field(found.take());
+        if field.is_none() {
+            return some<String>(String());
+        }
+        let f=field.take();
+        if f.wire!=2 {return none<String>();}
+        return some<String>(f.bytes.clone());
+    }
+    private function get_fixed_of(found:Option<String>,
+            wire:long long)
+            :Option<unsigned long long> {
+        if found.is_none() {
+            return none<unsigned long long>();
+        }
+        let field=self.value_field(found.take());
+        if field.is_none() {
+            return some<unsigned long long>(0);
+        }
+        let f=field.take();
+        if f.wire!=wire {
+            return none<unsigned long long>();
+        }
+        return some<unsigned long long>(f.fixed);
+    }
+    public function get_s_varint(key:String)
+            :Option<unsigned long long> {
+        return self.get_varint_of(
+            self.find_entry_s(key.clone()));
+    }
+    public function get_s_len(key:String)
+            :Option<String> {
+        return self.get_len_of(
+            self.find_entry_s(key.clone()));
+    }
+    public function get_s_fixed32(key:String)
+            :Option<unsigned long long> {
+        return self.get_fixed_of(
+            self.find_entry_s(key.clone()),5);
+    }
+    public function get_s_fixed64(key:String)
+            :Option<unsigned long long> {
+        return self.get_fixed_of(
+            self.find_entry_s(key.clone()),1);
+    }
+    public function get_i_varint(key:long long)
+            :Option<unsigned long long> {
+        return self.get_varint_of(
+            self.find_entry_v(pb_i64_bits(key)));
+    }
+    public function get_i_len(key:long long)
+            :Option<String> {
+        return self.get_len_of(
+            self.find_entry_v(pb_i64_bits(key)));
+    }
+    public function get_u_varint(
+            key:unsigned long long)
+            :Option<unsigned long long> {
+        return self.get_varint_of(
+            self.find_entry_v(key));
+    }
+    public function get_u_len(key:unsigned long long)
+            :Option<String> {
+        return self.get_len_of(self.find_entry_v(key));
+    }
+    private function remove_probe(probe:String):bool {
+        let kept=Vector<String>();
+        let removed=false;
+        while self.entries.length()>0 {
+            let entry=self.entries.remove(0);
+            if self.same_key(entry.clone(),
+                             probe.clone()) {
+                drop(entry);
+                removed=true;
+            }else {
+                kept.push(move entry);
+            }
+        }
+        while kept.length()>0 {
+            self.entries.push(kept.remove(0));
+        }
+        return removed;
+    }
+    public function remove_s(key:String):bool {
+        let probe=self.build_entry_s(key.clone());
+        return self.remove_probe(probe.finish());
+    }
+    public function remove_i(key:long long):bool {
+        let probe=self.build_entry_v(pb_i64_bits(key));
+        return self.remove_probe(probe.finish());
+    }
+    public function remove_u(
+            key:unsigned long long):bool {
+        let probe=self.build_entry_v(key);
+        return self.remove_probe(probe.finish());
+    }
+    private function sorted_entries():Vector<String> {
+        let sorted=Vector<String>();
+        let n=self.entries.length();
+        for i in range(0,n) {
+            let entry=self.entries.remove(0);
+            sorted.push(entry.clone());
+            self.entries.push(move entry);
+        }
+        let count=sorted.length();
+        for pass in range(0,count) {
+            for i in range(0,count-1-pass) {
+                let rebuilt=Vector<String>();
+                for j in range(0,i) {
+                    rebuilt.push(sorted.remove(0));
+                }
+                let a=sorted.remove(0);
+                let b=sorted.remove(0);
+                if pdi_entry_compare(self.kind,
+                        a.clone(),b.clone())>0 {
+                    rebuilt.push(move b);
+                    rebuilt.push(move a);
+                }else {
+                    rebuilt.push(move a);
+                    rebuilt.push(move b);
+                }
+                while sorted.length()>0 {
+                    rebuilt.push(sorted.remove(0));
+                }
+                sorted.clear();
+                while rebuilt.length()>0 {
+                    sorted.push(rebuilt.remove(0));
+                }
+            }
+        }
+        return move sorted;
+    }
+    public function keys_s():Vector<String> {
+        let sorted=self.sorted_entries();
+        let out=Vector<String>();
+        while sorted.length()>0 {
+            let entry=sorted.remove(0);
+            out.push(pdi_entry_key_string(entry.clone()));
+        }
+        return move out;
+    }
+    public function keys_i():Vector<long long> {
+        let sorted=self.sorted_entries();
+        let out=Vector<long long>();
+        while sorted.length()>0 {
+            let entry=sorted.remove(0);
+            out.push(pd_bits_i64(
+                pdi_entry_key_varint(entry.clone())));
+        }
+        return move out;
+    }
+    public function keys_u()
+            :Vector<unsigned long long> {
+        let sorted=self.sorted_entries();
+        let out=Vector<unsigned long long>();
+        while sorted.length()>0 {
+            let entry=sorted.remove(0);
+            out.push(pdi_entry_key_varint(
+                entry.clone()));
+        }
+        return move out;
+    }
+    // Deterministic: entries sorted by key (string byte
+    // order, signed/unsigned numeric order).
+    public function encode(field:long long):String {
+        let writer=PbWriter();
+        let sorted=self.sorted_entries();
+        while sorted.length()>0 {
+            let entry=sorted.remove(0);
+            writer.bytes_field(field,entry.clone());
+        }
+        return writer.finish();
+    }
+    // Absorb every LEN field `field` from a decoded
+    // message as a map entry. Returns entries absorbed.
+    public function absorb_fields(
+            fields:Vector<PbField>,field:long long)
+            :Result<long long,int> {
+        let absorbed:long long=0;
+        let n=fields.length();
+        for i in range(0,n) {
+            let f=fields.remove(0);
+            if f.field==field {
+                if f.wire!=2 {
+                    return Result<long long,int>.err(17);
+                }
+                let done=self.set_entry(f.bytes.clone());
+                if done.is_err() {return move done;}
+                absorbed=absorbed+1;
+            }
+            fields.push(move f);
+        }
+        return Result<long long,int>.ok(absorbed);
+    }
+}

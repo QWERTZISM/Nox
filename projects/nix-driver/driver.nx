@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: MIT
+// nixdrv device policy and state, written in Nox (item 18).
+//
+// All device policy lives in this file: the 128-byte content buffer,
+// exclusive-open state, current length, FNV-1a32 checksum, XOR
+// transform, operation counters, and every error decision (returned
+// as negative errno values: -16 EBUSY, -22 EINVAL, -25 ENOTTY,
+// -28 ENOSPC). shim.c is kernel glue only: it registers the
+// miscdevice and /proc entry, serialises calls with a mutex, and
+// copies bytes to/from userspace one at a time through this API.
+// It makes no policy decisions of its own.
+//
+// Buffer storage: static lets are scalar-only in Nox (no static
+// arrays or structs), so the 128 bytes are packed into sixteen
+// static uint64_t words, eight bytes per word, little-endian byte
+// order within each word (byte i is bits 8*(i%8) of word i/8).
+// Byte pack/unpack is written out inline in each function because
+// every top-level Nox function is exported as nx_<name> and this
+// file must export exactly the nx_nixdrv_* API below, nothing else.
+//
+// This file contains zero unchecked constructs: no raw pointers, no
+// extern calls, no inline asm. All arithmetic is checked by the
+// compiler; the checksum masks to 32 bits after each multiply
+// (the unmasked product fits in 64 bits), so it cannot trap.
+//
+// Semantics (the contract shim.c and the userspace test rely on):
+//   reset        zero buffer, length, open state and all counters.
+//   open         0, or -16 if already open (exclusive device).
+//   close        release the exclusive open; a close with no open
+//                held counts as an error and changes nothing.
+//   write_begin  start a replace-whole-content write: returns the
+//                accepted byte count, min(count, 128); a negative
+//                count is -22 and leaves no write pending.
+//   write_byte   stage one byte of the pending write; index must
+//                be inside the accepted count, byte in 0..255,
+//                else -22. Bytes are packed immediately, but the
+//                visible length only changes at write_commit, so
+//                an abandoned write never changes the length.
+//   write_commit publish the pending write as the new content,
+//                return the new length, count one write. Consumes
+//                the pending write (a second commit with no new
+//                write_begin publishes length 0).
+//   read_byte    byte at index, or -22 outside 0..length-1.
+//                Does not count as a read by itself.
+//   read_commit  count one completed read when count > 0; the
+//                shim calls it once per successful read() that
+//                returned data, so reads counts read operations,
+//                not bytes (writes likewise counts write ops).
+//   ioctl        cmd 0 GET_LEN, 1 GET_CAP, 2 CHECKSUM (FNV-1a32
+//                of the content, returned as an unsigned 32-bit
+//                value in a long long; empty content hashes to
+//                the offset basis 2166136261), 3 TRANSFORM (value
+//                is a key byte 0..255 else -22; XOR every content
+//                byte, return length), 4 GET_OPENS, 5 GET_WRITES,
+//                6 GET_READS, 7 CLEAR (empty the buffer, return
+//                0; counters and open state are kept), 8
+//                APPEND_BYTE (value is a byte 0..255 else -22;
+//                append, return new length, or -28 when full).
+//                Any other cmd is -25. Every ioctl call counts in
+//                the ioctls counter, including rejected ones.
+//   stats        0 opens, 1 closes, 2 writes, 3 reads, 4 ioctls,
+//                5 errors; any other index is -22.
+// Rejected operations increment the errors counter. Successful
+// getters (capacity/length/stats) do not.
+//
+// Limitations: single global device instance (no per-open state),
+// 128-byte capacity, byte-at-a-time API across the C boundary (the
+// shim stages through a small kernel buffer, so this costs a few
+// hundred simple calls per syscall at most), no blocking/poll
+// semantics, and counters are plain long longs that would trap on
+// overflow after 2^63 operations rather than wrap. The caller
+// (shim.c) must serialise every call; this code is not reentrant.
+
+static let w0:uint64_t=0;
+static let w1:uint64_t=0;
+static let w2:uint64_t=0;
+static let w3:uint64_t=0;
+static let w4:uint64_t=0;
+static let w5:uint64_t=0;
+static let w6:uint64_t=0;
+static let w7:uint64_t=0;
+static let w8:uint64_t=0;
+static let w9:uint64_t=0;
+static let w10:uint64_t=0;
+static let w11:uint64_t=0;
+static let w12:uint64_t=0;
+static let w13:uint64_t=0;
+static let w14:uint64_t=0;
+static let w15:uint64_t=0;
+static let buf_len:int=0;
+static let pending_len:int=0;
+static let is_open:int=0;
+static let stat_opens:long long=0;
+static let stat_closes:long long=0;
+static let stat_writes:long long=0;
+static let stat_reads:long long=0;
+static let stat_ioctls:long long=0;
+static let stat_errors:long long=0;
+
+function nixdrv_reset():void {
+    w0=0;
+    w1=0;
+    w2=0;
+    w3=0;
+    w4=0;
+    w5=0;
+    w6=0;
+    w7=0;
+    w8=0;
+    w9=0;
+    w10=0;
+    w11=0;
+    w12=0;
+    w13=0;
+    w14=0;
+    w15=0;
+    buf_len=0;
+    pending_len=0;
+    is_open=0;
+    stat_opens=0;
+    stat_closes=0;
+    stat_writes=0;
+    stat_reads=0;
+    stat_ioctls=0;
+    stat_errors=0;
+}
+function nixdrv_open():int {
+    if is_open != 0 {
+        stat_errors=stat_errors+1;
+        return -16;
+    }
+    is_open=1;
+    stat_opens=stat_opens+1;
+    return 0;
+}
+function nixdrv_close():void {
+    if is_open == 0 {
+        stat_errors=stat_errors+1;
+        return;
+    }
+    is_open=0;
+    stat_closes=stat_closes+1;
+}
+function nixdrv_capacity():int { return 128; }
+function nixdrv_length():int { return buf_len; }
+function nixdrv_write_begin(count:int):int {
+    if count < 0 {
+        pending_len=0;
+        stat_errors=stat_errors+1;
+        return -22;
+    }
+    if count > 128 {
+        pending_len=128;
+        return 128;
+    }
+    pending_len=count;
+    return count;
+}
+function nixdrv_write_byte(index:int,byte:int):int {
+    if index < 0 || index >= pending_len || byte < 0 || byte > 255 {
+        stat_errors=stat_errors+1;
+        return -22;
+    }
+    let wi_wb:int=index/8;
+    let shift_wb:uint64_t=(uint64_t)((index%8)*8);
+    let mask_wb:uint64_t=255;
+    mask_wb=mask_wb<<shift_wb;
+    let bits_wb:uint64_t=(uint64_t)(byte);
+    bits_wb=bits_wb<<shift_wb;
+    if wi_wb==0 { w0=(w0 & ~mask_wb) | bits_wb; }
+    if wi_wb==1 { w1=(w1 & ~mask_wb) | bits_wb; }
+    if wi_wb==2 { w2=(w2 & ~mask_wb) | bits_wb; }
+    if wi_wb==3 { w3=(w3 & ~mask_wb) | bits_wb; }
+    if wi_wb==4 { w4=(w4 & ~mask_wb) | bits_wb; }
+    if wi_wb==5 { w5=(w5 & ~mask_wb) | bits_wb; }
+    if wi_wb==6 { w6=(w6 & ~mask_wb) | bits_wb; }
+    if wi_wb==7 { w7=(w7 & ~mask_wb) | bits_wb; }
+    if wi_wb==8 { w8=(w8 & ~mask_wb) | bits_wb; }
+    if wi_wb==9 { w9=(w9 & ~mask_wb) | bits_wb; }
+    if wi_wb==10 { w10=(w10 & ~mask_wb) | bits_wb; }
+    if wi_wb==11 { w11=(w11 & ~mask_wb) | bits_wb; }
+    if wi_wb==12 { w12=(w12 & ~mask_wb) | bits_wb; }
+    if wi_wb==13 { w13=(w13 & ~mask_wb) | bits_wb; }
+    if wi_wb==14 { w14=(w14 & ~mask_wb) | bits_wb; }
+    if wi_wb==15 { w15=(w15 & ~mask_wb) | bits_wb; }
+    return 0;
+}
+function nixdrv_write_commit():int {
+    buf_len=pending_len;
+    pending_len=0;
+    stat_writes=stat_writes+1;
+    return buf_len;
+}
+function nixdrv_read_byte(index:int):int {
+    if index < 0 || index >= buf_len {
+        stat_errors=stat_errors+1;
+        return -22;
+    }
+    let wi_rb:int=index/8;
+    let shift_rb:uint64_t=(uint64_t)((index%8)*8);
+    let word_rb:uint64_t=0;
+    if wi_rb==0 { word_rb=w0; }
+    if wi_rb==1 { word_rb=w1; }
+    if wi_rb==2 { word_rb=w2; }
+    if wi_rb==3 { word_rb=w3; }
+    if wi_rb==4 { word_rb=w4; }
+    if wi_rb==5 { word_rb=w5; }
+    if wi_rb==6 { word_rb=w6; }
+    if wi_rb==7 { word_rb=w7; }
+    if wi_rb==8 { word_rb=w8; }
+    if wi_rb==9 { word_rb=w9; }
+    if wi_rb==10 { word_rb=w10; }
+    if wi_rb==11 { word_rb=w11; }
+    if wi_rb==12 { word_rb=w12; }
+    if wi_rb==13 { word_rb=w13; }
+    if wi_rb==14 { word_rb=w14; }
+    if wi_rb==15 { word_rb=w15; }
+    let byte_rb:uint64_t=(word_rb>>shift_rb) & 255;
+    return (int)byte_rb;
+}
+function nixdrv_read_commit(count:int):void {
+    if count > 0 { stat_reads=stat_reads+1; }
+}
+function nixdrv_ioctl(cmd:int,value:long long):long long {
+    stat_ioctls=stat_ioctls+1;
+    if cmd == 0 { return (long long)buf_len; }
+    if cmd == 1 { return 128; }
+    if cmd == 2 {
+        let hash:uint64_t=2166136261;
+        let prime:uint64_t=16777619;
+        let mask32:uint64_t=4294967295;
+        let i:int=0;
+        while i < buf_len {
+            let wi_cs:int=i/8;
+            let shift_cs:uint64_t=(uint64_t)((i%8)*8);
+            let word_cs:uint64_t=0;
+            if wi_cs==0 { word_cs=w0; }
+            if wi_cs==1 { word_cs=w1; }
+            if wi_cs==2 { word_cs=w2; }
+            if wi_cs==3 { word_cs=w3; }
+            if wi_cs==4 { word_cs=w4; }
+            if wi_cs==5 { word_cs=w5; }
+            if wi_cs==6 { word_cs=w6; }
+            if wi_cs==7 { word_cs=w7; }
+            if wi_cs==8 { word_cs=w8; }
+            if wi_cs==9 { word_cs=w9; }
+            if wi_cs==10 { word_cs=w10; }
+            if wi_cs==11 { word_cs=w11; }
+            if wi_cs==12 { word_cs=w12; }
+            if wi_cs==13 { word_cs=w13; }
+            if wi_cs==14 { word_cs=w14; }
+            if wi_cs==15 { word_cs=w15; }
+            let byte_cs:uint64_t=(word_cs>>shift_cs) & 255;
+            hash=hash ^ byte_cs;
+            hash=hash*prime;
+            hash=hash & mask32;
+            i=i+1;
+        }
+        return (long long)hash;
+    }
+    if cmd == 3 {
+        if value < 0 || value > 255 {
+            stat_errors=stat_errors+1;
+            return -22;
+        }
+        let key:int=(int)value;
+        let i:int=0;
+        while i < buf_len {
+            let wi_tg:int=i/8;
+            let shift_tg:uint64_t=(uint64_t)((i%8)*8);
+            let word_tg:uint64_t=0;
+            if wi_tg==0 { word_tg=w0; }
+            if wi_tg==1 { word_tg=w1; }
+            if wi_tg==2 { word_tg=w2; }
+            if wi_tg==3 { word_tg=w3; }
+            if wi_tg==4 { word_tg=w4; }
+            if wi_tg==5 { word_tg=w5; }
+            if wi_tg==6 { word_tg=w6; }
+            if wi_tg==7 { word_tg=w7; }
+            if wi_tg==8 { word_tg=w8; }
+            if wi_tg==9 { word_tg=w9; }
+            if wi_tg==10 { word_tg=w10; }
+            if wi_tg==11 { word_tg=w11; }
+            if wi_tg==12 { word_tg=w12; }
+            if wi_tg==13 { word_tg=w13; }
+            if wi_tg==14 { word_tg=w14; }
+            if wi_tg==15 { word_tg=w15; }
+            let byte_tg:uint64_t=(word_tg>>shift_tg) & 255;
+            let newbyte:int=(int)byte_tg ^ key;
+            let wi_ts:int=i/8;
+            let shift_ts:uint64_t=(uint64_t)((i%8)*8);
+            let mask_ts:uint64_t=255;
+            mask_ts=mask_ts<<shift_ts;
+            let bits_ts:uint64_t=(uint64_t)(newbyte);
+            bits_ts=bits_ts<<shift_ts;
+            if wi_ts==0 { w0=(w0 & ~mask_ts) | bits_ts; }
+            if wi_ts==1 { w1=(w1 & ~mask_ts) | bits_ts; }
+            if wi_ts==2 { w2=(w2 & ~mask_ts) | bits_ts; }
+            if wi_ts==3 { w3=(w3 & ~mask_ts) | bits_ts; }
+            if wi_ts==4 { w4=(w4 & ~mask_ts) | bits_ts; }
+            if wi_ts==5 { w5=(w5 & ~mask_ts) | bits_ts; }
+            if wi_ts==6 { w6=(w6 & ~mask_ts) | bits_ts; }
+            if wi_ts==7 { w7=(w7 & ~mask_ts) | bits_ts; }
+            if wi_ts==8 { w8=(w8 & ~mask_ts) | bits_ts; }
+            if wi_ts==9 { w9=(w9 & ~mask_ts) | bits_ts; }
+            if wi_ts==10 { w10=(w10 & ~mask_ts) | bits_ts; }
+            if wi_ts==11 { w11=(w11 & ~mask_ts) | bits_ts; }
+            if wi_ts==12 { w12=(w12 & ~mask_ts) | bits_ts; }
+            if wi_ts==13 { w13=(w13 & ~mask_ts) | bits_ts; }
+            if wi_ts==14 { w14=(w14 & ~mask_ts) | bits_ts; }
+            if wi_ts==15 { w15=(w15 & ~mask_ts) | bits_ts; }
+            i=i+1;
+        }
+        return (long long)buf_len;
+    }
+    if cmd == 4 { return stat_opens; }
+    if cmd == 5 { return stat_writes; }
+    if cmd == 6 { return stat_reads; }
+    if cmd == 7 {
+        w0=0;
+        w1=0;
+        w2=0;
+        w3=0;
+        w4=0;
+        w5=0;
+        w6=0;
+        w7=0;
+        w8=0;
+        w9=0;
+        w10=0;
+        w11=0;
+        w12=0;
+        w13=0;
+        w14=0;
+        w15=0;
+        buf_len=0;
+        pending_len=0;
+        return 0;
+    }
+    if cmd == 8 {
+        if value < 0 || value > 255 {
+            stat_errors=stat_errors+1;
+            return -22;
+        }
+        if buf_len >= 128 {
+            stat_errors=stat_errors+1;
+            return -28;
+        }
+        let byte:int=(int)value;
+        let wi_ap:int=buf_len/8;
+        let shift_ap:uint64_t=(uint64_t)((buf_len%8)*8);
+        let mask_ap:uint64_t=255;
+        mask_ap=mask_ap<<shift_ap;
+        let bits_ap:uint64_t=(uint64_t)(byte);
+        bits_ap=bits_ap<<shift_ap;
+        if wi_ap==0 { w0=(w0 & ~mask_ap) | bits_ap; }
+        if wi_ap==1 { w1=(w1 & ~mask_ap) | bits_ap; }
+        if wi_ap==2 { w2=(w2 & ~mask_ap) | bits_ap; }
+        if wi_ap==3 { w3=(w3 & ~mask_ap) | bits_ap; }
+        if wi_ap==4 { w4=(w4 & ~mask_ap) | bits_ap; }
+        if wi_ap==5 { w5=(w5 & ~mask_ap) | bits_ap; }
+        if wi_ap==6 { w6=(w6 & ~mask_ap) | bits_ap; }
+        if wi_ap==7 { w7=(w7 & ~mask_ap) | bits_ap; }
+        if wi_ap==8 { w8=(w8 & ~mask_ap) | bits_ap; }
+        if wi_ap==9 { w9=(w9 & ~mask_ap) | bits_ap; }
+        if wi_ap==10 { w10=(w10 & ~mask_ap) | bits_ap; }
+        if wi_ap==11 { w11=(w11 & ~mask_ap) | bits_ap; }
+        if wi_ap==12 { w12=(w12 & ~mask_ap) | bits_ap; }
+        if wi_ap==13 { w13=(w13 & ~mask_ap) | bits_ap; }
+        if wi_ap==14 { w14=(w14 & ~mask_ap) | bits_ap; }
+        if wi_ap==15 { w15=(w15 & ~mask_ap) | bits_ap; }
+        buf_len=buf_len+1;
+        return (long long)buf_len;
+    }
+    stat_errors=stat_errors+1;
+    return -25;
+}
+function nixdrv_stats(index:int):long long {
+    if index == 0 { return stat_opens; }
+    if index == 1 { return stat_closes; }
+    if index == 2 { return stat_writes; }
+    if index == 3 { return stat_reads; }
+    if index == 4 { return stat_ioctls; }
+    if index == 5 { return stat_errors; }
+    stat_errors=stat_errors+1;
+    return -22;
+}

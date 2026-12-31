@@ -1,0 +1,87 @@
+// Async fibers (0.78): stackful cooperative tasks, typed
+// channels, select, structured scope, cancellation, fd await.
+// Frontend-only (SEMANTICS S9); Linux seam, labelled ENOSYS on
+// Windows/macOS. No spawn syntax: spawn takes a closure once.
+import "std/async.nx";
+
+let runtime=AsyncRuntime();
+let jobs=AsyncChannel<long long>(2);
+let results=AsyncChannel<long long>(2);
+
+// Producer: bounded channel applies backpressure.
+let _producer=runtime.spawn(
+    closure once [copy jobs:AsyncChannel<long long>] ():void {
+        let i:long long=1;
+        while i<=4 {
+            let rc=jobs.send(i);
+            i=i+1;
+        }
+        let _closed=jobs.close();
+    });
+
+// Two workers share the jobs channel; captures across yield
+// are ordinary closure captures (copy/move only).
+let _worker_a=runtime.spawn(
+    closure once [copy jobs:AsyncChannel<long long>,
+                  copy results:AsyncChannel<long long>] ():void {
+        while true {
+            let job=jobs.recv();
+            if job.is_err() { break; }
+            let rc=async_sleep_ms(5);
+            let sent=results.send(job.unwrap()*10);
+        }
+    });
+let _worker_b=runtime.spawn(
+    closure once [copy jobs:AsyncChannel<long long>,
+                  copy results:AsyncChannel<long long>] ():void {
+        while true {
+            let job=jobs.recv();
+            if job.is_err() { break; }
+            let rc=async_sleep_ms(5);
+            let sent=results.send(job.unwrap()*10);
+        }
+    });
+
+// Collector with a select timeout arm.
+let collector=runtime.spawn_result(
+    closure once [copy results:AsyncChannel<long long>] ():long long {
+        let chans=Vector<AsyncChannel<long long>>();
+        chans.push(results);
+        let total:long long=0;
+        let got:long long=0;
+        while got<4 {
+            let picked=async_select<long long>(chans.clone(),1000);
+            if picked.status!=0 { return -1; }
+            total=total+picked.value.unwrap();
+            got=got+1;
+        }
+        return total;
+    });
+print("run",runtime.run());
+print("total",collector.result());
+
+// Structured scope with cancellation on timeout.
+let _main=runtime.spawn(
+    closure once [copy runtime:AsyncRuntime] ():void {
+        let scope=AsyncScope(runtime);
+        let _slow=scope.spawn(closure once ():void {
+            let rc=async_sleep_ms(10000);
+            print("slow woke",rc);
+        });
+        print("scope join",scope.join_all(20));
+    });
+print("run2",runtime.run());
+
+// Epoll fd await on a pipe.
+let pipe=async_pipe();
+let _reader=runtime.spawn(
+    closure once [copy pipe:AsyncPipe] ():void {
+        print("await",async_await_readable(pipe.read_fd,1000));
+        print("byte",async_fd_read_byte(pipe.read_fd));
+    });
+let _writer=runtime.spawn(
+    closure once [copy pipe:AsyncPipe] ():void {
+        let rc=async_sleep_ms(10);
+        let _written=async_fd_write_byte(pipe.write_fd,65);
+    });
+print("run3",runtime.run());

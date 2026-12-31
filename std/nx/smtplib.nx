@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: MIT
+// Python smtplib module (0.67 tier 2) subset: SMTP client with
+// EHLO/HELO, STARTTLS, AUTH LOGIN/PLAIN, sendmail with
+// dot-stuffing, SMTP_SSL. Protocol logic is pure Nox over the
+// socket/ssl seam. Errors: Result err = SMTP reply code for
+// 4xx/5xx responses (SMTPResponseException equivalent), 1008
+// protocol error, errno/1001 transport. Remainder: AUTH
+// CRAM-MD5/XOAUTH2, LMTP, debug output.
+import "http_common.nx";
+import "base64.nx";
+
+class PySmtpReply {
+    public let code:long long;
+    public let message:String;
+    public constructor(code:long long,message:String) {
+        self.code=code;
+        self.message=move message;
+    }
+}
+class PySmtp {
+    private let conn:Option<PyHttpConnection>;
+    private let host:String;
+    private let timeout_ms:long long;
+    private let features:PyHeaders;
+    public constructor(timeout_ms:long long) {
+        self.conn=none<PyHttpConnection>();
+        self.host=String();
+        self.timeout_ms=timeout_ms;
+        self.features=PyHeaders();
+    }
+    public function close():void {
+        if self.conn.is_some() {
+            let conn=self.conn.take();
+            conn.close();
+        }
+    }
+    destructor() {self.close();}
+    private function read_reply():Result<PySmtpReply,int> {
+        if self.conn.is_none() {
+            return Result<PySmtpReply,int>.err(1008);
+        }
+        let conn=self.conn.take();
+        let message=String();
+        let code:long long=-1;
+        while true {
+            let line_r=conn.recv_line(8192);
+            if line_r.is_err() {
+                let error_code=line_r.unwrap_err();
+                self.conn.replace(move conn);
+                return Result<PySmtpReply,int>.err(error_code);
+            }
+            let line=line_r.take();
+            if line.length()<3 {
+                self.conn.replace(move conn);
+                return Result<PySmtpReply,int>.err(1008);
+            }
+            let code_part=line.substring(0,3);
+            let line_code=pyi2_parse_uint(code_part.to_string());
+            if line_code<0 {
+                self.conn.replace(move conn);
+                return Result<PySmtpReply,int>.err(1008);
+            }
+            code=line_code;
+            if line.length()>4 {
+                if message.length()>0 {message.append("\n");}
+                let reply_text=line.substring(4,line.length());
+                let reply_clean=pyi_trim(reply_text.to_string());
+                message.append(reply_clean);
+            }
+            if line.length()<4 || line.byte_at(3)==32 {
+                break;
+            }
+            if line.byte_at(3)!=45 {
+                break;
+            }
+        }
+        self.conn.replace(move conn);
+        return Result<PySmtpReply,int>.ok(
+            PySmtpReply(code,move message));
+    }
+    private function send_line(line:string):Result<long long,int> {
+        if self.conn.is_none() {
+            return Result<long long,int>.err(1008);
+        }
+        let conn=self.conn.take();
+        let data=String.from(line);
+        data.append("\r\n");
+        let sent=conn.sendall(move data);
+        self.conn.replace(move conn);
+        return move sent;
+    }
+    public function command(line:string):Result<PySmtpReply,int> {
+        let sent=self.send_line(line);
+        if sent.is_err() {
+            return Result<PySmtpReply,int>.err(sent.unwrap_err());
+        }
+        return self.read_reply();
+    }
+    private function expect(reply:PySmtpReply,
+                            codes:Vector<long long>):Result<PySmtpReply,int> {
+        for i in range(0,codes.length()) {
+            if reply.code==codes.at(i) {
+                return Result<PySmtpReply,int>.ok(move reply);
+            }
+        }
+        return Result<PySmtpReply,int>.err((int)reply.code);
+    }
+    public function connect(host:string,
+                            port:long long):Result<PySmtpReply,int> {
+        let sock_r=socket_create_connection(host,port,self.timeout_ms);
+        if sock_r.is_err() {
+            return Result<PySmtpReply,int>.err(sock_r.unwrap_err());
+        }
+        self.host.clear();
+        self.host.append(host);
+        self.conn.replace(PyHttpConnection.from_socket(sock_r.take()));
+        let greeting=self.read_reply();
+        if greeting.is_err() {return move greeting;}
+        let codes=Vector<long long>();
+        codes.push(220);
+        return self.expect(greeting.take(),move codes);
+    }
+    public function connect_tls(host:string,port:long long,
+                                context:PySslContext):Result<PySmtpReply,int> {
+        let sock_r=socket_create_connection(host,port,self.timeout_ms);
+        if sock_r.is_err() {
+            return Result<PySmtpReply,int>.err(sock_r.unwrap_err());
+        }
+        let tls_r=context.wrap_socket(sock_r.take(),host);
+        if tls_r.is_err() {
+            return Result<PySmtpReply,int>.err(tls_r.unwrap_err());
+        }
+        self.host.clear();
+        self.host.append(host);
+        self.conn.replace(PyHttpConnection.from_tls(tls_r.take()));
+        let greeting=self.read_reply();
+        if greeting.is_err() {return move greeting;}
+        let codes=Vector<long long>();
+        codes.push(220);
+        return self.expect(greeting.take(),move codes);
+    }
+    public function ehlo(name:string):Result<PySmtpReply,int> {
+        let line=String.from("EHLO ");
+        line.append(name);
+        let reply_r=self.command(line.to_string());
+        if reply_r.is_err() {return move reply_r;}
+        let reply=reply_r.take();
+        if reply.code!=250 {
+            let helo_line=String.from("HELO ");
+            helo_line.append(name);
+            return self.command(helo_line.to_string());
+        }
+        // Record extension features from multiline reply.
+        self.features.clear();
+        let lines=pyi2_lines(reply.message.to_string());
+        for i in range(1,lines.length()) {
+            let parts=pyi2_split(lines.at(i),32);
+            if parts.length()>0 {
+                let value="";
+                if parts.length()>1 {value=parts.at(1);}
+                self.features.add(pyi_ascii_upper(parts.at(0)),value);
+            }
+        }
+        return Result<PySmtpReply,int>.ok(move reply);
+    }
+    public function has_extn(name:string):bool {
+        return self.features.contains(name);
+    }
+    public function starttls(context:PySslContext):Result<PySmtpReply,int> {
+        let reply_r=self.command("STARTTLS");
+        if reply_r.is_err() {return move reply_r;}
+        let reply=reply_r.take();
+        if reply.code!=220 {
+            return Result<PySmtpReply,int>.err((int)reply.code);
+        }
+        if self.conn.is_none() {
+            return Result<PySmtpReply,int>.err(1008);
+        }
+        let conn=self.conn.take();
+        let plain=conn.take_plain();
+        if plain.is_none() {
+            self.conn.replace(move conn);
+            return Result<PySmtpReply,int>.err(1008);
+        }
+        let sock=plain.take();
+        let tls_r=context.wrap_socket(move sock,self.host.to_string());
+        if tls_r.is_err() {
+            return Result<PySmtpReply,int>.err(tls_r.unwrap_err());
+        }
+        self.conn.replace(PyHttpConnection.from_tls(tls_r.take()));
+        return Result<PySmtpReply,int>.ok(move reply);
+    }
+    public function login(user:string,
+                          password:string):Result<PySmtpReply,int> {
+        // AUTH PLAIN with \0user\0password, LOGIN fallback.
+        let plain=String();
+        plain.append_byte(0);
+        plain.append(user);
+        plain.append_byte(0);
+        plain.append(password);
+        let encoded=base64_b64encode(move plain);
+        let line=String.from("AUTH PLAIN ");
+        line.append_owned(move encoded);
+        let reply_r=self.command(line.to_string());
+        if reply_r.is_err() {return move reply_r;}
+        let reply=reply_r.take();
+        if reply.code==235 {
+            return Result<PySmtpReply,int>.ok(move reply);
+        }
+        let login_r=self.command("AUTH LOGIN");
+        if login_r.is_err() {return move login_r;}
+        let login_reply=login_r.take();
+        if login_reply.code!=334 {
+            return Result<PySmtpReply,int>.err(
+                (int)login_reply.code);
+        }
+        let user_encoded=base64_b64encode(String.from(user));
+        let user_r=self.command(user_encoded.to_string());
+        if user_r.is_err() {return move user_r;}
+        let user_reply=user_r.take();
+        if user_reply.code!=334 {
+            return Result<PySmtpReply,int>.err(
+                (int)user_reply.code);
+        }
+        let pass_encoded=base64_b64encode(String.from(password));
+        let pass_r=self.command(pass_encoded.to_string());
+        if pass_r.is_err() {return move pass_r;}
+        let pass_reply=pass_r.take();
+        if pass_reply.code!=235 {
+            return Result<PySmtpReply,int>.err(
+                (int)pass_reply.code);
+        }
+        return Result<PySmtpReply,int>.ok(move pass_reply);
+    }
+    public function mail(from_addr:string):Result<PySmtpReply,int> {
+        let line=String.from("MAIL FROM:<");
+        line.append(from_addr);
+        line.append(">");
+        return self.command(line.to_string());
+    }
+    public function rcpt(to_addr:string):Result<PySmtpReply,int> {
+        let line=String.from("RCPT TO:<");
+        line.append(to_addr);
+        line.append(">");
+        return self.command(line.to_string());
+    }
+    public function data(message:String):Result<PySmtpReply,int> {
+        let reply_r=self.command("DATA");
+        if reply_r.is_err() {return move reply_r;}
+        let reply=reply_r.take();
+        if reply.code!=354 {
+            return Result<PySmtpReply,int>.err((int)reply.code);
+        }
+        // Dot-stuff lines starting with '.' and ensure CRLF.
+        let stuffed=String();
+        let lines=pyi2_lines(message.to_string());
+        for i in range(0,lines.length()) {
+            let line=lines.at(i);
+            if pyi_starts_with(line,".") {stuffed.append(".");}
+            stuffed.append(line);
+            stuffed.append("\r\n");
+        }
+        stuffed.append(".\r\n");
+        if self.conn.is_none() {
+            return Result<PySmtpReply,int>.err(1008);
+        }
+        let conn=self.conn.take();
+        let sent=conn.sendall(move stuffed);
+        self.conn.replace(move conn);
+        if sent.is_err() {
+            return Result<PySmtpReply,int>.err(sent.unwrap_err());
+        }
+        return self.read_reply();
+    }
+    public function sendmail(from_addr:string,
+                             recipients:Vector<String>,
+                             message:String):Result<PySmtpReply,int> {
+        let mail_r=self.mail(from_addr);
+        if mail_r.is_err() {return move mail_r;}
+        let mail_reply=mail_r.take();
+        if mail_reply.code!=250 {
+            return Result<PySmtpReply,int>.err(
+                (int)mail_reply.code);
+        }
+        while recipients.length()>0 {
+            let recipient=recipients.remove(0);
+            let rcpt_r=self.rcpt(recipient.to_string());
+            if rcpt_r.is_err() {return move rcpt_r;}
+            let rcpt_reply=rcpt_r.take();
+            if rcpt_reply.code!=250 && rcpt_reply.code!=251 {
+                return Result<PySmtpReply,int>.err(
+                    (int)rcpt_reply.code);
+            }
+        }
+        return self.data(move message);
+    }
+    public function noop():Result<PySmtpReply,int> {
+        return self.command("NOOP");
+    }
+    public function rset():Result<PySmtpReply,int> {
+        return self.command("RSET");
+    }
+    public function quit():Result<PySmtpReply,int> {
+        let reply=self.command("QUIT");
+        self.close();
+        return move reply;
+    }
+}
+function smtplib_smtp(timeout_ms:long long):PySmtp {
+    return PySmtp(timeout_ms);
+}

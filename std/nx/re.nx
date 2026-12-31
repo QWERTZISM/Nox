@@ -1,0 +1,769 @@
+// SPDX-License-Identifier: MIT
+// Python re module (0.62) subset: backtracking engine over bytes.
+// Supported: literals, ., classes [a-z]/[^...] with ranges and
+// \d\w\s\D\W\S inside/outside, anchors ^ $ \A \z, word boundary
+// \b \B, greedy/lazy * + ? {m,n}, groups (...), (?:...),
+// alternation |, flags IGNORECASE/MULTILINE/DOTALL.
+// Not supported (compile error): backreferences, lookaround,
+// named groups, possessive quantifiers, atomic groups, Unicode
+// classes (bytes semantics; \w is [A-Za-z0-9_]).
+// Catastrophic patterns hit a step limit and return no match with
+// re_last_error() == 2 instead of hanging.
+import "common.nx";
+
+function re_flag_ignorecase():long long {return 2;}
+function re_flag_multiline():long long {return 8;}
+function re_flag_dotall():long long {return 16;}
+
+// Instructions are stored as four parallel vectors (kind,arg,x,y)
+// because Vector<struct> is not supported.
+// op: 0 char(arg=byte) 1 any 2 class(arg=id) 3 split(x,y prefer x)
+// 4 jmp(x) 5 save(arg=slot) 6 bol 7 eol 8 match 9 wordb(arg=negate)
+class PyMatch {
+    private let text:String;
+    public let start:long long;
+    public let end:long long;
+    private let slots:Vector<long long>;
+    public constructor(text:String,start:long long,end:long long,slots:Vector<long long>) {
+        self.text=move text;
+        self.start=start;
+        self.end=end;
+        self.slots=move slots;
+    }
+    public const function clone():PyMatch {
+        return PyMatch(self.text.clone(),self.start,self.end,self.slots.clone());
+    }
+    public const function group0():String {
+        return self.text.substring(self.start,self.end);
+    }
+    public const function group(i:long long):Option<String> {
+        if i<0 || i*2+1>=self.slots.length() {return none<String>();}
+        let lo=self.slots.at(i*2);
+        let hi=self.slots.at(i*2+1);
+        if lo<0 || hi<0 {return none<String>();}
+        return some<String>(self.text.substring(lo,hi));
+    }
+    public const function span(i:long long):Vector<long long> {
+        let out=Vector<long long>();
+        if i<0 || i*2+1>=self.slots.length() {
+            out.push(-1);out.push(-1);
+            return move out;
+        }
+        out.push(self.slots.at(i*2));
+        out.push(self.slots.at(i*2+1));
+        return move out;
+    }
+}
+class PyRegex {
+    private let prog_kind:Vector<long long>;
+    private let prog_arg:Vector<long long>;
+    private let prog_x:Vector<long long>;
+    private let prog_y:Vector<long long>;
+    private let classes:Vector<String>;
+    private let flags:long long;
+    private let group_count:long long;
+    private let steps:long long;
+    private let error:long long;
+    private let last_groups:Vector<long long>;
+    public constructor() {
+        self.prog_kind=Vector<long long>();
+        self.prog_arg=Vector<long long>();
+        self.prog_x=Vector<long long>();
+        self.prog_y=Vector<long long>();
+        self.classes=Vector<String>();
+        self.flags=0;
+        self.group_count=0;
+        self.steps=0;
+        self.error=0;
+        self.last_groups=Vector<long long>();
+    }
+    public const function groups():long long {return self.group_count;}
+    public const function last_error():long long {return self.error;}
+    // Compiler state is kept in fields via helper class below; this
+    // constructor is only for the compile function in this module.
+    public function set_program(pkind:Vector<long long>,parg:Vector<long long>,px:Vector<long long>,py:Vector<long long>,classes:Vector<String>,flags:long long,groups:long long):void {
+        while pkind.length()>0 {self.prog_kind.push(pkind.remove(0));}
+        while parg.length()>0 {self.prog_arg.push(parg.remove(0));}
+        while px.length()>0 {self.prog_x.push(px.remove(0));}
+        while py.length()>0 {self.prog_y.push(py.remove(0));}
+        while classes.length()>0 {self.classes.push(classes.remove(0));}
+        self.flags=flags;
+        self.group_count=groups;
+    }
+    private function class_matches(id:long long,b:unsigned char):bool {
+        // Class encoding: byte0 negate flag, then (lo,hi) pairs,
+        // with special pairs (255,kind) for \d\w\s and negations.
+        let drained=Vector<String>();
+        while self.classes.length()>0 {
+            drained.push(self.classes.remove(0));
+        }
+        let encoding=String();
+        let idx:long long=0;
+        while drained.length()>0 {
+            let item=drained.remove(0);
+            if idx==id {encoding.append_owned(item.clone());}
+            self.classes.push(move item);
+            idx=idx+1;
+        }
+        let negate=encoding.byte_at(0)!=0;
+        let matched=false;
+        let i:long long=1;
+        while i+1<encoding.length() {
+            let lo=encoding.byte_at(i);
+            let hi=encoding.byte_at(i+1);
+            i=i+2;
+            if lo==255 {
+                if pyi_re_kind_matches((long long)hi,b) {matched=true;}
+                continue;
+            }
+            if b>=lo && b<=hi {matched=true;}
+            if (self.flags&2)!=0 {
+                let other=pyi_lower_byte(b);
+                if other>=lo && other<=hi {matched=true;}
+                let upper=pyi_upper_byte(b);
+                if upper>=lo && upper<=hi {matched=true;}
+            }
+        }
+        if negate {return !matched;}
+        return matched;
+    }
+    private function char_matches(want:long long,b:unsigned char):bool {
+        if (long long)b==want {return true;}
+        if (self.flags&2)!=0 {
+            return pyi_lower_byte(b)==pyi_lower_byte((unsigned char)want);
+        }
+        return false;
+    }
+    // Backtracking VM. Returns end position or -1. groups is a
+    // flat slot vector (2 per group) mutated on success paths;
+    // branches clone it.
+    private function run(pc:long long,ti:long long,text:String,groups:Vector<long long>):long long {
+        self.steps=self.steps+1;
+        if self.steps>2000000 {
+            self.error=2;
+            return -1;
+        }
+        let ikind=self.prog_kind.at(pc);
+        let iarg=self.prog_arg.at(pc);
+        let ix=self.prog_x.at(pc);
+        let iy=self.prog_y.at(pc);
+        if ikind==8 {
+            self.last_groups.clear();
+            for i in range(0,groups.length()) {
+                self.last_groups.push(groups.at(i));
+            }
+            return ti;
+        }
+        if ikind==4 {return self.run(ix,ti,text.clone(),groups.clone());}
+        if ikind==3 {
+            let branch=groups.clone();
+            let result=self.run(ix,ti,text.clone(),move branch);
+            if result>=0 {
+                // Copy winning slots back.
+                let winning=self.last_groups.clone();
+                while groups.length()>0 {groups.pop();}
+                while winning.length()>0 {groups.push(winning.remove(0));}
+                return result;
+            }
+            return self.run(iy,ti,text.clone(),groups.clone());
+        }
+        if ikind==5 {
+            groups.set(iarg,ti);
+            let result=self.run(pc+1,ti,text.clone(),groups.clone());
+            return result;
+        }
+        if ikind==6 {
+            let ok=ti==0;
+            if (self.flags&8)!=0 && ti>0 && text.byte_at(ti-1)==10 {ok=true;}
+            if !ok {return -1;}
+            return self.run(pc+1,ti,text.clone(),groups.clone());
+        }
+        if ikind==7 {
+            let ok=ti==text.length();
+            if ti<text.length() && text.byte_at(ti)==10
+                && ti+1==text.length() {ok=true;}
+            if (self.flags&8)!=0 && ti<text.length()
+                && text.byte_at(ti)==10 {ok=true;}
+            if !ok {return -1;}
+            return self.run(pc+1,ti,text.clone(),groups.clone());
+        }
+        if ikind==9 {
+            let before=false;
+            let after=false;
+            if ti>0 {before=pyi_re_is_word(text.byte_at(ti-1));}
+            if ti<text.length() {after=pyi_re_is_word(text.byte_at(ti));}
+            let boundary=before!=after;
+            if iarg!=0 {boundary=!boundary;}
+            if !boundary {return -1;}
+            return self.run(pc+1,ti,text.clone(),groups.clone());
+        }
+        if ti>=text.length() {return -1;}
+        let b=text.byte_at(ti);
+        if ikind==0 && !self.char_matches(iarg,b) {return -1;}
+        if ikind==1 && b==10 && (self.flags&16)==0 {return -1;}
+        if ikind==2 && !self.class_matches(iarg,b) {return -1;}
+        return self.run(pc+1,ti+1,text.clone(),groups.clone());
+    }
+    public function search_from(text:String,start:long long,anchored:long long):Option<PyMatch> {
+        // anchored: 0 search, 1 match (at start), 2 fullmatch.
+        self.steps=0;
+        self.error=0;
+        let pos=start;
+        while pos<=text.length() {
+            let groups=Vector<long long>();
+            for i in range(0,(self.group_count+1)*2) {groups.push(-1);}
+            groups.set(0,pos);
+            self.last_groups.clear();
+            for i in range(0,groups.length()) {
+                self.last_groups.push(groups.at(i));
+            }
+            let end=self.run(0,pos,text.clone(),groups.clone());
+            if end>=0 && (anchored!=2 || end==text.length()) {
+                let slots=self.last_groups.clone();
+                slots.set(1,end);
+                return some<PyMatch>(PyMatch(text.clone(),pos,end,move slots));
+            }
+            if anchored!=0 {break;}
+            pos=pos+1;
+        }
+        return none<PyMatch>();
+    }
+    public function search(text:String):Option<PyMatch> {
+        return self.search_from(move text,0,0);
+    }
+    public function match_at(text:String):Option<PyMatch> {
+        return self.search_from(move text,0,1);
+    }
+    public function fullmatch(text:String):Option<PyMatch> {
+        return self.search_from(move text,0,2);
+    }
+    public function findall(text:String):Vector<String> {
+        let out=Vector<String>();
+        let pos:long long=0;
+        while pos<=text.length() {
+            let found=self.search_from(text.clone(),pos,0);
+            if found.is_none() {break;}
+            let m=found.take();
+            if self.group_count==1 {
+                let g=m.group(1);
+                if g.is_some() {out.push(g.take());}
+                else {out.push(String());}
+            }else {
+                out.push(m.group0());
+            }
+            if m.end>pos {pos=m.end;}
+            else {pos=m.end+1;}
+        }
+        return move out;
+    }
+    public function sub(repl:string,text:String):String {
+        return self.sub_count(repl,move text,0);
+    }
+    public function sub_count(repl:string,text:String,count:long long):String {
+        let out=String();
+        let pos:long long=0;
+        let done:long long=0;
+        while pos<=text.length() {
+            if count>0 && done>=count {break;}
+            let found=self.search_from(text.clone(),pos,0);
+            if found.is_none() {break;}
+            let m=found.take();
+            out.append_owned(text.substring(pos,m.start));
+            out.append_owned(pyi_re_expand(repl,m.clone()));
+            done=done+1;
+            if m.end>pos {
+                pos=m.end;
+            }else {
+                if m.end<text.length() {
+                    out.append_byte(text.byte_at(m.end));
+                }
+                pos=m.end+1;
+            }
+        }
+        if pos<=text.length() {
+            out.append_owned(text.substring(pos,text.length()));
+        }
+        return move out;
+    }
+    public function split(text:String):Vector<String> {
+        let out=Vector<String>();
+        let pos:long long=0;
+        while pos<=text.length() {
+            let found=self.search_from(text.clone(),pos,0);
+            if found.is_none() {break;}
+            let m=found.take();
+            out.push(text.substring(pos,m.start));
+            for g in range(1,self.group_count+1) {
+                let part=m.group(g);
+                if part.is_some() {out.push(part.take());}
+            }
+            if m.end>pos {pos=m.end;}
+            else {pos=m.end+1;}
+        }
+        out.push(text.substring(pos,text.length()));
+        return move out;
+    }
+}
+function pyi_re_is_word(b:unsigned char):bool {
+    return pyi_is_alnum(b) || b==95;
+}
+function pyi_re_kind_matches(kind:long long,b:unsigned char):bool {
+    // kind: 0 \d 1 \D 2 \w 3 \W 4 \s 5 \S
+    if kind==0 {return pyi_is_digit(b);}
+    if kind==1 {return !pyi_is_digit(b);}
+    if kind==2 {return pyi_re_is_word(b);}
+    if kind==3 {return !pyi_re_is_word(b);}
+    if kind==4 {return pyi_is_space(b);}
+    return !pyi_is_space(b);
+}
+function pyi_re_expand(repl:string,m:PyMatch):String {
+    let out=String();
+    let n=(long long)len(repl);
+    let i:long long=0;
+    while i<n {
+        if repl[i]==92 && i+1<n {
+            let c=repl[i+1];
+            if c>=48 && c<=57 {
+                let g=m.group((long long)c-48);
+                if g.is_some() {out.append_owned(g.take());}
+                i=i+2;
+                continue;
+            }
+            if c==92 {out.append_byte(92);i=i+2;continue;}
+        }
+        out.append_byte(repl[i]);
+        i=i+1;
+    }
+    return move out;
+}
+// Compiler: recursive descent emitting bytecode with patch lists
+// encoded as Vector<long long> of instruction indices.
+class PyReCompiler {
+    private let pattern:String;
+    private let pos:long long;
+    private let prog_kind:Vector<long long>;
+    private let prog_arg:Vector<long long>;
+    private let prog_x:Vector<long long>;
+    private let prog_y:Vector<long long>;
+    private let classes:Vector<String>;
+    private let flags:long long;
+    private let group_count:long long;
+    private let failed:bool;
+    private let pending_class:String;
+    public constructor(pattern:String,flags:long long) {
+        self.pattern=move pattern;
+        self.pos=0;
+        self.prog_kind=Vector<long long>();
+        self.prog_arg=Vector<long long>();
+        self.prog_x=Vector<long long>();
+        self.prog_y=Vector<long long>();
+        self.classes=Vector<String>();
+        self.flags=flags;
+        self.group_count=0;
+        self.failed=false;
+        self.pending_class=String();
+    }
+    private function peek():long long {
+        if self.pos>=self.pattern.length() {return -1;}
+        return (long long)self.pattern.byte_at(self.pos);
+    }
+    private function emit(code:long long,parg:long long):long long {
+        self.prog_kind.push(code);
+        self.prog_arg.push(parg);
+        self.prog_x.push(0);
+        self.prog_y.push(0);
+        return self.prog_kind.length()-1;
+    }
+    private function patch(at:long long,x:long long,y:long long):void {
+        self.prog_x.set(at,x);
+        self.prog_y.set(at,y);
+    }
+    public function compile():Result<PyRegex,int> {
+        self.parse_alt();
+        if self.failed || self.pos!=self.pattern.length() {
+            return Result<PyRegex,int>.err(1);
+        }
+        self.emit(8,0);
+        let regex=PyRegex();
+        regex.set_program(self.prog_kind.clone(),self.prog_arg.clone(),self.prog_x.clone(),self.prog_y.clone(),self.take_classes(),
+            self.flags,self.group_count);
+        return Result<PyRegex,int>.ok(move regex);
+    }
+    private function take_classes():Vector<String> {
+        let out=Vector<String>();
+        while self.classes.length()>0 {
+            out.push(self.classes.remove(0));
+        }
+        return move out;
+    }
+    private function parse_alt():void {
+        // term (| term)*  with split/jmp patching.
+        let splits=Vector<long long>();
+        let jumps=Vector<long long>();
+        while true {
+            let split_at:long long=-1;
+            // Peek ahead: only emit split if a | follows this term;
+            // simpler: emit split, patch later, remove if unused by
+            // turning it into jmp to next instruction.
+            split_at=self.emit(3,0);
+            self.patch(split_at,self.prog_kind.length(),0);
+            self.parse_seq();
+            if self.peek()==124 {
+                self.pos=self.pos+1;
+                let jmp_at=self.emit(4,0);
+                jumps.push(jmp_at);
+                self.patch(split_at,split_at+1,self.prog_kind.length());
+                continue;
+            }
+            // No alternation: split becomes jmp to next.
+            self.patch(split_at,split_at+1,split_at+1);
+            // Convert op to jmp.
+            self.prog_kind.set(split_at,4);
+            self.prog_x.set(split_at,split_at+1);
+            self.prog_y.set(split_at,0);
+            break;
+        }
+        for i in range(0,jumps.length()) {
+            self.patch(jumps.at(i),self.prog_kind.length(),0);
+        }
+    }
+    private function parse_seq():void {
+        while true {
+            let b=self.peek();
+            if b<0 || b==124 || b==41 {return;}
+            self.parse_repeat();
+            if self.failed {return;}
+        }
+    }
+    private function parse_repeat():void {
+        let atom_start=self.prog_kind.length();
+        let atom_pos=self.pos;
+        self.parse_atom();
+        if self.failed {return;}
+        let b=self.peek();
+        let min:long long=-1;
+        let max:long long=-1;
+        if b==42 {min=0;max=-1;self.pos=self.pos+1;}
+        if b==43 {min=1;max=-1;self.pos=self.pos+1;}
+        if b==63 {min=0;max=1;self.pos=self.pos+1;}
+        if b==123 {
+            let saved=self.pos;
+            self.pos=self.pos+1;
+            let lo=self.parse_count();
+            let hi=lo;
+            if self.peek()==44 {
+                self.pos=self.pos+1;
+                if self.peek()==125 {hi=-1;}
+                else {hi=self.parse_count();}
+            }
+            if self.peek()!=125 || lo<0 {
+                // Not a quantifier: literal { handled by caller as
+                // separate atom on next round; rewind.
+                self.pos=saved;
+                return;
+            }
+            self.pos=self.pos+1;
+            min=lo;max=hi;
+        }
+        if min<0 {return;}
+        let greedy=true;
+        if self.peek()==63 {greedy=false;self.pos=self.pos+1;}
+        if self.peek()==43 {self.failed=true;return;}
+        // Expand {m,n} by re-emitting the atom source (m-1) extra
+        // times, then optional copies / star for unbounded.
+        // The first copy is already emitted.
+        let atom_end_pos=self.pos;
+        // Remove quantifier from reparse span: atom source ends
+        // where the quantifier began; recompute by scanning back is
+        // fragile, so store span end before quantifier instead.
+        self.expand_repeat(atom_start,atom_pos,min,max,greedy);
+    }
+    private function parse_count():long long {
+        if !pyi_is_digit((unsigned char)self.peek()) {return -1;}
+        let value:long long=0;
+        while pyi_is_digit((unsigned char)self.peek()) {
+            value=value*10+(self.peek()-48);
+            self.pos=self.pos+1;
+            if value>10000 {self.failed=true;return -1;}
+        }
+        return value;
+    }
+    private function expand_repeat(atom_start:long long,atom_pos:long long,min:long long,max:long long,greedy:bool):void {
+        // NOTE: atom source span for re-emission is recovered by the
+        // caller through atom_end tracking in parse_atom_span.
+        self.repeat_impl(atom_start,min,max,greedy);
+    }
+    private function repeat_impl(atom_start:long long,min:long long,max:long long,greedy:bool):void {
+        // Transform already-emitted atom [atom_start, end) into a
+        // repetition by inserting split instructions. Insertion is
+        // done by rebuilding the program tail.
+        let atom_kind=Vector<long long>();
+        let atom_arg=Vector<long long>();
+        let atom_x=Vector<long long>();
+        let atom_y=Vector<long long>();
+        while self.prog_kind.length()>atom_start {
+            atom_kind.push(self.prog_kind.remove(atom_start));
+            atom_arg.push(self.prog_arg.remove(atom_start));
+            atom_x.push(self.prog_x.remove(atom_start));
+            atom_y.push(self.prog_y.remove(atom_start));
+        }
+        // Required copies: first copy counts toward min. For min=0
+        // the atom becomes optional/star below; for min>=1 emit
+        // min copies total.
+        let required=min;
+        if required==0 {required=0;}
+        for copy in range(0,required) {
+            self.emit_atom_copy(atom_kind.clone(),atom_arg.clone(),atom_x.clone(),atom_y.clone(),atom_start);
+        }
+        if max<0 {
+            if min==0 {
+                // Star: L: split(body, out); body; jmp L; out:
+                let split_at=self.emit(3,0);
+                let body=self.prog_kind.length();
+                self.emit_atom_copy(atom_kind.clone(),atom_arg.clone(),atom_x.clone(),atom_y.clone(),atom_start);
+                self.emit(4,0);
+                self.patch(self.prog_kind.length()-1,split_at,0);
+                if greedy {self.patch(split_at,body,self.prog_kind.length());}
+                else {self.patch(split_at,self.prog_kind.length(),body);}
+            }else {
+                // Plus-like tail after required copies: star of atom.
+                let split_at=self.emit(3,0);
+                let body=self.prog_kind.length();
+                self.emit_atom_copy(atom_kind.clone(),atom_arg.clone(),atom_x.clone(),atom_y.clone(),atom_start);
+                self.emit(4,0);
+                self.patch(self.prog_kind.length()-1,split_at,0);
+                if greedy {self.patch(split_at,body,self.prog_kind.length());}
+                else {self.patch(split_at,self.prog_kind.length(),body);}
+            }
+            return;
+        }
+        // Optional copies: (max-min) nested optionals. Emit splits
+        // first, then bodies, patching outs to the end. Nested
+        // semantics via sequential optionals is equivalent for
+        // identical atoms under backtracking with greedy order
+        // only when splits prefer body; lazy prefers out.
+        let optional=max-min;
+        if min==0 && max==1 {optional=1;}
+        let splits=Vector<long long>();
+        for copy in range(0,optional) {
+            let split_at=self.emit(3,0);
+            splits.push(split_at);
+            self.emit_atom_copy(atom_kind.clone(),atom_arg.clone(),atom_x.clone(),atom_y.clone(),atom_start);
+        }
+        for i in range(0,splits.length()) {
+            let split_at=splits.at(i);
+            if greedy {self.patch(split_at,split_at+1,self.prog_kind.length());}
+            else {self.patch(split_at,self.prog_kind.length(),split_at+1);}
+        }
+    }
+    private function emit_atom_copy(atom_kind:Vector<long long>,atom_arg:Vector<long long>,atom_x:Vector<long long>,atom_y:Vector<long long>,base:long long):void {
+        let offset=self.prog_kind.length()-base;
+        for i in range(0,atom_kind.length()) {
+            let code=atom_kind.at(i);
+            let x=atom_x.at(i);
+            let y=atom_y.at(i);
+            if code==3 || code==4 {
+                if x>=base {x=x+offset;}
+                if y>=base {y=y+offset;}
+            }
+            self.prog_kind.push(code);
+            self.prog_arg.push(atom_arg.at(i));
+            self.prog_x.push(x);
+            self.prog_y.push(y);
+        }
+    }
+    private function parse_atom():void {
+        let b=self.peek();
+        if b==40 {
+            self.pos=self.pos+1;
+            let capturing=true;
+            if self.peek()==63 {
+                self.pos=self.pos+1;
+                if self.peek()==58 {
+                    self.pos=self.pos+1;
+                    capturing=false;
+                }else {
+                    self.failed=true;
+                    return;
+                }
+            }
+            let group:long long=0;
+            if capturing {
+                self.group_count=self.group_count+1;
+                group=self.group_count;
+                self.emit(5,group*2);
+            }
+            self.parse_alt();
+            if self.peek()!=41 {self.failed=true;return;}
+            self.pos=self.pos+1;
+            if capturing {self.emit(5,group*2+1);}
+            return;
+        }
+        if b==91 {self.parse_class();return;}
+        if b==46 {self.pos=self.pos+1;self.emit(1,0);return;}
+        if b==94 {self.pos=self.pos+1;self.emit(6,0);return;}
+        if b==36 {self.pos=self.pos+1;self.emit(7,0);return;}
+        if b==92 {
+            self.pos=self.pos+1;
+            let esc=self.peek();
+            if esc<0 {self.failed=true;return;}
+            self.pos=self.pos+1;
+            if esc==100 {self.emit_class_kind(0);return;}
+            if esc==68 {self.emit_class_kind(1);return;}
+            if esc==119 {self.emit_class_kind(2);return;}
+            if esc==87 {self.emit_class_kind(3);return;}
+            if esc==115 {self.emit_class_kind(4);return;}
+            if esc==83 {self.emit_class_kind(5);return;}
+            if esc==98 {self.emit(9,0);return;}
+            if esc==66 {self.emit(9,1);return;}
+            if esc==65 {self.emit(6,0);return;}
+            if esc==122 {self.emit(7,0);return;}
+            if esc==110 {self.emit(0,10);return;}
+            if esc==116 {self.emit(0,9);return;}
+            if esc==114 {self.emit(0,13);return;}
+            if esc==102 {self.emit(0,12);return;}
+            if esc==118 {self.emit(0,11);return;}
+            if esc>=48 && esc<=57 {self.failed=true;return;}
+            self.emit(0,esc);
+            return;
+        }
+        if b==42 || b==43 || b==63 {self.failed=true;return;}
+        self.pos=self.pos+1;
+        self.emit(0,b);
+    }
+    private function emit_class_kind(kind:long long):void {
+        let encoding=String();
+        encoding.append_byte(0);
+        encoding.append_byte(255);
+        encoding.append_byte((unsigned char)kind);
+        self.classes.push(move encoding);
+        self.emit(2,self.classes.length()-1);
+    }
+    private function parse_class():void {
+        // Assumes peek() == '['.
+        self.pos=self.pos+1;
+        let encoding=String();
+        if self.peek()==94 {
+            encoding.append_byte(1);
+            self.pos=self.pos+1;
+        }else {
+            encoding.append_byte(0);
+        }
+        let first=true;
+        while true {
+            let b=self.peek();
+            if b<0 {self.failed=true;return;}
+            if b==93 && !first {
+                self.pos=self.pos+1;
+                break;
+            }
+            first=false;
+            let lo=self.class_char();
+            if self.failed {return;}
+            if lo<0 {
+                encoding.append_owned(self.pending_class.clone());
+                self.pending_class.clear();
+                continue;
+            }
+            if self.peek()==45 && self.pos+1<self.pattern.length()
+                && self.pattern.byte_at(self.pos+1)!=93 {
+                self.pos=self.pos+1;
+                let hi=self.class_char();
+                if self.failed || hi<0 {self.failed=true;return;}
+                if hi<lo {self.failed=true;return;}
+                encoding.append_byte((unsigned char)lo);
+                encoding.append_byte((unsigned char)hi);
+            }else {
+                encoding.append_byte((unsigned char)lo);
+                encoding.append_byte((unsigned char)lo);
+            }
+            encoding.append_owned(self.pending_class.clone());
+            self.pending_class.clear();
+        }
+        self.classes.push(move encoding);
+        self.emit(2,self.classes.length()-1);
+    }
+    private function class_char():long long {
+        let b=self.peek();
+        if b==92 {
+            self.pos=self.pos+1;
+            let esc=self.peek();
+            if esc<0 {self.failed=true;return -1;}
+            self.pos=self.pos+1;
+            if esc==100 || esc==68 || esc==119 || esc==87
+                || esc==115 || esc==83 {
+                let kind:long long=0;
+                if esc==100 {kind=0;}
+                if esc==68 {kind=1;}
+                if esc==119 {kind=2;}
+                if esc==87 {kind=3;}
+                if esc==115 {kind=4;}
+                if esc==83 {kind=5;}
+                self.pending_class.append_byte(255);
+                self.pending_class.append_byte((unsigned char)kind);
+                return -1;
+            }
+            if esc==110 {return 10;}
+            if esc==116 {return 9;}
+            if esc==114 {return 13;}
+            if esc==102 {return 12;}
+            if esc==118 {return 11;}
+            return esc;
+        }
+        self.pos=self.pos+1;
+        return b;
+    }
+}
+function re_compile(pattern:string):Result<PyRegex,int> {
+    return re_compile_flags(pattern,0);
+}
+function re_compile_flags(pattern:string,flags:long long):Result<PyRegex,int> {
+    let compiler=PyReCompiler(String.from(pattern),flags);
+    return compiler.compile();
+}
+function re_search(pattern:string,text:string):Result<Option<PyMatch>,int> {
+    let compiled=re_compile(pattern);
+    if compiled.is_err() {return Result<Option<PyMatch>,int>.err(1);}
+    let regex=compiled.take();
+    return Result<Option<PyMatch>,int>.ok(regex.search(String.from(text)));
+}
+function re_match(pattern:string,text:string):Result<Option<PyMatch>,int> {
+    let compiled=re_compile(pattern);
+    if compiled.is_err() {return Result<Option<PyMatch>,int>.err(1);}
+    let regex=compiled.take();
+    return Result<Option<PyMatch>,int>.ok(regex.match_at(String.from(text)));
+}
+function re_fullmatch(pattern:string,text:string):Result<Option<PyMatch>,int> {
+    let compiled=re_compile(pattern);
+    if compiled.is_err() {return Result<Option<PyMatch>,int>.err(1);}
+    let regex=compiled.take();
+    return Result<Option<PyMatch>,int>.ok(regex.fullmatch(String.from(text)));
+}
+function re_findall(pattern:string,text:string):Result<Vector<String>,int> {
+    let compiled=re_compile(pattern);
+    if compiled.is_err() {return Result<Vector<String>,int>.err(1);}
+    let regex=compiled.take();
+    return Result<Vector<String>,int>.ok(regex.findall(String.from(text)));
+}
+function re_sub(pattern:string,repl:string,text:string):Result<String,int> {
+    let compiled=re_compile(pattern);
+    if compiled.is_err() {return Result<String,int>.err(1);}
+    let regex=compiled.take();
+    return Result<String,int>.ok(regex.sub(repl,String.from(text)));
+}
+function re_split(pattern:string,text:string):Result<Vector<String>,int> {
+    let compiled=re_compile(pattern);
+    if compiled.is_err() {return Result<Vector<String>,int>.err(1);}
+    let regex=compiled.take();
+    return Result<Vector<String>,int>.ok(regex.split(String.from(text)));
+}
+function re_escape(text:string):String {
+    let out=String();
+    let n=(long long)len(text);
+    for i in range(0,n) {
+        let b=text[i];
+        if !pyi_is_alnum(b) && b!=95 {out.append_byte(92);}
+        out.append_byte(b);
+    }
+    return move out;
+}

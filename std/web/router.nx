@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: MIT
+// Web router + application base (0.68). Nox has no closures, so
+// routes carry an integer handler id and the application
+// subclass dispatches in handle_route() — the Go http.Handler
+// shape with explicit ids instead of func values. Middleware is
+// configured on the app and applied by the server around the
+// handler: logging, CORS, rate limit, bearer auth hook.
+import "context.nx";
+import "../nx/time.nx";
+import "../nx/os.nx";
+import "../nx/seam.nx";
+
+class WebRoute {
+    public let method:string;
+    public let pattern:string;
+    public let segments:Vector<string>;
+    public let handler_id:long long;
+    public constructor(method:string,pattern:string,
+                       handler_id:long long) {
+        self.method=method;
+        self.pattern=pattern;
+        self.segments=web_split_path(pattern);
+        self.handler_id=handler_id;
+    }
+    public function clone():WebRoute {
+        return WebRoute(self.method,self.pattern,self.handler_id);
+    }
+}
+function web_split_path(path:string):Vector<string> {
+    let segments=Vector<string>();
+    let text=String.from(path);
+    let start:long long=0;
+    let i:long long=0;
+    while i<=text.length() {
+        if i==text.length() || text.byte_at(i)==47 {
+            if i>start {
+                let segment=text.substring(start,i);
+                segments.push(segment.to_string());
+            }
+            start=i+1;
+        }
+        i=i+1;
+    }
+    return move segments;
+}
+
+class WebApp {
+    public let route_methods:Vector<string>;
+    public let route_patterns:Vector<string>;
+    public let route_handlers:Vector<long long>;
+    public let cors_origin:String;
+    public let rate_limit_per_minute:long long;
+    public let auth_token:String;
+    public let log_requests:bool;
+    public let static_root:String;
+    public let static_prefix:String;
+    public let session_secret:String;
+    // 0.91 middleware chain (ids, onion order) + pprof gate.
+    public let middleware_ids:Vector<long long>;
+    public let pprof_enabled:bool;
+    // 0.92 per-request context deadline (0 = none, Go
+    // http.TimeoutHandler shape): ctx.ctx() is done with
+    // err 2 after this many ms from dispatch start.
+    public let request_timeout_ms:long long;
+    // 0.96 observability opt-ins (all default off, like
+    // pprof): /metrics Prometheus exposition from the default
+    // registry, /healthz//readyz//livez//startupz probes from
+    // the default health registry, a server span per request
+    // on the default tracer provider (W3C propagation in and
+    // out), and a structured slog access log line. HTTP
+    // auto-metrics record when metrics_enabled. service_name
+    // names the tracer scope; empty uses "nix-web".
+    public let metrics_enabled:bool;
+    public let health_enabled:bool;
+    public let tracing_enabled:bool;
+    public let slog_access_log:bool;
+    public let service_name:String;
+    // 0.111 router hot path: pattern segments precomputed at
+    // registration (flattened + per-route offset/count), so
+    // match() never re-splits every pattern per request.
+    public let route_seg_flat:Vector<string>;
+    public let route_seg_offset:Vector<long long>;
+    public let route_seg_count:Vector<long long>;
+    public let rate_keys:Vector<string>;
+    public let rate_counts:Vector<long long>;
+    public let rate_window:long long;
+    public constructor() {
+        self.route_methods=Vector<string>();
+        self.route_patterns=Vector<string>();
+        self.route_handlers=Vector<long long>();
+        self.cors_origin=String();
+        self.rate_limit_per_minute=0;
+        self.auth_token=String();
+        self.log_requests=false;
+        self.static_root=String();
+        self.static_prefix=String.from("/static/");
+        self.session_secret=String();
+        self.middleware_ids=Vector<long long>();
+        self.pprof_enabled=false;
+        self.request_timeout_ms=0;
+        self.metrics_enabled=false;
+        self.health_enabled=false;
+        self.tracing_enabled=false;
+        self.slog_access_log=false;
+        self.service_name=String();
+        self.route_seg_flat=Vector<string>();
+        self.route_seg_offset=Vector<long long>();
+        self.route_seg_count=Vector<long long>();
+        self.rate_keys=Vector<string>();
+        self.rate_counts=Vector<long long>();
+        self.rate_window=0;
+    }
+    public function route(method:string,pattern:string,
+                          handler_id:long long):void {
+        self.route_methods.push(method);
+        self.route_patterns.push(pattern);
+        self.route_handlers.push(handler_id);
+        let segments=web_split_path(pattern);
+        self.route_seg_offset.push(
+            self.route_seg_flat.length());
+        self.route_seg_count.push(segments.length());
+        for i in range(0,segments.length()) {
+            self.route_seg_flat.push(segments.at(i));
+        }
+    }
+    public function get(pattern:string,handler_id:long long):void {
+        self.route("GET",pattern,handler_id);
+    }
+    public function post(pattern:string,handler_id:long long):void {
+        self.route("POST",pattern,handler_id);
+    }
+    public function put(pattern:string,handler_id:long long):void {
+        self.route("PUT",pattern,handler_id);
+    }
+    public function delete_route(pattern:string,
+                                 handler_id:long long):void {
+        self.route("DELETE",pattern,handler_id);
+    }
+    public function patch(pattern:string,handler_id:long long):void {
+        self.route("PATCH",pattern,handler_id);
+    }
+    // Match method+path; fills ctx params/route_id. Returns
+    // 0 matched, 404 no path, 405 path but wrong method.
+    // In-place segment scan (0.113): path segment offsets in
+    // one alloc array, segment compares read ctx.path bytes
+    // directly, param names/values materialize only for the
+    // matched route. Previously every request re-split the
+    // path into arena strings and allocated two vectors per
+    // candidate route.
+    public function match(ctx:WebContext):WebContext {
+        let path_len=ctx.path.length();
+        let seg_cap=path_len/2+2;
+        let seg:long long[]=alloc(seg_cap*2);
+        let seg_count:long long=0;
+        let start:long long=0;
+        let i:long long=0;
+        while i<=path_len {
+            if i==path_len || ctx.path.byte_at(i)==47 {
+                if i>start {
+                    seg[seg_count]=start;
+                    seg[seg_cap+seg_count]=i;
+                    seg_count=seg_count+1;
+                }
+                start=i+1;
+            }
+            i=i+1;
+        }
+        let path_matched=false;
+        for r in range(0,self.route_patterns.length()) {
+            let offset=self.route_seg_offset.at(r);
+            let count=self.route_seg_count.at(r);
+            let wildcard=false;
+            if count>0 {
+                let last=self.route_seg_flat.at(
+                    offset+count-1);
+                wildcard=len(last)>0 && last[0]==42;
+            }
+            if wildcard {
+                if seg_count<count {continue;}
+            }else {
+                if count!=seg_count {continue;}
+            }
+            let ok=true;
+            for s in range(0,count) {
+                let want=self.route_seg_flat.at(offset+s);
+                if len(want)>0
+                        && (want[0]==58 || want[0]==42) {
+                    continue;
+                }
+                if (long long)len(want)!=seg[seg_cap+s]-seg[s] {
+                    ok=false;
+                    break;
+                }
+                for j in range(0,(long long)len(want)) {
+                    if ctx.path.byte_at(seg[s]+j)!=want[j] {
+                        ok=false;
+                        break;
+                    }
+                }
+                if !ok {break;}
+            }
+            if !ok {continue;}
+            path_matched=true;
+            if self.route_methods.at(r)=="*"
+                || ctx.method.equals_text(
+                    self.route_methods.at(r)) {
+                ctx.route_id=self.route_handlers.at(r);
+                ctx.param_names.clear();
+                ctx.param_values.clear();
+                for s in range(0,count) {
+                    let want=self.route_seg_flat.at(offset+s);
+                    if len(want)>0 && want[0]==58 {
+                        let want_text=String.from(want);
+                        let param_name=want_text.substring(
+                            1,len(want));
+                        ctx.param_names.push(
+                            param_name.to_string());
+                        ctx.param_values.push(
+                            web_decode_range(ctx.path.clone(),
+                                seg[s],seg[seg_cap+s]));
+                    }else {
+                        if len(want)>0 && want[0]==42 {
+                            let want_text=String.from(want);
+                            let param_name=want_text.substring(
+                                1,len(want));
+                            ctx.param_names.push(
+                                param_name.to_string());
+                            let rest=String();
+                            for j in range(s,seg_count) {
+                                if j>s {rest.append("/");}
+                                rest.append_from(ctx.path,
+                                    seg[j],seg[seg_cap+j]);
+                            }
+                            ctx.param_values.push(
+                                rest.to_string());
+                            break;
+                        }
+                    }
+                }
+                ctx.status=0;
+                return move ctx;
+            }
+        }
+        if path_matched {ctx.status=405;}
+        else {ctx.status=404;}
+        return move ctx;
+    }
+    // Register middleware by id (Go http.Handler wrapping,
+    // id-based like routes since handlers are not func values
+    // here). Before hooks run in registration order, after
+    // hooks in reverse; a before hook that responds
+    // short-circuits the handler and later before hooks, and
+    // the after hooks of entered middleware still run.
+    public function use(middleware_id:long long):void {
+        self.middleware_ids.push(middleware_id);
+    }
+    public function rate_allowed(key:string):bool {
+        if self.rate_limit_per_minute<=0 {return true;}
+        let now=(long long)time_time()/60;
+        if now!=self.rate_window {
+            self.rate_window=now;
+            self.rate_keys.clear();
+            self.rate_counts.clear();
+        }
+        for i in range(0,self.rate_keys.length()) {
+            if self.rate_keys.at(i)==key {
+                let count=self.rate_counts.at(i)+1;
+                self.rate_counts.set(i,count);
+                return count<=self.rate_limit_per_minute;
+            }
+        }
+        self.rate_keys.push(key);
+        self.rate_counts.push(1);
+        return true;
+    }
+    // Middleware hooks; override in subclass, dispatch on id.
+    public virtual function handle_middleware_before(
+            ctx:WebContext,middleware_id:long long):WebContext {
+        return move ctx;
+    }
+    public virtual function handle_middleware_after(
+            ctx:WebContext,middleware_id:long long):WebContext {
+        return move ctx;
+    }
+    // Override in subclass: dispatch on ctx.route_id.
+    public virtual function handle_route(ctx:WebContext):WebContext {
+        ctx.json_error(501,"handler not implemented");
+        return move ctx;
+    }
+    // WebSocket text message; return reply or empty for none.
+    public virtual function handle_ws_message(ctx:WebContext,
+                                              message:String):String {
+        return String();
+    }
+    // Called once when an SSE connection opens; queue events
+    // with ctx.sse_send(). Connection then closes after flush
+    // unless handler queued a heartbeat marker (see WEB.md).
+    public virtual function handle_sse(ctx:WebContext):WebContext {
+        return move ctx;
+    }
+}
+
+// Static-file canonical path (item 29, moved from server.nx
+// for the 1200-line structure cap; same public name).
+extern function nx2_fs_readlink(path:string):int;
+// Symlink target, or none when path is not a symlink
+// (including when it does not exist).
+function webi_readlink(path:string):Option<String> {
+    let rc:int=0;
+    unsafe {rc=nx2_fs_readlink(path);}
+    if rc<0 {return none<String>();}
+    return some<String>(pyi2_out_string());
+}
+function webi_split_components(path:string)
+        :Vector<string> {
+    let parts=Vector<string>();
+    let text=String.from(path);
+    let start:long long=0;
+    for i in range(0,text.length()+1) {
+        if i==text.length() || text.byte_at(i)==47 {
+            let comp=text.substring(start,i);
+            parts.push(comp.to_string());
+            start=i+1;
+        }
+    }
+    return move parts;
+}
+// Canonical absolute path with every symlink component
+// resolved (item 29: static-file containment). Pure Nox
+// over the existing readlink seam; at most 40 hops
+// (ELOOP=40 past that, matching the kernel). A component
+// that does not exist is kept lexically, so the caller
+// still gets its usual not-found path from stat. The
+// check-then-open race against a local attacker swapping
+// a component between canonicalization and read remains
+// (no openat2/RESOLVE_BENEATH in the seam); the threat
+// closed here is a planted/operator symlink escaping
+// the static root, not a same-user race.
+function web_canonical_path(path:string)
+        :Result<String,int> {
+    let absolute=String.from(path);
+    if absolute.length()==0 || absolute.byte_at(0)!=47 {
+        let cwd=os_getcwd();
+        if cwd.is_err() {
+            return Result<String,int>.err(2);
+        }
+        let base=cwd.take();
+        base.append("/");
+        base.append(path);
+        absolute.clear();
+        absolute.append_owned(move base);
+    }
+    let pending=webi_split_components(
+        absolute.to_string());
+    let resolved=Vector<string>();
+    let hops:long long=0;
+    while pending.length()>0 {
+        let comp=pending.remove(0);
+        if len(comp)==0 || comp=="." {continue;}
+        if comp==".." {
+            if resolved.length()>0 {
+                let dropped=resolved.remove(
+                    resolved.length()-1);
+            }
+            continue;
+        }
+        resolved.push(comp);
+        let cur=String.from("/");
+        for i in range(0,resolved.length()) {
+            if i>0 {cur.append("/");}
+            cur.append(resolved.at(i));
+        }
+        let link=webi_readlink(cur.to_string());
+        if link.is_some() {
+            hops=hops+1;
+            if hops>40 {
+                return Result<String,int>.err(40);
+            }
+            let target=link.take();
+            let dropped=resolved.remove(
+                resolved.length()-1);
+            if target.length()>0
+                    && target.byte_at(0)==47 {
+                resolved.clear();
+            }
+            let parts=webi_split_components(
+                target.to_string());
+            let at=parts.length()-1;
+            while at>=0 {
+                pending.insert(0,parts.at(at));
+                at=at-1;
+            }
+        }
+    }
+    let out=String.from("/");
+    for i in range(0,resolved.length()) {
+        if i>0 {out.append("/");}
+        out.append(resolved.at(i));
+    }
+    return Result<String,int>.ok(move out);
+}
+

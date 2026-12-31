@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MIT
+// Item 19 workstream D: ATmega328P HAL (emulator-verified
+// in simavr only; no physical-board claim).
+//
+// Register addresses are ATmega328P datasheet data-space
+// addresses (I/O address + 0x20 where applicable):
+//   PINB/DDRB/PORTB   0x23/0x24/0x25   (GPIO port B)
+//   TIFR1             0x36             (Timer1 flags)
+//   SREG              0x5F             (bit 7 = global IRQ enable;
+//                                      I/O addr 0x3F + 0x20)
+//   TIMSK1            0x6F             (Timer1 IRQ mask)
+//   TCCR1A/TCCR1B     0x80/0x81        (Timer1 control)
+//   TCNT1L/TCNT1H     0x84/0x85        (Timer1 counter)
+//   OCR1AL/OCR1AH     0x88/0x89        (Timer1 compare A)
+//   UCSR0A/B/C        0xC0/0xC1/0xC2   (USART0 control)
+//   UBRR0L/UBRR0H     0xC4/0xC5        (USART0 baud divisor)
+//   UDR0              0xC6             (USART0 data)
+//
+// Clock assumption: 16 MHz (simavr -f 16000000, the usual
+// Arduino-class crystal). UART 9600 8N1: UBRR0 = 103.
+// Timer1 CTC, prescaler 64: one tick is
+// (OCR1A+1)*64/16MHz. hal_timer_start(period) maps the
+// demo's abstract period to OCR1A = period*10-1, i.e. a
+// tick of period*40us; demo period 1000 gives a 40 ms tick,
+// slow enough that printing "tick=<n>\n" at 9600 baud
+// (~7.3 ms) finishes well inside one tick, which is what
+// makes the emulator UART trace deterministic.
+//
+// The tick counter is volatile-loaded/stored, not atomic:
+// a 32-bit atomic on AVR lowers to __sync_fetch_and_add_4 /
+// __sync_val_compare_and_swap_4 libcalls that avr-libc /
+// libgcc do not provide (measured, item19-A). The ISR is the
+// only writer; the main loop double-reads until two reads
+// agree, which rejects a torn read across an ISR increment
+// for the small counts this demo reaches. That is a
+// labelled weakening versus the atomic HAL pattern, not a
+// general lock-free counter.
+
+static let avr_ticks:uint32_t=0;
+
+function hal_board_init():void {
+    unsafe {
+        // USART0: 9600 baud at 16 MHz, 8N1, transmitter on.
+        mmio_write8((uintptr_t)0xC5,(uint32_t)0);
+        mmio_write8((uintptr_t)0xC4,(uint32_t)103);
+        mmio_write8((uintptr_t)0xC2,(uint32_t)6);
+        mmio_write8((uintptr_t)0xC1,(uint32_t)8);
+        // PB5 as output (the demo LED pin).
+        let ddrb:uint32_t=mmio_read8((uintptr_t)0x24);
+        mmio_write8((uintptr_t)0x24,ddrb | (uint32_t)32);
+        // Global interrupt enable (SREG.I).
+        let sreg:uint32_t=mmio_read8((uintptr_t)0x5F);
+        mmio_write8((uintptr_t)0x5F,sreg | (uint32_t)128);
+    }
+}
+
+function hal_gpio_write(pin:uint32_t,value:uint32_t):void {
+    unsafe {
+        let bit:uint32_t=(uint32_t)1 << pin;
+        let ddrb:uint32_t=mmio_read8((uintptr_t)0x24);
+        mmio_write8((uintptr_t)0x24,ddrb | bit);
+        let portb:uint32_t=mmio_read8((uintptr_t)0x25);
+        if value != (uint32_t)0 {
+            mmio_write8((uintptr_t)0x25,portb | bit);
+        } else {
+            mmio_write8((uintptr_t)0x25,portb & ~bit);
+        }
+    }
+}
+
+function hal_uart_putc(byte:uint32_t):void {
+    unsafe {
+        // Poll UDRE0 (UCSR0A bit 5). Blocking: main-loop
+        // context only, never from the ISR (subset rule).
+        while (mmio_read8((uintptr_t)0xC0) & (uint32_t)32)
+                == (uint32_t)0 {
+        }
+        mmio_write8((uintptr_t)0xC6,byte);
+    }
+}
+
+function hal_uart_text(text:string):void {
+    unsafe {
+        let base:uintptr_t=string_addr(text);
+        let i:uintptr_t=(uintptr_t)0;
+        while mmio_read8(base + i) != (uint32_t)0 {
+            hal_uart_putc(mmio_read8(base + i));
+            i=i + (uintptr_t)1;
+        }
+    }
+}
+
+function hal_timer_start(period:uint32_t):void {
+    unsafe {
+        // OCR1A = period*10-1 (40 ms tick for period 1000).
+        // 16-bit register: write high byte first (datasheet).
+        let ocr:uint32_t=period * (uint32_t)10 - (uint32_t)1;
+        mmio_write8((uintptr_t)0x89,(ocr >> (uint32_t)8)
+                & (uint32_t)255);
+        mmio_write8((uintptr_t)0x88,ocr & (uint32_t)255);
+        mmio_write8((uintptr_t)0x85,(uint32_t)0);
+        mmio_write8((uintptr_t)0x84,(uint32_t)0);
+        mmio_write8((uintptr_t)0x80,(uint32_t)0);
+        // TCCR1B: WGM12 (CTC, bit 3) | CS11|CS10 (prescale 64).
+        mmio_write8((uintptr_t)0x81,(uint32_t)11);
+        // TIMSK1: OCIE1A (bit 1) compare-A interrupt enable.
+        let timsk:uint32_t=mmio_read8((uintptr_t)0x6F);
+        mmio_write8((uintptr_t)0x6F,timsk | (uint32_t)2);
+    }
+}
+
+function hal_timer_ack():void {
+    unsafe {
+        // TIFR1.OCF1A clears by writing 1. Hardware already
+        // cleared it on vector entry; this is belt-and-braces
+        // and keeps the HAL contract identical to the host.
+        mmio_write8((uintptr_t)0x36,(uint32_t)2);
+    }
+}
+
+function hal_tick_increment():void {
+    // ISR side, only writer. Wrapping increment: a checked
+    // +1 would panic in interrupt context at 2^32-1.
+    unsafe {
+        let p=&avr_ticks;
+        volatile_store(p,wrapping_add(volatile_load(p),
+                (uint32_t)1));
+    }
+}
+
+function hal_tick_read():uint32_t {
+    // Main-loop side: double-read until stable (see header).
+    unsafe {
+        let p=&avr_ticks;
+        let first:uint32_t=volatile_load(p);
+        let second:uint32_t=volatile_load(p);
+        while second != first {
+            first=second;
+            second=volatile_load(p);
+        }
+        return first;
+    }
+}

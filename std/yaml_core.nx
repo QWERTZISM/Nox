@@ -1,0 +1,897 @@
+// SPDX-License-Identifier: MIT
+// YAML core layer (split from std/yaml.nx for the
+// 1,200-line file cap; import "std/yaml.nx" for the
+// full surface): scalar/line helpers and YliState,
+// the internal codec state (input lines, anchors,
+// error text) with line access, anchor/tag prefix
+// application, alias expansion and merge insertion.
+// YliState is not a standalone entry point; its
+// fields/methods are public only so the scalar,
+// parser and emitter layers can share one state.
+import "nx/json.nx";
+function yl_is_digit(b:unsigned char):bool {
+    return b>=48 && b<=57;
+}
+function yl_trim(text:String):String {
+    let lo:long long=0;
+    let hi=text.length();
+    while lo<hi {
+        let b=text.byte_at(lo);
+        if b!=32 && b!=9 {break;}
+        lo=lo+1;
+    }
+    while hi>lo {
+        let b=text.byte_at(hi-1);
+        if b!=32 && b!=9 {break;}
+        hi=hi-1;
+    }
+    return text.substring(lo,hi);
+}
+function yl_rtrim(text:String):String {
+    let hi=text.length();
+    while hi>0 {
+        let b=text.byte_at(hi-1);
+        if b!=32 && b!=9 {break;}
+        hi=hi-1;
+    }
+    return text.substring(0,hi);
+}
+function yl_starts(text:String,prefix:string):bool {
+    return text.starts_with_text(prefix);
+}
+// Strip a trailing " # comment" outside quotes. A quote
+// only opens a quoted region at the start or after a
+// space/indicator, so plain scalars like a'b keep their
+// comment detection.
+function yl_strip_comment(text:String):String {
+    let n=text.length();
+    let quote:long long=0;
+    let i:long long=0;
+    while i<n {
+        let b=text.byte_at(i);
+        if quote==34 {
+            if b==92 {i=i+2;continue;}
+            if b==34 {quote=0;}
+            i=i+1;continue;
+        }
+        if quote==39 {
+            if b==39 {
+                if i+1<n && text.byte_at(i+1)==39 {
+                    i=i+2;continue;
+                }
+                quote=0;
+            }
+            i=i+1;continue;
+        }
+        if b==35 && (i==0 || text.byte_at(i-1)==32
+                || text.byte_at(i-1)==9) {
+            return yl_rtrim(text.substring(0,i));
+        }
+        if b==34 || b==39 {
+            let opens=i==0;
+            if i>0 {
+                let prev=text.byte_at(i-1);
+                opens=prev==32 || prev==9 || prev==58
+                    || prev==91 || prev==123 || prev==44
+                    || prev==45;
+            }
+            if opens {quote=(long long)b;}
+        }
+        i=i+1;
+    }
+    return yl_rtrim(text.clone());
+}
+// Indentation width, or -1 when a tab appears in the
+// leading whitespace (err 6 at the call site).
+function yl_indent(text:String):long long {
+    let i:long long=0;
+    while i<text.length() {
+        let b=text.byte_at(i);
+        if b==9 {return -1;}
+        if b!=32 {break;}
+        i=i+1;
+    }
+    return i;
+}
+function yl_append_utf8(out:String,cp:long long):String {
+    let v=cp;
+    if v<0 || v>1114111 || (v>=55296 && v<=57343) {
+        v=65533;
+    }
+    if v<128 {
+        out.append_byte((unsigned char)v);
+        return move out;
+    }
+    if v<2048 {
+        out.append_byte((unsigned char)(192+v/64));
+        out.append_byte((unsigned char)(128+v%64));
+        return move out;
+    }
+    if v<65536 {
+        out.append_byte((unsigned char)(224+v/4096));
+        out.append_byte((unsigned char)(128+(v/64)%64));
+        out.append_byte((unsigned char)(128+v%64));
+        return move out;
+    }
+    out.append_byte((unsigned char)(240+v/262144));
+    out.append_byte((unsigned char)(128+(v/4096)%64));
+    out.append_byte((unsigned char)(128+(v/64)%64));
+    out.append_byte((unsigned char)(128+v%64));
+    return move out;
+}
+function yl_hex_digit(b:unsigned char):long long {
+    if b>=48 && b<=57 {return (long long)b-48;}
+    if b>=97 && b<=102 {return (long long)b-87;}
+    if b>=65 && b<=70 {return (long long)b-55;}
+    return -1;
+}
+// Core-schema plain scalar resolution. Returns kind in
+// the value; text that matches nothing stays a string.
+function yl_resolve_plain(text:String):PyJsonValue {
+    let t=text.to_string();
+    if t=="" || t=="~" || t=="null" || t=="Null"
+            || t=="NULL" {
+        return json_null();
+    }
+    if t=="true" || t=="True" || t=="TRUE" {
+        return json_bool(true);
+    }
+    if t=="false" || t=="False" || t=="FALSE" {
+        return json_bool(false);
+    }
+    if t==".inf" || t==".Inf" || t==".INF"
+            || t=="+.inf" || t=="+.Inf" || t=="+.INF" {
+        return json_double(1.0e308*10.0);
+    }
+    if t=="-.inf" || t=="-.Inf" || t=="-.INF" {
+        return json_double(-1.0e308*10.0);
+    }
+    if t==".nan" || t==".Nan" || t==".NAN" {
+        let zero=0.0;
+        return json_double(zero/zero);
+    }
+    // Integers: [+-]?[0-9]+, 0o[0-7]+, 0x[0-9a-fA-F]+.
+    let n=text.length();
+    let i:long long=0;
+    let negative=false;
+    if n>0 && (text.byte_at(0)==43 || text.byte_at(0)==45) {
+        negative=text.byte_at(0)==45;
+        i=1;
+    }
+    if i+1<n && text.byte_at(i)==48
+            && (text.byte_at(i+1)==111
+                || text.byte_at(i+1)==79
+                || text.byte_at(i+1)==120
+                || text.byte_at(i+1)==88) {
+        let base:long long=8;
+        if text.byte_at(i+1)==120 || text.byte_at(i+1)==88 {
+            base=16;
+        }
+        let value:long long=0;
+        let digits:long long=0;
+        let overflow=false;
+        let j=i+2;
+        while j<n {
+            let d=yl_hex_digit(text.byte_at(j));
+            if d<0 || d>=base {break;}
+            if value>(9223372036854775807-d)/base {
+                overflow=true;
+            }else {
+                value=value*base+d;
+            }
+            digits=digits+1;
+            j=j+1;
+        }
+        if digits>0 && j==n && !overflow {
+            if negative {value=-value;}
+            return json_int(value);
+        }
+        if digits>0 && j==n && overflow {
+            let parsed=pyi_parse_double(t);
+            if parsed.is_ok() {
+                return json_double(parsed.unwrap());
+            }
+        }
+        return json_string(text.clone());
+    }
+    let digits:long long=0;
+    let j=i;
+    while j<n && yl_is_digit(text.byte_at(j)) {
+        digits=digits+1;
+        j=j+1;
+    }
+    if digits>0 && j==n {
+        let parsed=pyi_parse_i64(t);
+        if parsed.is_ok() {
+            return json_int(parsed.unwrap());
+        }
+        // Outside i64: double (labelled), never wraps.
+        let as_double=pyi_parse_double(t);
+        if as_double.is_ok() {
+            return json_double(as_double.unwrap());
+        }
+        return json_string(text.clone());
+    }
+    // Floats: [+-]? ( .[0-9]+ | [0-9]+(.[0-9]*)? )
+    // ([eE][+-]?[0-9]+)? with a dot or exponent present.
+    let k=i;
+    let int_digits:long long=0;
+    while k<n && yl_is_digit(text.byte_at(k)) {
+        int_digits=int_digits+1;
+        k=k+1;
+    }
+    let has_dot=false;
+    let frac_digits:long long=0;
+    if k<n && text.byte_at(k)==46 {
+        has_dot=true;
+        k=k+1;
+        while k<n && yl_is_digit(text.byte_at(k)) {
+            frac_digits=frac_digits+1;
+            k=k+1;
+        }
+    }
+    let has_exp=false;
+    let exp_digits:long long=0;
+    if k<n && (text.byte_at(k)==101 || text.byte_at(k)==69) {
+        let save=k;
+        k=k+1;
+        if k<n && (text.byte_at(k)==43
+                || text.byte_at(k)==45) {
+            k=k+1;
+        }
+        while k<n && yl_is_digit(text.byte_at(k)) {
+            exp_digits=exp_digits+1;
+            k=k+1;
+        }
+        if exp_digits==0 {k=save;}
+        else {has_exp=true;}
+    }
+    if k==n && (has_dot || has_exp)
+            && (int_digits>0 || frac_digits>0)
+            && (!has_dot || int_digits>0 || frac_digits>0) {
+        let parsed=pyi_parse_double(t);
+        if parsed.is_ok() {
+            return json_double(parsed.unwrap());
+        }
+    }
+    return json_string(text.clone());
+}
+// Canonical string form of a scalar key.
+function yl_key_text(value:PyJsonValue):String {
+    if value.kind==4 {
+        let text=value.as_string();
+        return text.take();
+    }
+    if value.kind==2 {return pyi_i64_text(value.int_value);}
+    if value.kind==1 {
+        if value.bool_value {return String.from("true");}
+        return String.from("false");
+    }
+    if value.kind==0 {return String.from("null");}
+    if value.kind==3 {
+        let v=value.double_value;
+        if v!=v {return String.from(".nan");}
+        if v>1.7976931348623157e308 {
+            return String.from(".inf");
+        }
+        if v<-1.7976931348623157e308 {
+            return String.from("-.inf");
+        }
+        return pyi_double_text(v);
+    }
+    return String();
+}
+function yl_node_count(value:PyJsonValue):long long {
+    if value.kind!=5 && value.kind!=6 {return 1;}
+    let total:long long=1;
+    for i in range(0,value.length()) {
+        let child_opt=value.value_at(i);
+        let child=child_opt.take();
+        total=total+yl_node_count(move child);
+        if total>1000000000 {return total;}
+    }
+    return total;
+}
+// Find the mapping colon in block content: a ':' at flow
+// depth 0, outside quotes, followed by space or end.
+// Returns -1 when the line is not a mapping entry.
+function yl_find_key_colon(text:String):long long {
+    let n=text.length();
+    let depth:long long=0;
+    let quote:long long=0;
+    let i:long long=0;
+    while i<n {
+        let b=text.byte_at(i);
+        if quote==34 {
+            if b==92 {i=i+2;continue;}
+            if b==34 {quote=0;}
+            i=i+1;continue;
+        }
+        if quote==39 {
+            if b==39 {
+                if i+1<n && text.byte_at(i+1)==39 {
+                    i=i+2;continue;
+                }
+                quote=0;
+            }
+            i=i+1;continue;
+        }
+        if (b==34 || b==39)
+                && (i==0 || text.byte_at(i-1)==32
+                    || text.byte_at(i-1)==91
+                    || text.byte_at(i-1)==123
+                    || text.byte_at(i-1)==44) {
+            quote=(long long)b;
+            i=i+1;continue;
+        }
+        if b==91 || b==123 {depth=depth+1;}
+        if b==93 || b==125 {depth=depth-1;}
+        if b==58 && depth==0 {
+            if i+1>=n || text.byte_at(i+1)==32
+                    || text.byte_at(i+1)==9 {
+                return i;
+            }
+        }
+        i=i+1;
+    }
+    return -1;
+}
+
+// True when every whitespace-separated token is an
+// anchor or tag (a node header with the node itself on
+// following lines).
+function yl_prefix_only(text:String):bool {
+    let t=yl_trim(text.clone());
+    if t.length()==0 {return false;}
+    let i:long long=0;
+    let n=t.length();
+    let tokens:long long=0;
+    while i<n {
+        let b=t.byte_at(i);
+        if b!=38 && b!=33 {return false;}
+        while i<n && t.byte_at(i)!=32 && t.byte_at(i)!=9 {
+            i=i+1;
+        }
+        tokens=tokens+1;
+        while i<n && (t.byte_at(i)==32 || t.byte_at(i)==9) {
+            i=i+1;
+        }
+    }
+    return tokens>0;
+}
+function yl_anchor_name_ok(name:String):bool {
+    if name.length()==0 {return false;}
+    for i in range(0,name.length()) {
+        let b=name.byte_at(i);
+        let ok=(b>=65 && b<=90) || (b>=97 && b<=122)
+            || (b>=48 && b<=57) || b==95 || b==45 || b>=128;
+        if !ok {return false;}
+    }
+    return true;
+}
+
+// Bare Infinity/-Infinity/NaN outside strings in
+// canonical JSON text (PyJsonValue storage of
+// non-finite doubles inside containers).
+function yl_has_nonfinite(text:String):bool {
+    let n=text.length();
+    let in_string=false;
+    let i:long long=0;
+    while i<n {
+        let b=text.byte_at(i);
+        if in_string {
+            if b==92 {i=i+2;continue;}
+            if b==34 {in_string=false;}
+            i=i+1;continue;
+        }
+        if b==34 {in_string=true;i=i+1;continue;}
+        let rest=text.substring(i,n);
+        if yl_starts(rest.clone(),"Infinity")
+                || yl_starts(rest.clone(),"-Infinity")
+                || yl_starts(rest.clone(),"NaN") {
+            return true;
+        }
+        i=i+1;
+    }
+    return false;
+}
+// Replace bare non-finite tokens with quoted sentinel
+// strings so the text parses as JSON again.
+function yl_replace_nonfinite(text:String,
+        inf_sentinel:string,neg_sentinel:string,
+        nan_sentinel:string):String {
+    let out=String();
+    let n=text.length();
+    let in_string=false;
+    let i:long long=0;
+    while i<n {
+        let b=text.byte_at(i);
+        if in_string {
+            out.append_byte(b);
+            if b==92 && i+1<n {
+                out.append_byte(text.byte_at(i+1));
+                i=i+2;continue;
+            }
+            if b==34 {in_string=false;}
+            i=i+1;continue;
+        }
+        if b==34 {
+            in_string=true;
+            out.append_byte(b);
+            i=i+1;continue;
+        }
+        let rest=text.substring(i,n);
+        if yl_starts(rest.clone(),"-Infinity") {
+            out.append("\"");
+            out.append(neg_sentinel);
+            out.append("\"");
+            i=i+9;continue;
+        }
+        if yl_starts(rest.clone(),"Infinity") {
+            out.append("\"");
+            out.append(inf_sentinel);
+            out.append("\"");
+            i=i+8;continue;
+        }
+        if yl_starts(rest.clone(),"NaN") {
+            out.append("\"");
+            out.append(nan_sentinel);
+            out.append("\"");
+            i=i+3;continue;
+        }
+        out.append_byte(b);
+        i=i+1;
+    }
+    return move out;
+}
+class YliState {
+    public let alias_cap:long long;
+    public let dup_last_wins:bool;
+    public let error_text:String;
+    // Parse state, reset by every load entry point; one
+    // codec is not reentrant/concurrent (clone per
+    // thread, like CliApp).
+    public let input:String;
+    public let starts:Vector<long long>;
+    public let ends:Vector<long long>;
+    public let overrides:Vector<string>;
+    public let has_override:Vector<long long>;
+    public let pos:long long;
+    public let anchor_names:Vector<string>;
+    public let anchor_values:Vector<PyJsonValue>;
+    public let expanded:long long;
+    public let depth:long long;
+    public let q_end:long long;
+    public let f_text:String;
+    public let f_pos:long long;
+    public let f_line:long long;
+    public let f_col:long long;
+    public constructor() {
+        self.alias_cap=100000;
+        self.dup_last_wins=false;
+        self.error_text=String();
+        self.input=String();
+        self.starts=Vector<long long>();
+        self.ends=Vector<long long>();
+        self.overrides=Vector<string>();
+        self.has_override=Vector<long long>();
+        self.pos=0;
+        self.anchor_names=Vector<string>();
+        self.anchor_values=Vector<PyJsonValue>();
+        self.expanded=0;
+        self.depth=0;
+        self.q_end=0;
+        self.f_text=String();
+        self.f_pos=0;
+        self.f_line=1;
+        self.f_col=1;
+    }
+    public function fail(code:long long,line:long long,
+                          col:long long,
+                          message:string):long long {
+        self.error_text.clear();
+        self.error_text.append_i64(line);
+        self.error_text.append(":");
+        self.error_text.append_i64(col);
+        self.error_text.append(": ");
+        self.error_text.append(message);
+        return code;
+    }
+    public function errv(code:long long)
+            :Result<PyJsonValue,int> {
+        return Result<PyJsonValue,int>.err((int)code);
+    }
+    public function line_raw(index:long long):String {
+        if self.has_override.at(index)==1 {
+            return String.from(self.overrides.at(index));
+        }
+        return self.input.substring(self.starts.at(index),
+                                    self.ends.at(index));
+    }
+    public function set_line(index:long long,
+                              text:String):void {
+        self.overrides.set(index,text.to_string());
+        self.has_override.set(index,1);
+    }
+    // Comment-stripped, right-trimmed content after the
+    // indentation (tabs in indentation are reported by
+    // line_indent returning -1).
+    public function line_content(index:long long):String {
+        let raw=self.line_raw(index);
+        let i:long long=0;
+        while i<raw.length()
+                && (raw.byte_at(i)==32
+                    || raw.byte_at(i)==9) {
+            i=i+1;
+        }
+        let body=raw.substring(i,raw.length());
+        return yl_strip_comment(move body);
+    }
+    public function line_indent(index:long long):long long {
+        let raw=self.line_raw(index);
+        return yl_indent(move raw);
+    }
+    public function significant(from:long long):long long {
+        let i=from;
+        while i<self.starts.length() {
+            let content=self.line_content(i);
+            if content.length()>0 {return i;}
+            i=i+1;
+        }
+        return -1;
+    }
+    // 1 for ---, 2 for ..., 0 otherwise.
+    public function doc_marker(content:String):long long {
+        if content.equals_text("---") {return 1;}
+        if content.equals_text("...") {return 2;}
+        if yl_starts(content.clone(),"--- ") {return 1;}
+        if yl_starts(content.clone(),"... ") {return 2;}
+        return 0;
+    }
+    public function setup(text:String):void {
+        self.input.clear();
+        self.input.append_owned(move text);
+        self.starts.clear();
+        self.ends.clear();
+        self.overrides.clear();
+        self.has_override.clear();
+        self.pos=0;
+        self.anchor_names.clear();
+        self.anchor_values.clear();
+        self.expanded=0;
+        self.depth=0;
+        self.error_text.clear();
+        let n=self.input.length();
+        let start:long long=0;
+        let i:long long=0;
+        while i<n {
+            if self.input.byte_at(i)==10 {
+                let end=i;
+                if end>start
+                        && self.input.byte_at(end-1)==13 {
+                    end=end-1;
+                }
+                self.starts.push(start);
+                self.ends.push(end);
+                self.overrides.push("");
+                self.has_override.push(0);
+                start=i+1;
+            }
+            i=i+1;
+        }
+        if start<n {
+            let end=n;
+            if end>start && self.input.byte_at(end-1)==13 {
+                end=end-1;
+            }
+            self.starts.push(start);
+            self.ends.push(end);
+            self.overrides.push("");
+            self.has_override.push(0);
+        }
+    }
+    // Reject NUL and C0 controls other than tab/newline/CR
+    // anywhere (YAML printable set, simplified).
+    public function check_printable():long long {
+        let line:long long=1;
+        let col:long long=1;
+        for i in range(0,self.input.length()) {
+            let b=self.input.byte_at(i);
+            if b==10 {line=line+1;col=1;continue;}
+            if b<32 && b!=9 && b!=13 {
+                return self.fail(7,line,col,
+                    "control character is not allowed");
+            }
+            if b==127 {
+                return self.fail(7,line,col,
+                    "control character is not allowed");
+            }
+            col=col+1;
+        }
+        return 0;
+    }
+    // Index just past leading anchor/tag tokens, or -1
+    // when the text does not start with a prefix.
+    public function split_prefixes(text:String):long long {
+        let n=text.length();
+        let i:long long=0;
+        let tokens:long long=0;
+        while i<n {
+            let b=text.byte_at(i);
+            if b!=38 && b!=33 {break;}
+            let start=i;
+            if b==33 && i+1<n && text.byte_at(i+1)==60 {
+                // !<verbatim> tag.
+                while i<n && text.byte_at(i)!=62 {i=i+1;}
+                if i<n {i=i+1;}
+            }else {
+                while i<n && text.byte_at(i)!=32
+                        && text.byte_at(i)!=9 {
+                    i=i+1;
+                }
+            }
+            if i==start {break;}
+            tokens=tokens+1;
+            if tokens>2 {return -1;}
+            while i<n && (text.byte_at(i)==32
+                    || text.byte_at(i)==9) {
+                i=i+1;
+            }
+            if i>=n {return i;}
+            let next_b=text.byte_at(i);
+            if next_b!=38 && next_b!=33 {return i;}
+        }
+        if tokens==0 {return -1;}
+        return i;
+    }
+    // Apply an anchor/tag header to a parsed value.
+    // raw is the scalar source text for !!str/!!int/...
+    public function apply_prefixes(header:String,
+            value:PyJsonValue,raw:string,line:long long,
+            col:long long):Result<PyJsonValue,int> {
+        let anchor=String();
+        let tag=String();
+        let i:long long=0;
+        let n=header.length();
+        while i<n {
+            while i<n && (header.byte_at(i)==32
+                    || header.byte_at(i)==9) {
+                i=i+1;
+            }
+            if i>=n {break;}
+            let start=i;
+            if header.byte_at(i)==33 && i+1<n
+                    && header.byte_at(i+1)==60 {
+                while i<n && header.byte_at(i)!=62 {
+                    i=i+1;
+                }
+                if i<n {i=i+1;}
+            }else {
+                while i<n && header.byte_at(i)!=32
+                        && header.byte_at(i)!=9 {
+                    i=i+1;
+                }
+            }
+            let token=header.substring(start,i);
+            if token.length()>0 && token.byte_at(0)==38 {
+                if anchor.length()>0 {
+                    let code=self.fail(1,line,col,
+                        "duplicate anchor on one node");
+                    return self.errv(code);
+                }
+                anchor.clear();
+                anchor.append_owned(
+                    token.substring(1,token.length()));
+                if !yl_anchor_name_ok(anchor.clone()) {
+                    let code=self.fail(1,line,col,
+                        "bad anchor name");
+                    return self.errv(code);
+                }
+            }else {
+                if tag.length()>0 {
+                    let code=self.fail(1,line,col,
+                        "duplicate tag on one node");
+                    return self.errv(code);
+                }
+                tag.clear();
+                tag.append_owned(token.clone());
+            }
+        }
+        if tag.length()>0 && !tag.equals_text("!") {
+            let applied=self.apply_tag(tag.clone(),
+                                       move value,raw,
+                                       line,col);
+            if applied.is_err() {return move applied;}
+            let result=applied.take();
+            if anchor.length()>0 {
+                let code=self.register_anchor(anchor.clone(),
+                    result.clone(),line,col);
+                if code!=0 {return self.errv(code);}
+            }
+            return Result<PyJsonValue,int>.ok(move result);
+        }
+        if anchor.length()>0 {
+            let code=self.register_anchor(anchor.clone(),
+                value.clone(),line,col);
+            if code!=0 {return self.errv(code);}
+        }
+        return Result<PyJsonValue,int>.ok(move value);
+    }
+    public function apply_tag(tag:String,value:PyJsonValue,
+            raw:string,line:long long,
+            col:long long):Result<PyJsonValue,int> {
+        let name=tag.to_string();
+        if name=="!!str" {
+            if value.kind==5 || value.kind==6 {
+                let code=self.fail(7,line,col,
+                    "!!str applied to a collection");
+                return self.errv(code);
+            }
+            if (long long)len(raw)>0 {
+                return Result<PyJsonValue,int>.ok(
+                    json_string(String.from(raw)));
+            }
+            let text=yl_key_text(move value);
+            return Result<PyJsonValue,int>.ok(
+                json_string(move text));
+        }
+        if name=="!!int" || name=="!!float"
+                || name=="!!bool" || name=="!!null" {
+            let source=raw;
+            if (long long)len(source)==0 {
+                let text=yl_key_text(value.clone());
+                source=text.to_string();
+            }
+            let resolved=yl_resolve_plain(
+                String.from(source));
+            if name=="!!int" && resolved.kind==2 {
+                return Result<PyJsonValue,int>.ok(
+                    move resolved);
+            }
+            if name=="!!float" && resolved.kind==3 {
+                return Result<PyJsonValue,int>.ok(
+                    move resolved);
+            }
+            if name=="!!float" && resolved.kind==2 {
+                return Result<PyJsonValue,int>.ok(
+                    json_double(
+                        (double)resolved.int_value));
+            }
+            if name=="!!bool" && resolved.kind==1 {
+                return Result<PyJsonValue,int>.ok(
+                    move resolved);
+            }
+            if name=="!!null" && resolved.kind==0 {
+                return Result<PyJsonValue,int>.ok(
+                    move resolved);
+            }
+            let msg=String.from("value does not match tag ");
+            msg.append(name);
+            let code=self.fail(7,line,col,msg.to_string());
+            return self.errv(code);
+        }
+        if name=="!!map" {
+            if value.kind!=6 {
+                let code=self.fail(7,line,col,
+                    "!!map applied to a non-mapping");
+                return self.errv(code);
+            }
+            return Result<PyJsonValue,int>.ok(move value);
+        }
+        if name=="!!seq" {
+            if value.kind!=5 {
+                let code=self.fail(7,line,col,
+                    "!!seq applied to a non-sequence");
+                return self.errv(code);
+            }
+            return Result<PyJsonValue,int>.ok(move value);
+        }
+        let msg=String.from("tag ");
+        msg.append(name);
+        msg.append(" is rejected (only core tags !!str !!int !!float !!bool !!null !!map !!seq are supported)");
+        let code=self.fail(5,line,col,msg.to_string());
+        return self.errv(code);
+    }
+    // Anchors are unique per document (PyYAML parity):
+    // redefinition is err 1, reported by the caller.
+    public function register_anchor(name:String,
+            value:PyJsonValue,line:long long,
+            col:long long):long long {
+        for i in range(0,self.anchor_names.length()) {
+            if self.anchor_names.at(i)==name.to_string() {
+                let msg=String.from("duplicate anchor '");
+                msg.append_owned(name.clone());
+                msg.append("'");
+                return self.fail(1,line,col,msg.to_string());
+            }
+        }
+        self.anchor_names.push(name.to_string());
+        self.anchor_values.push(move value);
+        return 0;
+    }
+    public function expand_alias(name:String,line:long long,
+            col:long long):Result<PyJsonValue,int> {
+        if !yl_anchor_name_ok(name.clone()) {
+            let code=self.fail(1,line,col,"bad alias name");
+            return self.errv(code);
+        }
+        for i in range(0,self.anchor_names.length()) {
+            if self.anchor_names.at(i)==name.to_string() {
+                for r in range(0,i) {
+                    let head=self.anchor_values.remove(0);
+                    self.anchor_values.push(move head);
+                }
+                let head=self.anchor_values.remove(0);
+                let head_text=json_dumps(head.clone());
+                let nodes=head_text.length();
+                if !yl_has_nonfinite(head_text.clone()) {
+                    nodes=yl_node_count(head.clone());
+                }
+                self.expanded=self.expanded+nodes;
+                if self.expanded>self.alias_cap {
+                    self.anchor_values.push(move head);
+                    for r in range(0,
+                            self.anchor_values.length()-i-1) {
+                        let item=self.anchor_values.remove(0);
+                        self.anchor_values.push(move item);
+                    }
+                    let code=self.fail(4,line,col,
+                        "alias expansion cap exceeded (possible anchor bomb)");
+                    return self.errv(code);
+                }
+                let copy=head.clone();
+                self.anchor_values.push(move head);
+                for r in range(0,
+                        self.anchor_values.length()-i-1) {
+                    let item=self.anchor_values.remove(0);
+                    self.anchor_values.push(move item);
+                }
+                return Result<PyJsonValue,int>.ok(move copy);
+            }
+        }
+        let msg=String.from("undefined alias '");
+        msg.append_owned(name.clone());
+        msg.append("'");
+        let code=self.fail(3,line,col,msg.to_string());
+        return self.errv(code);
+    }
+    public function merge_insert(obj:PyJsonValue,
+            source:PyJsonValue,line:long long,
+            col:long long):Result<PyJsonValue,int> {
+        if source.kind!=5 && source.kind!=6 {
+            let code=self.fail(10,line,col,
+                "merge key source is not a mapping");
+            return self.errv(code);
+        }
+        let source_text=json_dumps(source.clone());
+        if yl_has_nonfinite(move source_text) {
+            let code=self.fail(7,line,col,
+                "merge source contains .inf/.nan, which PyJsonValue container storage cannot carry through a merge");
+            return self.errv(code);
+        }
+        if source.kind==5 {
+            let out=Option<PyJsonValue>();
+            out.replace(move obj);
+            for i in range(0,source.length()) {
+                let item_opt=source.at(i);
+                let item=item_opt.take();
+                let merged=self.merge_insert(out.take(),
+                                             move item,
+                                             line,col);
+                if merged.is_err() {return move merged;}
+                out.replace(merged.take());
+            }
+            return Result<PyJsonValue,int>.ok(out.take());
+        }
+        for i in range(0,source.length()) {
+            let key_opt=source.key_at(i);
+            let key=key_opt.take();
+            let present=obj.get(key.to_string());
+            if present.is_some() {continue;}
+            let child_opt=source.value_at(i);
+            let child=child_opt.take();
+            obj.put(move key,move child);
+        }
+        return Result<PyJsonValue,int>.ok(move obj);
+    }
+}

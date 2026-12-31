@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MIT
+// Closure jobs on OS threads (0.92): the missing spawn form
+// between std/threads.nx parallel_run (plain function +
+// index) and std/async.nx fibers (cooperative, one thread).
+// A ThreadJob is a closure once send value running on its
+// own OS thread with a long long result; captures are
+// Send-checked at erasure like fiber jobs. This is the
+// substrate for the thread errgroup (std/errgroup.nx) and
+// Go-style goroutine parallelism with owned captures.
+// A panic in the job kills the process (0.80 contract; no
+// in-process isolation, same as fibers).
+import "result.nx";
+import "nx/seam.nx";
+import "nx/time.nx";
+
+closure once send ThreadJob():long long;
+
+class ThreadJobHandle {
+    private let thread_id:int;
+    private let joined:bool;
+    private let result_value:long long;
+    public constructor(thread_id:int) {
+        self.thread_id=thread_id;
+        self.joined=false;
+        self.result_value=0;
+    }
+    public const function id():int {return self.thread_id;}
+    public function is_alive():bool {
+        if self.joined {return false;}
+        let r:int=0;
+        unsafe {r=nx2_thread_alive(self.thread_id);}
+        return r==1;
+    }
+    // 0 joined, negative errno (timeout is -110 ETIMEDOUT
+    // shape from the seam join). Result is captured before
+    // the seam slot is freed.
+    public function join(timeout_ms:long long):int {
+        if self.joined {return 0;}
+        let deadline:long long=-1;
+        if timeout_ms>=0 {
+            deadline=time_monotonic_ns()/1000000+timeout_ms;
+        }
+        while self.is_alive() {
+            if deadline>=0
+                && time_monotonic_ns()/1000000>=deadline {
+                return -110;
+            }
+            let _slept=time_sleep(0.001);
+        }
+        unsafe {
+            self.result_value=nx2_thread_result(self.thread_id);
+        }
+        let r:int=0;
+        unsafe {r=nx2_thread_join(self.thread_id,-1);}
+        if r==0 {self.joined=true;}
+        return r;
+    }
+    public const function result():long long {
+        return self.result_value;
+    }
+    destructor() {
+        if !self.joined {
+            let _rc=self.join(-1);
+        }
+    }
+}
+
+function spawn_thread_job(job:ThreadJob
+        ):Result<ThreadJobHandle,int> {
+    let id:int=0;
+    unsafe {
+        let addr=(long long)addr_of(job);
+        id=nx2_thread_start_closure(
+            nx2_word_read(addr,0),nx2_word_read(addr,8),
+            nx2_word_read(addr,16),nx2_word_read(addr,24),1);
+        if id>=0 {
+            let _disowned=nx2_word_write(addr,24,0);
+        }
+    }
+    if id<0 {return Result<ThreadJobHandle,int>.err(-id);}
+    return Result<ThreadJobHandle,int>.ok(
+        ThreadJobHandle(id));
+}

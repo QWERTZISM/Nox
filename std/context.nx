@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: MIT
+// Context propagation (0.92): the Go context.Context contract
+// in Nox shape. A Context is a clone-sharing handle to shared
+// state (seam event + lock, refcounted like std/sync handles):
+// cancellation, deadline, cause and values propagate from a
+// parent to every descendant; cancelling a child never touches
+// the parent. Constructors mirror Go:
+//
+//   let pair=context_with_cancel(parent);  // pair.ctx/pair.cancel
+//   let pair=context_with_timeout(parent,250);
+//   let ctx=context_with_value(parent,"request_id","r-1");
+//   let ctx=context_without_cancel(parent);
+//
+// Divergence, labelled: Go returns (ctx, cancelFunc); Nox has
+// no tuples, so the pair is a ContextPair value. Values are
+// typed string/long long (Go's any has no Nox equivalent);
+// keys are strings (Go recommends unexported key types to
+// avoid collisions — prefix keys with your package name).
+// err() is 0 live, 1 cancelled, 2 deadline exceeded (Go's
+// context.Canceled / DeadlineExceeded); cause() is the first
+// cancel reason (context.WithCancelCause). Cancellation is
+// cooperative: blocking stdlib entry points that accept a
+// Context observe it (std/web handlers, DB/HTTP clients,
+// channel send/recv in std/context_async.nx); code that never
+// checks ctx.is_done() cannot be stopped, exactly as in Go.
+// The ambient context (context_current/set_current) is the
+// propagation channel through fibers and OS threads: inside a
+// fiber it is stored per task by the seam, so interleaved
+// tasks never see each other's context. Explicit passing
+// remains the primary style, as in Go.
+import "option.nx";
+import "result.nx";
+import "string.nx";
+import "vector.nx";
+import "nx/seam.nx";
+import "nx/time.nx";
+
+// ---- internal substrate (ctxi_ = context internal) ----
+// Module-private since item 29: ctxi_* helpers are not
+// callable from importing modules at all (compile-time
+// unknown function), not merely forge-checked at runtime.
+private function ctxi_now_ms():long long {
+    return time_monotonic_ns()/1000000;
+}
+// Saturating now+timeout (timer audit, 0.122 tranche E:
+// context_with_timeout computed now+timeout before its
+// negative check, so a huge timeout overflowed checked
+// arithmetic and panicked). Caps at ~24.8 days, matching
+// async_deadline_ms; negative means already expired.
+private function ctxi_deadline_from(timeout_ms:long long)
+        :long long {
+    let now=ctxi_now_ms();
+    if timeout_ms<0 {return now;}
+    let capped=timeout_ms;
+    if capped>2147483647 {capped=2147483647;}
+    return now+capped;
+}
+// Item 28-G: ctxi_* helpers are safe-callable; validate
+// every raw address against the seam substrate registry
+// (see std/sync.nx) before dereferencing it.
+private function ctxi_box_tag<T>():long long {
+    static let marker:long long=0;
+    unsafe {return (long long)addr_of(marker);}
+}
+private function ctxi_word(state:long long,offset:long long):long long {
+    let rc:int=0;
+    unsafe {rc=nx2_sub_check(state,offset,0);}
+    if rc!=0 {panic("context state corrupted");}
+    unsafe {return nx2_word_read(state,offset);}
+}
+private function ctxi_set_word(state:long long,offset:long long,
+                       value:long long):void {
+    let rc:int=0;
+    unsafe {rc=nx2_sub_check(state,offset,0);}
+    if rc!=0 {panic("context state corrupted");}
+    unsafe {let _w=nx2_word_write(state,offset,value);}
+}
+private function ctxi_box_new<T>(value:T):long long {
+    let box=Option<T>();
+    box.replace(move value);
+    let slot:long long=0;
+    unsafe {
+        let addr=(long long)addr_of(box);
+        slot=nx2_word_read(addr,0);
+        let _a=nx2_word_write(addr,0,0);
+        let _b=nx2_word_write(addr,8,0);
+        let _c=nx2_word_write(addr,16,0);
+    }
+    if slot!=0 {
+        let rc:int=0;
+        unsafe {rc=nx2_sub_register(slot,0,ctxi_box_tag<T>(),1);}
+        if rc!=0 {panic("context state corrupted");}
+    }
+    return slot;
+}
+private function ctxi_box_fabricate<T>(slot:long long):Option<T> {
+    let claim:int=0;
+    unsafe {claim=nx2_sub_claim(slot,ctxi_box_tag<T>(),1);}
+    if claim!=0 {panic("context state corrupted");}
+    let box=Option<T>();
+    unsafe {
+        let addr=(long long)addr_of(box);
+        let _a=nx2_word_write(addr,0,slot);
+        let _b=nx2_word_write(addr,8,1);
+        let _c=nx2_word_write(addr,16,1);
+    }
+    return move box;
+}
+private function ctxi_box_disown<T>(box:Option<T>):long long {
+    let slot:long long=0;
+    unsafe {
+        let addr=(long long)addr_of(box);
+        slot=nx2_word_read(addr,0);
+        let _a=nx2_word_write(addr,0,0);
+        let _b=nx2_word_write(addr,8,0);
+        let _c=nx2_word_write(addr,16,0);
+    }
+    if slot!=0 {
+        let rc:int=0;
+        unsafe {rc=nx2_sub_unclaim(slot,ctxi_box_tag<T>(),1);}
+        if rc!=0 {
+            unsafe {rc=nx2_sub_register(slot,0,
+                                        ctxi_box_tag<T>(),1);}
+            if rc!=0 {panic("context state corrupted");}
+        }
+    }
+    return slot;
+}
+class CtxValues {
+    public let names:Vector<string>;
+    public let texts:Vector<string>;
+    public let nums:Vector<long long>;
+    public let is_num:Vector<long long>;
+    public constructor() {
+        self.names=Vector<string>();
+        self.texts=Vector<string>();
+        self.nums=Vector<long long>();
+        self.is_num=Vector<long long>();
+    }
+}
+// State words: refs, event id, lock id, deadline ms (0 none),
+// err code, parent state, detached flag, values slot, cause
+// slot (boxed String). Deadline/parent/detached/values are
+// immutable after creation; err+cause change once, under the
+// lock, first writer wins.
+private function ctxi_state_new(parent:long long,deadline_ms:long long,
+                        detached:bool):long long {
+    let state:long long=0;
+    unsafe {state=nx2_box_alloc(72);}
+    if state==0 {panic("context state allocation failed");}
+    let sub_rc:int=0;
+    unsafe {sub_rc=nx2_sub_register(state,72,0,0);}
+    if sub_rc!=0 {panic("context state allocation failed");}
+    ctxi_set_word(state,0,1);
+    let event_id:int=0;
+    let lock_id:int=0;
+    unsafe {
+        event_id=nx2_event_new();
+        lock_id=nx2_lock_new(0);
+    }
+    if event_id<0 || lock_id<0 {
+        panic("context seam allocation failed");
+    }
+    ctxi_set_word(state,8,(long long)event_id);
+    ctxi_set_word(state,16,(long long)lock_id);
+    ctxi_set_word(state,24,deadline_ms);
+    ctxi_set_word(state,32,0);
+    ctxi_set_word(state,40,parent);
+    let detached_word:long long=0;
+    if detached {detached_word=1;}
+    ctxi_set_word(state,48,detached_word);
+    ctxi_set_word(state,56,ctxi_box_new<CtxValues>(CtxValues()));
+    ctxi_set_word(state,64,ctxi_box_new<String>(String()));
+    if parent!=0 {
+        let parent_rc:int=0;
+        unsafe {parent_rc=nx2_sub_check(parent,0,0);}
+        if parent_rc!=0 {panic("context state corrupted");}
+        unsafe {let _old=nx2_atomic_add_addr(parent,1);}
+    }
+    // Register before publishing: from_state validates
+    // against this registry and never dereferences a
+    // forged address (item 5 unsafe audit).
+    let registered:int=0;
+    unsafe {registered=nx2_ctx_state_register(state);}
+    if registered!=0 {
+        panic("context state registration failed");
+    }
+    return state;
+}
+private function ctxi_incref(state:long long):void {
+    if state!=0 {
+        let rc:int=0;
+        unsafe {rc=nx2_sub_check(state,0,0);}
+        if rc!=0 {panic("context state corrupted");}
+        unsafe {let _old=nx2_atomic_add_addr(state,1);}
+    }
+}
+private function ctxi_decref(state:long long):void {
+    if state==0 {return;}
+    // Release through the registry: the final decrement
+    // and unregistration are atomic against from_state
+    // acquires, so a forged/stale address is never freed
+    // or dereferenced here.
+    let old:long long=0;
+    unsafe {old=nx2_ctx_state_release(state);}
+    if old<1 {panic("context state corrupted");}
+    if old!=1 {return;}
+    let parent=ctxi_word(state,40);
+    let values=ctxi_box_fabricate<CtxValues>(
+        ctxi_word(state,56));
+    let cause=ctxi_box_fabricate<String>(ctxi_word(state,64));
+    unsafe {
+        let _a=nx2_event_free((int)ctxi_word(state,8));
+        let _b=nx2_lock_free((int)ctxi_word(state,16));
+        let _c=nx2_box_free(state);
+    }
+    // values/cause drop here, exactly once.
+    if values.is_none() || cause.is_none() {
+        panic("context state corrupted");
+    }
+    ctxi_decref(parent);
+}
+private function ctxi_lock(state:long long):void {
+    let r:int=0;
+    unsafe {r=nx2_lock_acquire((int)ctxi_word(state,16),-1);}
+    if r!=0 {panic("context lock failed");}
+}
+private function ctxi_unlock(state:long long):void {
+    unsafe {let _r=nx2_lock_release((int)ctxi_word(state,16));}
+}
+// First cancel wins; returns true when this call cancelled.
+private function ctxi_cancel(state:long long,code:long long,
+                     cause:string):bool {
+    ctxi_lock(state);
+    if ctxi_word(state,32)!=0 {
+        ctxi_unlock(state);
+        return false;
+    }
+    ctxi_set_word(state,32,code);
+    let box=ctxi_box_fabricate<String>(ctxi_word(state,64));
+    box.replace(String.from(cause));
+    ctxi_set_word(state,64,ctxi_box_disown<String>(move box));
+    ctxi_unlock(state);
+    unsafe {let _r=nx2_event_set((int)ctxi_word(state,8),1);}
+    return true;
+}
+private function ctxi_own_err(state:long long):long long {
+    ctxi_lock(state);
+    let code=ctxi_word(state,32);
+    ctxi_unlock(state);
+    if code!=0 {return code;}
+    let deadline=ctxi_word(state,24);
+    if deadline>0 && ctxi_now_ms()>=deadline {
+        let won=ctxi_cancel(state,2,"deadline exceeded");
+        return 2;
+    }
+    return 0;
+}
+// Effective err: own, else nearest cancelled ancestor (unless
+// detached by context_without_cancel). Observing a cancelled
+// ancestor materializes it into this state (event set), so
+// waiters wake and later checks are O(1).
+private function ctxi_err(state:long long):long long {
+    let own=ctxi_own_err(state);
+    if own!=0 {return own;}
+    if ctxi_word(state,48)!=0 {return 0;}
+    let parent=ctxi_word(state,40);
+    if parent==0 {return 0;}
+    let parent_err=ctxi_err(parent);
+    if parent_err==0 {return 0;}
+    let cause=ctxi_cause(parent);
+    let won=ctxi_cancel(state,parent_err,cause.to_string());
+    return parent_err;
+}
+private function ctxi_cause(state:long long):String {
+    let code=ctxi_err(state);
+    if code==0 {return String();}
+    ctxi_lock(state);
+    let box=ctxi_box_fabricate<String>(ctxi_word(state,64));
+    let text=box.take();
+    box.replace(text.clone());
+    ctxi_set_word(state,64,ctxi_box_disown<String>(move box));
+    ctxi_unlock(state);
+    return move text;
+}
+private function ctxi_deadline(state:long long):long long {
+    let own=ctxi_word(state,24);
+    if ctxi_word(state,48)!=0 {return own;}
+    let parent=ctxi_word(state,40);
+    if parent==0 {return own;}
+    let parent_deadline=ctxi_deadline(parent);
+    if own==0 {return parent_deadline;}
+    if parent_deadline==0 {return own;}
+    if parent_deadline<own {return parent_deadline;}
+    return own;
+}
+
+class Context {
+    private let state:long long;
+    private constructor() {self.state=0;}
+    // Acquires a reference to a LIVE context state (the
+    // seam registry validates the address without
+    // dereferencing it); a forged or stale address
+    // panics instead of addressing arbitrary memory.
+    // Internal: prefer clone()/constructors.
+    public static function from_state(state:long long):Context {
+        let acquired:int=0;
+        unsafe {acquired=nx2_ctx_state_acquire(state);}
+        if acquired!=0 {
+            panic("Context.from_state: not a live context");
+        }
+        let ctx=Context();
+        ctx.state=state;
+        return move ctx;
+    }
+    public const function clone():Context {
+        return Context.from_state(self.state);
+    }
+    // Replace the held context (field assignment of a
+    // move-only handle is not a Nox operation).
+    public function assign(other:Context):void {
+        ctxi_incref(other.state);
+        ctxi_decref(self.state);
+        self.state=other.state;
+    }
+    // Internal: shared-state identity for the ambient registry
+    // and std/context_async.nx. Not a user API.
+    public const function raw_state():long long {
+        return self.state;
+    }
+    public const function is_done():bool {
+        return ctxi_err(self.state)!=0;
+    }
+    // 0 live, 1 cancelled, 2 deadline exceeded.
+    public const function err():long long {
+        return ctxi_err(self.state);
+    }
+    public const function check():Result<long long,int> {
+        let code=ctxi_err(self.state);
+        if code==0 {return Result<long long,int>.ok(0);}
+        return Result<long long,int>.err((int)code);
+    }
+    public const function cause():String {
+        return ctxi_cause(self.state);
+    }
+    // Monotonic deadline in ms, 0 when none (own or ancestor).
+    public const function deadline_ms():long long {
+        return ctxi_deadline(self.state);
+    }
+    // Milliseconds until the deadline, -1 when none, 0 when
+    // already done. This is the timeout to hand to a blocking
+    // call so it cannot outlive the context.
+    public const function remaining_ms():long long {
+        if self.is_done() {return 0;}
+        let deadline=self.deadline_ms();
+        if deadline==0 {return -1;}
+        let remaining=deadline-ctxi_now_ms();
+        if remaining<0 {return 0;}
+        return remaining;
+    }
+    // Block until done or timeout_ms elapses (negative waits
+    // forever). True when done. This is Go's <-ctx.Done()
+    // with an optional bound; the channel form for fibers is
+    // context_done_channel in std/context_async.nx.
+    public const function wait(timeout_ms:long long):bool {
+        let wait_deadline:long long=-1;
+        if timeout_ms>=0 {
+            wait_deadline=ctxi_deadline_from(timeout_ms);
+        }
+        while true {
+            if self.is_done() {return true;}
+            let slice:long long=5;
+            let remaining=self.remaining_ms();
+            if remaining>=0 && remaining<slice {
+                slice=remaining;
+            }
+            if wait_deadline>=0 {
+                let left=wait_deadline-ctxi_now_ms();
+                if left<=0 {return self.is_done();}
+                if left<slice {slice=left;}
+            }
+            if slice<1 {slice=1;}
+            let r:int=0;
+            unsafe {
+                r=nx2_event_wait((int)ctxi_word(self.state,8),
+                                 slice);
+            }
+            if r==0 {return true;}
+        }
+        return false;
+    }
+    public const function value(name:string):Option<String> {
+        let at=self.state;
+        while at!=0 {
+            // Under the state lock (item 5 unsafe audit):
+            // Context is Sync, and the take/replace of the
+            // values box must not race a concurrent value()
+            // on the same state (double ownership).
+            ctxi_lock(at);
+            let box=ctxi_box_fabricate<CtxValues>(
+                ctxi_word(at,56));
+            let values=box.take();
+            let found=none<String>();
+            for i in range(0,values.names.length()) {
+                if values.names.at(i)==name
+                    && values.is_num.at(i)==0 {
+                    found.replace(String.from(
+                        values.texts.at(i)));
+                }
+            }
+            box.replace(move values);
+            ctxi_set_word(at,56,
+                ctxi_box_disown<CtxValues>(move box));
+            ctxi_unlock(at);
+            if found.is_some() {return move found;}
+            at=ctxi_word(at,40);
+        }
+        return none<String>();
+    }
+    public const function value_long(
+            name:string):Option<long long> {
+        let at=self.state;
+        while at!=0 {
+            ctxi_lock(at); // see value(): Sync take/replace
+            let box=ctxi_box_fabricate<CtxValues>(
+                ctxi_word(at,56));
+            let values=box.take();
+            let found=none<long long>();
+            for i in range(0,values.names.length()) {
+                if values.names.at(i)==name
+                    && values.is_num.at(i)==1 {
+                    found.replace(values.nums.at(i));
+                }
+            }
+            box.replace(move values);
+            ctxi_set_word(at,56,
+                ctxi_box_disown<CtxValues>(move box));
+            ctxi_unlock(at);
+            if found.is_some() {return move found;}
+            at=ctxi_word(at,40);
+        }
+        return none<long long>();
+    }
+    public const function value_or(name:string,
+                                   fallback:string):String {
+        let found=self.value(name);
+        if found.is_none() {return String.from(fallback);}
+        return found.take();
+    }
+    destructor() {ctxi_decref(self.state);}
+}
+unsafe impl Send for Context;
+unsafe impl Sync for Context;
+
+// The cancel capability, separated from the Context as in Go:
+// hand the Context to workers, keep the CancelFunc.
+class CancelFunc {
+    private let state:long long;
+    private constructor() {self.state=0;}
+    // Acquires a reference to a LIVE context state;
+    // forged/stale addresses panic (see Context).
+    public static function from_state(
+            state:long long):CancelFunc {
+        let acquired:int=0;
+        unsafe {acquired=nx2_ctx_state_acquire(state);}
+        if acquired!=0 {
+            panic("CancelFunc.from_state: not a live context");
+        }
+        let cancel=CancelFunc();
+        cancel.state=state;
+        return move cancel;
+    }
+    public const function clone():CancelFunc {
+        return CancelFunc.from_state(self.state);
+    }
+    public function assign(other:CancelFunc):void {
+        ctxi_incref(other.state);
+        ctxi_decref(self.state);
+        self.state=other.state;
+    }
+    // Idempotent; first call wins. True when this call was
+    // the one that cancelled.
+    public const function cancel():bool {
+        return ctxi_cancel(self.state,1,"cancelled");
+    }
+    public const function cancel_cause(cause:string):bool {
+        return ctxi_cancel(self.state,1,cause);
+    }
+    destructor() {ctxi_decref(self.state);}
+}
+unsafe impl Send for CancelFunc;
+unsafe impl Sync for CancelFunc;
+
+class ContextPair {
+    public let ctx:Context;
+    public let cancel:CancelFunc;
+    public constructor(ctx:Context,cancel:CancelFunc) {
+        self.ctx=move ctx;
+        self.cancel=move cancel;
+    }
+    public function assign(other:ContextPair):void {
+        self.ctx.assign(other.ctx.clone());
+        self.cancel.assign(other.cancel.clone());
+    }
+}
+private function ctxi_pair(parent:Context,deadline_ms:long long
+        ):ContextPair {
+    let state=ctxi_state_new(parent.raw_state(),deadline_ms,
+                             false);
+    let pair=ContextPair(Context.from_state(state),
+                         CancelFunc.from_state(state));
+    ctxi_decref(state);
+    return move pair;
+}
+function context_background():Context {
+    let state=ctxi_state_new(0,0,false);
+    let ctx=Context.from_state(state);
+    ctxi_decref(state);
+    return move ctx;
+}
+function context_todo():Context {
+    return context_background();
+}
+function context_with_cancel(parent:Context):ContextPair {
+    return ctxi_pair(move parent,0);
+}
+// 0.111 web hot path: a cancellable root context in one state
+// allocation (no throwaway background parent), plus an ambient
+// install that allocates nothing when there is no previous
+// current context to hand back.
+function context_cancel_root():ContextPair {
+    let state=ctxi_state_new(0,0,false);
+    let pair=ContextPair(Context.from_state(state),
+                         CancelFunc.from_state(state));
+    ctxi_decref(state);
+    return move pair;
+}
+function context_install_current(ctx:Context):void {
+    ctxi_incref(ctx.raw_state());
+    unsafe {
+        let _r=nx2_ctx_current_set(ctx.raw_state());
+    }
+}
+function context_with_timeout(parent:Context,
+                              timeout_ms:long long
+        ):ContextPair {
+    let deadline=ctxi_deadline_from(timeout_ms);
+    return ctxi_pair(move parent,deadline);
+}
+function context_with_deadline(parent:Context,
+                               deadline_ms:long long
+        ):ContextPair {
+    return ctxi_pair(move parent,deadline_ms);
+}
+function context_now_ms():long long {return ctxi_now_ms();}
+private function ctxi_child_with(parent:Context,name:string,
+                         text:string,num:long long,
+                         is_num:bool):Context {
+    let state=ctxi_state_new(parent.raw_state(),0,false);
+    let box=ctxi_box_fabricate<CtxValues>(ctxi_word(state,56));
+    let values=box.take();
+    values.names.push(name);
+    values.texts.push(text);
+    values.nums.push(num);
+    let flag:long long=0;
+    if is_num {flag=1;}
+    values.is_num.push(flag);
+    box.replace(move values);
+    ctxi_set_word(state,56,ctxi_box_disown<CtxValues>(move box));
+    let ctx=Context.from_state(state);
+    ctxi_decref(state);
+    return move ctx;
+}
+function context_with_value(parent:Context,name:string,
+                            value:string):Context {
+    return ctxi_child_with(move parent,name,value,0,false);
+}
+function context_with_value_long(parent:Context,name:string,
+                                 value:long long):Context {
+    return ctxi_child_with(move parent,name,"",value,true);
+}
+// Values still resolve through the parent; cancellation and
+// deadline do not propagate (Go 1.21 context.WithoutCancel).
+function context_without_cancel(parent:Context):Context {
+    let state=ctxi_state_new(parent.raw_state(),0,true);
+    let ctx=Context.from_state(state);
+    ctxi_decref(state);
+    return move ctx;
+}
+
+// ---- ambient (current) context ----
+// Per fiber task / per OS thread, held by the seam registry.
+// The registry owns one reference; set_current returns the
+// previous context so callers restore it (defer-style).
+function context_has_current():bool {
+    let state:long long=0;
+    unsafe {state=nx2_ctx_current_get();}
+    return state!=0;
+}
+function context_current():Context {
+    let state:long long=0;
+    unsafe {state=nx2_ctx_current_get();}
+    if state==0 {return context_background();}
+    return Context.from_state(state);
+}
+function context_set_current(ctx:Context):Context {
+    let previous:long long=0;
+    unsafe {previous=nx2_ctx_current_get();}
+    ctxi_incref(ctx.raw_state());
+    unsafe {
+        let _r=nx2_ctx_current_set(ctx.raw_state());
+    }
+    if previous==0 {return context_background();}
+    // The ambient registry's reference transfers to the
+    // return value: from_state acquires, then the
+    // registry reference is released.
+    let ctx=Context.from_state(previous);
+    ctxi_decref(previous);
+    return move ctx;
+}
+function context_clear_current():void {
+    let previous:long long=0;
+    unsafe {
+        previous=nx2_ctx_current_get();
+        let _r=nx2_ctx_current_set(0);
+    }
+    ctxi_decref(previous);
+}
+
+// Client error mapping (0.92): DB/HTTP client ctx variants
+// return 1004 when cancelled and 1005 on deadline, beside
+// the existing 1001 TLS / 1003 protocol codes.
+function context_client_err(ctx:Context):int {
+    if ctx.err()==2 {return 1005;}
+    return 1004;
+}

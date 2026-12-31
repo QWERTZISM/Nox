@@ -1,0 +1,92 @@
+# `std/bytes_text.nx`
+
+Import: `import "std/bytes_text.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 4 top-level, 79 methods.
+
+- `function bytes_max_length` — `function bytes_max_length():long long {`
+- `class Bytes` — `class Bytes {`
+- `class Utf8Cursor` — `class Utf8Cursor {`
+- `function bytes_from_codepoints` — `function bytes_from_codepoints( codepoints:Vector<long long>) :Result<Bytes,long long> {`
+
+## Methods
+
+- `empty():Bytes`
+- `from_vector( items:Vector<unsigned char>):Bytes`
+- `from_slice( items:Slice<unsigned char>):Bytes`
+- `from_string(text:String) :Bytes`
+- `from_text(text:string) :Bytes`
+- `repeat_byte( value:unsigned char,count:long long) :Result<Bytes,int>`
+- `length():long long`
+- `is_empty():bool`
+- `capacity():long long`
+- `reserve(total:long long):void`
+- `clear():void`
+- `at(i:long long) :unsigned char`
+- `get(i:long long) :Option<unsigned char>`
+- `set(i:long long, value:unsigned char):void`
+- `try_set(i:long long, value:unsigned char):Result<long long,int>`
+- `push_byte(value:unsigned char) :void`
+- `pop_byte():Option<unsigned char>`
+- `append(other:Bytes):void`
+- `append_byte(value:unsigned char) :void`
+- `append_text(text:string):void`
+- `clone():Bytes`
+- `to_vector() :Vector<unsigned char>`
+- `take_vector() :Vector<unsigned char>`
+- `to_slice() :Slice<unsigned char>`
+- `to_string_owned():String`
+- `try_to_text() :Result<string,int>`
+- `to_text():string`
+- `slice_bytes(lo:long long, hi:long long):Result<Bytes,int>`
+- `reverse_in_place():void`
+- `reversed():Bytes`
+- `equals(other:Bytes):bool`
+- `compare(other:Bytes) :long long`
+- `starts_with(other:Bytes) :bool`
+- `ends_with(other:Bytes) :bool`
+- `contains_byte( value:unsigned char):bool`
+- `index_of_byte( value:unsigned char):long long`
+- `rindex_of_byte( value:unsigned char):long long`
+- `count_byte( value:unsigned char):long long`
+- `find(needle:Bytes) :long long`
+- `contains(needle:Bytes) :bool`
+- `count(needle:Bytes) :long long`
+- `split(sep:Bytes) :Result<Vector<Bytes>,int>`
+- `split_byte( separator:unsigned char):Vector<Bytes>`
+- `join(parts:Vector<Bytes>) :Result<Bytes,int>`
+- `repeat(count:long long) :Result<Bytes,int>`
+- `pad_left(width:long long, fill:unsigned char):Result<Bytes,int>`
+- `pad_right(width:long long, fill:unsigned char):Result<Bytes,int>`
+- `center(width:long long, fill:unsigned char):Result<Bytes,int>`
+- `ascii_upper():Bytes`
+- `ascii_lower():Bytes`
+- `trim_ascii():Bytes`
+- `ltrim_ascii():Bytes`
+- `rtrim_ascii():Bytes`
+- `is_ascii():bool`
+- `is_ascii_alpha():bool`
+- `is_ascii_digit():bool`
+- `is_ascii_alnum():bool`
+- `is_ascii_space():bool`
+- `is_ascii_lower():bool`
+- `is_ascii_upper():bool`
+- `hex_encode():String`
+- `hex_encode_upper():String`
+- `from_hex(text:string) :Result<Bytes,int>`
+- `base64_encode():String`
+- `base64_encode_urlsafe() :String`
+- `from_base64(text:string) :Result<Bytes,int>`
+- `from_base64_urlsafe( text:string):Result<Bytes,int>`
+- `utf8_validate():bool`
+- `utf8_first_invalid() :long long`
+- `utf8_codepoint_count() :Result<long long,long long>`
+- `utf8_codepoints() :Result<Vector<long long>,long long>`
+- `decode_utf8() :Result<String,long long>`
+- `append_codepoint(cp:long long) :Result<long long,int>`
+- `length():long long`
+- `position():long long`
+- `remaining():long long`
+- `seek_byte(offset:long long) :bool`
+- `next_codepoint() :Result<long long,int>`
+- `peek_codepoint() :Result<long long,int>`

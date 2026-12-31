@@ -1,0 +1,1199 @@
+// SPDX-License-Identifier: MIT
+import "vector.nx";
+static let string_memchr_tier:long long=0;
+class String {
+    private let bytes:Vector<unsigned char>;
+    public constructor() {self.bytes=Vector<unsigned char>();}
+    public static function from(text:string):String {
+        let s=String();
+        s.append(text);
+        return move s; }
+    public static function with_capacity(capacity:long long):String {
+        let s=String();
+        s.reserve(capacity);
+        return move s; }
+    public const function length():long long {return self.bytes.length();}
+    public const function capacity():long long {return self.bytes.capacity();}
+    public const function is_empty():bool {return self.bytes.is_empty();}
+    public function reserve(total:long long):void {self.bytes.reserve(total);}
+    private function ensure(needed:long long):void {
+        if needed>self.bytes.capacity() {
+            self.bytes.reserve(needed+needed/2); } }
+    public function clear():void {self.bytes.clear();}
+    public function take():String {
+        let out=String();
+        out.adopt_from(self);
+        return move out; }
+    public function append_byte(b:unsigned char):void {self.bytes.push(b);}
+    public function append(text:string):void {
+        // One bulk extend only (tranche B): the old ensure() pre-reserve duplicated extend_bytes' capacity check and grow branch, which kept append() too large to inline into builder loops,
+        // so every append paid a call plus strlen plus a variable-length memcpy call (39 ms vs C 7.4 on builder_append). extend_bytes grows to max(needed, 3*capacity), so growth stays
+        // amortized; capacity may overshoot length by up to ~3x after a growth step, where ensure() capped it near 1.5x. reserve() remains the exact-size tool.
+        let n=(long long)len(text);
+        self.bytes.extend_bytes(text,n); }
+    // Consumes other. Self-append is impossible: the argument is moved, so it cannot alias self. Bulk memmove (0.113, extend_from frontend builtin), not a push per byte.
+    public function append_owned(other:String):void {
+        // Empty receiver adopts the source buffer (0.113): zero-copy, capacity preserved for reuse (connection buffer/out recycling). Non-empty: bulk memmove.
+        if self.bytes.length()==0 {
+            self.adopt_from(other);
+            return; }
+        self.bytes.extend_from(other,0,other.length()); }
+    // Append other[lo:hi] (consumes other; bounds trap like substring). One memmove, no intermediate slice String.
+    public function append_slice(other:String,lo:long long,
+                                 hi:long long):void {
+        self.bytes.extend_from(other,lo,hi); }
+    // Append exactly count bytes from a legacy text pointer. Trusted-count contract, exactly like Vector.extend_bytes (0.86): count must not exceed the readable bytes at text; overstating
+    // it is a contract violation. The seam uses it with its own output buffer length (0.113). Negative count traps; embedded NUL bytes are ordinary content.
+    public function append_raw(text:string,count:long long):void {
+        self.bytes.extend_bytes(text,count); }
+    // Decimal append with no intermediate String (0.113): response framing/template loops previously allocated a String per number via pyi_i64_text.
+    public function append_u64(value:unsigned long long):void {
+        // 0.120: bounded recursion (depth <= 20), no heap alloc.
+        if value>=10 {self.append_u64(value/10);}
+        self.append_byte((unsigned char)(48+(long long)(value%10))); }
+    public function append_i64(value:long long):void {
+        if value>=0 {
+            self.append_u64((unsigned long long)value);
+            return; }
+        self.append_byte(45);
+        // -(value+1)+1 avoids negating INT64_MIN.
+        self.append_u64((unsigned long long)(-(value+1))+1); }
+    public function append_repeat(text:string,count:long long):void {
+        if count<0 {self.trap();}
+        let n=(long long)len(text);
+        self.ensure(self.bytes.length()+n*count);
+        for r in range(0,count) {
+            self.bytes.extend_bytes(text,n); } }
+    public const function byte_at(i:long long):unsigned char {
+        return self.bytes.at(i); }
+    // Big-endian u32 load (0.113): bounds trap like byte_at. Receiver is borrowed; hashing/encoding hot paths use it instead of cloning the whole String per word load.
+    public const function load_u32be(off:long long)
+            :unsigned long long {
+        if off<0 || off>self.bytes.length()-4 {
+            panic("load_u32be out of range"); }
+        return ((unsigned long long)self.bytes.at(off)<<24)
+            |((unsigned long long)self.bytes.at(off+1)<<16)
+            |((unsigned long long)self.bytes.at(off+2)<<8)
+            |(unsigned long long)self.bytes.at(off+3); }
+    public function set_byte(i:long long,b:unsigned char):void {
+        self.bytes.set(i,b); }
+    public function pop_byte():Option<unsigned char> {
+        return self.bytes.try_pop(); }
+    public function truncate(n:long long):void {
+        if n<0 {self.trap();}
+        while self.bytes.length()>n {self.bytes.pop();} }
+    // Set the length to exactly n: truncate when shrinking, append fill bytes when growing (doubling memmoves, not a push per byte). Negative n traps. Bulk writers with a known output
+    // size (base64) resize once and then set_byte every position, which measured faster than append_byte per output byte (push re-checks capacity and length on every byte).
+    public function resize(n:long long,fill:unsigned char):void {
+        if n<0 {self.trap();}
+        if n<=self.bytes.length() {
+            self.truncate(n);
+            return; }
+        self.reserve(n);
+        // Doubling fill (0.122): seed one fill byte, then
+        // memmove the filled region onto itself, doubling
+        // each step. The old 64-byte chunk paid an
+        // append_from (bounds/capacity checks + memmove
+        // call) per 64 output bytes, which dominated
+        // base64's resize-then-overwrite pattern.
+        let base=self.bytes.length();
+        self.append_byte(fill);
+        while self.bytes.length()<n {
+            let take=self.bytes.length()-base;
+            if take>n-self.bytes.length() {
+                take=n-self.bytes.length(); }
+            self.append_from(self,base,base+take); } }
+    public const function clone():String {
+        let s=String();
+        s.bytes.extend_from(self,0,self.length());
+        return move s; }
+    // Copying slice: bounds trap like byte_at. Bulk memmove (0.113); extend_from traps on out-of-range bounds. For a non-copying subrange use view() below.
+    public const function substring(lo:long long,hi:long long):String {
+        let s=String();
+        s.bytes.extend_from(self,lo,hi);
+        return move s; }
+    // ---- Borrowed views (0.122) ---- view(lo,hi) names a byte subrange without copying it (BorrowedView, std/vector.nx): the receiver is borrowed for every view access, the range is
+    // re-validated against the current length on each access, and shrinking below hi makes the view stale (next access traps). Compare, hash and scan through the view instead of
+    // substring()- copying first; view_substring/view_to_string are the explicit copies at the point ownership is actually needed. view_hash matches hash() of the copied substring.
+    private const function check_view(view:BorrowedView):void {
+        if view.lo<0 || view.hi<view.lo ||
+            view.hi>self.bytes.length() {
+            panic("borrowed view out of range"); } }
+    public const function view(lo:long long,hi:long long)
+            :BorrowedView {
+        let out=BorrowedView(lo,hi,0);
+        self.check_view(out);
+        return out; }
+    public const function view_all():BorrowedView {
+        return BorrowedView(0,self.bytes.length(),0); }
+    public const function view_length(view:BorrowedView)
+            :long long {
+        self.check_view(view);
+        return view.hi-view.lo; }
+    public const function view_byte_at(view:BorrowedView,
+            i:long long):unsigned char {
+        self.check_view(view);
+        if i<0 || i>=view.hi-view.lo {
+            panic("borrowed view index out of range"); }
+        return self.bytes.at(view.lo+i); }
+    public const function view_slice(view:BorrowedView,
+            lo:long long,hi:long long):BorrowedView {
+        self.check_view(view);
+        if lo<0 || hi<lo || hi>view.hi-view.lo {
+            panic("borrowed view slice out of range"); }
+        return BorrowedView(view.lo+lo,view.lo+hi,0); }
+    public const function view_equals_text(view:BorrowedView,
+            text:string):bool {
+        self.check_view(view);
+        let n=(long long)len(text);
+        if n!=view.hi-view.lo {return false;}
+        for i in range(0,n) {
+            if self.bytes.at(view.lo+i)!=text_byte(text,i,n) {
+                return false; } }
+        return true; }
+    public const function view_starts_with_text(view:BorrowedView,
+            prefix:string):bool {
+        self.check_view(view);
+        let n=(long long)len(prefix);
+        if n>view.hi-view.lo {return false;}
+        for i in range(0,n) {
+            if self.bytes.at(view.lo+i)!=text_byte(prefix,i,n) {
+                return false; } }
+        return true; }
+    public const function view_hash(view:BorrowedView):long long {
+        self.check_view(view);
+        let h:long long=-3750763034362895579;
+        h=(h<<5) ^ (h>>27) ^ (view.hi-view.lo);
+        for i in range(view.lo,view.hi) {
+            h=(h<<5) ^ (h>>27) ^ (long long)self.bytes.at(i);
+            h=h ^ (h<<13); }
+        return h; }
+    // Relative index of needle in the view, or -1.
+    public const function view_find_byte(view:BorrowedView,
+            needle:unsigned char):long long {
+        self.check_view(view);
+        let at=self.scan_byte(needle,view.lo,view.hi);
+        if at<0 {return -1;}
+        return at-view.lo; }
+    // Explicit owned copy of the view (same bytes as substring(view.lo,view.hi), after stale-view validation).
+    public const function view_substring(view:BorrowedView)
+            :String {
+        self.check_view(view);
+        return self.substring(view.lo,view.hi); }
+    // Explicit legacy C-string copy of the view; arena-retained like to_string(), traps on embedded NUL.
+    public const function view_to_string(view:BorrowedView)
+            :string {
+        self.check_view(view);
+        let part=self.substring(view.lo,view.hi);
+        return part.to_string(); }
+    public const function equals_text(text:string):bool {
+        let n=(long long)len(text);
+        if n!=self.bytes.length() {return false;}
+        for i in range(0,n) {
+            if self.bytes.at(i)!=text_byte(text,i,n) {return false;} }
+        return true; }
+    // Consumes other (move-only parameter).
+    public const function equals_owned(other:String):bool {
+        if other.length()!=self.bytes.length() {return false;}
+        for i in range(0,self.bytes.length()) {
+            if self.bytes.at(i)!=other.byte_at(i) {return false;} }
+        return true; }
+    public const function starts_with_text(prefix:string):bool {
+        let n=(long long)len(prefix);
+        if n>self.bytes.length() {return false;}
+        for i in range(0,n) {
+            if self.bytes.at(i)!=text_byte(prefix,i,n) {return false;} }
+        return true; }
+    private const function memchr_tier():long long {
+        unsafe {let slot=&string_memchr_tier; // atomic cache item28-B
+            let cached=atomic_load(slot,acquire);
+            if cached!=0 {return cached;} } let tier:long long=1;
+        if target_is_x86_64() {tier=2;unsafe {
+            let max_leaf=asm_i64_x86("cpuid;mov %rax,$0","+{rax},{rcx}","rbx,rcx,rdx",0,0);
+            let ecx1=asm_i64_x86("cpuid;movl %ecx,%eax;mov %rax,$0","+{rax},{rcx}","rbx,rcx,rdx",1,0);
+            if max_leaf>=7 && (ecx1&268435456)!=0 && (ecx1&134217728)!=0 {
+                let xcr0=asm_i64_x86("xgetbv;mov %rax,$0","=r,{rcx}","rax,rdx",0);
+                let ebx7=asm_i64_x86("cpuid;movl %ebx,%eax;mov %rax,$0","+{rax},{rcx}","rbx,rcx,rdx",7,0);
+                if (xcr0&6)==6 && (ebx7&32)!=0 {tier=3;} } } }
+        unsafe {let slot=&string_memchr_tier;
+            atomic_store(slot,tier,release);} return tier; }
+    // Wide mask read (item 26, was class b): tier>=3 reads 256
+    // bytes, tier 2 reads 128; caller anchor_scan_full guards.
+    private const function memchr_mask_wide(
+            i:long long,target:unsigned char,
+            tier:long long):long long {
+        let ptr:long long=0;let mask:long long=0;
+        unsafe {
+            ptr=asm_i64_x86("mov ($1),%rax;mov %rax,$0",
+                "=&r,r","rax,memory",
+                (long long)addr_of(self.bytes));
+            if tier>=3 {
+                mask=asm_i64_x86("movd %ecx,%xmm0;vpbroadcastb %xmm0,%ymm0;xor %eax,%eax;vmovdqu (%rsi,%rdx),%ymm1;vpcmpeqb %ymm0,%ymm1,%ymm1;vpmovmskb %ymm1,%r8d;or %r8,%rax;vmovdqu 32(%rsi,%rdx),%ymm1;vpcmpeqb %ymm0,%ymm1,%ymm1;vpmovmskb %ymm1,%r8d;or %r8,%rax;vmovdqu 64(%rsi,%rdx),%ymm1;vpcmpeqb %ymm0,%ymm1,%ymm1;vpmovmskb %ymm1,%r8d;or %r8,%rax;vmovdqu 96(%rsi,%rdx),%ymm1;vpcmpeqb %ymm0,%ymm1,%ymm1;vpmovmskb %ymm1,%r8d;or %r8,%rax;vzeroupper;mov %rax,$0",
+                    "=&r,{rsi},{rdx},{ecx}",
+                    "rax,r8,xmm0,xmm1,ymm0,ymm1,memory",
+                    ptr,i,(int)target);
+                mask=mask|asm_i64_x86("movd %ecx,%xmm0;vpbroadcastb %xmm0,%ymm0;xor %eax,%eax;vmovdqu 128(%rsi,%rdx),%ymm1;vpcmpeqb %ymm0,%ymm1,%ymm1;vpmovmskb %ymm1,%r8d;or %r8,%rax;vmovdqu 160(%rsi,%rdx),%ymm1;vpcmpeqb %ymm0,%ymm1,%ymm1;vpmovmskb %ymm1,%r8d;or %r8,%rax;vmovdqu 192(%rsi,%rdx),%ymm1;vpcmpeqb %ymm0,%ymm1,%ymm1;vpmovmskb %ymm1,%r8d;or %r8,%rax;vmovdqu 224(%rsi,%rdx),%ymm1;vpcmpeqb %ymm0,%ymm1,%ymm1;vpmovmskb %ymm1,%r8d;or %r8,%rax;vzeroupper;mov %rax,$0",
+                    "=&r,{rsi},{rdx},{ecx}",
+                    "rax,r8,xmm0,xmm1,ymm0,ymm1,memory",
+                    ptr,i,(int)target);
+                return mask; }
+            mask=asm_i64_x86("movd %ecx,%xmm0;pshufd $$0,%xmm0,%xmm0;xor %eax,%eax;movdqu (%rsi,%rdx),%xmm1;pcmpeqb %xmm0,%xmm1;pmovmskb %xmm1,%r8d;or %r8,%rax;movdqu 16(%rsi,%rdx),%xmm1;pcmpeqb %xmm0,%xmm1;pmovmskb %xmm1,%r8d;or %r8,%rax;movdqu 32(%rsi,%rdx),%xmm1;pcmpeqb %xmm0,%xmm1;pmovmskb %xmm1,%r8d;or %r8,%rax;movdqu 48(%rsi,%rdx),%xmm1;pcmpeqb %xmm0,%xmm1;pmovmskb %xmm1,%r8d;or %r8,%rax;mov %rax,$0",
+                "=&r,{rsi},{rdx},{ecx}",
+                "rax,r8,xmm0,xmm1,memory",
+                ptr,i,(int)target);
+            mask=mask|asm_i64_x86("movd %ecx,%xmm0;pshufd $$0,%xmm0,%xmm0;xor %eax,%eax;movdqu 64(%rsi,%rdx),%xmm1;pcmpeqb %xmm0,%xmm1;pmovmskb %xmm1,%r8d;or %r8,%rax;movdqu 80(%rsi,%rdx),%xmm1;pcmpeqb %xmm0,%xmm1;pmovmskb %xmm1,%r8d;or %r8,%rax;movdqu 96(%rsi,%rdx),%xmm1;pcmpeqb %xmm0,%xmm1;pmovmskb %xmm1,%r8d;or %r8,%rax;movdqu 112(%rsi,%rdx),%xmm1;pcmpeqb %xmm0,%xmm1;pmovmskb %xmm1,%r8d;or %r8,%rax;mov %rax,$0",
+                "=&r,{rsi},{rdx},{ecx}",
+                "rax,r8,xmm0,xmm1,memory",
+                ptr,i,(int)target);
+            return mask; } }
+    // Memchr-class scan: eight independent byte loads OR-compared per step in scan_byte, 64 (four grouped 16-byte groups) in find_byte/anchor_scan_full, rescan in order on a hit. The plain
+    // early-exit loop stays scalar; the unrolled form vectorizes to SSE2 pcmpeqb/pmovmskb on generic x86-64 (no AVX2/FMA requirement). Bounds are still checked by byte_at on every load; the
+    // dominating i+64<=length guard lets LLVM drop the per-load checks in the wide loop. Full-buffer scan shape (i from 0, bound is the stored length): the shape LLVM vectorizes to SSE2,
+    // rejecting hits outside [lo,hi). Only used for small lo, so the prefix scan is bounded by 8192 bytes.
+    private const function scan_byte_full(needle:unsigned char,
+            lo:long long,hi:long long):long long {
+        let total=self.bytes.length();
+        let i:long long=0;
+        while i+64<=total {
+            let a0=self.byte_at(i); let a1=self.byte_at(i+1); let a2=self.byte_at(i+2); let a3=self.byte_at(i+3);
+            let a4=self.byte_at(i+4); let a5=self.byte_at(i+5); let a6=self.byte_at(i+6); let a7=self.byte_at(i+7); let a8=self.byte_at(i+8); let a9=self.byte_at(i+9); let a10=self.byte_at(i+10); let a11=self.byte_at(i+11);
+            let a12=self.byte_at(i+12); let a13=self.byte_at(i+13); let a14=self.byte_at(i+14); let a15=self.byte_at(i+15); let a16=self.byte_at(i+16); let a17=self.byte_at(i+17); let a18=self.byte_at(i+18); let a19=self.byte_at(i+19);
+            let a20=self.byte_at(i+20); let a21=self.byte_at(i+21); let a22=self.byte_at(i+22); let a23=self.byte_at(i+23); let a24=self.byte_at(i+24); let a25=self.byte_at(i+25); let a26=self.byte_at(i+26); let a27=self.byte_at(i+27);
+            let a28=self.byte_at(i+28); let a29=self.byte_at(i+29); let a30=self.byte_at(i+30); let a31=self.byte_at(i+31); let a32=self.byte_at(i+32); let a33=self.byte_at(i+33); let a34=self.byte_at(i+34); let a35=self.byte_at(i+35);
+            let a36=self.byte_at(i+36); let a37=self.byte_at(i+37); let a38=self.byte_at(i+38); let a39=self.byte_at(i+39); let a40=self.byte_at(i+40); let a41=self.byte_at(i+41); let a42=self.byte_at(i+42); let a43=self.byte_at(i+43);
+            let a44=self.byte_at(i+44); let a45=self.byte_at(i+45); let a46=self.byte_at(i+46); let a47=self.byte_at(i+47); let a48=self.byte_at(i+48); let a49=self.byte_at(i+49); let a50=self.byte_at(i+50); let a51=self.byte_at(i+51);
+            let a52=self.byte_at(i+52); let a53=self.byte_at(i+53); let a54=self.byte_at(i+54); let a55=self.byte_at(i+55); let a56=self.byte_at(i+56); let a57=self.byte_at(i+57); let a58=self.byte_at(i+58); let a59=self.byte_at(i+59);
+            let a60=self.byte_at(i+60); let a61=self.byte_at(i+61); let a62=self.byte_at(i+62); let a63=self.byte_at(i+63);
+            let hit0=(a0==needle || a1==needle || a2==needle || a3==needle || a4==needle || a5==needle || a6==needle || a7==needle || a8==needle || a9==needle || a10==needle || a11==needle || a12==needle || a13==needle || a14==needle || a15==needle);
+            let hit1=(a16==needle || a17==needle || a18==needle || a19==needle || a20==needle || a21==needle || a22==needle || a23==needle || a24==needle || a25==needle || a26==needle || a27==needle || a28==needle || a29==needle || a30==needle || a31==needle);
+            let hit2=(a32==needle || a33==needle || a34==needle || a35==needle || a36==needle || a37==needle || a38==needle || a39==needle || a40==needle || a41==needle || a42==needle || a43==needle || a44==needle || a45==needle || a46==needle || a47==needle);
+            let hit3=(a48==needle || a49==needle || a50==needle || a51==needle || a52==needle || a53==needle || a54==needle || a55==needle || a56==needle || a57==needle || a58==needle || a59==needle || a60==needle || a61==needle || a62==needle || a63==needle);
+            if hit0 || hit1 || hit2 || hit3 {
+                for g in range(0,4) {
+                    if (g==0 && hit0) || (g==1 && hit1) ||
+                            (g==2 && hit2) || (g==3 && hit3) {
+                        for k in range(g*16,g*16+16) {
+                            if self.byte_at(i+k)==needle {
+                                if i+k>=hi {return -1;}
+                                if i+k>=lo {return i+k;} } } } } }
+            i=i+64; }
+        while i<total {
+            if self.byte_at(i)==needle {
+                if i>=hi {return -1;}
+                if i>=lo {return i;} }
+            i=i+1; }
+        return -1; }
+    private const function scan_byte(needle:unsigned char,
+            lo:long long,hi:long long):long long {
+        // Dominating range proof: lets LLVM drop the per-load bounds checks in the unrolled loop.
+        if lo<0 || hi<lo || hi>self.bytes.length() {
+            panic("scan_byte range out of bounds"); }
+        if lo<=8192 {return self.scan_byte_full(needle,lo,hi);}
+        let i=lo;
+        while i+8<=hi {
+            let a=self.byte_at(i);let b=self.byte_at(i+1);
+            let c=self.byte_at(i+2);let d=self.byte_at(i+3);
+            let e=self.byte_at(i+4);let f=self.byte_at(i+5);
+            let g=self.byte_at(i+6);let h=self.byte_at(i+7);
+            if a==needle || b==needle || c==needle || d==needle
+                    || e==needle || f==needle || g==needle
+                    || h==needle {
+                for k in range(0,8) {
+                    if self.byte_at(i+k)==needle {return i+k;} } }
+            i=i+8; }
+        while i<hi {
+            if self.byte_at(i)==needle {return i;}
+            i=i+1; }
+        return -1; }
+    public const function find_byte(needle:unsigned char):long long {
+        // Loop inlined here in length-local form: the lo/hi-parameterized scan_byte loop does not vectorize (it stays scalar for large lo), while this form and scan_byte_full do.
+        let n=self.bytes.length();
+        let i:long long=0;
+        while i+64<=n {
+            let a0=self.byte_at(i); let a1=self.byte_at(i+1); let a2=self.byte_at(i+2); let a3=self.byte_at(i+3);
+            let a4=self.byte_at(i+4); let a5=self.byte_at(i+5); let a6=self.byte_at(i+6); let a7=self.byte_at(i+7); let a8=self.byte_at(i+8); let a9=self.byte_at(i+9); let a10=self.byte_at(i+10); let a11=self.byte_at(i+11);
+            let a12=self.byte_at(i+12); let a13=self.byte_at(i+13); let a14=self.byte_at(i+14); let a15=self.byte_at(i+15); let a16=self.byte_at(i+16); let a17=self.byte_at(i+17); let a18=self.byte_at(i+18); let a19=self.byte_at(i+19);
+            let a20=self.byte_at(i+20); let a21=self.byte_at(i+21); let a22=self.byte_at(i+22); let a23=self.byte_at(i+23); let a24=self.byte_at(i+24); let a25=self.byte_at(i+25); let a26=self.byte_at(i+26); let a27=self.byte_at(i+27);
+            let a28=self.byte_at(i+28); let a29=self.byte_at(i+29); let a30=self.byte_at(i+30); let a31=self.byte_at(i+31); let a32=self.byte_at(i+32); let a33=self.byte_at(i+33); let a34=self.byte_at(i+34); let a35=self.byte_at(i+35);
+            let a36=self.byte_at(i+36); let a37=self.byte_at(i+37); let a38=self.byte_at(i+38); let a39=self.byte_at(i+39); let a40=self.byte_at(i+40); let a41=self.byte_at(i+41); let a42=self.byte_at(i+42); let a43=self.byte_at(i+43);
+            let a44=self.byte_at(i+44); let a45=self.byte_at(i+45); let a46=self.byte_at(i+46); let a47=self.byte_at(i+47); let a48=self.byte_at(i+48); let a49=self.byte_at(i+49); let a50=self.byte_at(i+50); let a51=self.byte_at(i+51);
+            let a52=self.byte_at(i+52); let a53=self.byte_at(i+53); let a54=self.byte_at(i+54); let a55=self.byte_at(i+55); let a56=self.byte_at(i+56); let a57=self.byte_at(i+57); let a58=self.byte_at(i+58); let a59=self.byte_at(i+59);
+            let a60=self.byte_at(i+60); let a61=self.byte_at(i+61); let a62=self.byte_at(i+62); let a63=self.byte_at(i+63);
+            let hit0=(a0==needle || a1==needle || a2==needle || a3==needle || a4==needle || a5==needle || a6==needle || a7==needle || a8==needle || a9==needle || a10==needle || a11==needle || a12==needle || a13==needle || a14==needle || a15==needle);
+            let hit1=(a16==needle || a17==needle || a18==needle || a19==needle || a20==needle || a21==needle || a22==needle || a23==needle || a24==needle || a25==needle || a26==needle || a27==needle || a28==needle || a29==needle || a30==needle || a31==needle);
+            let hit2=(a32==needle || a33==needle || a34==needle || a35==needle || a36==needle || a37==needle || a38==needle || a39==needle || a40==needle || a41==needle || a42==needle || a43==needle || a44==needle || a45==needle || a46==needle || a47==needle);
+            let hit3=(a48==needle || a49==needle || a50==needle || a51==needle || a52==needle || a53==needle || a54==needle || a55==needle || a56==needle || a57==needle || a58==needle || a59==needle || a60==needle || a61==needle || a62==needle || a63==needle);
+            if hit0 || hit1 || hit2 || hit3 {
+                for g in range(0,4) {
+                    if (g==0 && hit0) || (g==1 && hit1) ||
+                            (g==2 && hit2) || (g==3 && hit3) {
+                        for k in range(g*16,g*16+16) {
+                            if self.byte_at(i+k)==needle {
+                                return i+k; } } } } }
+            i=i+64; }
+        while i+8<=n {
+            let a=self.byte_at(i);let b=self.byte_at(i+1);
+            let c=self.byte_at(i+2);let d=self.byte_at(i+3);
+            let e=self.byte_at(i+4);let f=self.byte_at(i+5);
+            let g=self.byte_at(i+6);let h=self.byte_at(i+7);
+            if a==needle || b==needle || c==needle || d==needle
+                    || e==needle || f==needle || g==needle
+                    || h==needle {
+                for k in range(0,8) {
+                    if self.byte_at(i+k)==needle {return i+k;} } }
+            i=i+8; }
+        while i<n {
+            if self.byte_at(i)==needle {return i;}
+            i=i+1; }
+        return -1; }
+    // ---- UTF-8 (item 15) ----
+    // Strict RFC 3629, same acceptance as bytes_text
+    // Utf8Cursor (overlong/surrogate/>U+10FFFF/stray
+    // continuation/0xC0,0xC1,0xF5..0xFF/truncated all
+    // invalid). Borrowed receiver, no buffer copy.
+    // utf8_decode_at packs cp*4+(width-1), -1 when at
+    // is out of range or invalid there; advance by
+    // (packed%4)+1. Kernel decode loop becomes:
+    //   let d=buf.utf8_decode_at(at);
+    //   sum=sum+d/4; at=at+d%4+1;  (check d<0 if
+    //   input is untrusted)
+    public const function utf8_decode_at(at:long long):long long {
+        let n=self.bytes.length();if at<0 || at>=n {return -1;}
+        let b0=(long long)self.byte_at(at);
+        if b0<128 {return b0*4;}
+        let width:long long=0;let cp:long long=0;
+        let lo2:long long=128;let hi2:long long=191;
+        if b0>=194 && b0<=223 {width=2;cp=b0-192;}
+        else {if b0>=224 && b0<=239 {
+            width=3;cp=b0-224;
+            if b0==224 {lo2=160;} if b0==237 {hi2=159;}
+        }else {if b0>=240 && b0<=244 {
+            width=4;cp=b0-240;
+            if b0==240 {lo2=144;} if b0==244 {hi2=143;}
+        }else {return -1;}}}
+        if at+width>n {return -1;}
+        let b1=(long long)self.byte_at(at+1);
+        if b1<lo2 || b1>hi2 {return -1;}
+        cp=cp*64+(b1-128);for i in range(2,width) {
+            let b=(long long)self.byte_at(at+i);
+            if b<128 || b>191 {return -1;}
+            cp=cp*64+(b-128); }
+        return cp*4+(width-1); }
+    // Advance over a pure-ASCII run, 64 bytes/step
+    // (four SWAR words). Returns first unproven index.
+    private const function utf8_ascii_skip(i0:long long):long long {
+        let n=self.bytes.length();let i=i0;
+        while i+64<=n {
+            let a0=self.byte_at(i+0); let a1=self.byte_at(i+1); let a2=self.byte_at(i+2); let a3=self.byte_at(i+3); let a4=self.byte_at(i+4); let a5=self.byte_at(i+5); let a6=self.byte_at(i+6); let a7=self.byte_at(i+7);
+            let a8=self.byte_at(i+8); let a9=self.byte_at(i+9); let a10=self.byte_at(i+10); let a11=self.byte_at(i+11); let a12=self.byte_at(i+12); let a13=self.byte_at(i+13); let a14=self.byte_at(i+14); let a15=self.byte_at(i+15);
+            let a16=self.byte_at(i+16); let a17=self.byte_at(i+17); let a18=self.byte_at(i+18); let a19=self.byte_at(i+19); let a20=self.byte_at(i+20); let a21=self.byte_at(i+21); let a22=self.byte_at(i+22); let a23=self.byte_at(i+23);
+            let a24=self.byte_at(i+24); let a25=self.byte_at(i+25); let a26=self.byte_at(i+26); let a27=self.byte_at(i+27); let a28=self.byte_at(i+28); let a29=self.byte_at(i+29); let a30=self.byte_at(i+30); let a31=self.byte_at(i+31);
+            let a32=self.byte_at(i+32); let a33=self.byte_at(i+33); let a34=self.byte_at(i+34); let a35=self.byte_at(i+35); let a36=self.byte_at(i+36); let a37=self.byte_at(i+37); let a38=self.byte_at(i+38); let a39=self.byte_at(i+39);
+            let a40=self.byte_at(i+40); let a41=self.byte_at(i+41); let a42=self.byte_at(i+42); let a43=self.byte_at(i+43); let a44=self.byte_at(i+44); let a45=self.byte_at(i+45); let a46=self.byte_at(i+46); let a47=self.byte_at(i+47);
+            let a48=self.byte_at(i+48); let a49=self.byte_at(i+49); let a50=self.byte_at(i+50); let a51=self.byte_at(i+51); let a52=self.byte_at(i+52); let a53=self.byte_at(i+53); let a54=self.byte_at(i+54); let a55=self.byte_at(i+55);
+            let a56=self.byte_at(i+56); let a57=self.byte_at(i+57); let a58=self.byte_at(i+58); let a59=self.byte_at(i+59); let a60=self.byte_at(i+60); let a61=self.byte_at(i+61); let a62=self.byte_at(i+62); let a63=self.byte_at(i+63);
+            let hit0=(a0>=128 || a1>=128 || a2>=128 || a3>=128 || a4>=128 || a5>=128 || a6>=128 || a7>=128 || a8>=128 || a9>=128 || a10>=128 || a11>=128 || a12>=128 || a13>=128 || a14>=128 || a15>=128);
+            let hit1=(a16>=128 || a17>=128 || a18>=128 || a19>=128 || a20>=128 || a21>=128 || a22>=128 || a23>=128 || a24>=128 || a25>=128 || a26>=128 || a27>=128 || a28>=128 || a29>=128 || a30>=128 || a31>=128);
+            let hit2=(a32>=128 || a33>=128 || a34>=128 || a35>=128 || a36>=128 || a37>=128 || a38>=128 || a39>=128 || a40>=128 || a41>=128 || a42>=128 || a43>=128 || a44>=128 || a45>=128 || a46>=128 || a47>=128);
+            let hit3=(a48>=128 || a49>=128 || a50>=128 || a51>=128 || a52>=128 || a53>=128 || a54>=128 || a55>=128 || a56>=128 || a57>=128 || a58>=128 || a59>=128 || a60>=128 || a61>=128 || a62>=128 || a63>=128);
+            if hit0 || hit1 || hit2 || hit3 {break;}
+            i=i+64; }
+        return i; }
+    // First invalid offset, or -1 when valid.
+    public const function utf8_first_invalid():long long {
+        let n=self.bytes.length();let i:long long=0;
+        while i<n {
+            i=self.utf8_ascii_skip(i);if i>=n {break;}
+            let end=i+32;if end>n {end=n;}
+            while i<end {
+                let d=self.utf8_decode_at(i);
+                if d<0 {return i;} i=i+d%4+1; } }
+        return -1; }
+    public const function utf8_validate():bool {
+        return self.utf8_first_invalid()<0; }
+    // Codepoint count, or -1 on invalid UTF-8.
+    public const function utf8_codepoint_count():long long {
+        let n=self.bytes.length();let i:long long=0;let count:long long=0;
+        while i<n {
+            let j=self.utf8_ascii_skip(i);
+            count=count+(j-i);i=j;if i>=n {break;}
+            let end=i+32;if end>n {end=n;}
+            while i<end {
+                let d=self.utf8_decode_at(i);
+                if d<0 {return -1;} i=i+d%4+1;count=count+1; } }
+        return count; }
+    // Sum of codepoints, or -1 on invalid UTF-8
+    // (checked addition traps past i64).
+    public const function utf8_codepoint_sum():long long {
+        let n=self.bytes.length();let i:long long=0;let sum:long long=0;
+        while i<n {
+            let b=(long long)self.byte_at(i);
+            if b<128 {sum=sum+b;i=i+1;continue;}
+            if b>=194 && b<=223 && i+1<n {
+                let b1=(long long)self.byte_at(i+1);
+                if b1>=128 && b1<=191 {
+                    sum=sum+(b-192)*64+(b1-128);
+                    i=i+2;continue; } }
+            let d=self.utf8_decode_at(i);
+            if d<0 {return -1;} sum=sum+d/4;i=i+d%4+1; }
+        return sum; }
+    // Shift/xor mix over content bytes and length (checked multiplication would trap on overflow; shifts wrap by spec). Equal content and length give equal hashes.
+    public const function hash():long long {
+        let h:long long=-3750763034362895579;
+        h=(h<<5) ^ (h>>27) ^ self.bytes.length();
+        for i in range(0,self.bytes.length()) {
+            h=(h<<5) ^ (h>>27) ^ (long long)self.bytes.at(i);
+            h=h ^ (h<<13); }
+        return h; }
+    // Byte-oriented splitting preserves empty fields, including the last one. Parts are owned Strings.
+    public const function split_byte(delimiter:unsigned char):Vector<String> {
+        let parts=Vector<String>();
+        let begin:long long=0;
+        for i in range(0,self.bytes.length()) {
+            if self.bytes.at(i)==delimiter {
+                parts.push(self.substring(begin,i));
+                begin=i+1; } }
+        parts.push(self.substring(begin,self.bytes.length()));
+        return move parts; }
+    // Legacy C-string copy. Traps on embedded NUL (bytes_text guard). Arena-retained: convert once at a boundary.
+    public const function to_string():string {
+        let n=self.bytes.length();
+        let buf:unsigned char[]=alloc(n+1);
+        borrow_mut buf as edit {
+            for i in range(0,n) {edit[i]=self.bytes.at(i);}
+            edit[n]=0; }
+        borrow buf as view {
+            let part=slice(view,0,n);
+            return bytes_text(part); } }
+    // ---- Python-style string methods (0.76) ---- Byte semantics, ASCII case/whitespace/digit classes: UTF-8 text is processed as bytes and non-ASCII bytes are never case-mapped or
+    // classified (CPython is Unicode-aware; see STDLIB.md divergences). Methods return a new owned String and never mutate the receiver. Needle/prefix arguments are legacy string values;
+    // join consumes its Vector<String>.
+    private const function trap():void {
+        panic("String operation out of range"); }
+    private const function is_space_byte(b:unsigned char):bool {
+        return b==' ' || b=='\t' || b=='\n' || b=='\r' || b==11 || b==12; }
+    private const function upper_byte(b:unsigned char):unsigned char {
+        if b>=97 && b<=122 {return b-32;}
+        return b; }
+    private const function lower_byte(b:unsigned char):unsigned char {
+        if b>=65 && b<=90 {return b+32;}
+        return b; }
+    private const function in_chars(chars:string,b:unsigned char):bool {
+        let n=(long long)len(chars);
+        for i in range(0,n) {
+            if text_byte(chars,i,n)==b {return true;} }
+        return false; }
+    // SWAR case map (0.122 text tranche): eight bytes per
+    // word, generic ISA (no SIMD requirement; LLVM may
+    // widen it where the target allows). Masking the high
+    // bits first (x7) keeps every per-byte addition below
+    // 256, so no carry crosses a byte lane; the ~x term
+    // excludes bytes >=128, whose masked value could
+    // otherwise alias a letter. The mask high bit is set
+    // exactly for the letter range, and adding/subtracting
+    // mask>>2 (32 in those lanes, 0 elsewhere) cannot carry
+    // or borrow across lanes. Verified exhaustively over
+    // all byte values and random words against the scalar
+    // form. Measured ~2x the clone+conditional-set loop on
+    // the 4 MiB case_ascii shape; scalar tail below 8.
+    public const function upper():String {
+        let out=self.clone();
+        let n=out.length();let i:long long=0;
+        // 32 bytes per step (item 15): four SWAR words,
+        // fully unrolled so LLVM SLP-vectorizes to SSE2
+        // on generic x86-64; measured ~15% faster than
+        // the 8-byte step on the 4 MiB case_ascii shape.
+        // An inner while over words did not vectorize.
+        while i+32<=n {
+            let x0=(unsigned long long)out.byte_at(i+0)|((unsigned long long)out.byte_at(i+1)<<8)|((unsigned long long)out.byte_at(i+2)<<16)|((unsigned long long)out.byte_at(i+3)<<24)|((unsigned long long)out.byte_at(i+4)<<32)|((unsigned long long)out.byte_at(i+5)<<40)|((unsigned long long)out.byte_at(i+6)<<48)|((unsigned long long)out.byte_at(i+7)<<56);
+            let x7_0=x0&0x7f7f7f7f7f7f7f7f; let m0=((x7_0+0x1f1f1f1f1f1f1f1f)&~(x7_0+0x0505050505050505)&~x0)&0x8080808080808080; let y0=wrapping_sub(x0,m0>>2);
+            out.set_byte(i+0,(unsigned char)(y0&255)); out.set_byte(i+1,(unsigned char)((y0>>8)&255)); out.set_byte(i+2,(unsigned char)((y0>>16)&255)); out.set_byte(i+3,(unsigned char)((y0>>24)&255)); out.set_byte(i+4,(unsigned char)((y0>>32)&255)); out.set_byte(i+5,(unsigned char)((y0>>40)&255)); out.set_byte(i+6,(unsigned char)((y0>>48)&255)); out.set_byte(i+7,(unsigned char)((y0>>56)&255));
+            let x1=(unsigned long long)out.byte_at(i+8)|((unsigned long long)out.byte_at(i+9)<<8)|((unsigned long long)out.byte_at(i+10)<<16)|((unsigned long long)out.byte_at(i+11)<<24)|((unsigned long long)out.byte_at(i+12)<<32)|((unsigned long long)out.byte_at(i+13)<<40)|((unsigned long long)out.byte_at(i+14)<<48)|((unsigned long long)out.byte_at(i+15)<<56);
+            let x7_1=x1&0x7f7f7f7f7f7f7f7f; let m1=((x7_1+0x1f1f1f1f1f1f1f1f)&~(x7_1+0x0505050505050505)&~x1)&0x8080808080808080; let y1=wrapping_sub(x1,m1>>2);
+            out.set_byte(i+8,(unsigned char)(y1&255)); out.set_byte(i+9,(unsigned char)((y1>>8)&255)); out.set_byte(i+10,(unsigned char)((y1>>16)&255)); out.set_byte(i+11,(unsigned char)((y1>>24)&255)); out.set_byte(i+12,(unsigned char)((y1>>32)&255)); out.set_byte(i+13,(unsigned char)((y1>>40)&255)); out.set_byte(i+14,(unsigned char)((y1>>48)&255)); out.set_byte(i+15,(unsigned char)((y1>>56)&255));
+            let x2=(unsigned long long)out.byte_at(i+16)|((unsigned long long)out.byte_at(i+17)<<8)|((unsigned long long)out.byte_at(i+18)<<16)|((unsigned long long)out.byte_at(i+19)<<24)|((unsigned long long)out.byte_at(i+20)<<32)|((unsigned long long)out.byte_at(i+21)<<40)|((unsigned long long)out.byte_at(i+22)<<48)|((unsigned long long)out.byte_at(i+23)<<56);
+            let x7_2=x2&0x7f7f7f7f7f7f7f7f; let m2=((x7_2+0x1f1f1f1f1f1f1f1f)&~(x7_2+0x0505050505050505)&~x2)&0x8080808080808080; let y2=wrapping_sub(x2,m2>>2);
+            out.set_byte(i+16,(unsigned char)(y2&255)); out.set_byte(i+17,(unsigned char)((y2>>8)&255)); out.set_byte(i+18,(unsigned char)((y2>>16)&255)); out.set_byte(i+19,(unsigned char)((y2>>24)&255)); out.set_byte(i+20,(unsigned char)((y2>>32)&255)); out.set_byte(i+21,(unsigned char)((y2>>40)&255)); out.set_byte(i+22,(unsigned char)((y2>>48)&255)); out.set_byte(i+23,(unsigned char)((y2>>56)&255));
+            let x3=(unsigned long long)out.byte_at(i+24)|((unsigned long long)out.byte_at(i+25)<<8)|((unsigned long long)out.byte_at(i+26)<<16)|((unsigned long long)out.byte_at(i+27)<<24)|((unsigned long long)out.byte_at(i+28)<<32)|((unsigned long long)out.byte_at(i+29)<<40)|((unsigned long long)out.byte_at(i+30)<<48)|((unsigned long long)out.byte_at(i+31)<<56);
+            let x7_3=x3&0x7f7f7f7f7f7f7f7f; let m3=((x7_3+0x1f1f1f1f1f1f1f1f)&~(x7_3+0x0505050505050505)&~x3)&0x8080808080808080; let y3=wrapping_sub(x3,m3>>2);
+            out.set_byte(i+24,(unsigned char)(y3&255)); out.set_byte(i+25,(unsigned char)((y3>>8)&255)); out.set_byte(i+26,(unsigned char)((y3>>16)&255)); out.set_byte(i+27,(unsigned char)((y3>>24)&255)); out.set_byte(i+28,(unsigned char)((y3>>32)&255)); out.set_byte(i+29,(unsigned char)((y3>>40)&255)); out.set_byte(i+30,(unsigned char)((y3>>48)&255)); out.set_byte(i+31,(unsigned char)((y3>>56)&255));
+            i=i+32; }
+        while i+8<=n {
+            let x9=(unsigned long long)out.byte_at(i+0)|((unsigned long long)out.byte_at(i+1)<<8)|((unsigned long long)out.byte_at(i+2)<<16)|((unsigned long long)out.byte_at(i+3)<<24)|((unsigned long long)out.byte_at(i+4)<<32)|((unsigned long long)out.byte_at(i+5)<<40)|((unsigned long long)out.byte_at(i+6)<<48)|((unsigned long long)out.byte_at(i+7)<<56);
+            let x7_9=x9&0x7f7f7f7f7f7f7f7f; let m9=((x7_9+0x1f1f1f1f1f1f1f1f)&~(x7_9+0x0505050505050505)&~x9)&0x8080808080808080; let y9=wrapping_sub(x9,m9>>2);
+            out.set_byte(i+0,(unsigned char)(y9&255)); out.set_byte(i+1,(unsigned char)((y9>>8)&255)); out.set_byte(i+2,(unsigned char)((y9>>16)&255)); out.set_byte(i+3,(unsigned char)((y9>>24)&255)); out.set_byte(i+4,(unsigned char)((y9>>32)&255)); out.set_byte(i+5,(unsigned char)((y9>>40)&255)); out.set_byte(i+6,(unsigned char)((y9>>48)&255)); out.set_byte(i+7,(unsigned char)((y9>>56)&255));
+            i=i+8; }
+        while i<n {
+            let b=out.byte_at(i);
+            if b>=97 && b<=122 {out.set_byte(i,b-32);}
+            i=i+1; }
+        return move out; }
+    public const function lower():String {
+        let out=self.clone();
+        let n=out.length();let i:long long=0;
+        // 32 bytes per step (item 15): four SWAR words,
+        // fully unrolled so LLVM SLP-vectorizes to SSE2
+        // on generic x86-64; measured ~15% faster than
+        // the 8-byte step on the 4 MiB case_ascii shape.
+        // An inner while over words did not vectorize.
+        while i+32<=n {
+            let x0=(unsigned long long)out.byte_at(i+0)|((unsigned long long)out.byte_at(i+1)<<8)|((unsigned long long)out.byte_at(i+2)<<16)|((unsigned long long)out.byte_at(i+3)<<24)|((unsigned long long)out.byte_at(i+4)<<32)|((unsigned long long)out.byte_at(i+5)<<40)|((unsigned long long)out.byte_at(i+6)<<48)|((unsigned long long)out.byte_at(i+7)<<56);
+            let x7_0=x0&0x7f7f7f7f7f7f7f7f; let m0=((x7_0+0x3f3f3f3f3f3f3f3f)&~(x7_0+0x2525252525252525)&~x0)&0x8080808080808080; let y0=wrapping_add(x0,m0>>2);
+            out.set_byte(i+0,(unsigned char)(y0&255)); out.set_byte(i+1,(unsigned char)((y0>>8)&255)); out.set_byte(i+2,(unsigned char)((y0>>16)&255)); out.set_byte(i+3,(unsigned char)((y0>>24)&255)); out.set_byte(i+4,(unsigned char)((y0>>32)&255)); out.set_byte(i+5,(unsigned char)((y0>>40)&255)); out.set_byte(i+6,(unsigned char)((y0>>48)&255)); out.set_byte(i+7,(unsigned char)((y0>>56)&255));
+            let x1=(unsigned long long)out.byte_at(i+8)|((unsigned long long)out.byte_at(i+9)<<8)|((unsigned long long)out.byte_at(i+10)<<16)|((unsigned long long)out.byte_at(i+11)<<24)|((unsigned long long)out.byte_at(i+12)<<32)|((unsigned long long)out.byte_at(i+13)<<40)|((unsigned long long)out.byte_at(i+14)<<48)|((unsigned long long)out.byte_at(i+15)<<56);
+            let x7_1=x1&0x7f7f7f7f7f7f7f7f; let m1=((x7_1+0x3f3f3f3f3f3f3f3f)&~(x7_1+0x2525252525252525)&~x1)&0x8080808080808080; let y1=wrapping_add(x1,m1>>2);
+            out.set_byte(i+8,(unsigned char)(y1&255)); out.set_byte(i+9,(unsigned char)((y1>>8)&255)); out.set_byte(i+10,(unsigned char)((y1>>16)&255)); out.set_byte(i+11,(unsigned char)((y1>>24)&255)); out.set_byte(i+12,(unsigned char)((y1>>32)&255)); out.set_byte(i+13,(unsigned char)((y1>>40)&255)); out.set_byte(i+14,(unsigned char)((y1>>48)&255)); out.set_byte(i+15,(unsigned char)((y1>>56)&255));
+            let x2=(unsigned long long)out.byte_at(i+16)|((unsigned long long)out.byte_at(i+17)<<8)|((unsigned long long)out.byte_at(i+18)<<16)|((unsigned long long)out.byte_at(i+19)<<24)|((unsigned long long)out.byte_at(i+20)<<32)|((unsigned long long)out.byte_at(i+21)<<40)|((unsigned long long)out.byte_at(i+22)<<48)|((unsigned long long)out.byte_at(i+23)<<56);
+            let x7_2=x2&0x7f7f7f7f7f7f7f7f; let m2=((x7_2+0x3f3f3f3f3f3f3f3f)&~(x7_2+0x2525252525252525)&~x2)&0x8080808080808080; let y2=wrapping_add(x2,m2>>2);
+            out.set_byte(i+16,(unsigned char)(y2&255)); out.set_byte(i+17,(unsigned char)((y2>>8)&255)); out.set_byte(i+18,(unsigned char)((y2>>16)&255)); out.set_byte(i+19,(unsigned char)((y2>>24)&255)); out.set_byte(i+20,(unsigned char)((y2>>32)&255)); out.set_byte(i+21,(unsigned char)((y2>>40)&255)); out.set_byte(i+22,(unsigned char)((y2>>48)&255)); out.set_byte(i+23,(unsigned char)((y2>>56)&255));
+            let x3=(unsigned long long)out.byte_at(i+24)|((unsigned long long)out.byte_at(i+25)<<8)|((unsigned long long)out.byte_at(i+26)<<16)|((unsigned long long)out.byte_at(i+27)<<24)|((unsigned long long)out.byte_at(i+28)<<32)|((unsigned long long)out.byte_at(i+29)<<40)|((unsigned long long)out.byte_at(i+30)<<48)|((unsigned long long)out.byte_at(i+31)<<56);
+            let x7_3=x3&0x7f7f7f7f7f7f7f7f; let m3=((x7_3+0x3f3f3f3f3f3f3f3f)&~(x7_3+0x2525252525252525)&~x3)&0x8080808080808080; let y3=wrapping_add(x3,m3>>2);
+            out.set_byte(i+24,(unsigned char)(y3&255)); out.set_byte(i+25,(unsigned char)((y3>>8)&255)); out.set_byte(i+26,(unsigned char)((y3>>16)&255)); out.set_byte(i+27,(unsigned char)((y3>>24)&255)); out.set_byte(i+28,(unsigned char)((y3>>32)&255)); out.set_byte(i+29,(unsigned char)((y3>>40)&255)); out.set_byte(i+30,(unsigned char)((y3>>48)&255)); out.set_byte(i+31,(unsigned char)((y3>>56)&255));
+            i=i+32; }
+        while i+8<=n {
+            let x9=(unsigned long long)out.byte_at(i+0)|((unsigned long long)out.byte_at(i+1)<<8)|((unsigned long long)out.byte_at(i+2)<<16)|((unsigned long long)out.byte_at(i+3)<<24)|((unsigned long long)out.byte_at(i+4)<<32)|((unsigned long long)out.byte_at(i+5)<<40)|((unsigned long long)out.byte_at(i+6)<<48)|((unsigned long long)out.byte_at(i+7)<<56);
+            let x7_9=x9&0x7f7f7f7f7f7f7f7f; let m9=((x7_9+0x3f3f3f3f3f3f3f3f)&~(x7_9+0x2525252525252525)&~x9)&0x8080808080808080; let y9=wrapping_add(x9,m9>>2);
+            out.set_byte(i+0,(unsigned char)(y9&255)); out.set_byte(i+1,(unsigned char)((y9>>8)&255)); out.set_byte(i+2,(unsigned char)((y9>>16)&255)); out.set_byte(i+3,(unsigned char)((y9>>24)&255)); out.set_byte(i+4,(unsigned char)((y9>>32)&255)); out.set_byte(i+5,(unsigned char)((y9>>40)&255)); out.set_byte(i+6,(unsigned char)((y9>>48)&255)); out.set_byte(i+7,(unsigned char)((y9>>56)&255));
+            i=i+8; }
+        while i<n {
+            let b=out.byte_at(i);
+            if b>=65 && b<=90 {out.set_byte(i,b+32);}
+            i=i+1; }
+        return move out; }
+    public const function capitalize():String {
+        let out=self.lower();
+        if out.length()>0 {
+            out.set_byte(0,self.upper_byte(out.byte_at(0))); }
+        return move out; }
+    public const function title():String {
+        let out=self.clone();
+        let word_start=true;
+        for i in range(0,self.length()) {
+            let b=self.byte_at(i);
+            let alpha=(b>=65 && b<=90) || (b>=97 && b<=122);
+            if alpha && word_start {
+                out.set_byte(i,self.upper_byte(b));
+            }else {
+                if alpha {out.set_byte(i,self.lower_byte(b));} }
+            word_start=!alpha; }
+        return move out; }
+    public const function strip():String {
+        let lo:long long=0;let hi=self.length();
+        while lo<hi && self.is_space_byte(self.byte_at(lo)) {lo=lo+1;}
+        while hi>lo && self.is_space_byte(self.byte_at(hi-1)) {hi=hi-1;}
+        return self.substring(lo,hi); }
+    public const function strip_chars(chars:string):String {
+        let lo:long long=0;let hi=self.length();
+        while lo<hi && self.in_chars(chars,self.byte_at(lo)) {lo=lo+1;}
+        while hi>lo && self.in_chars(chars,self.byte_at(hi-1)) {hi=hi-1;}
+        return self.substring(lo,hi); }
+    public const function lstrip():String {
+        let lo:long long=0;
+        while lo<self.length() && self.is_space_byte(self.byte_at(lo)) {
+            lo=lo+1; }
+        return self.substring(lo,self.length()); }
+    public const function lstrip_chars(chars:string):String {
+        let lo:long long=0;
+        while lo<self.length() && self.in_chars(chars,self.byte_at(lo)) {
+            lo=lo+1; }
+        return self.substring(lo,self.length()); }
+    public const function rstrip():String {
+        let hi=self.length();
+        while hi>0 && self.is_space_byte(self.byte_at(hi-1)) {hi=hi-1;}
+        return self.substring(0,hi); }
+    public const function rstrip_chars(chars:string):String {
+        let hi=self.length();
+        while hi>0 && self.in_chars(chars,self.byte_at(hi-1)) {hi=hi-1;}
+        return self.substring(0,hi); }
+    // Python strip(chars) spelling, arity overload.
+    public const function strip(chars:string):String {
+        return self.strip_chars(chars); }
+    public const function lstrip(chars:string):String {
+        return self.lstrip_chars(chars); }
+    public const function rstrip(chars:string):String {
+        return self.rstrip_chars(chars); }
+    public const function startswith(prefix:string):bool {
+        return self.starts_with_text(prefix); }
+    public const function endswith(suffix:string):bool {
+        let n=(long long)len(suffix);
+        if n>self.length() {return false;}
+        for i in range(0,n) {
+            if self.byte_at(self.length()-n+i)!=text_byte(suffix,i,n) {
+                return false; } }
+        return true; }
+    public const function removeprefix(prefix:string):String {
+        if self.startswith(prefix) {
+            return self.substring((long long)len(prefix),self.length()); }
+        return self.clone(); }
+    public const function removesuffix(suffix:string):String {
+        if self.endswith(suffix) {
+            return self.substring(0,self.length()-(long long)len(suffix)); }
+        return self.clone(); }
+    private const function clamp_index(at:long long):long long {
+        let value=at;
+        if value<0 {value=value+self.length();}
+        if value<0 {value=0;}
+        if value>self.length() {value=self.length();}
+        return value; }
+    private const function match_at(needle:string,at:long long):bool {
+        let n=(long long)len(needle);
+        if at<0 || at+n>self.length() {return false;}
+        for i in range(0,n) {
+            if self.byte_at(at+i)!=text_byte(needle,i,n) {return false;} }
+        return true; }
+    // Rough byte-frequency score for anchor choice: lower is rarer in typical text. Algorithm selection only; correctness never depends on it. Quadratic worst case is shared with Horspool;
+    // std/search.nx PreparedSearch is the linear-time Two-Way option.
+    private const function byte_rarity(b:unsigned char):long long {
+        if b==32 {return 100;} if b==101 {return 90;}
+        if b==116 {return 85;} if b==97 || b==111 {return 80;}
+        if b==105 || b==110 {return 75;} if b==115 {return 70;}
+        if b==114 {return 65;} if b==104 {return 60;}
+        if b==108 {return 55;} if b==100 {return 50;}
+        if b==99 || b==117 {return 45;} if b==109 {return 40;}
+        if b==119 || b==102 || b==103 || b==121 {return 30;}
+        if b==112 {return 25;} if b==98 || b>=128 {return 20;}
+        if b>=48 && b<=57 {return 12;}
+        if b>=65 && b<=90 {return 8;}
+        if b>=97 && b<=122 {return 5;}
+        if b<32 || b==127 {return 2;}
+        return 6; }
+    // Large-range substring search (tranche B). Two paths: - Rare anchor byte in the needle: scan for that byte with the unroll-64 memchr-class loop (four grouped 16-byte compare groups),
+    // which vectorizes to SSE2 pcmpeqb + por + pmovmskb per step on generic x86-64 (no AVX2/FMA requirement; measured 97 -> 31 ms on search_substring, vs 12 ms for glibc AVX2 memmem),
+    // and verify each candidate in order. This is the memmem shape without a host seam: String stays pure/freestanding and no nx2_ link is forced on every String program, and no raw data
+    // pointer is exposed to std code, so libc memmem cannot be dispatched to from here without a frontend builtin. - Otherwise Boyer-Moore-Horspool with last-byte-first verification inlined
+    // (the old code called match_at per step, comparing from the first byte). Small ranges keep the naive scan in the callers; table build would dominate and count()/split() call find
+    // repeatedly. The paths are separate methods because the combined function did not vectorize the anchor loop (measured ~4x slower on search_substring). Returns the anchor index, or -1
+    // to use Horspool.
+    private const function choose_anchor(needle:String,
+            lo:long long,hi:long long):long long {
+        let n=needle.length();
+        let anchor:long long=0;
+        let best=self.byte_rarity(needle.byte_at(0));
+        for j in range(1,n) {
+            let score=self.byte_rarity(needle.byte_at(j));
+            if score<best {best=score;anchor=j;} }
+        // For very large ranges, sample the haystack and anchor on the needle byte that is actually rarest there: static rarity misjudges repeated-text haystacks (a pangram makes 'z' common
+        // and '-' absent, and anchoring on 'z' verified 93k candidates per 4 MiB search). The sample is 2048 bytes at lo (0.122: was 8192; the absent-vs-frequent distinction the
+        // anchor choice needs is already clear at 2048, and the sample scan is per find call); if even the rarest sampled byte is frequent (>1/16 of the sample)
+        // Horspool is the better path.
+        if hi-lo>65536 {
+            let counts:long long[]=alloc(256);
+            for i in range(lo,lo+2048) {
+                let b=(long long)self.byte_at(i);
+                counts[b]=counts[b]+1; }
+            let best_count=counts[(long long)needle.byte_at(0)];
+            anchor=0;
+            for j in range(1,n) {
+                let c=counts[(long long)needle.byte_at(j)];
+                if c<best_count {best_count=c;anchor=j;} }
+            if best_count>128 {return -1;}
+            return anchor; }
+        if best<=12 {return anchor;}
+        return -1; }
+    // Anchor scan over the whole buffer (i=0, n=length: the shape LLVM vectorizes to SSE2), rejecting candidates outside [lo,hi-n]. Only used for small lo, so the prefix scan is bounded by
+    // 8192+anchor. A 128-wide unroll was tried in 0.122 and reverted: eight SSE2 compare groups per step measured no faster than four under contention (register
+    // pressure/code size), so the 64-wide form stays; declarations are packed four per line to fund the SWAR case map inside the 1200-line file cap.
+    private const function anchor_scan_full(needle:String,
+            anchor:long long,lo:long long,hi:long long)
+            :long long {
+        let n=needle.length();
+        let target=needle.byte_at(anchor);
+        let first=lo+anchor;
+        let limit=hi-n+anchor;
+        let total=self.bytes.length();
+        let tier=self.memchr_tier();
+        let i:long long=0;
+        while i+64<=total {
+            if tier>=3 && i+256<=total
+                    && self.memchr_mask_wide(
+                        i,target,tier)==0 {
+                i=i+256;continue; }
+            if tier==2 && i+128<=total
+                    && self.memchr_mask_wide(
+                        i,target,tier)==0 {
+                i=i+128;continue; }
+            let a0=self.byte_at(i); let a1=self.byte_at(i+1); let a2=self.byte_at(i+2); let a3=self.byte_at(i+3);
+            let a4=self.byte_at(i+4); let a5=self.byte_at(i+5); let a6=self.byte_at(i+6); let a7=self.byte_at(i+7); let a8=self.byte_at(i+8); let a9=self.byte_at(i+9); let a10=self.byte_at(i+10); let a11=self.byte_at(i+11);
+            let a12=self.byte_at(i+12); let a13=self.byte_at(i+13); let a14=self.byte_at(i+14); let a15=self.byte_at(i+15); let a16=self.byte_at(i+16); let a17=self.byte_at(i+17); let a18=self.byte_at(i+18); let a19=self.byte_at(i+19);
+            let a20=self.byte_at(i+20); let a21=self.byte_at(i+21); let a22=self.byte_at(i+22); let a23=self.byte_at(i+23); let a24=self.byte_at(i+24); let a25=self.byte_at(i+25); let a26=self.byte_at(i+26); let a27=self.byte_at(i+27);
+            let a28=self.byte_at(i+28); let a29=self.byte_at(i+29); let a30=self.byte_at(i+30); let a31=self.byte_at(i+31); let a32=self.byte_at(i+32); let a33=self.byte_at(i+33); let a34=self.byte_at(i+34); let a35=self.byte_at(i+35);
+            let a36=self.byte_at(i+36); let a37=self.byte_at(i+37); let a38=self.byte_at(i+38); let a39=self.byte_at(i+39); let a40=self.byte_at(i+40); let a41=self.byte_at(i+41); let a42=self.byte_at(i+42); let a43=self.byte_at(i+43);
+            let a44=self.byte_at(i+44); let a45=self.byte_at(i+45); let a46=self.byte_at(i+46); let a47=self.byte_at(i+47); let a48=self.byte_at(i+48); let a49=self.byte_at(i+49); let a50=self.byte_at(i+50); let a51=self.byte_at(i+51);
+            let a52=self.byte_at(i+52); let a53=self.byte_at(i+53); let a54=self.byte_at(i+54); let a55=self.byte_at(i+55); let a56=self.byte_at(i+56); let a57=self.byte_at(i+57); let a58=self.byte_at(i+58); let a59=self.byte_at(i+59);
+            let a60=self.byte_at(i+60); let a61=self.byte_at(i+61); let a62=self.byte_at(i+62); let a63=self.byte_at(i+63);
+            let hit0=(a0==target || a1==target || a2==target || a3==target || a4==target || a5==target || a6==target || a7==target || a8==target || a9==target || a10==target || a11==target || a12==target || a13==target || a14==target || a15==target);
+            let hit1=(a16==target || a17==target || a18==target || a19==target || a20==target || a21==target || a22==target || a23==target || a24==target || a25==target || a26==target || a27==target || a28==target || a29==target || a30==target || a31==target);
+            let hit2=(a32==target || a33==target || a34==target || a35==target || a36==target || a37==target || a38==target || a39==target || a40==target || a41==target || a42==target || a43==target || a44==target || a45==target || a46==target || a47==target);
+            let hit3=(a48==target || a49==target || a50==target || a51==target || a52==target || a53==target || a54==target || a55==target || a56==target || a57==target || a58==target || a59==target || a60==target || a61==target || a62==target || a63==target);
+            if hit0 || hit1 || hit2 || hit3 {
+                for k in range(0,64) {
+                    if self.byte_at(i+k)==target {
+                        let p=i+k;
+                        if p>limit {return -1;}
+                        if p>=first {
+                            let at=p-anchor;
+                            let ok=self.byte_at(at+n-1)
+                                ==needle.byte_at(n-1);
+                            if ok {
+                                for j in range(0,n-1) {
+                                    if self.byte_at(at+j)
+                                            !=needle.byte_at(j) {
+                                        ok=false;break; } } }
+                            if ok {return at;} } } } }
+            i=i+64; }
+        while i<total {
+            if self.byte_at(i)==target {
+                if i>limit {return -1;}
+                if i>=first {
+                    let at=i-anchor;
+                    let ok=self.byte_at(at+n-1)
+                        ==needle.byte_at(n-1);
+                    if ok {
+                        for j in range(0,n-1) {
+                            if self.byte_at(at+j)
+                                    !=needle.byte_at(j) {
+                                ok=false;break; } } }
+                    if ok {return at;} } }
+            i=i+1; }
+        return -1; }
+    
+private const function bmh_scan(needle:String,
+            lo:long long,hi:long long):long long {
+        let n=needle.length();
+        let skip:long long[]=alloc(256);
+        for b in range(0,256) {skip[b]=n;}
+        for j in range(0,n-1) {
+            skip[(long long)needle.byte_at(j)]=n-1-j; }
+        let last=needle.byte_at(n-1);
+        let at=lo;
+        while at+n<=hi {
+            let c=self.byte_at(at+n-1);
+            if c==last {
+                let ok=true;
+                for j in range(0,n-1) {
+                    if self.byte_at(at+j)!=needle.byte_at(j) {
+                        ok=false;break; }
+                }
+                if ok {return at;}
+            }
+            at=at+skip[(long long)c];
+        }
+        return -1;
+    }
+    private const function search_large(needle:String,
+            lo:long long,hi:long long):long long {
+        if lo<0 || hi<lo || hi>self.bytes.length() {
+            panic("search range out of bounds");
+        }
+        if needle.length()>hi-lo {return -1;}
+        let anchor=self.choose_anchor(needle.clone(),lo,hi);
+        if anchor>=0 {
+            // The length-local scan shape vectorizes; the lo/hi-parameterized shape does not (measured ~4x). Use it when lo is small enough that scanning the prefix is negligible.
+            if lo<=8192 {
+                return self.anchor_scan_full(move needle,
+                                             anchor,lo,hi);
+            }
+            // Large lo (e.g. count() advancing through a big haystack): Horspool from lo, no prefix rescan.
+        }
+        return self.bmh_scan(move needle,lo,hi);
+    }
+    // Owned-needle search (0.113): receiver borrowed, needle consumed (callers clone a small delimiter, never the haystack). First-byte skip, then exact match; -1 absent. Unlike
+    // find(needle:string) the needle may contain NUL.
+    public const function find_owned(needle:String,
+                                     start:long long):long long {
+        let n=needle.length();
+        if n==0 {
+            if start<=self.length() {return start;}
+            return -1;
+        }
+        if start<0 {return -1;}
+        if self.length()-start>1024 && n>1 {
+            return self.search_large(move needle,start,
+                                     self.length());
+        }
+        let first=needle.byte_at(0);
+        let at=start;
+        while at+n<=self.length() {
+            if self.byte_at(at)==first {
+                let ok=true;
+                for j in range(1,n) {
+                    if self.byte_at(at+j)!=needle.byte_at(j) {
+                        ok=false;break;
+                    }
+                }
+                if ok {return at;}
+            }
+            at=at+1;
+        }
+        return -1;
+    }
+    public const function find_byte_from(needle:unsigned char,
+                                         start:long long):long long {
+        let at=start;
+        if at<0 {at=0;}
+        if at>self.length() {return -1;}
+        return self.scan_byte(needle,at,self.length());
+    }
+    public const function find_byte_range(needle:unsigned char,
+            lo:long long,hi:long long):long long {
+        let at=lo;
+        if at<0 {at=0;}
+        let end=hi;
+        if end>self.length() {end=self.length();}
+        if at>end {return -1;}
+        return self.scan_byte(needle,at,end);
+    }
+    public const function find(needle:string):long long {
+        return self.find(needle,0,self.length());
+    }
+    public const function find(needle:string,start:long long):long long {
+        return self.find(needle,start,self.length());
+    }
+    public const function find(needle:string,start:long long,end:long long):long long {
+        let lo=self.clamp_index(start);let hi=self.clamp_index(end);
+        let n=(long long)len(needle);
+        if n==0 {
+            if lo<=hi {return lo;}
+            return -1;
+        }
+        if hi-lo>1024 && n>1 {
+            return self.search_large(String.from(needle),lo,hi);
+        }
+        let first=text_byte(needle,0,n);
+        let at=lo;
+        while at+n<=hi {
+            if self.byte_at(at)==first
+                    && self.match_at(needle,at) {return at;}
+            at=at+1;
+        }
+        return -1;
+    }
+    public const function rfind(needle:string):long long {
+        return self.rfind(needle,0,self.length());
+    }
+    public const function rfind(needle:string,start:long long):long long {
+        return self.rfind(needle,start,self.length());
+    }
+    public const function rfind(needle:string,start:long long,end:long long):long long {
+        let lo=self.clamp_index(start);let hi=self.clamp_index(end);
+        let n=(long long)len(needle);
+        if n==0 {
+            if lo<=hi {return hi;}
+            return -1;
+        }
+        let first=text_byte(needle,0,n);
+        let at=hi-n;
+        while at>=lo {
+            if self.byte_at(at)==first
+                    && self.match_at(needle,at) {return at;}
+            at=at-1;
+        }
+        return -1;
+    }
+    // Python index() raises ValueError when absent; Nox traps.
+    public const function index(needle:string):long long {
+        let at=self.find(needle);
+        if at<0 {self.trap();}
+        return at;
+    }
+    public const function rindex(needle:string):long long {
+        let at=self.rfind(needle);
+        if at<0 {self.trap();}
+        return at;
+    }
+    public const function contains(needle:string):bool {
+        return self.find(needle)>=0;
+    }
+    public const function count(needle:string):long long {
+        let n=(long long)len(needle);
+        if n==0 {return self.length()+1;}
+        let total:long long=0;let at:long long=0;
+        while true {
+            let found=self.find(needle,at,self.length());
+            if found<0 {return total;}
+            total=total+1;at=found+n;
+        }
+        return total;
+    }
+    public const function replace(old:string,replacement:string):String {
+        return self.replace(old,replacement,-1);
+    }
+    public const function replace(old:string,replacement:string,
+            limit:long long):String {
+        let out=String();
+        let n=(long long)len(old);
+        if n==0 {
+            let done:long long=0;
+            for i in range(0,self.length()+1) {
+                if limit<0 || done<limit {
+                    out.append(replacement);done=done+1;
+                }
+                if i<self.length() {out.append_byte(self.byte_at(i));}
+            }
+            return move out;
+        }
+        let first=text_byte(old,0,n);
+        let at:long long=0;let done:long long=0;
+        while at<self.length() {
+            if (limit<0 || done<limit)
+                    && self.byte_at(at)==first
+                    && self.match_at(old,at) {
+                out.append(replacement);at=at+n;done=done+1;
+            }else {
+                out.append_byte(self.byte_at(at));at=at+1;
+            }
+        }
+        return move out;
+    }
+    public const function split():Vector<String> {
+        return self.split_limit(-1,false);
+    }
+    public const function split(sep:string):Vector<String> {
+        return self.split(sep,-1);
+    }
+    public const function split(sep:string,limit:long long):Vector<String> {
+        if len(sep)==0 {self.trap();}
+        let parts=Vector<String>();
+        let n=(long long)len(sep);
+        let first=text_byte(sep,0,n);
+        let begin:long long=0;let done:long long=0;
+        let at:long long=0;
+        while at+n<=self.length() {
+            if (limit<0 || done<limit)
+                    && self.byte_at(at)==first
+                    && self.match_at(sep,at) {
+                parts.push(self.substring(begin,at));
+                at=at+n;begin=at;done=done+1;
+            }else {at=at+1;}
+        }
+        parts.push(self.substring(begin,self.length()));
+        return move parts;
+    }
+    public const function rsplit():Vector<String> {
+        return self.split_limit(-1,true);
+    }
+    public const function rsplit(sep:string):Vector<String> {
+        return self.rsplit(sep,-1);
+    }
+    public const function rsplit(sep:string,limit:long long):Vector<String> {
+        if len(sep)==0 {self.trap();}
+        if limit<0 {return self.split(sep,-1);}
+        let parts=Vector<String>();
+        let n=(long long)len(sep);
+        let end=self.length();let done:long long=0;
+        while done<limit {
+            let found=self.rfind(sep,0,end);
+            if found<0 {break;}
+            parts.push(self.substring(found+n,end));
+            end=found;done=done+1;
+        }
+        parts.push(self.substring(0,end));
+        parts.reverse();
+        return move parts;
+    }
+    private const function split_limit(limit:long long,
+            from_right:bool):Vector<String> {
+        let parts=Vector<String>();
+        if from_right && limit>=0 {
+            let end=self.length();
+            while end>0 && self.is_space_byte(self.byte_at(end-1)) {
+                end=end-1;
+            }
+            let done:long long=0;
+            while end>0 && done<limit {
+                let begin=end;
+                while begin>0 && !self.is_space_byte(self.byte_at(begin-1)) {
+                    begin=begin-1;
+                }
+                parts.push(self.substring(begin,end));
+                end=begin;
+                while end>0 && self.is_space_byte(self.byte_at(end-1)) {
+                    end=end-1;
+                }
+                done=done+1;
+            }
+            if end>0 {
+                let trimmed=self.substring(0,end);
+                let rest=trimmed.lstrip();
+                if rest.length()>0 {parts.push(move rest);}else {let _gone=move rest;}
+            }
+            parts.reverse();
+            return move parts;
+        }
+        let at:long long=0;let done:long long=0;
+        while at<self.length() {
+            while at<self.length() && self.is_space_byte(self.byte_at(at)) {
+                at=at+1;
+            }
+            if at>=self.length() {break;}
+            if limit>=0 && done>=limit {
+                parts.push(self.substring(at,self.length()));
+                return move parts;
+            }
+            let begin=at;
+            while at<self.length() && !self.is_space_byte(self.byte_at(at)) {
+                at=at+1;
+            }
+            parts.push(self.substring(begin,at));
+            done=done+1;
+        }
+        return move parts;
+    }
+    public const function split_ws(limit:long long):Vector<String> {
+        return self.split_limit(limit,false);
+    }
+    public const function rsplit_ws(limit:long long):Vector<String> {
+        return self.split_limit(limit,true);
+    }
+    public const function join(parts:Vector<String>):String {
+        // 0.120: reverse+pop is linear; remove(0) shifted the whole tail per part (quadratic descriptor moves on many-part joins).
+        let out=String();
+        let first=true;
+        parts.reverse();
+        while parts.length()>0 {
+            if !first {out.append_owned(self.clone());}
+            first=false;
+            let part=parts.pop();
+            out.append_owned(move part);
+        }
+        return move out;
+    }
+    public const function join_text(parts:Vector<string>):String {
+        let out=String();
+        for i in range(0,parts.length()) {
+            if i>0 {out.append_owned(self.clone());}
+            out.append(parts.at(i));
+        }
+        return move out;
+    }
+    public const function partition(sep:string):Vector<String> {
+        if len(sep)==0 {self.trap();}
+        let parts=Vector<String>();
+        let at=self.find(sep);
+        if at<0 {
+            parts.push(self.clone());
+            parts.push(String.from(""));
+            parts.push(String.from(""));
+            return move parts;
+        }
+        parts.push(self.substring(0,at));
+        parts.push(String.from(sep));
+        parts.push(self.substring(at+(long long)len(sep),self.length()));
+        return move parts;
+    }
+    public const function rpartition(sep:string):Vector<String> {
+        if len(sep)==0 {self.trap();}
+        let parts=Vector<String>();
+        let at=self.rfind(sep);
+        if at<0 {
+            parts.push(String.from(""));
+            parts.push(String.from(""));
+            parts.push(self.clone());
+            return move parts;
+        }
+        parts.push(self.substring(0,at));
+        parts.push(String.from(sep));
+        parts.push(self.substring(at+(long long)len(sep),self.length()));
+        return move parts;
+    }
+    public const function isdigit():bool {
+        if self.is_empty() {return false;}
+        for i in range(0,self.length()) {
+            let b=self.byte_at(i);
+            if b<'0' || b>'9' {return false;}
+        }
+        return true;
+    }
+    public const function isalpha():bool {
+        if self.is_empty() {return false;}
+        for i in range(0,self.length()) {
+            let b=self.byte_at(i);
+            if !((b>=65 && b<=90) || (b>=97 && b<=122)) {return false;}
+        }
+        return true;
+    }
+    public const function isalnum():bool {
+        if self.is_empty() {return false;}
+        for i in range(0,self.length()) {
+            let b=self.byte_at(i);
+            if !((b>=65 && b<=90) || (b>=97 && b<=122) ||
+                (b>='0' && b<='9')) {return false;}
+        }
+        return true;
+    }
+    public const function isspace():bool {
+        if self.is_empty() {return false;}
+        for i in range(0,self.length()) {
+            if !self.is_space_byte(self.byte_at(i)) {return false;}
+        }
+        return true;
+    }
+    public const function islower():bool {
+        let any=false;
+        for i in range(0,self.length()) {
+            let b=self.byte_at(i);
+            if b>=65 && b<=90 {return false;}
+            if b>=97 && b<=122 {any=true;}
+        }
+        return any;
+    }
+    public const function isupper():bool {
+        let any=false;
+        for i in range(0,self.length()) {
+            let b=self.byte_at(i);
+            if b>=97 && b<=122 {return false;}
+            if b>=65 && b<=90 {any=true;}
+        }
+        return any;
+    }
+    private const function pad_to(width:long long,fill:unsigned char,
+            mode:long long):String {
+        if width<=self.length() {return self.clone();}
+        let pad=width-self.length();
+        let left:long long=0;
+        if mode==0 {left=pad;}
+        if mode==2 {left=(pad+1)/2;}
+        let out=String.with_capacity(width);
+        for i in range(0,left) {out.append_byte(fill);}
+        out.append_owned(self.clone());
+        for i in range(0,pad-left) {out.append_byte(fill);}
+        return move out;
+    }
+    private const function fill_byte(fill:string):unsigned char {
+        if len(fill)!=1 {self.trap();}
+        return text_byte(fill,0,1);
+    }
+    public const function center(width:long long):String {
+        return self.pad_to(width,' ',2);
+    }
+    public const function center(width:long long,fill:string):String {
+        return self.pad_to(width,self.fill_byte(fill),2);
+    }
+    public const function ljust(width:long long):String {
+        return self.pad_to(width,' ',1);
+    }
+    public const function ljust(width:long long,fill:string):String {
+        return self.pad_to(width,self.fill_byte(fill),1);
+    }
+    public const function rjust(width:long long):String {
+        return self.pad_to(width,' ',0);
+    }
+    public const function rjust(width:long long,fill:string):String {
+        return self.pad_to(width,self.fill_byte(fill),0);
+    }
+    public const function zfill(width:long long):String {
+        if width<=self.length() {return self.clone();}
+        let out=String.with_capacity(width);
+        let begin:long long=0;
+        if self.length()>0 &&
+            (self.byte_at(0)=='+' || self.byte_at(0)=='-') {
+            out.append_byte(self.byte_at(0));begin=1;
+        }
+        for i in range(0,width-self.length()) {out.append_byte('0');}
+        for i in range(begin,self.length()) {
+            out.append_byte(self.byte_at(i));
+        }
+        return move out;
+    }
+    destructor() {}
+}

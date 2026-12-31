@@ -1,0 +1,591 @@
+// SPDX-License-Identifier: MIT
+// HTTP/1.1 request parsing + response framing (split from
+// server.nx at 0.111 for the 1,200-line cap; import
+// std:web/web for the full facade).
+import "router.nx";
+import "../nx/gzip.nx";
+import "../fs.nx";
+
+function web_reason(status:long long):string {
+    return pyi2_http_reason(status);
+}
+function web_response_bytes(ctx:WebContext,keep_alive:bool):String {
+    return web_response_bytes_dated(move ctx,keep_alive,"");
+}
+// date_text: preformatted Date header cached per second by
+// the server (0.111); empty formats a fresh one.
+function web_response_bytes_dated(ctx:WebContext,
+        keep_alive:bool,date_text:string):String {
+    // Direct framing (0.113): no response_headers mutation
+    // (add/set each allocated and rebuilt the header blob),
+    // no body clone. Header order is unchanged for the common
+    // case: handler headers, Content-Length, Date, Server,
+    // Connection. If the handler set Server/Connection itself
+    // the old replace-and-move-to-end semantics are kept via
+    // the mutation fallback below.
+    if ctx.response_headers.contains("Server")
+            || ctx.response_headers.contains("Connection") {
+        if !ctx.response_headers.contains("Content-Length") {
+            let length=pyi_i64_text(ctx.response_body.length());
+            ctx.response_headers.add("Content-Length",
+                                     length.to_string());
+        }
+        if !ctx.response_headers.contains("Date") {
+            if len(date_text)>0 {
+                ctx.response_headers.add("Date",date_text);
+            }else {
+                let date=pyi2_http_date((long long)time_time());
+                ctx.response_headers.add("Date",date.to_string());
+            }
+        }
+        ctx.response_headers.set("Server","Nox-web/0.68");
+        if keep_alive {
+            ctx.response_headers.set("Connection","keep-alive");
+        }else {
+            ctx.response_headers.set("Connection","close");
+        }
+        let framed=String.from("HTTP/1.1 ");
+        framed.append_i64(ctx.status);
+        framed.append(" ");
+        framed.append(web_reason(ctx.status));
+        framed.append("\r\n");
+        framed.append_owned(ctx.response_headers.to_text());
+        framed.append("\r\n");
+        framed.append_from(ctx.response_body,0,
+                           ctx.response_body.length());
+        return move framed;
+    }
+    let head=String();
+    head.reserve(ctx.response_body.length()+256);
+    head.append("HTTP/1.1 ");
+    head.append_i64(ctx.status);
+    head.append(" ");
+    head.append(web_reason(ctx.status));
+    head.append("\r\n");
+    head.append_owned(ctx.response_headers.to_text());
+    if !ctx.response_headers.contains("Content-Length") {
+        head.append("Content-Length: ");
+        head.append_i64(ctx.response_body.length());
+        head.append("\r\n");
+    }
+    if !ctx.response_headers.contains("Date") {
+        head.append("Date: ");
+        if len(date_text)>0 {
+            head.append(date_text);
+        }else {
+            let date=pyi2_http_date((long long)time_time());
+            head.append_owned(move date);
+        }
+        head.append("\r\n");
+    }
+    head.append("Server: Nox-web/0.68\r\n");
+    if keep_alive {
+        head.append("Connection: keep-alive\r\n");
+    }else {
+        head.append("Connection: close\r\n");
+    }
+    head.append("\r\n");
+    head.append_from(ctx.response_body,0,
+                     ctx.response_body.length());
+    return move head;
+}
+function web_error_bytes(status:long long,message:string):String {
+    let ctx=WebContext(String.from("GET"),String.from("/"),
+                       String(),PyHeaders(),String(),String());
+    ctx.json_error(status,message);
+    return web_response_bytes(move ctx,false);
+}
+
+// Parse one request from buffer (consumed). ctx.status is
+// Phase 14 safety: strict request framing (anti-smuggling).
+// Token bytes per RFC 9110 tchar; TE must be exactly "chunked";
+// Content-Length digits only (no sign/underscore/space tricks).
+function web_is_token_byte(b:unsigned char):bool {
+    if pyi_is_alnum(b) {return true;}
+    return b==33 || b==35 || b==36 || b==37 || b==38 || b==39
+        || b==42 || b==43 || b==45 || b==46 || b==94 || b==95
+        || b==96 || b==124 || b==126;
+}
+function web_eq_ci(text:String,word:string):bool {
+    let n=(long long)len(word);
+    if text.length()!=n {return false;}
+    for i in range(0,n) {
+        if pyi_lower_byte(text.byte_at(i))!=pyi_lower_byte(word[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+function web_parse_cl(text:String):long long {
+    if text.length()==0 {return -1;}
+    let value:long long=0;
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if b<48 || b>57 {return -1;}
+        if value>922337203685477580 {return -1;}
+        value=value*10+((long long)b-48);
+    }
+    return value;
+}
+// consumed bytes, 0 need more, -status on protocol/limit
+// error; ctx.leftover holds the unconsumed tail (whole buffer
+// on need-more/error). In-place offset scan (0.113): no head
+// substring, no lines/parts vectors, headers are slices copied
+// straight into the header blob, body/path/query/method are
+// single substrings. Previously ~43 allocations on a health
+// request; see the 0.113 report for the measured count.
+function web_parse_request(buffer:String,max_header:long long,
+                           max_body:long long,
+                           remote:String,ctx:WebContext):WebContext {
+    let head_end=buffer.find("\r\n\r\n",0);
+    if head_end<0 {
+        if buffer.length()>max_header {ctx.status=-431;}
+        else {ctx.status=0;}
+        ctx.leftover.clear();
+        ctx.leftover.append_owned(move buffer);
+        return move ctx;
+    }
+    if head_end>max_header {
+        ctx.status=-431;
+        ctx.leftover.clear();
+        ctx.leftover.append_owned(move buffer);
+        return move ctx;
+    }
+    ctx.head_complete=true;
+    let line_end=buffer.find("\r\n",0);
+    if line_end<0 || line_end>head_end {line_end=head_end;}
+    let sp1=buffer.find_byte_range(32,0,line_end);
+    if sp1<=0 || sp1>=line_end {
+        ctx.status=-400;
+        ctx.leftover.clear();
+        ctx.leftover.append_owned(move buffer);
+        return move ctx;
+    }
+    let sp2=buffer.find_byte_range(32,sp1+1,line_end);
+    let sp3:long long=-1;
+    if sp2>sp1+1 {sp3=buffer.find_byte_range(32,sp2+1,line_end);}
+    if sp2<=sp1+1 || sp2>=line_end
+            || (sp3>=0 && sp3<line_end) {
+        ctx.status=-400;
+        ctx.leftover.clear();
+        ctx.leftover.append_owned(move buffer);
+        return move ctx;
+    }
+    // Method must be a token; version exactly HTTP/1.0 or 1.1
+    // (phase 14: HTTP/1.1extra, HTTP/9.9, control-byte methods
+    // were previously accepted).
+    let method_ok=true;
+    for i in range(0,sp1) {
+        if !web_is_token_byte(buffer.byte_at(i)) {method_ok=false;}
+    }
+    if !method_ok
+            || line_end-sp2-1!=8
+            || buffer.byte_at(sp2+1)!=72
+            || buffer.byte_at(sp2+2)!=84
+            || buffer.byte_at(sp2+3)!=84
+            || buffer.byte_at(sp2+4)!=80
+            || buffer.byte_at(sp2+5)!=47
+            || buffer.byte_at(sp2+6)!=49
+            || buffer.byte_at(sp2+7)!=46
+            || (buffer.byte_at(sp2+8)!=48
+                && buffer.byte_at(sp2+8)!=49) {
+        ctx.status=-400;
+        ctx.leftover.clear();
+        ctx.leftover.append_owned(move buffer);
+        return move ctx;
+    }
+    if sp2-sp1-1>8192 {
+        ctx.status=-414;
+        ctx.leftover.clear();
+        ctx.leftover.append_owned(move buffer);
+        return move ctx;
+    }
+    // Headers: blob + spans built directly from buffer slices.
+    let blob=String();
+    blob.reserve(head_end);
+    let spans=Vector<long long>();
+    spans.reserve(32);
+    let header_count:long long=0;
+    let pos=line_end+2;
+    let bad_status:long long=0;
+    let cl_seen=false;
+    let cl_first=String();
+    let te_seen=false;
+    while pos<head_end {
+        let eol=buffer.find("\r\n",pos);
+        if eol<0 || eol>head_end {eol=head_end;}
+        header_count=header_count+1;
+        if header_count>199 {bad_status=-431;break;}
+        if eol>pos {
+            let colon=buffer.find_byte_range(58,pos,eol);
+            if colon<=pos || colon>=eol {
+                bad_status=-400;break;
+            }
+            // Header name must be a token (rejects space before
+            // colon, spaces/controls/NUL in names: smuggling).
+            for i in range(pos,colon) {
+                if !web_is_token_byte(buffer.byte_at(i)) {
+                    bad_status=-400;break;
+                }
+            }
+            if bad_status!=0 {break;}
+            let val_lo=colon+1;
+            let val_hi=eol;
+            while val_lo<val_hi
+                    && pyi_is_space(buffer.byte_at(val_lo)) {
+                val_lo=val_lo+1;
+            }
+            while val_hi>val_lo
+                    && pyi_is_space(buffer.byte_at(val_hi-1)) {
+                val_hi=val_hi-1;
+            }
+            // Header value: no controls (incl. NUL, bare LF) or DEL.
+            for i in range(val_lo,val_hi) {
+                let vb=buffer.byte_at(i);
+                if (vb<32 && vb!=9) || vb==127 {
+                    bad_status=-400;break;
+                }
+            }
+            if bad_status!=0 {break;}
+            // Duplicate Content-Length with differing values and
+            // duplicate Transfer-Encoding are request smuggling.
+            let cl_name="content-length";
+            let te_name="transfer-encoding";
+            let is_cl=colon-pos==14;
+            if is_cl {
+                for i in range(0,14) {
+                    if pyi_lower_byte(buffer.byte_at(pos+i))
+                            !=cl_name[i] {is_cl=false;break;}
+                }
+            }
+            let is_te=colon-pos==17;
+            if is_te {
+                for i in range(0,17) {
+                    if pyi_lower_byte(buffer.byte_at(pos+i))
+                            !=te_name[i] {is_te=false;break;}
+                }
+            }
+            if is_cl {
+                let this_cl=buffer.substring(val_lo,val_hi);
+                if cl_seen && this_cl.length()!=cl_first.length() {
+                    bad_status=-400;break;
+                }
+                if cl_seen {
+                    for i in range(0,this_cl.length()) {
+                        if this_cl.byte_at(i)!=cl_first.byte_at(i) {
+                            bad_status=-400;break;
+                        }
+                    }
+                    if bad_status!=0 {break;}
+                    let consumed_cl=move this_cl;
+                }else {
+                    cl_seen=true;
+                    cl_first.clear();
+                    cl_first.append_owned(move this_cl);
+                }
+            }
+            if is_te {
+                if te_seen {bad_status=-400;break;}
+                te_seen=true;
+            }
+            let name_lo=blob.length();
+            blob.append_from(buffer,pos,colon);
+            let value_lo=blob.length();
+            blob.append_from(buffer,val_lo,val_hi);
+            spans.push(name_lo);
+            spans.push(colon-pos);
+            spans.push(value_lo);
+            spans.push(val_hi-val_lo);
+        }
+        pos=eol+2;
+    }
+    if bad_status!=0 {
+        ctx.status=bad_status;
+        ctx.leftover.clear();
+        ctx.leftover.append_owned(move buffer);
+        return move ctx;
+    }
+    let headers=PyHeaders.from_parts(move blob,move spans);
+    let body_start=head_end+4;
+    let body=String();
+    let consumed=body_start;
+    let chunked=false;
+    let transfer=headers.get("Transfer-Encoding");
+    if transfer.is_some() {
+        let transfer_value=transfer.take();
+        // Exactly "chunked" (phase 14: substring match accepted
+        // xchunked/notchunked); any other TE is unsupported.
+        if !web_eq_ci(move transfer_value,"chunked") {
+            ctx.status=-400;
+            ctx.leftover.clear();
+            ctx.leftover.append_owned(move buffer);
+            return move ctx;
+        }
+        chunked=true;
+        // CL + TE together: reject rather than guess framing.
+        if cl_seen {
+            ctx.status=-400;
+            ctx.leftover.clear();
+            ctx.leftover.append_owned(move buffer);
+            return move ctx;
+        }
+    }
+    if chunked {
+        let probe=web_chunked_consumed(buffer.clone(),body_start,
+                                       max_body);
+        if probe==0 {
+            ctx.status=0;
+            ctx.leftover.clear();
+            ctx.leftover.append_owned(move buffer);
+            return move ctx;
+        }
+        if probe<0 {
+            ctx.status=probe;
+            ctx.leftover.clear();
+            ctx.leftover.append_owned(move buffer);
+            return move ctx;
+        }
+        let decoded=web_decode_chunked(buffer.clone(),body_start,
+                                       max_body);
+        if decoded.length()>max_body {
+            ctx.status=-413;
+            ctx.leftover.clear();
+            ctx.leftover.append_owned(move buffer);
+            return move ctx;
+        }
+        body.append_owned(move decoded);
+        consumed=probe;
+    }else {
+        let length:long long=0;
+        let length_opt=headers.get("Content-Length");
+        if length_opt.is_some() {
+            let length_text=length_opt.take();
+            length=web_parse_cl(move length_text);
+            if length<0 {
+                ctx.status=-400;
+                ctx.leftover.clear();
+                ctx.leftover.append_owned(move buffer);
+                return move ctx;
+            }
+        }
+        if length<0 {
+            ctx.status=-400;
+            ctx.leftover.clear();
+            ctx.leftover.append_owned(move buffer);
+            return move ctx;
+        }
+        if length>max_body {
+            ctx.status=-413;
+            ctx.leftover.clear();
+            ctx.leftover.append_owned(move buffer);
+            return move ctx;
+        }
+        if buffer.length()<body_start+length {
+            ctx.status=0;
+            ctx.leftover.clear();
+            ctx.leftover.append_owned(move buffer);
+            return move ctx;
+        }
+        body.append_from(buffer,body_start,body_start+length);
+        consumed=body_start+length;
+    }
+    // Target: path [?query], path URL-decoded.
+    let qmark=buffer.find_byte_range(63,sp1+1,sp2);
+    let path_hi=sp2;
+    if qmark>=0 && qmark<sp2 {path_hi=qmark;}
+    ctx.method.clear();
+    ctx.method.append_from(buffer,0,sp1);
+    ctx.path.clear();
+    if buffer.find_byte_range(37,sp1+1,path_hi)>=0 {
+        let raw_path=buffer.substring(sp1+1,path_hi);
+        ctx.path.append_owned(
+            web_url_decode(raw_path.to_string(),false));
+    }else {
+        ctx.path.append_from(buffer,sp1+1,path_hi);
+    }
+    ctx.query_text.clear();
+    if qmark>=0 && qmark<sp2 {
+        ctx.query_text.append_from(buffer,qmark+1,sp2);
+    }
+    ctx.headers.assign_from(move headers);
+    ctx.body.clear();
+    ctx.body.append_owned(move body);
+    ctx.remote.clear();
+    ctx.remote.append_owned(move remote);
+    ctx.leftover.clear();
+    if consumed<buffer.length() {
+        ctx.leftover.append_from(buffer,consumed,
+                                 buffer.length());
+    }else {
+        // Recycle the input buffer capacity (0.113): the
+        // connection buffer regains it via leftover, so
+        // keep-alive requests stop regrowing it per request.
+        buffer.clear();
+        ctx.leftover.adopt_from(buffer);
+    }
+    ctx.status=consumed;
+    return move ctx;
+}
+function web_split_lines(text:String):Vector<string> {
+    let lines=Vector<string>();
+    let start:long long=0;
+    let i:long long=0;
+    while i+1<text.length() {
+        if text.byte_at(i)==13 && text.byte_at(i+1)==10 {
+            let line=text.substring(start,i);
+            lines.push(line.to_string());
+            i=i+2;
+            start=i;
+        }else {i=i+1;}
+    }
+    if start<text.length() {
+        let line=text.substring(start,text.length());
+        lines.push(line.to_string());
+    }
+    return move lines;
+}
+function web_chunked_consumed(buffer:String,
+                              start:long long,
+                              max_body:long long):long long {
+    let pos=start;
+    let total:long long=0;
+    while true {
+        let line_end=buffer.find("\r\n",pos);
+        if line_end<0 {return 0;}
+        let size_text=buffer.substring(pos,line_end);
+        let semi=size_text.find_byte(59);
+        if semi>=0 {
+            let trimmed=size_text.substring(0,semi);
+            size_text.clear();
+            size_text.append_owned(move trimmed);
+        }
+        if line_end-pos>64 {return -400;}
+        let size=web_parse_hex(size_text.to_string());
+        if size==-2 {return -413;}
+        if size<0 {return -400;}
+        // Reject at the size line when this chunk would push
+        // the decoded body over max_body (B6), matching the
+        // Content-Length path: previously the parser waited
+        // for the whole oversize chunk (need-more) and a slow
+        // sender could hold the connection until deadline.
+        if size>max_body-total {return -413;}
+        total=total+size;
+        pos=line_end+2;
+        if size==0 {
+            // Optional trailers end with empty line.
+            if pos+1<buffer.length()
+                && buffer.byte_at(pos)==13
+                && buffer.byte_at(pos+1)==10 {
+                return pos+2;
+            }
+            let trailer_end=buffer.find("\r\n\r\n",pos);
+            if trailer_end<0 {
+                if buffer.length()-pos>65536 {return -431;}
+                return 0;
+            }
+            return trailer_end+4;
+        }
+        if buffer.length()<pos+size+2 {return 0;}
+        // Chunk data must be followed by CRLF (phase 14: any
+        // two bytes were previously skipped, desyncing framing).
+        if buffer.byte_at(pos+size)!=13
+                || buffer.byte_at(pos+size+1)!=10 {return -400;}
+        pos=pos+size+2;
+    }
+    return -400;
+}
+function web_decode_chunked(buffer:String,start:long long,
+                           cap:long long):String {
+    let out=String();
+    let pos=start;
+    while true {
+        let line_end=buffer.find("\r\n",pos);
+        if line_end<0 {break;}
+        let size_text=buffer.substring(pos,line_end);
+        let semi=size_text.find_byte(59);
+        if semi>=0 {
+            let trimmed=size_text.substring(0,semi);
+            size_text.clear();
+            size_text.append_owned(move trimmed);
+        }
+        let size=web_parse_hex(size_text.to_string());
+        if size<=0 {break;}
+        pos=line_end+2;
+        if out.length()+size>cap {break;}
+        out.append_from(buffer,pos,pos+size);
+        pos=pos+size+2;
+    }
+    return move out;
+}
+// -1 = not hex, -2 = hex but above the 1 TiB sanity cap
+// (callers map that to 413, not 400: the size is well-formed
+// and larger than any max_body). Remaining digits are still
+// validated so malformed sizes stay -1.
+function web_parse_hex(text:string):long long {
+    if len(text)==0 {return -1;}
+    let value:long long=0;
+    let overflow=false;
+    for i in range(0,(long long)len(text)) {
+        let digit=pyi_hex_value(text[i]);
+        if digit<0 {return -1;}
+        if !overflow {
+            value=value*16+digit;
+            if value>1099511627776 {overflow=true;}
+        }
+    }
+    if overflow {return -2;}
+    return value;
+}
+
+function web_lf_to_crlf(text:String):String {
+    let out=String();
+    for i in range(0,text.length()) {
+        if text.byte_at(i)==10 {out.append("\r\n");}
+        else {out.append_byte(text.byte_at(i));}
+    }
+    return move out;
+}
+function web_maybe_gzip(ctx:WebContext):WebContext {
+    if !ctx.headers.contains("Accept-Encoding") {
+        return move ctx;
+    }
+    if !ctx.headers.value_contains("Accept-Encoding","gzip") {
+        return move ctx;
+    }
+    if ctx.response_body.length()<512 {return move ctx;}
+    if !ctx.response_headers.value_contains("Content-Type","text/")
+        && !ctx.response_headers.value_contains(
+            "Content-Type","json")
+        && !ctx.response_headers.value_contains(
+            "Content-Type","javascript") {return move ctx;}
+    let compressed=gzip_compress(ctx.response_body.clone(),6,0);
+    if compressed.is_err() {return move ctx;}
+    let bytes=compressed.take();
+    if bytes.length()>=ctx.response_body.length() {return move ctx;}
+    ctx.response_body.clear();
+    ctx.response_body.append_owned(move bytes);
+    ctx.response_headers.set("Content-Encoding","gzip");
+    ctx.response_headers.remove("Content-Length");
+    return move ctx;
+}
+function web_read_file(path:string):Result<String,int> {
+    let bytes:unsigned char[]=alloc(67108864);
+    let n=read_file(path,bytes);
+    if n<0 {return Result<String,int>.err(2);}
+    let out=String();
+    out.reserve(n);
+    borrow bytes as view {
+        for i in range(0,n) {out.append_byte(view[i]);}
+    }
+    return Result<String,int>.ok(move out);
+}
+function web_content_type(path:string):string {
+    let lower=pyi_ascii_lower(path);
+    if pyi_ends_with(lower,".html") {return "text/html; charset=utf-8";}
+    if pyi_ends_with(lower,".css") {return "text/css";}
+    if pyi_ends_with(lower,".js") {return "text/javascript";}
+    if pyi_ends_with(lower,".json") {return "application/json";}
+    if pyi_ends_with(lower,".png") {return "image/png";}
+    if pyi_ends_with(lower,".svg") {return "image/svg+xml";}
+    return "application/octet-stream";
+}

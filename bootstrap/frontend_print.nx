@@ -1,0 +1,948 @@
+// SPDX-License-Identifier: MIT
+// bootstrap/frontend_print.nx -- frontend layer: Python-style
+// print (0.76) and f-string formatting.
+// Interface: print_statement (statement/defer entry, assumes the
+// print keyword is consumed), print_encoded (deferred replay),
+// fstring_value (primary entry for an f"..." token),
+// emit_fstring_globals (strings() pass), emit_print_decls
+// (compile() header pass). Uses earlier layers only; the legacy
+// single-argument print path stays in frontend_stmt.nx and emits
+// byte-identical IR to 0.75. New declarations are emitted only
+// when the new forms are used, so existing programs keep parity.
+static let print_used:bool=false;
+static let fmt_used:bool=false;
+static let fmt_problem:string="";
+
+function snum(v:long long):string {
+    if v<0 {return concat("-",number(-v));}
+    return number(v);
+}
+function enc_field(text:string,index:long long,sep:unsigned char):string {
+    let n=(long long)len(text);let at=0;let begin=0;
+    for i in range(0,n+1) {
+        if i==n || text_byte(text,i,n)==sep {
+            if at==index {return substr(text,begin,i);}
+            at=at+1;begin=i+1;
+        }
+    }
+    return "";
+}
+function enc_count(text:string,sep:unsigned char):long long {
+    if text=="" {return 0;}
+    let n=(long long)len(text);let count=1;
+    for i in range(0,n) {if text_byte(text,i,n)==sep {count=count+1;}}
+    return count;
+}
+function parse_uint(text:string,at:long long):long long {
+    let n=(long long)len(text);let value:long long=0;let any=false;
+    while at<n && digit(text_byte(text,at,n)) {
+        value=value*10+((long long)text_byte(text,at,n)-'0');
+        if value>10000000 {value=10000001;}
+        at=at+1;any=true;
+    }
+    if !any {return -2;}
+    return value;
+}
+function uint_end(text:string,at:long long):long long {
+    let n=(long long)len(text);
+    while at<n && digit(text_byte(text,at,n)) {at=at+1;}
+    return at;
+}
+// Format-spec grammar (Python): [[fill]align][sign][z][#][0]
+// [width][grouping][.precision][type]. Encoded as
+// align|fill|sign|alt|zero|width|prec|type with numeric fields;
+// align 0=none, sign 0=none. Returns "" and sets fmt_problem on a
+// syntax error, grouping, or a nested replacement field.
+function parse_spec(spec:string):string {
+    fmt_problem="";
+    let n=(long long)len(spec);let i=0;
+    let align:long long=0;let fill:long long=32;let sign:long long=0;
+    let alt:long long=0;let zero:long long=0;
+    let width:long long=-1;let prec:long long=-1;let ty:long long=0;
+    if n>=2 && contains_byte("<>=^",spec[1]) {
+        fill=(long long)spec[0];align=(long long)spec[1];i=2;
+        if fill=='{' || fill=='}' {fmt_problem="invalid fill character in format spec";return "";}
+    }else {if n>=1 && contains_byte("<>=^",spec[0]) {align=(long long)spec[0];i=1;}}
+    if i<n && contains_byte("+- ",spec[i]) {sign=(long long)spec[i];i=i+1;}
+    if i<n && spec[i]=='z' {i=i+1;}
+    if i<n && spec[i]=='#' {alt=1;i=i+1;}
+    if i<n && spec[i]=='0' {zero=1;i=i+1;}
+    if i<n && digit(spec[i]) {width=parse_uint(spec,i);i=uint_end(spec,i);}
+    if i<n && (spec[i]==',' || spec[i]=='_') {
+        fmt_problem="grouping (',' or '_') in format spec is not supported yet";
+        return "";
+    }
+    if i<n && spec[i]=='.' {
+        i=i+1;
+        if i>=n || !digit(spec[i]) {fmt_problem="format spec precision requires digits";return "";}
+        prec=parse_uint(spec,i);i=uint_end(spec,i);
+    }
+    if i<n {ty=(long long)spec[i];i=i+1;}
+    if i!=n {
+        if contains_byte(spec,'{') {
+            fmt_problem="nested replacement fields in format spec are not supported yet";
+        }else {fmt_problem=concat("invalid format spec: ",spec);}
+        return "";
+    }
+    if ty!=0 && !contains_byte("bcdeEfFgGnosxX%",(unsigned char)ty) {
+        fmt_problem=concat("unknown format code in spec: ",spec);return "";
+    }
+    if width>1000000 {fmt_problem="format width too large (max 1000000)";return "";}
+    if prec>10000 {fmt_problem="format precision too large (max 10000)";return "";}
+    return join(join(snum(align),"|",snum(fill)),join("|",snum(sign),"|"),
+        join(join(snum(alt),"|",snum(zero)),join("|",snum(width),"|"),
+        join(snum(prec),"|",snum(ty))));
+}
+function spec_num(enc:string,index:long long):long long {
+    let text=enc_field(enc,index,'|');
+    if starts_with(text,"-") {return -1;}
+    return parse_uint(text,0);
+}
+// Category: i signed int, u unsigned int, f float, s string.
+// Returns "" when the spec is valid for the category, else the
+// compile-time error message (Python raises ValueError at runtime;
+// Nox types are static, so this is a compile error).
+function spec_error(enc:string,cat:string):string {
+    let align=spec_num(enc,0);let sign=spec_num(enc,2);
+    let alt=spec_num(enc,3);let prec=spec_num(enc,6);let ty=spec_num(enc,7);
+    let numeric=cat!="s" && ty!='c';
+    if cat=="s" && ty!=0 && ty!='s' {
+        return "format code does not match string value in f-string";
+    }
+    if cat!="s" && ty=='s' {
+        return "format code 's' does not match numeric value in f-string";
+    }
+    if cat=="f" && ty!=0 && !contains_byte("eEfFgG%n",(unsigned char)ty) {
+        return "format code does not match float value in f-string";
+    }
+    if sign!=0 && !numeric {return "sign not allowed in format spec for this type";}
+    if align=='=' && !numeric {return "'=' alignment not allowed for this type";}
+    if alt==1 && !(ty=='o' || ty=='x' || ty=='X' || ty=='b' ||
+        ty=='e' || ty=='E' || ty=='f' || ty=='F' || ty=='g' || ty=='G' || ty=='%') {
+        return "alternate form (#) not allowed in format spec for this type";
+    }
+    if prec>=0 && cat!="f" && cat!="s" &&
+        !(ty=='e' || ty=='E' || ty=='f' || ty=='F' || ty=='g' || ty=='G' || ty=='%') {
+        return "precision not allowed in format spec for integer type";
+    }
+    return "";
+}
+function spec_is_base(enc:string,cat:string):bool {
+    let ty=spec_num(enc,7);
+    return cat!="f" && cat!="s" && (ty=='b' || ty=='o' || ty=='x' || ty=='X');
+}
+// C printf format for the core conversion (width/align/fill are
+// applied afterwards by @nx.fmt.pad, except sign-aware zero
+// padding which printf does correctly for d/float conversions).
+function translate_spec(enc:string,cat:string):string {
+    if spec_error(enc,cat)!="" {return "";}
+    if spec_is_base(enc,cat) {return "base";}
+    let align=spec_num(enc,0);let sign=spec_num(enc,2);
+    let alt=spec_num(enc,3);let zero=spec_num(enc,4);
+    let prec=spec_num(enc,6);let ty=spec_num(enc,7);
+    let fmt="%";
+    if sign=='+' {fmt=concat(fmt,"+");}
+    if sign==' ' {fmt=concat(fmt," ");}
+    if alt==1 {fmt=concat(fmt,"#");}
+    if zero==1 && cat!="s" && ty!='c' && (align==0 || align=='=') {
+        fmt=concat(fmt,"0");
+        let width=spec_num(enc,5);
+        if width>0 {fmt=concat(fmt,number(width));}
+    }
+    if prec>=0 {fmt=join(fmt,".",number(prec));}
+    if cat=="s" || ty=='s' {return concat(fmt,"s");}
+    if ty=='c' {return concat(fmt,"c");}
+    if ty=='%' {
+        if prec<0 {fmt=concat(fmt,".6");}
+        return concat(fmt,"f");
+    }
+    if ty=='e' || ty=='E' || ty=='f' || ty=='F' || ty=='g' || ty=='G' {
+        let codes="eEfFgG";
+        for j in range(0,6) {
+            if (long long)codes[j]==ty {return concat(fmt,substr(codes,j,j+1));}
+        }
+    }
+    if cat=="f" {return concat(fmt,"g");}
+    if ty=='n' || ty==0 || ty=='d' {
+        if cat=="u" {return concat(fmt,"llu");}
+        return concat(fmt,"lld");
+    }
+    return "";
+}
+// snprintf into an arena string: measure, allocate, format, copy
+// into the text arena, free the scratch buffer. argument is one typed
+// IR argument such as "i64 %v3" or "double %v4".
+function emit_snprintf(fmt:string,argument:string):string {
+    fmt_used=true;text_used=true;
+    let size_ty="i64";let zero="i64 0";
+    if arm32 {size_ty="i32";zero="i32 0";}
+    let len32=fresh("%c");
+    line(join(len32," = call i32 (ptr, ",join(size_ty,", ptr, ...) @snprintf(ptr null, ",
+        join(zero,", ptr ",join(fmt,", ",concat(argument,")"))))));
+    let bad=fresh("%t");
+    line(join(bad," = icmp slt i32 ",concat(len32,", 0")));guard_reason(bad,"formatting failure");
+    let length=fresh("%v");
+    line(join(length," = sext i32 ",concat(len32," to i64")));
+    let size=fresh("%v");
+    line(join(size," = add i64 ",concat(length,", 1")));
+    let buf=fresh("%p");
+    line(join(buf," = call ptr @",join(abi_name("calloc"),"(i64 1, i64 ",concat(size,")"))));
+    nonnull(buf);
+    let size_arg=size;
+    if arm32 {
+        size_arg=fresh("%u");
+        line(join(size_arg," = trunc i64 ",concat(size," to i32")));
+    }
+    line(concat("call i32 (ptr, ",join(size_ty,", ptr, ...) @snprintf(ptr ",
+        join(buf,", ",join(size_ty," ",join(size_arg,", ptr ",
+        join(fmt,", ",concat(argument,")"))))))));
+    let out=fresh("%s");
+    line(join(out," = call ptr @text.copy(ptr ",
+        join(buf,", i64 ",concat(length,", ptr null, i64 0)"))));
+    line(concat("call void @",join(heap_symbol("free"),"(ptr ",concat(buf,")"))));
+    return out;
+}
+function concat_ir(a:string,b:string):string {
+    fmt_used=true;text_used=true;
+    if library_mode {reject("f-string requires executable mode");return a;}
+    let na=text_length(a);let nb=text_length(b);
+    let out=fresh("%s");
+    line(join(out," = call ptr @text.copy(ptr ",
+        join(a,", i64 ",join(na,", ptr ",join(b,", i64 ",concat(nb,")"))))));
+    return out;
+}
+function bool_text(v:string):string {
+    let p=fresh("%s");
+    line(join(p," = select i1 ",concat(v,", ptr @yes, ptr @no")));
+    return p;
+}
+function value_category(v:string):string {
+    let k=kind_of(v);
+    if k=="s" {return "s";}
+    if k=="b" {return "b";}
+    if real(k) {return "f";}
+    if uns(k) {return "u";}
+    return "i";
+}
+function check_printable(v:string):bool {
+    let k=kind_of(v);
+    if is_record(k) || is_cb(k) {
+        reject("print/f-string argument must be a scalar, string or bool value");
+        return false;
+    }
+    return true;
+}
+// Default conversion, matching print: integers decimal, floats
+// %g, bool true/false, string as itself.
+function format_default(v:string):string {
+    let cat=value_category(v);
+    if cat=="s" {return v;}
+    if cat=="b" {return bool_text(v);}
+    if cat=="f" {
+        return emit_snprintf("@nx.pfmt.f",concat("double ",cast_number(v,"d")));
+    }
+    if cat=="u" {
+        return emit_snprintf("@nx.pfmt.u",concat("i64 ",widen(v)));
+    }
+    return emit_snprintf("@nx.pfmt.d",concat("i64 ",widen(v)));
+}
+function apply_pad(core:string,enc:string,cat:string):string {
+    let width=spec_num(enc,5);
+    if width<=0 {return core;}
+    let align=spec_num(enc,0);let fill=spec_num(enc,1);
+    let zero=spec_num(enc,4);let ty=spec_num(enc,7);
+    let numeric=cat!="s" && ty!='c';
+    if zero==1 && numeric && (align==0 || align=='=') {
+        if !spec_is_base(enc,cat) {return core;}
+        align='=';fill='0';
+    }else {if zero==1 && align!=0 {fill='0';}
+    else {if zero==1 && !numeric {fill='0';}}}
+    if align==0 {if numeric {align='>';}else {align='<';}}
+    let mode="0";
+    if align=='<' {mode="1";}
+    if align=='^' {mode="2";}
+    if align=='=' {mode="3";}
+    fmt_used=true;text_used=true;
+    let out=fresh("%s");
+    line(join(out," = call ptr @nx.fmt.pad(ptr ",
+        join(core,", i64 ",join(number(width),", i32 ",
+        join(number(fill),", i32 ",concat(mode,")"))))));
+    return out;
+}
+// Format one value with a parsed spec. fmt_global is the
+// @ffmt<offset>_<field>_<cat> constant emitted by strings(), or
+// "" for base conversions which use @nx.fmt.base instead.
+function format_spec(v:string,enc:string,fmt_global:string):string {
+    let cat=value_category(v);
+    if cat=="b" {cat="i";}
+    let err=spec_error(enc,cat);
+    if err!="" {reject(err);return "@nx.pempty";}
+    let ty=spec_num(enc,7);
+    let core="";
+    if spec_is_base(enc,cat) {
+        fmt_used=true;text_used=true;
+        let base="16";
+        if ty=='b' {base="2";}
+        if ty=='o' {base="8";}
+        let upper="0";if ty=='X' {upper="1";}
+        let sign="0";
+        if spec_num(enc,2)=='+' {sign="1";}
+        if spec_num(enc,2)==' ' {sign="2";}
+        let is_uns="0";if cat=="u" {is_uns="1";}
+        let wide=v;
+        if boolean(v) {
+            wide=fresh("%v");
+            line(join(wide," = zext i1 ",concat(v," to i64")));
+        }else {wide=widen(v);}
+        core=fresh("%s");
+        line(join(core," = call ptr @nx.fmt.base(i64 ",
+            join(wide,", i64 ",join(base,", i32 ",
+            join(upper,", i32 ",join(number(spec_num(enc,3)),", i32 ",
+            join(sign,", i32 ",concat(is_uns,")"))))))));
+        return apply_pad(core,enc,cat);
+    }
+    if cat=="s" {
+        if spec_num(enc,6)>=0 {
+            core=emit_snprintf(fmt_global,concat("ptr ",v));
+        }else {core=v;}
+        return apply_pad(core,enc,cat);
+    }
+    if ty=='c' {
+        let wide=widen(v);
+        let outside=fresh("%t");
+        line(join(outside," = icmp ugt i64 ",concat(wide,", 255")));guard_reason(outside,"character out of range");
+        let narrow=fresh("%c");
+        line(join(narrow," = trunc i64 ",concat(wide," to i32")));
+        core=emit_snprintf(fmt_global,concat("i32 ",narrow));
+        return apply_pad(core,enc,cat);
+    }
+    if cat=="f" || ty=='e' || ty=='E' || ty=='f' || ty=='F' ||
+        ty=='g' || ty=='G' || ty=='%' {
+        let d="";
+        if boolean(v) {
+            let wide=fresh("%v");
+            line(join(wide," = zext i1 ",concat(v," to i64")));
+            d=cast_number(wide,"d");
+        }else {d=cast_number(v,"d");}
+        if ty=='%' {
+            let scaled=fresh("%d");
+            line(join(scaled," = fmul double ",concat(d,", 100.0")));
+            d=scaled;
+        }
+        core=emit_snprintf(fmt_global,concat("double ",d));
+        if ty=='%' {core=concat_ir(core,"@nx.ppercent");}
+        return apply_pad(core,enc,"f");
+    }
+    if boolean(v) {
+        let wide=fresh("%v");
+        line(join(wide," = zext i1 ",concat(v," to i64")));
+        core=emit_snprintf(fmt_global,concat("i64 ",wide));
+    }else {
+        core=emit_snprintf(fmt_global,concat("i64 ",widen(v)));
+    }
+    return apply_pad(core,enc,cat);
+}
+// Field bounds inside a raw f-string token. at indexes the '{'.
+// Returns expr_begin,expr_end,spec_begin,spec_end,field_end,conv
+// (comma-separated raw indices; spec_begin -1 when absent, conv
+// the conversion byte or 0). The scan is quote- and nesting-aware
+// so braces/colons inside strings, calls and nested f-strings do
+// not split the field.
+function fstring_field(raw:string,at:long long):string {
+    let n=(long long)len(raw);let i=at+1;let depth=1;
+    let paren=0;let bracket=0;
+    let expr_end=-1;let spec_begin=-1;let conv=0;
+    while i<n {
+        let c=(int)raw[i];
+        if c=='"' || c=='\'' {
+            let end=scan_quoted_end(raw,i,n);
+            if end<0 {i=n;break;}
+            i=end;continue;
+        }
+        if (c=='f' || c=='F') && i+1<n && raw[i+1]=='"' {
+            let end=scan_fstring_end(raw,i,n);
+            if end<0 {i=n;break;}
+            i=end;continue;
+        }
+        if c=='(' {paren=paren+1;}
+        if c==')' {paren=paren-1;}
+        if c=='[' {bracket=bracket+1;}
+        if c==']' {bracket=bracket-1;}
+        if depth==1 && paren==0 && bracket==0 && spec_begin<0 {
+            if c==':' {expr_end=i;spec_begin=i+1;}
+            if c=='!' && i+2<n && contains_byte("rsa",raw[i+1]) &&
+                (raw[i+2]==':' || raw[i+2]=='}') {
+                expr_end=i;conv=(long long)raw[i+1];
+                if raw[i+2]==':' {spec_begin=i+3;i=i+2;}
+                else {i=i+1;}
+            }
+        }
+        if c=='{' {depth=depth+1;}
+        if c=='}' {
+            depth=depth-1;
+            if depth==0 {
+                if expr_end<0 {expr_end=i;}
+                let spec_end=i;
+                if spec_begin<0 {spec_end=-1;}
+                return join(join(snum(at+1),",",snum(expr_end)),
+                    join(",",snum(spec_begin),","),
+                    join(join(snum(spec_end),",",snum(i)),
+                    ",",snum(conv)));
+            }
+        }
+        i=i+1;
+    }
+    return "";
+}
+function field_num(bounds:string,index:long long):long long {
+    let text=enc_field(bounds,index,',');
+    if starts_with(text,"-") {return -1;}
+    return parse_uint(text,0);
+}
+function segment_len(raw:string,begin:long long,end:long long,collapse:bool):long long {
+    let size=0;let i=begin;
+    while i<end {
+        if raw[i]=='\\' {i=i+2;size=size+1;continue;}
+        if collapse && (raw[i]=='{' || raw[i]=='}') && i+1<end && raw[i+1]==raw[i] {
+            i=i+2;size=size+1;continue;
+        }
+        i=i+1;size=size+1;
+    }
+    return size;
+}
+function segment_body(raw:string,begin:long long,end:long long,collapse:bool):string {
+    let body="";let i=begin;let at=begin;
+    let hex="0123456789ABCDEF";
+    while i<end {
+        if raw[i]=='\\' {
+            let escape=scan_escape((int)raw[i+1]);
+            let hi=(long long)escape/16;let lo=(long long)escape%16;
+            body=join(body,substr(raw,at,i),
+                join("\\",substr(hex,hi,hi+1),substr(hex,lo,lo+1)));
+            i=i+2;at=i;continue;
+        }
+        if collapse && (raw[i]=='{' || raw[i]=='}') && i+1<end && raw[i+1]==raw[i] {
+            body=join(body,substr(raw,at,i),substr(raw,i,i+1));
+            i=i+2;at=i;continue;
+        }
+        i=i+1;
+    }
+    return join(body,substr(raw,at,end),"");
+}
+
+// String literals and nested f-strings inside a field expression
+// are not seen by the strings() token scan (the outer f-string is
+// one token), so emit their globals here with the same naming:
+// @str<offset> for plain literals, recursive f-string globals.
+function emit_inner_globals(raw:string,begin:long long,end:long long,at:long long):void {
+    let i=begin;
+    while i<end {
+        let c=(int)raw[i];
+        if (c=='f' || c=='F') && i+1<end && raw[i+1]=='"' {
+            let stop=scan_fstring_end(raw,i,(long long)len(raw));
+            if stop<0 {return;}
+            emit_fstring_globals(substr(raw,i,stop),at+i);
+            i=stop;continue;
+        }
+        if c=='"' {
+            let stop=scan_quoted_end(raw,i,(long long)len(raw));
+            if stop<0 {return;}
+            let size=segment_len(raw,i+1,stop-1,false);
+            line(join(join("@str",number(at+i),"")," = private constant [",
+                join(number(size+1)," x i8] c\"",
+                concat(segment_body(raw,i+1,stop-1,false),"\\00\""))));
+            i=stop;continue;
+        }
+        if c=='\'' {
+            let stop=scan_quoted_end(raw,i,(long long)len(raw));
+            if stop<0 {return;}
+            i=stop;continue;
+        }
+        i=i+1;
+    }
+}
+// strings() pass: literal segment globals @fstr<off>_<seg> for
+// every segment (empty ones included, so indices are stable) and
+// printf-format globals @ffmt<off>_<field>_<cat> per category.
+function emit_fstring_globals(raw:string,at:long long):void {
+    let n=(long long)len(raw);let i=2;let seg=0;let field=0;
+    let begin=2;
+    while true {
+        let is_field=false;
+        if i<n-1 && raw[i]=='{' && raw[i+1]!='{' {is_field=true;}
+        if i>=n-1 || is_field {
+            let size=segment_len(raw,begin,i,true);
+            line(join(join("@fstr",number(at),"_"),concat(number(seg),
+                " = private constant ["),
+                join(number(size+1)," x i8] c\"",
+                concat(segment_body(raw,begin,i,true),"\\00\""))));
+            seg=seg+1;
+            if i>=n-1 {return;}
+            let bounds=fstring_field(raw,i);
+            if bounds=="" {return;}
+            emit_inner_globals(raw,field_num(bounds,0),field_num(bounds,1),at);
+            let spec_begin=field_num(bounds,2);
+            if spec_begin>=0 {
+                let spec=substr(raw,spec_begin,field_num(bounds,3));
+                let enc=parse_spec(spec);
+                if enc!="" {
+                    let cats="iufs";
+                    for j in range(0,4) {
+                        let cat=substr(cats,j,j+1);
+                        let fmt=translate_spec(enc,cat);
+                        if starts_with(fmt,"%") {
+                            line(join(join("@ffmt",number(at),"_"),
+                                concat(number(field),"_"),
+                                join(concat(cat," = private constant ["),
+                                number((long long)len(fmt)+1),
+                                join(" x i8] c\"",concat(fmt,"\\00\""),""))));
+                        }
+                    }
+                }
+            }
+            field=field+1;
+            i=field_num(bounds,4)+1;begin=i;continue;
+        }
+        if raw[i]=='\\' {i=i+2;continue;}
+        if (raw[i]=='{' || raw[i]=='}') && i+1<n && raw[i+1]==raw[i] {
+            i=i+2;continue;
+        }
+        i=i+1;
+    }
+}
+// Primary entry: token is the f-string at source offset at, and
+// cursor is just past it. Evaluates each field expression in
+// source order through the ordinary expression machinery, then
+// restores the token stream to just past the f-string.
+function fstring_value(raw:string,at:long long):string {
+    let resume=cursor;
+    let n=(long long)len(raw);let i=2;let seg=0;let field=0;
+    let begin=2;let result="";let pieces=0;
+    while true {
+        let is_field=false;
+        if i<n-1 && raw[i]=='{' && raw[i+1]!='{' {is_field=true;}
+        if i>=n-1 || is_field {
+            if segment_len(raw,begin,i,true)>0 {
+                let piece=join("@fstr",number(at),join("_",number(seg),""));
+                if pieces==0 {result=piece;}
+                else {result=concat_ir(result,piece);}
+                pieces=pieces+1;
+            }
+            seg=seg+1;
+            if i>=n-1 {break;}
+            let bounds=fstring_field(raw,i);
+            if bounds=="" {reject("unterminated f-string field");break;}
+            if freestanding {reject("f-string requires hosted mode");}
+            if library_mode {reject("f-string requires executable mode");}
+            let expr_begin=field_num(bounds,0);
+            let expr_end=field_num(bounds,1);
+            let saved_limit=expr_limit;
+            cursor=at+expr_begin;advance();
+            expr_limit=at+expr_end;
+            let v=expression("");
+            if token!="" && start<at+expr_end {reject("invalid f-string field");}
+            expr_limit=saved_limit;
+            if !check_printable(v) {v="@nx.pempty";}
+            let conv=field_num(bounds,5);
+            let spec_begin=field_num(bounds,2);
+            let piece="";
+            if conv=='a' {
+                reject("f-string !a conversion is not supported yet");
+                piece=format_default(v);
+            }else {if conv=='r' || conv=='s' {
+                piece=format_default(v);
+                if conv=='r' && kind_of(v)=="s" {
+                    piece=concat_ir("@nx.pquote",concat_ir(piece,"@nx.pquote"));
+                }
+                if spec_begin>=0 {
+                    let spec=substr(raw,spec_begin,field_num(bounds,3));
+                    if spec!="" {
+                        let enc=parse_spec(spec);
+                        if enc=="" {reject(fmt_problem);}
+                        else {piece=format_spec(piece,enc,
+                            join("@ffmt",number(at),concat("_",
+                            concat(number(field),"_s"))));}
+                    }
+                }
+            }else {if spec_begin>=0 {
+                let spec=substr(raw,spec_begin,field_num(bounds,3));
+                if spec=="" {piece=format_default(v);}
+                else {
+                    let enc=parse_spec(spec);
+                    if enc=="" {reject(fmt_problem);piece=format_default(v);}
+                    else {
+                        let cat=value_category(v);
+                        if cat=="b" {cat="i";}
+                        piece=format_spec(v,enc,
+                            join("@ffmt",number(at),concat("_",
+                            concat(number(field),concat("_",cat)))));
+                    }
+                }
+            }else {piece=format_default(v);}}}
+            if pieces==0 {result=piece;}
+            else {result=concat_ir(result,piece);}
+            pieces=pieces+1;
+            field=field+1;
+            i=field_num(bounds,4)+1;begin=i;continue;
+        }
+        if raw[i]=='\\' {i=i+2;continue;}
+        if (raw[i]=='{' || raw[i]=='}') && i+1<n && raw[i+1]==raw[i] {
+            i=i+2;continue;
+        }
+        i=i+1;
+    }
+    if pieces==0 {
+        result=join("@fstr",number(at),"_0");
+    }
+    cursor=resume;advance();
+    return result;
+}
+function print_file_ptr(which:string):string {
+    let p=fresh("%p");
+    if starts_with(target_triple,"x86_64-pc-windows") {
+        let fd="1";if which=="stderr" {fd="2";}
+        line(join(p," = call ptr @__acrt_iob_func(i32 ",concat(fd,")")));
+        return p;
+    }
+    let symbol="@stdout";
+    if which=="stderr" {symbol="@stderr";}
+    if starts_with(target_triple,"arm64-apple") ||
+        starts_with(target_triple,"x86_64-apple") {
+        symbol="@__stdoutp";if which=="stderr" {symbol="@__stderrp";}
+    }
+    line(join(p," = load ptr, ptr ",symbol));
+    return p;
+}
+function print_one(file:string,v:string):void {
+    let cat=value_category(v);
+    if cat=="s" {
+        line(concat("call i32 @fputs(ptr ",join(v,", ptr ",concat(file,")"))));
+        return;
+    }
+    if cat=="b" {
+        line(concat("call i32 @fputs(ptr ",
+            join(bool_text(v),", ptr ",concat(file,")"))));
+        return;
+    }
+    if cat=="f" {
+        line(concat("call i32 (ptr, ptr, ...) @fprintf(ptr ",
+            join(file,", ptr @nx.pfmt.f, double ",
+            concat(cast_number(v,"d"),")"))));
+        return;
+    }
+    let fmt="@nx.pfmt.d";
+    if cat=="u" {fmt="@nx.pfmt.u";}
+    line(concat("call i32 (ptr, ptr, ...) @fprintf(ptr ",
+        join(file,", ptr ",join(fmt,", i64 ",concat(widen(v),")")))));
+}
+// Encoded print: P;file;sep;end;flush;v1|v2|... where sep/end/
+// flush are SSA values or "" for the Python defaults. The same
+// encoding is stored in a defer pseudo-binding and replayed by
+// release() at cleanup time with the captured values.
+function print_encoded(enc:string):void {
+    print_used=true;
+    if freestanding {reject("print requires hosted mode");return;}
+    let file=print_file_ptr(enc_field(enc,1,';'));
+    let sep=enc_field(enc,2,';');
+    if sep=="" {sep="@nx.pspace";}
+    let ending=enc_field(enc,3,';');
+    if ending=="" {ending="@nx.pnl";}
+    let values=enc_field(enc,5,';');
+    let count=enc_count(values,'|');
+    for i in range(0,count) {
+        if i>0 {
+            line(concat("call i32 @fputs(ptr ",
+                join(sep,", ptr ",concat(file,")"))));
+        }
+        print_one(file,enc_field(values,i,'|'));
+    }
+    line(concat("call i32 @fputs(ptr ",
+        join(ending,", ptr ",concat(file,")"))));
+    let flush=enc_field(enc,4,';');
+    if flush=="true" {
+        line(concat("call i32 @fflush(ptr ",concat(file,")")));
+    }else {if flush!="" && flush!="false" {
+        let yes=fresh("flush");let done=fresh("flushdone");
+        branch(flush,yes,done);label(yes);
+        line(concat("call i32 @fflush(ptr ",concat(file,")")));
+        jump(done);label(done);
+    }}
+}
+function print_kwarg_name():string {
+    if token=="" || !alpha(token[0]) {return "";}
+    let at=scan_space_n(source,cursor,source_size);
+    if at>=source_size || text_byte(source,at,source_size)!='=' {
+        return "";
+    }
+    if at+1<source_size && text_byte(source,at+1,source_size)=='=' {
+        return "";
+    }
+    return token;
+}
+// Python-style print: print(a, b, sep=..., end=..., file=stdout
+// or stderr, flush=bool). A single positional argument with no
+// keywords keeps the legacy lowering exactly (print_operand).
+function print_statement(deferred:bool):void {
+    need("(");
+    let values="";let count=0;
+    let sep="";let ending="";let flush="";let file="stdout";
+    let seen_kw=false;let any_kw=false;
+    let seen_sep=false;let seen_end=false;
+    let seen_flush=false;let seen_file=false;
+    if token!=")" {
+        while !bad {
+            let kw=print_kwarg_name();
+            if kw!="" {
+                seen_kw=true;any_kw=true;advance();need("=");
+                if kw=="sep" {
+                    if seen_sep {reject("duplicate print keyword argument sep");}
+                    seen_sep=true;
+                    let sep_item=typed(expression("s"),"s");sep=sep_item.value;
+                }else {if kw=="end" {
+                    if seen_end {reject("duplicate print keyword argument end");}
+                    seen_end=true;
+                    let end_item=typed(expression("s"),"s");ending=end_item.value;
+                }else {if kw=="flush" {
+                    if seen_flush {reject("duplicate print keyword argument flush");}
+                    seen_flush=true;
+                    let flush_item=typed(expression("b"),"b");flush=flush_item.value;
+                }else {if kw=="file" {
+                    if seen_file {reject("duplicate print keyword argument file");}
+                    seen_file=true;
+                    if token=="stdout" || token=="stderr" {
+                        file=token;advance();
+                    }else {reject("print file must be stdout or stderr");}
+                }else {
+                    reject(concat("unknown print keyword argument ",kw));
+                }}}}
+            }else {
+                if seen_kw {
+                    reject("positional argument follows keyword argument in print");
+                }
+                let v=expression("");
+                check_printable(v);
+                if count>0 {values=concat(values,"|");}
+                values=concat(values,v);count=count+1;
+            }
+            if !take(",") {break;}
+            if token==")" {break;}
+        }
+    }
+    need(")");need(";");
+    if bad {return;}
+    if count==1 && !any_kw {
+        if deferred {
+            if kind_of(values)=="n" {typed(values,"v");}
+            declare_pseudo("?",values);
+        }
+        else {print_operand(values);}
+        return;
+    }
+    print_used=true;
+    let enc=join(join("P;",file,";"),join(sep,";",ending),
+        join(";",flush,join(";",values,"")));
+    if deferred {declare_pseudo("?",enc);}
+    else {print_encoded(enc);}
+}
+// Header declarations for the new print/f-string forms, emitted
+// only when used so existing programs keep byte-identical IR.
+function emit_print_decls():void {
+    if !print_used && !fmt_used {return;}
+    if freestanding {return;}
+    emit_ir("declare i32 @fputs(ptr,ptr)");
+    emit_ir("declare i32 @fprintf(ptr,ptr,...)");
+    emit_ir("declare i32 @fflush(ptr)");
+    emit_ir("@nx.pfmt.d = private constant [5 x i8] c\"%lld\\00\"");
+    emit_ir("@nx.pfmt.u = private constant [5 x i8] c\"%llu\\00\"");
+    emit_ir("@nx.pfmt.f = private constant [3 x i8] c\"%g\\00\"");
+    emit_ir("@nx.pspace = private constant [2 x i8] c\" \\00\"");
+    emit_ir("@nx.pnl = private constant [2 x i8] c\"\\0A\\00\"");
+    emit_ir("@nx.pempty = private constant [1 x i8] c\"\\00\"");
+    emit_ir("@nx.pquote = private constant [2 x i8] c\"'\\00\"");
+    emit_ir("@nx.ppercent = private constant [2 x i8] c\"%\\00\"");
+    if starts_with(target_triple,"x86_64-pc-windows") {
+        emit_ir("declare ptr @__acrt_iob_func(i32)");
+    }else {if starts_with(target_triple,"x86_64-apple") ||
+        starts_with(target_triple,"arm64-apple") {
+        emit_ir("@__stdoutp = external global ptr");
+        emit_ir("@__stderrp = external global ptr");
+    }else {
+        emit_ir("@stdout = external global ptr");
+        emit_ir("@stderr = external global ptr");
+    }}
+    if !fmt_used {return;}
+    if arm32 {emit_ir("declare i32 @snprintf(ptr,i32,ptr,...)");}
+    else {emit_ir("declare i32 @snprintf(ptr,i64,ptr,...)");}
+    if arm32 {emit_ir("declare ptr @memset(ptr,i32,i32)");}
+    else {emit_ir("declare ptr @memset(ptr,i32,i64)");}
+    emit_pad_helper();
+    emit_base_helper();
+}
+// @nx.fmt.pad(s,width,fill,mode): mode 0 right, 1 left, 2 center
+// (extra pad on the right, like Python), 3 sign-aware '='. The
+// result is an arena string; no pad returns s itself.
+function emit_pad_helper():void {
+    let alloc_name=abi_name("calloc");let copy=abi_name("memcpy");
+    let length=abi_name("strlen");let release=heap_symbol("free");
+    emit_ir("define internal ptr @nx.fmt.pad(ptr %s, i64 %width, i32 %fill, i32 %mode) {");
+    emit_ir("entry:");
+    emit_ir(join("  %len = call i64 @",length,"(ptr %s)"));
+    emit_ir("  %need = icmp sgt i64 %width, %len");
+    emit_ir("  br i1 %need, label %work, label %done0");
+    emit_ir("done0:");
+    emit_ir("  ret ptr %s");
+    emit_ir("work:");
+    emit_ir("  %pad = sub i64 %width, %len");
+    emit_ir("  %size = add i64 %width, 1");
+    emit_ir(join("  %buf = call ptr @",alloc_name,"(i64 1, i64 %size)"));
+    emit_ir("  %null = icmp eq ptr %buf, null");
+    emit_ir("  br i1 %null, label %trap, label %fillbuf");
+    emit_ir("fillbuf:");
+    if arm32 {
+        emit_ir("  %width32 = trunc i64 %width to i32");
+        emit_ir("  call ptr @memset(ptr %buf, i32 %fill, i32 %width32)");
+    }else {
+        emit_ir("  call ptr @memset(ptr %buf, i32 %fill, i64 %width)");
+    }
+    emit_ir("  %isleft = icmp eq i32 %mode, 1");
+    emit_ir("  %iscenter = icmp eq i32 %mode, 2");
+    emit_ir("  %isequal = icmp eq i32 %mode, 3");
+    emit_ir("  %half = sdiv i64 %pad, 2");
+    emit_ir("  %left0 = select i1 %isleft, i64 0, i64 %pad");
+    emit_ir("  %left1 = select i1 %iscenter, i64 %half, i64 %left0");
+    emit_ir("  br i1 %isequal, label %prefix, label %place");
+    emit_ir("prefix:");
+    emit_ir("  %c0 = load i8, ptr %s");
+    emit_ir("  %signm = icmp eq i8 %c0, 45");
+    emit_ir("  %signp = icmp eq i8 %c0, 43");
+    emit_ir("  %signs = icmp eq i8 %c0, 32");
+    emit_ir("  %signa = or i1 %signm, %signp");
+    emit_ir("  %sign = or i1 %signa, %signs");
+    emit_ir("  %pre0 = select i1 %sign, i64 1, i64 0");
+    emit_ir("  %p1 = getelementptr i8, ptr %s, i64 %pre0");
+    emit_ir("  %c1 = load i8, ptr %p1");
+    emit_ir("  %is0 = icmp eq i8 %c1, 48");
+    emit_ir("  br i1 %is0, label %checkx, label %predone");
+    emit_ir("checkx:");
+    emit_ir("  %pre1 = add i64 %pre0, 1");
+    emit_ir("  %p2 = getelementptr i8, ptr %s, i64 %pre1");
+    emit_ir("  %c2 = load i8, ptr %p2");
+    emit_ir("  %isx = icmp eq i8 %c2, 120");
+    emit_ir("  %isX = icmp eq i8 %c2, 88");
+    emit_ir("  %iso = icmp eq i8 %c2, 111");
+    emit_ir("  %isb = icmp eq i8 %c2, 98");
+    emit_ir("  %xora = or i1 %isx, %isX");
+    emit_ir("  %xorb = or i1 %iso, %isb");
+    emit_ir("  %ispre = or i1 %xora, %xorb");
+    emit_ir("  br label %predone");
+    emit_ir("predone:");
+    emit_ir("  %pre2 = phi i1 [%ispre, %checkx], [false, %prefix]");
+    emit_ir("  %preadd = select i1 %pre2, i64 2, i64 0");
+    emit_ir("  %pre = add i64 %pre0, %preadd");
+    emit_ir("  br label %place");
+    emit_ir("place:");
+    emit_ir("  %prephi = phi i64 [%pre, %predone], [0, %fillbuf]");
+    emit_ir("  br i1 %isequal, label %copyeq, label %copyone");
+    emit_ir("copyone:");
+    emit_ir("  %dst = getelementptr i8, ptr %buf, i64 %left1");
+    emit_ir(join("  call ptr @",copy,"(ptr %dst, ptr %s, i64 %len)"));
+    emit_ir("  br label %finish");
+    emit_ir("copyeq:");
+    emit_ir(join("  call ptr @",copy,"(ptr %buf, ptr %s, i64 %prephi)"));
+    emit_ir("  %rest = sub i64 %len, %prephi");
+    emit_ir("  %off = sub i64 %width, %rest");
+    emit_ir("  %dst2 = getelementptr i8, ptr %buf, i64 %off");
+    emit_ir("  %src2 = getelementptr i8, ptr %s, i64 %prephi");
+    emit_ir(join("  call ptr @",copy,"(ptr %dst2, ptr %src2, i64 %rest)"));
+    emit_ir("  br label %finish");
+    emit_ir("finish:");
+    emit_ir("  %out = call ptr @text.copy(ptr %buf, i64 %width, ptr null, i64 0)");
+    emit_ir(join("  call void @",release,"(ptr %buf)"));
+    emit_ir("  ret ptr %out");
+    emit_ir("trap:");
+    panic_call_runtime("allocation failure","nx.fmt.pad");
+    emit_ir("}");
+    panic_register_symbol("nx.fmt.pad","nx.fmt.pad");
+}
+// @nx.fmt.base(v,base,upper,alt,sign,uns): binary/octal/hex with
+// Python sign rules (negative signed values get '-', magnitude
+// digits), 0b/0o/0x prefix under alt, sign 1='+', 2=' '.
+function emit_base_helper():void {
+    panic_register_symbol("nx.fmt.base","nx.fmt.base");
+    emit_ir("define internal ptr @nx.fmt.base(i64 %v, i64 %base, i32 %upper, i32 %alt, i32 %sign, i32 %uns) {");
+    emit_ir("entry:");
+    emit_ir("  %buf = alloca [80 x i8]");
+    emit_ir("  %posslot = alloca i64");
+    emit_ir("  %curslot = alloca i64");
+    emit_ir("  store i64 80, ptr %posslot");
+    emit_ir("  %neg0 = icmp slt i64 %v, 0");
+    emit_ir("  %isuns = icmp ne i32 %uns, 0");
+    emit_ir("  %notuns = xor i1 %isuns, true");
+    emit_ir("  %negv = and i1 %neg0, %notuns");
+    emit_ir("  %mag0 = sub i64 0, %v");
+    emit_ir("  %mag = select i1 %negv, i64 %mag0, i64 %v");
+    emit_ir("  store i64 %mag, ptr %curslot");
+    emit_ir("  br label %loop");
+    emit_ir("loop:");
+    emit_ir("  %cur = load i64, ptr %curslot");
+    emit_ir("  %digit = urem i64 %cur, %base");
+    emit_ir("  %next = udiv i64 %cur, %base");
+    emit_ir("  %small = icmp ult i64 %digit, 10");
+    emit_ir("  %dnum = add i64 %digit, 48");
+    emit_ir("  %isupper = icmp ne i32 %upper, 0");
+    emit_ir("  %letter = select i1 %isupper, i64 55, i64 87");
+    emit_ir("  %dlet = add i64 %digit, %letter");
+    emit_ir("  %dval = select i1 %small, i64 %dnum, i64 %dlet");
+    emit_ir("  %dch = trunc i64 %dval to i8");
+    emit_ir("  %pos = load i64, ptr %posslot");
+    emit_ir("  %pos1 = sub i64 %pos, 1");
+    emit_ir("  store i64 %pos1, ptr %posslot");
+    emit_ir("  %dst = getelementptr i8, ptr %buf, i64 %pos1");
+    emit_ir("  store i8 %dch, ptr %dst");
+    emit_ir("  store i64 %next, ptr %curslot");
+    emit_ir("  %more = icmp ne i64 %next, 0");
+    emit_ir("  br i1 %more, label %loop, label %prefix");
+    emit_ir("prefix:");
+    emit_ir("  %isalt = icmp ne i32 %alt, 0");
+    emit_ir("  br i1 %isalt, label %altpre, label %signpre");
+    emit_ir("altpre:");
+    emit_ir("  %is16 = icmp eq i64 %base, 16");
+    emit_ir("  %is8 = icmp eq i64 %base, 8");
+    emit_ir("  %xch = select i1 %isupper, i64 88, i64 120");
+    emit_ir("  %pch0 = select i1 %is8, i64 111, i64 98");
+    emit_ir("  %pch = select i1 %is16, i64 %xch, i64 %pch0");
+    emit_ir("  %pbyte = trunc i64 %pch to i8");
+    emit_ir("  %apos = load i64, ptr %posslot");
+    emit_ir("  %apos1 = sub i64 %apos, 1");
+    emit_ir("  %adst = getelementptr i8, ptr %buf, i64 %apos1");
+    emit_ir("  store i8 %pbyte, ptr %adst");
+    emit_ir("  %apos2 = sub i64 %apos1, 1");
+    emit_ir("  store i64 %apos2, ptr %posslot");
+    emit_ir("  %adst2 = getelementptr i8, ptr %buf, i64 %apos2");
+    emit_ir("  store i8 48, ptr %adst2");
+    emit_ir("  br label %signpre");
+    emit_ir("signpre:");
+    emit_ir("  %plus = icmp eq i32 %sign, 1");
+    emit_ir("  %space = icmp eq i32 %sign, 2");
+    emit_ir("  %want0 = or i1 %plus, %space");
+    emit_ir("  %want = or i1 %want0, %negv");
+    emit_ir("  br i1 %want, label %signput, label %finish");
+    emit_ir("signput:");
+    emit_ir("  %sch0 = select i1 %plus, i64 43, i64 32");
+    emit_ir("  %sch = select i1 %negv, i64 45, i64 %sch0");
+    emit_ir("  %sbyte = trunc i64 %sch to i8");
+    emit_ir("  %spos = load i64, ptr %posslot");
+    emit_ir("  %spos1 = sub i64 %spos, 1");
+    emit_ir("  store i64 %spos1, ptr %posslot");
+    emit_ir("  %sdst = getelementptr i8, ptr %buf, i64 %spos1");
+    emit_ir("  store i8 %sbyte, ptr %sdst");
+    emit_ir("  br label %finish");
+    emit_ir("finish:");
+    emit_ir("  %fpos = load i64, ptr %posslot");
+    emit_ir("  %flen = sub i64 80, %fpos");
+    emit_ir("  %src = getelementptr i8, ptr %buf, i64 %fpos");
+    emit_ir("  %out = call ptr @text.copy(ptr %src, i64 %flen, ptr null, i64 0)");
+    emit_ir("  ret ptr %out");
+    emit_ir("}");
+}
+

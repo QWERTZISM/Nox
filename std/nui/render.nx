@@ -1,0 +1,1122 @@
+// SPDX-License-Identifier: MIT
+// Software renderer for the pure-Nox Nui port (0.64): an ARGB
+// framebuffer with clipping, alpha blending, rounded rectangles,
+// borders, shadows, lines, circles, scaled text from the embedded
+// font, image blitting, and deterministic PNG/PPM output. All
+// drawing logic is pure Nox; no Nui C code is used. 0.104:
+// Arabic/Persian presentation-form glyphs and colour emoji
+// from glyphs.nx, shaped/bidi-ordered by textshape.nx.
+import "font.nx";
+import "glyphs.nx";
+import "textshape.nx";
+import "theme.nx";
+import "../string.nx";
+
+function nui_i64(x:int):long long {return (long long)x;}
+function nui_floor(x:double):int {
+    let i=(int)x;
+    if x<0.0 && (double)i!=x {return i-1;}
+    return i;
+}
+function nui_ceil(x:double):int {
+    let i=(int)x;
+    if x>0.0 && (double)i!=x {return i+1;}
+    return i;
+}
+function nui_clamp_d(x:double,lo:double,hi:double):double {
+    if x<lo {return lo;}
+    if x>hi {return hi;}
+    return x;
+}
+function nui_abs_d(x:double):double {if x<0.0 {return -x;} return x;}
+function nui_min_i(a:int,b:int):int {if a<b {return a;} return b;}
+function nui_max_i(a:int,b:int):int {if a>b {return a;} return b;}
+
+function nui_make_pixels(w:int,h:int):Vector<int> {
+    let px=Vector<int>();
+    px.reserve(nui_i64(w*h));
+    for i in range(0,nui_i64(w*h)) {px.push(0);}
+    return move px;
+}
+
+struct NuiClip {
+    x0:int;
+    y0:int;
+    x1:int;
+    y1:int;
+}
+
+class NuiCanvas {
+    public let width:int;
+    public let height:int;
+    public let pixels:Vector<int>;
+    public let glyphs:Vector<NuiGlyph>;
+    private let alpha_table:Vector<int>;
+    // Extended glyphs (0.104): Arabic/Persian alpha glyphs and
+    // palette colour emoji, decoded once per canvas.
+    private let ext_codes:Vector<int>;
+    private let ext_glyphs:Vector<NuiGlyph>;
+    private let ext_alpha:Vector<int>;
+    private let emoji_codes:Vector<int>;
+    private let emoji_palette:Vector<int>;
+    private let emoji_index:Vector<int>;
+    private let emoji_clusters:Vector<int>;
+    private let clip_x0:Vector<int>;
+    private let clip_y0:Vector<int>;
+    private let clip_x1:Vector<int>;
+    private let clip_y1:Vector<int>;
+    // Scaled-glyph alpha cache (0.64): keyed by code+size, stores
+    // the exact bilinear alpha doubles so pixels are identical to
+    // uncached rendering, without per-pixel resampling.
+    private let glyph_cache_keys:Vector<long long>;
+    private let glyph_cache_w:Vector<int>;
+    private let glyph_cache_h:Vector<int>;
+    private let glyph_cache_dx:Vector<int>;
+    private let glyph_cache_dy:Vector<int>;
+    private let glyph_cache_off:Vector<long long>;
+    private let glyph_cache_alpha:Vector<double>;
+    private let glyph_cache_ref:Vector<double>;
+
+    public constructor(w:int,h:int) {
+        self.width=w;
+        self.height=h;
+        self.pixels=nui_make_pixels(w,h);
+        self.glyphs=nui_font_glyphs();
+        self.alpha_table=nui_font_alpha_table();
+        self.ext_codes=nui_ext_codes();
+        self.ext_glyphs=nui_ext_glyphs();
+        self.ext_alpha=nui_ext_alpha_table();
+        self.emoji_codes=nui_emoji_codes();
+        self.emoji_palette=nui_emoji_palette_table();
+        self.emoji_index=nui_emoji_index_table();
+        self.emoji_clusters=nui_emoji_clusters();
+        self.clip_x0=Vector<int>();
+        self.clip_y0=Vector<int>();
+        self.clip_x1=Vector<int>();
+        self.clip_y1=Vector<int>();
+        self.glyph_cache_keys=Vector<long long>();
+        self.glyph_cache_w=Vector<int>();
+        self.glyph_cache_h=Vector<int>();
+        self.glyph_cache_dx=Vector<int>();
+        self.glyph_cache_dy=Vector<int>();
+        self.glyph_cache_off=Vector<long long>();
+        self.glyph_cache_alpha=Vector<double>();
+        self.glyph_cache_ref=Vector<double>();
+    }
+    destructor() {}
+
+    public function resize(w:int,h:int):void {
+        self.width=w;
+        self.height=h;
+        self.pixels.clear();
+        self.pixels.reserve(nui_i64(w*h));
+        for i in range(0,nui_i64(w*h)) {self.pixels.push(0);}
+        self.clip_x0.clear();
+        self.clip_y0.clear();
+        self.clip_x1.clear();
+        self.clip_y1.clear();
+    }
+
+    public function push_clip(x:int,y:int,w:int,h:int):void {
+        let x0=x; let y0=y; let x1=x+w; let y1=y+h;
+        if self.clip_x0.length()>0 {
+            let n=self.clip_x0.length()-1;
+            x0=nui_max_i(x0,self.clip_x0.at(n));
+            y0=nui_max_i(y0,self.clip_y0.at(n));
+            x1=nui_min_i(x1,self.clip_x1.at(n));
+            y1=nui_min_i(y1,self.clip_y1.at(n));
+        }
+        self.clip_x0.push(x0);
+        self.clip_y0.push(y0);
+        self.clip_x1.push(x1);
+        self.clip_y1.push(y1);
+    }
+    public function pop_clip():void {
+        if self.clip_x0.length()>0 {
+            self.clip_x0.pop();
+            self.clip_y0.pop();
+            self.clip_x1.pop();
+            self.clip_y1.pop();
+        }
+    }
+    public const function clip_depth():long long {return self.clip_x0.length();}
+
+    private const function inside_clip(x:int,y:int):bool {
+        if x<0 || y<0 || x>=self.width || y>=self.height {return false;}
+        if self.clip_x0.length()==0 {return true;}
+        let n=self.clip_x0.length()-1;
+        return x>=self.clip_x0.at(n) && y>=self.clip_y0.at(n)
+            && x<self.clip_x1.at(n) && y<self.clip_y1.at(n);
+    }
+
+    private const function clip_bounds():NuiClip {
+        let c=NuiClip(0,0,self.width,self.height);
+        if self.clip_x0.length()>0 {
+            let n=self.clip_x0.length()-1;
+            c.x0=nui_max_i(c.x0,self.clip_x0.at(n));
+            c.y0=nui_max_i(c.y0,self.clip_y0.at(n));
+            c.x1=nui_min_i(c.x1,self.clip_x1.at(n));
+            c.y1=nui_min_i(c.y1,self.clip_y1.at(n));
+        }
+        return c;
+    }
+    // Blend one pixel known to be inside the clip (no re-check).
+    private function blend_at(idx:long long,color:int):void {
+        let a=nui_alpha_of(color);
+        if a<=0 {return;}
+        if a>=255 {self.pixels.set(idx,color); return;}
+        let dst=self.pixels.at(idx);
+        let inv=255-a;
+        let rv=nui_red_of(color)*a+nui_red_of(dst)*inv;
+        let gv=nui_green_of(color)*a+nui_green_of(dst)*inv;
+        let bv=nui_blue_of(color)*a+nui_blue_of(dst)*inv;
+        // Exact floor(v/255) for v<=65025 without division.
+        let r=(rv+(rv>>8)+1)>>8;
+        let g=(gv+(gv>>8)+1)>>8;
+        let b=(bv+(bv>>8)+1)>>8;
+        self.pixels.set(idx,nui_rgb(r,g,b));
+    }
+    // Fill a horizontal span on row y, x in [x0,x1), already clipped.
+    private function fill_span(y:int,x0:int,x1:int,color:int):void {
+        if x1<=x0 {return;}
+        let a=nui_alpha_of(color);
+        if a<=0 {return;}
+        let base=nui_i64(y*self.width);
+        if a>=255 {
+            for xx_ in range(x0,x1) {
+                self.pixels.set(base+(long long)xx_,color);
+            }
+            return;
+        }
+        let inv=255-a;
+        let sr=nui_red_of(color)*a;
+        let sg=nui_green_of(color)*a;
+        let sb=nui_blue_of(color)*a;
+        for xx_ in range(x0,x1) {
+            let idx=base+(long long)xx_;
+            let dst=self.pixels.at(idx);
+            let rv=sr+nui_red_of(dst)*inv;
+            let gv=sg+nui_green_of(dst)*inv;
+            let bv=sb+nui_blue_of(dst)*inv;
+            let r=(rv+(rv>>8)+1)>>8;
+            let g=(gv+(gv>>8)+1)>>8;
+            let b=(bv+(bv>>8)+1)>>8;
+            self.pixels.set(idx,nui_rgb(r,g,b));
+        }
+    }
+
+    // Source-over alpha blend of one pixel.
+    public function blend_pixel(x:int,y:int,color:int):void {
+        if !self.inside_clip(x,y) {return;}
+        let a=nui_alpha_of(color);
+        if a<=0 {return;}
+        let idx=nui_i64(y*self.width+x);
+        if a>=255 {self.pixels.set(idx,color); return;}
+        let dst=self.pixels.at(idx);
+        let inv=255-a;
+        let rv=nui_red_of(color)*a+nui_red_of(dst)*inv;
+        let gv=nui_green_of(color)*a+nui_green_of(dst)*inv;
+        let bv=nui_blue_of(color)*a+nui_blue_of(dst)*inv;
+        // Exact floor(v/255) for v<=65025 without division.
+        let r=(rv+(rv>>8)+1)>>8;
+        let g=(gv+(gv>>8)+1)>>8;
+        let b=(bv+(bv>>8)+1)>>8;
+        self.pixels.set(idx,nui_rgb(r,g,b));
+    }
+    public const function pixel_at(x:int,y:int):int {
+        if x<0 || y<0 || x>=self.width || y>=self.height {return 0;}
+        return self.pixels.at(nui_i64(y*self.width+x));
+    }
+
+    public function clear(color:int):void {
+        for i in range(0,self.pixels.length()) {self.pixels.set(i,color);}
+    }
+
+    public function fill_rect(x:int,y:int,w:int,h:int,color:int):void {
+        let clip=self.clip_bounds();
+        let x0=nui_max_i(x,clip.x0); let y0=nui_max_i(y,clip.y0);
+        let x1=nui_min_i(x+w,clip.x1); let y1=nui_min_i(y+h,clip.y1);
+        for yy_ in range(y0,y1) { let yy=(int)yy_;
+            self.fill_span(yy,x0,x1,color);
+        }
+    }
+
+    // Rounded rectangle with 1px antialiased edge (distance field).
+    // 0.64: per row, the full-cover interior is filled as one span;
+    // only the ~2px antialiased edge band evaluates the distance
+    // field, with the same cover math as phase 1 (identical pixels).
+    public function fill_rounded(x:double,y:double,w:double,h:double,radius:double,color:int):void {
+        let r=radius;
+        if r>w/2.0 {r=w/2.0;}
+        if r>h/2.0 {r=h/2.0;}
+        if r<0.0 {r=0.0;}
+        let clip=self.clip_bounds();
+        let x0=nui_max_i(nui_floor(x),clip.x0);
+        let y0=nui_max_i(nui_floor(y),clip.y0);
+        let x1=nui_min_i(nui_ceil(x+w),clip.x1);
+        let y1=nui_min_i(nui_ceil(y+h),clip.y1);
+        let cx=x+w/2.0; let cy=y+h/2.0;
+        let hx=w/2.0-r; let hy=h/2.0-r;
+        let alpha=nui_alpha_of(color);
+        for yy_ in range(y0,y1) { let yy=(int)yy_;
+            let py=(double)yy+0.5-cy;
+            let qy=nui_abs_d(py)-hy;
+            // Row extent where cover can be > 0.
+            let extent=hx+r+0.5;
+            if qy>0.0 {
+                if qy>=r+0.5 {continue;}
+                extent=hx+nui_sqrt((r+0.5)*(r+0.5)-qy*qy);
+            }
+            let rx0=nui_max_i(nui_floor(cx-extent-0.5),x0);
+            let rx1=nui_min_i(nui_ceil(cx+extent-0.5),x1);
+            // Full-cover span (cover == 1) when radius allows it.
+            let span0=rx1; let span1=rx0;
+            if r>=0.5 {
+                let hw=-1.0;
+                if qy<=0.0 {hw=hx+r-0.5;}
+                else { if qy<=r-0.5 {
+                    hw=hx+nui_sqrt((r-0.5)*(r-0.5)-qy*qy);
+                } }
+                if hw>=0.0 {
+                    span0=nui_max_i(nui_ceil(cx-hw-0.5),rx0);
+                    span1=nui_min_i(nui_floor(cx+hw-0.5)+1,rx1);
+                    if span1>span0 {
+                        self.fill_span(yy,span0,span1,color);
+                    } else {span0=rx1; span1=rx0;}
+                }
+            }
+            for xx_ in range(rx0,rx1) { let xx=(int)xx_;
+                if xx>=span0 && xx<span1 {continue;}
+                let px=(double)xx+0.5-cx;
+                let qx=nui_abs_d(px)-hx;
+                let cover=0.0;
+                if qx<r-0.5 && qy<r-0.5 && (qx<=0.0 || qy<=0.0) {
+                    cover=1.0;
+                } else {
+                    let ax=nui_clamp_d(qx,0.0,100000.0);
+                    let ay=nui_clamp_d(qy,0.0,100000.0);
+                    let dist=0.0;
+                    if ax>0.0 || ay>0.0 {
+                        dist=nui_sqrt(ax*ax+ay*ay);
+                    } else {
+                        dist=nui_clamp_d(qx,-100000.0,0.0);
+                        if qy>dist {dist=qy;}
+                    }
+                    cover=nui_clamp_d(r-dist+0.5,0.0,1.0);
+                }
+                if cover>0.0 {
+                    let a=(int)((double)alpha*cover);
+                    self.blend_at(nui_i64(yy*self.width+xx),
+                        nui_with_alpha(color,a));
+                }
+            }
+        }
+    }
+
+    public function border_rounded(x:double,y:double,w:double,h:double,radius:double,thickness:double,color:int):void {
+        let t=thickness;
+        let r=radius;
+        if r>w/2.0 {r=w/2.0;}
+        if r>h/2.0 {r=h/2.0;}
+        let clip=self.clip_bounds();
+        let x0=nui_max_i(nui_floor(x),clip.x0);
+        let y0=nui_max_i(nui_floor(y),clip.y0);
+        let x1=nui_min_i(nui_ceil(x+w),clip.x1);
+        let y1=nui_min_i(nui_ceil(y+h),clip.y1);
+        let cx=x+w/2.0; let cy=y+h/2.0;
+        let hx=w/2.0-r; let hy=h/2.0-r;
+        let alpha=nui_alpha_of(color);
+        let inner_r=r-t-0.5;
+        for yy_ in range(y0,y1) { let yy=(int)yy_;
+            let py=(double)yy+0.5-cy;
+            let qy=nui_abs_d(py)-hy;
+            let extent=hx+r+0.5;
+            if qy>0.0 {
+                if qy>=r+0.5 {continue;}
+                extent=hx+nui_sqrt((r+0.5)*(r+0.5)-qy*qy);
+            }
+            let rx0=nui_max_i(nui_floor(cx-extent-0.5),x0);
+            let rx1=nui_min_i(nui_ceil(cx+extent-0.5),x1);
+            // Zero-cover interior span (inside the ring), skipped.
+            let zero0=rx1; let zero1=rx0;
+            if inner_r>=0.0 {
+                let hw=-1.0;
+                if qy<=0.0 {hw=hx+inner_r;}
+                else { if qy<=inner_r {
+                    hw=hx+nui_sqrt(inner_r*inner_r-qy*qy);
+                } }
+                if hw>=0.0 {
+                    zero0=nui_max_i(nui_ceil(cx-hw-0.5),rx0);
+                    zero1=nui_min_i(nui_floor(cx+hw-0.5)+1,rx1);
+                    if zero1<=zero0 {zero0=rx1; zero1=rx0;}
+                }
+            }
+            for xx_ in range(rx0,rx1) { let xx=(int)xx_;
+                if xx>=zero0 && xx<zero1 {continue;}
+                let px=(double)xx+0.5-cx;
+                let qx=nui_abs_d(px)-hx;
+                let ax=nui_clamp_d(qx,0.0,100000.0);
+                let ay=nui_clamp_d(qy,0.0,100000.0);
+                let dist=0.0;
+                if ax>0.0 || ay>0.0 {
+                    dist=nui_sqrt(ax*ax+ay*ay);
+                } else {
+                    dist=nui_clamp_d(qx,-100000.0,0.0);
+                    if qy>dist {dist=qy;}
+                }
+                let outer=nui_clamp_d(r-dist+0.5,0.0,1.0);
+                let inner=nui_clamp_d(dist-(r-t)+0.5,0.0,1.0);
+                let cover=outer*inner;
+                if cover>0.0 {
+                    let a=(int)((double)alpha*cover);
+                    self.blend_at(nui_i64(yy*self.width+xx),
+                        nui_with_alpha(color,a));
+                }
+            }
+        }
+    }
+
+    // Soft shadow: six nested rounded rects with falling alpha.
+    // 0.64: drawn as cumulative-alpha bands plus one interior
+    // fill instead of six full-area blends. Band antialiasing and
+    // alpha rounding differ slightly from phase 1 (enumerated in
+    // NUI.md); the visible falloff is the same.
+    public function shadow_rounded(x:double,y:double,w:double,h:double,radius:double,color:int):void {
+        let layers:int=6;
+        let a=(int)((double)nui_alpha_of(color)/(double)layers);
+        if a<=0 {return;}
+        // Cumulative alpha after k+1 sequential blends of alpha a.
+        let cum=Vector<int>();
+        let remain=1.0;
+        for k in range(0,layers) {
+            remain=remain*(1.0-(double)a/255.0);
+            cum.push((int)((1.0-remain)*255.0+0.5));
+        }
+        // Interior (smallest rect, covered by every layer).
+        let spread_in=2.4;
+        self.fill_rounded(x-spread_in,y-spread_in+2.0,
+            w+spread_in*2.0,h+spread_in*2.0,radius+spread_in,
+            nui_with_alpha(color,cum.at(5)));
+        // Outer bands, innermost band first.
+        let k:int=4;
+        while k>=0 {
+            let spread=(double)(layers-k)*2.4;
+            self.border_rounded(x-spread,y-spread+2.0,
+                w+spread*2.0,h+spread*2.0,radius+spread,2.4,
+                nui_with_alpha(color,cum.at((long long)k)));
+            k=k-1;
+        }
+    }
+
+    public function fill_circle(cx:double,cy:double,radius:double,color:int):void {
+        let clip=self.clip_bounds();
+        let y0=nui_max_i(nui_floor(cy-radius-1.0),clip.y0);
+        let y1=nui_min_i(nui_ceil(cy+radius+1.0),clip.y1);
+        let alpha=nui_alpha_of(color);
+        for yy_ in range(y0,y1) { let yy=(int)yy_;
+            let dy=(double)yy+0.5-cy;
+            if nui_abs_d(dy)>=radius+0.5 {continue;}
+            let extent=nui_sqrt((radius+0.5)*(radius+0.5)-dy*dy);
+            let rx0=nui_max_i(nui_floor(cx-extent-0.5),clip.x0);
+            let rx1=nui_min_i(nui_ceil(cx+extent-0.5),clip.x1);
+            let span0=rx1; let span1=rx0;
+            if radius>=0.5 && nui_abs_d(dy)<=radius-0.5 {
+                let hw=nui_sqrt((radius-0.5)*(radius-0.5)-dy*dy);
+                span0=nui_max_i(nui_ceil(cx-hw-0.5),rx0);
+                span1=nui_min_i(nui_floor(cx+hw-0.5)+1,rx1);
+                if span1>span0 {
+                    self.fill_span(yy,span0,span1,color);
+                } else {span0=rx1; span1=rx0;}
+            }
+            for xx_ in range(rx0,rx1) { let xx=(int)xx_;
+                if xx>=span0 && xx<span1 {continue;}
+                let dx=(double)xx+0.5-cx;
+                let dist=nui_sqrt(dx*dx+dy*dy);
+                let cover=nui_clamp_d(radius-dist+0.5,0.0,1.0);
+                if cover>0.0 {
+                    let a=(int)((double)alpha*cover);
+                    self.blend_at(nui_i64(yy*self.width+xx),
+                        nui_with_alpha(color,a));
+                }
+            }
+        }
+    }
+    public function ring_circle(cx:double,cy:double,radius:double,thickness:double,color:int):void {
+        let clip=self.clip_bounds();
+        let y0=nui_max_i(nui_floor(cy-radius-1.0),clip.y0);
+        let y1=nui_min_i(nui_ceil(cy+radius+1.0),clip.y1);
+        let alpha=nui_alpha_of(color);
+        let inner_r=radius-thickness-0.5;
+        for yy_ in range(y0,y1) { let yy=(int)yy_;
+            let dy=(double)yy+0.5-cy;
+            if nui_abs_d(dy)>=radius+0.5 {continue;}
+            let extent=nui_sqrt((radius+0.5)*(radius+0.5)-dy*dy);
+            let rx0=nui_max_i(nui_floor(cx-extent-0.5),clip.x0);
+            let rx1=nui_min_i(nui_ceil(cx+extent-0.5),clip.x1);
+            let zero0=rx1; let zero1=rx0;
+            if inner_r>=0.0 && nui_abs_d(dy)<=inner_r {
+                let hw=nui_sqrt(inner_r*inner_r-dy*dy);
+                zero0=nui_max_i(nui_ceil(cx-hw-0.5),rx0);
+                zero1=nui_min_i(nui_floor(cx+hw-0.5)+1,rx1);
+                if zero1<=zero0 {zero0=rx1; zero1=rx0;}
+            }
+            for xx_ in range(rx0,rx1) { let xx=(int)xx_;
+                if xx>=zero0 && xx<zero1 {continue;}
+                let dx=(double)xx+0.5-cx;
+                let dist=nui_sqrt(dx*dx+dy*dy);
+                let outer=nui_clamp_d(radius-dist+0.5,0.0,1.0);
+                let inner=nui_clamp_d(dist-(radius-thickness)+0.5,0.0,1.0);
+                let cover=outer*inner;
+                if cover>0.0 {
+                    let a=(int)((double)alpha*cover);
+                    self.blend_at(nui_i64(yy*self.width+xx),
+                        nui_with_alpha(color,a));
+                }
+            }
+        }
+    }
+
+    // Thick line as a chain of filled circles (round caps).
+    public function line(x0:double,y0:double,x1:double,y1:double,thickness:double,color:int):void {
+        let dx=x1-x0; let dy=y1-y0;
+        let length=nui_sqrt(dx*dx+dy*dy);
+        let steps=(int)(length*2.0)+1;
+        for i_ in range(0,steps+1) { let i=(int)i_;
+            let t=(double)i/(double)steps;
+            self.fill_circle(x0+dx*t,y0+dy*t,thickness/2.0,color);
+        }
+    }
+
+    // Blit an ARGB image (row-major, iw x ih) at (x,y), clipped.
+    public function blit(src:Vector<int>,iw:int,ih:int,x:int,y:int):void {
+        let clip=self.clip_bounds();
+        let sx0=nui_max_i(0,clip.x0-x); let sy0=nui_max_i(0,clip.y0-y);
+        let sx1=nui_min_i(iw,clip.x1-x); let sy1=nui_min_i(ih,clip.y1-y);
+        for yy_ in range(sy0,sy1) { let yy=(int)yy_;
+            let base=nui_i64((y+yy)*self.width+x);
+            for xx_ in range(sx0,sx1) { let xx=(int)xx_;
+                let c=src.at(nui_i64(yy*iw+xx));
+                self.blend_at(base+(long long)xx,c);
+            }
+        }
+    }
+
+    private const function glyph_alpha(g:NuiGlyph,x:int,y:int):int {
+        return self.glyph_alpha_src(g,x,y,false);
+    }
+    private const function glyph_alpha_src(g:NuiGlyph,x:int,y:int,
+            ext:bool):int {
+        if x<0 || y<0 || x>=g.width || y>=g.height {return 0;}
+        if ext {
+            return self.ext_alpha.at(
+                nui_i64(g.offset+y*g.width+x));
+        }
+        return self.alpha_table.at(nui_i64(g.offset*2+y*g.width+x));
+    }
+    // Binary search a sorted code table; -1 when absent.
+    // which: 0 = extended glyphs, 1 = emoji. (Resource
+    // parameters transfer ownership, so no Vector parameter.)
+    private const function code_index(which:int,
+            code:int):long long {
+        let n=self.ext_codes.length();
+        if which==1 {n=self.emoji_codes.length();}
+        let lo:long long=0;
+        let hi=n-1;
+        while lo<=hi {
+            let mid=(lo+hi)/2;
+            let v=self.ext_codes.at(mid);
+            if which==1 {v=self.emoji_codes.at(mid);}
+            if v==code {return mid;}
+            if v<code {lo=mid+1;} else {hi=mid-1;}
+        }
+        return -1;
+    }
+    public const function has_ext_glyph(code:int):bool {
+        return self.code_index(0,code)>=0;
+    }
+    public const function has_emoji(code:int):bool {
+        return self.code_index(1,code)>=0;
+    }
+    // Match a multi-codepoint emoji cluster at byte i of text.
+    // Returns glyph index in the emoji tables, or -1; the byte
+    // length consumed is returned via cluster_match_len.
+    private const function cluster_match(text:string,
+            i:long long,n:long long):long long {
+        // ASCII never starts an emoji cluster (cluster table
+        // first codepoints are all >= 127465); skip the
+        // per-character Vector alloc + table scan (phase 9).
+        if i<n && (int)text_byte(text,i,n)<128 {return -1;}
+        let cps=Vector<int>();
+        let j=i;
+        while j<n && cps.length()<6 {
+            cps.push(nui_utf8_code(text,j,n));
+            j=j+nui_utf8_len(text,j,n);
+        }
+        let k:long long=0;
+        while k<self.emoji_clusters.length() {
+            let clen=self.emoji_clusters.at(k);
+            if (long long)clen<=cps.length() {
+                let ok=true;
+                for m in range(0,(long long)clen) {
+                    if cps.at(m)!=self.emoji_clusters.at(
+                            k+1+m) {ok=false;}
+                }
+                if ok {
+                    return (long long)self.emoji_clusters.at(
+                        k+1+(long long)clen);
+                }
+            }
+            k=k+2+(long long)clen;
+        }
+        return -1;
+    }
+    private const function cluster_match_len(text:string,
+            i:long long,n:long long):long long {
+        if i<n && (int)text_byte(text,i,n)<128 {return 0;}
+        let cps=Vector<int>();
+        let lens=Vector<long long>();
+        let j=i;
+        while j<n && cps.length()<6 {
+            cps.push(nui_utf8_code(text,j,n));
+            lens.push(nui_utf8_len(text,j,n));
+            j=j+nui_utf8_len(text,j,n);
+        }
+        let k:long long=0;
+        while k<self.emoji_clusters.length() {
+            let clen=self.emoji_clusters.at(k);
+            if (long long)clen<=cps.length() {
+                let ok=true;
+                for m in range(0,(long long)clen) {
+                    if cps.at(m)!=self.emoji_clusters.at(
+                            k+1+m) {ok=false;}
+                }
+                if ok {
+                    let total:long long=0;
+                    for m in range(0,(long long)clen) {
+                        total=total+lens.at(m);
+                    }
+                    return total;
+                }
+            }
+            k=k+2+(long long)clen;
+        }
+        return 0;
+    }
+    // Count codepoints with no glyph (.notdef diagnostic):
+    // visible in rendering, countable in tests, never silent.
+    public const function missing_glyph_count(text:string):int {
+        let visual=nui_bidi_visual_cached(text);
+        let n=(long long)len(visual);
+        let count:int=0;
+        let i:long long=0;
+        while i<n {
+            if self.cluster_match(visual,i,n)>=0 {
+                i=i+self.cluster_match_len(visual,i,n);
+                continue;
+            }
+            let code=nui_utf8_code(visual,i,n);
+            if code>=128 && code!=8204 && code!=8205
+                    && code!=65039
+                    && !(code>=127995 && code<=127999)
+                    && self.code_index(0,code)<0
+                    && self.code_index(1,code)<0 {
+                count=count+1;
+            }
+            i=i+nui_utf8_len(visual,i,n);
+        }
+        return count;
+    }
+    // Cluster-safe ellipsis truncation to a pixel width.
+    public const function truncate_ellipsis(text:string,
+            size:double,max_width:double):String {
+        let out=String();
+        if self.text_width(text,size)<=max_width {
+            out.append(text);
+            return move out;
+        }
+        let ell_w=self.text_width("…",size);
+        let n=(long long)len(text);
+        let i:long long=0;
+        let last:long long=0;
+        while i<n {
+            let next=nui_cluster_next(text,i);
+            let part=substr(text,0,next);
+            if self.text_width(part,size)+ell_w>max_width {
+                break;
+            }
+            last=next;
+            i=next;
+        }
+        out.append(substr(text,0,last));
+        out.append("…");
+        return move out;
+    }
+    // Advance in master-space units for one codepoint of
+    // already-shaped text. Emoji advance 160 (1.0em at the
+    // 40px master); joiners/selectors/modifiers are zero.
+    private const function code_advance4(code:int):int {
+        if code<128 {
+            let ag=self.glyphs.at((long long)nui_glyph_index(code));
+            return ag.advance4;
+        }
+        if code==8204 || code==8205 || code==65039 {return 0;}
+        if code>=127995 && code<=127999 {return 0;}
+        if self.code_index(1,code)>=0 {return 160;}
+        let ei=self.code_index(0,code);
+        if ei>=0 {let eg=self.ext_glyphs.at(ei); return eg.advance4;}
+        if code>=128 {return 96;}
+        let ag=self.glyphs.at((long long)nui_glyph_index(code));
+        return ag.advance4;
+    }
+
+    // ---- text ----
+    public const function text_width(text:string,size:double):double {
+        let visual=nui_bidi_visual_cached(text);
+        let n=(long long)len(visual);
+        let total=0.0;
+        let i:long long=0;
+        while i<n {
+            if self.cluster_match(visual,i,n)>=0 {
+                total=total+40.0;
+                i=i+self.cluster_match_len(visual,i,n);
+                continue;
+            }
+            let code=nui_utf8_code(visual,i,n);
+            total=total+(double)self.code_advance4(code)/4.0;
+            i=i+nui_utf8_len(visual,i,n);
+        }
+        return total*size/nui_font_master;
+    }
+    public const function line_height(size:double):double {
+        return size*1.35;
+    }
+    // Draw text with baseline at y. Returns advance width.
+    // 0.64: scaled glyph alpha is cached per (code,size) with the
+    // exact bilinear doubles from phase 1, so pixels are identical
+    // and repeat glyphs skip resampling entirely.
+    public function draw_text(x:double,y:double,text:string,size:double,color:int):double {
+        let scale=size/nui_font_master;
+        let visual=nui_bidi_visual_cached(text);
+        let n=(long long)len(visual);
+        let pen=x;
+        let i:long long=0;
+        let clip=self.clip_bounds();
+        let alpha=nui_alpha_of(color);
+        while i<n {
+            let cluster_i=self.cluster_match(visual,i,n);
+            if cluster_i>=0 {
+                self.draw_emoji_glyph(cluster_i,pen,y,size,alpha);
+                pen=pen+size;
+                i=i+self.cluster_match_len(visual,i,n);
+                continue;
+            }
+            let code=nui_utf8_code(visual,i,n);
+            let adv4=self.code_advance4(code);
+            if code>=128 && adv4==96 {
+                // .notdef: visible hollow box, never silent.
+                let bw=size*0.6;
+                let bx=nui_floor(pen);
+                let by=nui_floor(y-size*0.75);
+                let bw2=nui_floor(bw);
+                let bh=nui_floor(size*0.75);
+                for yy_ in range(by,by+bh) { let yy=(int)yy_;
+                    for xx_ in range(bx,bx+bw2) { let xx=(int)xx_;
+                        if xx==bx || yy==by || xx==bx+bw2-1
+                                || yy==by+bh-1 {
+                            if xx>=clip.x0 && xx<clip.x1
+                                    && yy>=clip.y0
+                                    && yy<clip.y1 {
+                                self.blend_at(
+                                    nui_i64(yy*self.width+xx),
+                                    color);
+                            }
+                        }
+                    }
+                }
+                pen=pen+bw;
+                i=i+nui_utf8_len(visual,i,n);
+                continue;
+            }
+            let emoji_i:long long=-1;
+            if code>=128 {emoji_i=self.code_index(1,code);}
+            if emoji_i>=0 {
+                self.draw_emoji_glyph(emoji_i,pen,y,size,alpha);
+            } else { if adv4>0 || (code>=128
+                    && self.has_ext_glyph(code)) {
+                let ext_i:long long=-1;
+                if code>=128 {ext_i=self.code_index(0,code);}
+                let g=self.glyphs.at(
+                    (long long)nui_glyph_index(code));
+                let ext=false;
+                if ext_i>=0 {
+                    g=self.ext_glyphs.at(ext_i);
+                    ext=true;
+                }
+                if g.width>0 && g.height>0 {
+                    let gx=pen+(double)g.bearing_x*scale;
+                    let gy=y-(nui_font_ascent
+                        -(double)g.bearing_y)*scale;
+                    let entry=self.glyph_cache_entry(
+                        code,g,gx,gy,scale,size,ext);
+                    let dx=self.glyph_cache_dx.at(entry);
+                    let dy=self.glyph_cache_dy.at(entry);
+                    let gw=self.glyph_cache_w.at(entry);
+                    let gh=self.glyph_cache_h.at(entry);
+                    let off=self.glyph_cache_off.at(entry);
+                    let ox=nui_floor(gx)+(dx-nui_floor(
+                        self.glyph_cache_ref_x(entry)));
+                    let oy=nui_floor(gy)+(dy-nui_floor(
+                        self.glyph_cache_ref_y(entry)));
+                    for row_ in range(0,gh) { let row=(int)row_;
+                        let yy=oy+row;
+                        if yy<clip.y0 || yy>=clip.y1 {continue;}
+                        let base=nui_i64(yy*self.width);
+                        let row_off=off+(long long)(row*gw);
+                        for col_ in range(0,gw) { let col=(int)col_;
+                            let xx=ox+col;
+                            if xx<clip.x0 || xx>=clip.x1 {continue;}
+                            let a15=self.glyph_cache_alpha.at(
+                                row_off+(long long)col);
+                            if a15>0.2 {
+                                let a=(int)((double)alpha*a15/15.0);
+                                if a>0 {
+                                    self.blend_at(
+                                        base+(long long)xx,
+                                        nui_with_alpha(color,a));
+                                }
+                            }
+                        }
+                    }
+                }
+            } }
+            pen=pen+(double)adv4/4.0*scale;
+            i=i+nui_utf8_len(visual,i,n);
+        }
+        return pen-x;
+    }
+    // Draw one colour emoji with its baseline at y; the bitmap
+    // is 1.15em square, bottom just below the baseline.
+    // Returns false when the codepoint has no emoji glyph.
+    public function draw_emoji_at(code:int,x:double,y:double,
+            size:double):bool {
+        let idx=self.code_index(1,code);
+        if idx<0 {return false;}
+        self.draw_emoji_glyph(idx,x,y,size,255);
+        return true;
+    }
+    private function draw_emoji_glyph(idx:long long,x:double,
+            y:double,size:double,alpha:int):void {
+        let box=size*1.15;
+        let x0=x+(size*1.25-box)/2.0;
+        let y0=y+size*0.14-box;
+        let clip=self.clip_bounds();
+        let px0=nui_floor(x0); let py0=nui_floor(y0);
+        let px1=nui_ceil(x0+box); let py1=nui_ceil(y0+box);
+        for yy_ in range(py0,py1) { let yy=(int)yy_;
+            if yy<clip.y0 || yy>=clip.y1 {continue;}
+            let v=((double)yy+0.5-y0)/box*32.0-0.5;
+            for xx_ in range(px0,px1) { let xx=(int)xx_;
+                if xx<clip.x0 || xx>=clip.x1 {continue;}
+                let u=((double)xx+0.5-x0)/box*32.0-0.5;
+                let c=self.emoji_sample(idx,u,v);
+                let a=nui_alpha_of(c)*alpha/255;
+                if a>0 {
+                    self.blend_at(nui_i64(yy*self.width+xx),
+                        nui_with_alpha(c,a));
+                }
+            }
+        }
+    }
+    // Bilinear sample of a palette emoji at bitmap coords.
+    private const function emoji_sample(idx:long long,u:double,
+            v:double):int {
+        let ix=nui_floor(u); let iy=nui_floor(v);
+        let fx=u-(double)ix; let fy=v-(double)iy;
+        let r=0.0; let g=0.0; let b=0.0; let a=0.0;
+        for dy_ in range(0,2) { let dy=(int)dy_;
+            for dx_ in range(0,2) { let dx=(int)dx_;
+                let sx=ix+dx; let sy=iy+dy;
+                if sx<0 || sy<0 || sx>=32 || sy>=32 {continue;}
+                let w=(1.0-nui_abs_d((double)dx-fx))
+                    *(1.0-nui_abs_d((double)dy-fy));
+                let pal=self.emoji_index.at(
+                    idx*1024+nui_i64(sy*32+sx));
+                let c=self.emoji_palette.at(idx*16+nui_i64(pal));
+                let ca=(double)nui_alpha_of(c);
+                r=r+(double)nui_red_of(c)*ca*w;
+                g=g+(double)nui_green_of(c)*ca*w;
+                b=b+(double)nui_blue_of(c)*ca*w;
+                a=a+ca*w;
+            }
+        }
+        if a<1.0 {return 0;}
+        return nui_rgba((int)(r/a),(int)(g/a),(int)(b/a),(int)a);
+    }
+    private const function glyph_cache_ref_x(entry:long long):double {
+        return self.glyph_cache_ref.at(entry*2);
+    }
+    private const function glyph_cache_ref_y(entry:long long):double {
+        return self.glyph_cache_ref.at(entry*2+1);
+    }
+    // Find or build the cached scaled-alpha bitmap for a glyph at
+    // this size. The bitmap depends on the sub-pixel origin, so the
+    // key includes the origin fraction coarse fraction bucket plus exact
+    // fraction verification, reproducing phase-1 sampling exactly.
+    private function glyph_cache_entry(code:int,g:NuiGlyph,gx:double,gy:double,scale:double,size:double,ext:bool):long long {
+        let fx=gx-(double)nui_floor(gx);
+        let fy=gy-(double)nui_floor(gy);
+        let qx=(int)(fx*16.0+0.5);
+        let qy=(int)(fy*16.0+0.5);
+        if qx>15 {qx=15;}
+        if qy>15 {qy=15;}
+        let key=((long long)code*4096+(long long)(size*4.0+0.5))*256
+            +(long long)(qx*16+qy);
+        for e in range(0,self.glyph_cache_keys.length()) {
+            if self.glyph_cache_keys.at(e)==key {
+                // Exact sub-pixel origin must match for identical
+                // pixels; otherwise build a sibling entry.
+                let rx=self.glyph_cache_ref.at(e*2);
+                let ry=self.glyph_cache_ref.at(e*2+1);
+                if gx-(double)nui_floor(gx)==rx-(double)nui_floor(rx)
+                    && gy-(double)nui_floor(gy)==ry-(double)nui_floor(ry) {
+                    return e;
+                }
+            }
+        }
+        if self.glyph_cache_keys.length()>=1024 {
+            self.glyph_cache_keys.clear();
+            self.glyph_cache_w.clear();
+            self.glyph_cache_h.clear();
+            self.glyph_cache_dx.clear();
+            self.glyph_cache_dy.clear();
+            self.glyph_cache_off.clear();
+            self.glyph_cache_alpha.clear();
+            self.glyph_cache_ref.clear();
+        }
+        let gw=(double)g.width*scale;
+        let gh=(double)g.height*scale;
+        let x0=nui_floor(gx); let y0=nui_floor(gy);
+        let x1=nui_ceil(gx+gw); let y1=nui_ceil(gy+gh);
+        let off=self.glyph_cache_alpha.length();
+        for yy_ in range(y0,y1) { let yy=(int)yy_;
+            for xx_ in range(x0,x1) { let xx=(int)xx_;
+                let mx=((double)xx+0.5-gx)/scale-0.5;
+                let my=((double)yy+0.5-gy)/scale-0.5;
+                let ix=nui_floor(mx); let iy=nui_floor(my);
+                let ffx=mx-(double)ix; let ffy=my-(double)iy;
+                let a00=(double)self.glyph_alpha_src(g,ix,iy,ext);
+                let a10=(double)self.glyph_alpha_src(g,ix+1,iy,ext);
+                let a01=(double)self.glyph_alpha_src(g,ix,iy+1,ext);
+                let a11=(double)self.glyph_alpha_src(g,ix+1,iy+1,ext);
+                let a=(a00*(1.0-ffx)+a10*ffx)*(1.0-ffy)
+                    +(a01*(1.0-ffx)+a11*ffx)*ffy;
+                self.glyph_cache_alpha.push(a);
+            }
+        }
+        self.glyph_cache_keys.push(key);
+        self.glyph_cache_w.push(x1-x0);
+        self.glyph_cache_h.push(y1-y0);
+        self.glyph_cache_dx.push(x0);
+        self.glyph_cache_dy.push(y0);
+        self.glyph_cache_off.push(off);
+        self.glyph_cache_ref.push(gx);
+        self.glyph_cache_ref.push(gy);
+        return self.glyph_cache_keys.length()-1;
+    }
+
+    // FNV-1a hash of the framebuffer (deterministic render check).
+    public const function hash_pixels():long long {
+        let h:long long=-3750763034362895579;
+        for i in range(0,self.pixels.length()) {
+            h=(h^(long long)self.pixels.at(i)); h=(h<<5)^(h>>27)^(h<<13);
+        }
+        return h;
+    }
+
+    // ---- image output (pure Nox PNG with stored DEFLATE) ----
+    public function save_ppm(path:string):bool {
+        let header=String.from("P6\n");
+        header.append_owned(nui_number_string((long long)self.width));
+        header.append(" ");
+        header.append_owned(nui_number_string((long long)self.height));
+        header.append("\n255\n");
+        let total=header.length()+nui_i64(self.width*self.height*3);
+        let buf:unsigned char[]=alloc(total+1);
+        for i in range(0,header.length()) {buf[i]=header.byte_at(i);}
+        let pos=header.length();
+        for i in range(0,self.pixels.length()) {
+            let c=self.pixels.at(i);
+            buf[pos]=(unsigned char)nui_red_of(c);
+            buf[pos+1]=(unsigned char)nui_green_of(c);
+            buf[pos+2]=(unsigned char)nui_blue_of(c);
+            pos=pos+3;
+        }
+        let part=slice(buf,0,total);
+        return write_file(path,part)==total;
+    }
+    public function save_png(path:string):bool {
+        // Raw scanlines with filter byte 0.
+        let raw=Vector<unsigned char>();
+        raw.reserve(nui_i64(self.height*(1+self.width*3)));
+        for yy_ in range(0,self.height) { let yy=(int)yy_;
+            raw.push(0);
+            for xx_ in range(0,self.width) { let xx=(int)xx_;
+                let c=self.pixels.at(nui_i64(yy*self.width+xx));
+                raw.push((unsigned char)nui_red_of(c));
+                raw.push((unsigned char)nui_green_of(c));
+                raw.push((unsigned char)nui_blue_of(c));
+            }
+        }
+        // zlib stream: header, stored blocks, adler32.
+        let idat=Vector<unsigned char>();
+        idat.push(120); idat.push(1);
+        let rp:long long=0;
+        while rp<raw.length() {
+            let chunk=raw.length()-rp;
+            if chunk>65535 {chunk=65535;}
+            if rp+chunk>=raw.length() {idat.push(1);} else {idat.push(0);}
+            idat.push((unsigned char)(chunk%256));
+            idat.push((unsigned char)(chunk/256));
+            let nchunk=65535-chunk;
+            idat.push((unsigned char)(nchunk%256));
+            idat.push((unsigned char)(nchunk/256));
+            for k in range(0,chunk) {idat.push(raw.at(rp+k));}
+            rp=rp+chunk;
+        }
+        let adler=nui_adler32(move raw);
+        idat.push((unsigned char)((adler>>24)&255));
+        idat.push((unsigned char)((adler>>16)&255));
+        idat.push((unsigned char)((adler>>8)&255));
+        idat.push((unsigned char)(adler&255));
+        // Assemble file: signature, IHDR, IDAT, IEND.
+        let out=Vector<unsigned char>();
+        let sig=nui_png_signature();
+        for i in range(0,8) {out.push(sig.at((long long)i));}
+        let out2=nui_png_chunk(move out,"IHDR",nui_png_ihdr(self.width,self.height));
+        let out3=nui_png_chunk(move out2,"IDAT",move idat);
+        let out4=nui_png_chunk(move out3,"IEND",Vector<unsigned char>());
+        let total=out4.length();
+        let buf:unsigned char[]=alloc(total+1);
+        for i in range(0,total) {buf[i]=out4.at(i);}
+        let part=slice(buf,0,total);
+        return write_file(path,part)==total;
+    }
+}
+
+// Square root from libm (scalar FFI, like libc); all drawing
+// logic above it is pure Nox.
+extern function sqrt(x:double):double;
+function nui_sqrt(x:double):double {
+    if x<=0.0 {return 0.0;}
+    unsafe {return sqrt(x);}
+}
+
+function nui_number_string(v:long long):String {
+    let s=String();
+    if v==0 {s.append("0"); return move s;}
+    let neg=false;
+    let n=v;
+    if n<0 {neg=true; n=-n;}
+    let digits=String();
+    while n>0 {
+        digits.append_byte((unsigned char)(48+n%10));
+        n=n/10;
+    }
+    if neg {s.append("-");}
+    let i=digits.length()-1;
+    while i>=0 {
+        s.append_byte(digits.byte_at(i));
+        i=i-1;
+    }
+    return move s;
+}
+
+function nui_adler32(data:Vector<unsigned char>):long long {
+    let a:long long=1;
+    let b:long long=0;
+    for i in range(0,data.length()) {
+        a=(a+(long long)data.at(i))%65521;
+        b=(b+a)%65521;
+    }
+    return b*65536+a;
+}
+function nui_crc32_byte(crc:long long,b:int):long long {
+    let c=crc^(long long)b;
+    for k in range(0,8) {
+        if c%2==1 {c=(c>>1)^3988292384;}
+        else {c=c>>1;}
+    }
+    return c;
+}
+function nui_png_signature():Vector<unsigned char> {
+    let b=Vector<unsigned char>();
+    b.push(137); b.push(80); b.push(78); b.push(71);
+    b.push(13); b.push(10); b.push(26); b.push(10);
+    return move b;
+}
+function nui_png_ihdr(w:int,h:int):Vector<unsigned char> {
+    let b=Vector<unsigned char>();
+    b.push((unsigned char)((w>>24)&255));
+    b.push((unsigned char)((w>>16)&255));
+    b.push((unsigned char)((w>>8)&255));
+    b.push((unsigned char)(w&255));
+    b.push((unsigned char)((h>>24)&255));
+    b.push((unsigned char)((h>>16)&255));
+    b.push((unsigned char)((h>>8)&255));
+    b.push((unsigned char)(h&255));
+    b.push(8); b.push(2); b.push(0); b.push(0); b.push(0);
+    return move b;
+}
+// Append one chunk (length, type, data, crc) to out. Consumes data.
+function nui_png_chunk(out:Vector<unsigned char>,kind:string,data:Vector<unsigned char>):Vector<unsigned char> {
+    let n=data.length();
+    out.push((unsigned char)((n>>24)&255));
+    out.push((unsigned char)((n>>16)&255));
+    out.push((unsigned char)((n>>8)&255));
+    out.push((unsigned char)(n&255));
+    for i in range(0,4) {out.push(kind[i]);}
+    let crc:long long=4294967295;
+    for i in range(0,4) {crc=nui_crc32_byte(crc,(int)kind[i]);}
+    for i in range(0,n) {
+        crc=nui_crc32_byte(crc,(int)data.at(i));
+        out.push(data.at(i));
+    }
+    crc=crc^4294967295;
+    out.push((unsigned char)((crc>>24)&255));
+    out.push((unsigned char)((crc>>16)&255));
+    out.push((unsigned char)((crc>>8)&255));
+    out.push((unsigned char)(crc&255));
+    return move out;
+}
+
+// Pixel-diff helpers (0.106, consume both vectors; clone
+// first if the originals are still needed). Used to verify
+// GPU readback against the software framebuffer.
+function nui_pixel_diff_count(a:Vector<int>,
+        b:Vector<int>):long long {
+    let n=a.length();
+    if b.length()<n {n=b.length();}
+    let diff:long long=0;
+    for i in range(0,n) {
+        if (a.at(i)&16777215)!=(b.at(i)&16777215) {
+            diff=diff+1;
+        }
+    }
+    return diff;
+}
+function nui_pixel_diff_max(a:Vector<int>,
+        b:Vector<int>):int {
+    let n=a.length();
+    if b.length()<n {n=b.length();}
+    let worst:int=0;
+    for i in range(0,n) {
+        for shift in range(0,3) {
+            let ca=(a.at(i)>>((int)shift*8))&255;
+            let cb=(b.at(i)>>((int)shift*8))&255;
+            let d=ca-cb;
+            if d<0 {d=-d;}
+            if d>worst {worst=d;}
+        }
+    }
+    return worst;
+}

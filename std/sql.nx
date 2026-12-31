@@ -1,0 +1,1076 @@
+// SPDX-License-Identifier: MIT
+// Unified database/sql pool surface (0.93): Go's
+// sql.DB / sql.Tx / sql.Stmt contract in Nox shape over
+// PostgreSQL, MySQL/MariaDB and SQLite (std/sql_conn.nx).
+//
+//   let db_r=sql_open("sqlite",":memory:");
+//   let db=db_r.take();
+//   let made=db.exec("CREATE TABLE t(id INTEGER)",sql_args());
+//   let args=sql_args(); args.push(sql_int(1));
+//   let rows=db.query("SELECT id FROM t WHERE id=?",
+//                     move args);
+//
+// Ownership divergences, labelled: Go's DB/Tx/Stmt are
+// shared handles; Nox values move. SqlDB owns the pool and
+// its methods borrow it; a SqlTx owns its connection and
+// db.commit_tx(tx)/db.rollback_tx(tx) return it to the
+// pool (tx.commit() standalone closes it instead). A
+// SqlStmt is a validated SQL value: pass stmt.clone() to
+// db.query_prepared/exec_prepared to reuse it; execution
+// native-prepares on the checked-out connection (no
+// cross-connection statement cache). sql_open is lazy like
+// Go (no connection until first use/ping), except config
+// and driver validation. SQLite :memory: forces
+// max_open=1 (each connection would be a separate DB).
+import "sql_conn.nx";
+import "sql_migrate.nx";
+
+class SqlStmt {
+    public let sql:String;
+    public let driver:String;
+    public let closed:bool;
+    public constructor(sql:string,driver:string) {
+        self.sql=String.from(sql);
+        self.driver=String.from(driver);
+        self.closed=false;
+    }
+    public function clone():SqlStmt {
+        let out=SqlStmt(self.sql.to_string(),
+                        self.driver.to_string());
+        out.closed=self.closed;
+        return move out;
+    }
+    public function close():void {self.closed=true;}
+}
+
+class SqlTx {
+    public let conn:Option<SqlConn>;
+    public let done:bool;
+    public let last_error:String;
+    public constructor(conn:Option<SqlConn>) {
+        self.conn=move conn;
+        self.done=false;
+        self.last_error=String();
+    }
+    public function query(sql:string,args:Vector<SqlValue>)
+            :Result<SqlRows,int> {
+        if self.done || self.conn.is_none() {
+            return Result<SqlRows,int>.err(2008);
+        }
+        let conn=self.conn.take();
+        let result=conn.query(sql,move args);
+        if result.is_err() {
+            self.last_error.clear();
+            self.last_error.append_owned(
+                conn.last_error.clone());
+        }
+        self.conn.replace(move conn);
+        return move result;
+    }
+    public function query_ctx(ctx:Context,sql:string,
+            args:Vector<SqlValue>):Result<SqlRows,int> {
+        if self.done || self.conn.is_none() {
+            return Result<SqlRows,int>.err(2008);
+        }
+        let conn=self.conn.take();
+        let result=conn.query_ctx(ctx.clone(),sql,
+                                  move args);
+        if result.is_err() {
+            self.last_error.clear();
+            self.last_error.append_owned(
+                conn.last_error.clone());
+        }
+        self.conn.replace(move conn);
+        return move result;
+    }
+    public function exec(sql:string,args:Vector<SqlValue>)
+            :Result<SqlResult,int> {
+        let rows_r=self.query(sql,move args);
+        if rows_r.is_err() {
+            return Result<SqlResult,int>.err(
+                rows_r.unwrap_err());
+        }
+        let rows=rows_r.take();
+        return Result<SqlResult,int>.ok(
+            SqlResult(rows.affected,rows.insert_id));
+    }
+    public function exec_ctx(ctx:Context,sql:string,
+            args:Vector<SqlValue>):Result<SqlResult,int> {
+        let rows_r=self.query_ctx(ctx.clone(),sql,
+                                  move args);
+        if rows_r.is_err() {
+            return Result<SqlResult,int>.err(
+                rows_r.unwrap_err());
+        }
+        let rows=rows_r.take();
+        return Result<SqlResult,int>.ok(
+            SqlResult(rows.affected,rows.insert_id));
+    }
+    public function query_row(sql:string,
+            args:Vector<SqlValue>):Result<SqlRow,int> {
+        let rows_r=self.query(sql,move args);
+        if rows_r.is_err() {
+            return Result<SqlRow,int>.err(
+                rows_r.unwrap_err());
+        }
+        let rows=rows_r.take();
+        if rows.row_count()==0 {
+            return Result<SqlRow,int>.err(2007);
+        }
+        return Result<SqlRow,int>.ok(rows.row_at(0));
+    }
+    public function savepoint(name:string)
+            :Result<long long,int> {
+        if self.done || self.conn.is_none() {
+            return Result<long long,int>.err(2008);
+        }
+        let conn=self.conn.take();
+        let result=conn.savepoint(name);
+        self.conn.replace(move conn);
+        return move result;
+    }
+    public function rollback_to(name:string)
+            :Result<long long,int> {
+        if self.done || self.conn.is_none() {
+            return Result<long long,int>.err(2008);
+        }
+        let conn=self.conn.take();
+        let result=conn.rollback_to(name);
+        self.conn.replace(move conn);
+        return move result;
+    }
+    public function release_savepoint(name:string)
+            :Result<long long,int> {
+        if self.done || self.conn.is_none() {
+            return Result<long long,int>.err(2008);
+        }
+        let conn=self.conn.take();
+        let result=conn.release_savepoint(name);
+        self.conn.replace(move conn);
+        return move result;
+    }
+    // Standalone finish: closes the connection instead of
+    // returning it to a pool. Prefer db.commit_tx(tx).
+    public function commit():Result<long long,int> {
+        if self.done || self.conn.is_none() {
+            return Result<long long,int>.err(2008);
+        }
+        self.done=true;
+        let conn=self.conn.take();
+        let result=conn.commit();
+        conn.close();
+        sql_consume_conn(move conn);
+        return move result;
+    }
+    public function rollback():Result<long long,int> {
+        if self.done || self.conn.is_none() {
+            return Result<long long,int>.err(2008);
+        }
+        self.done=true;
+        let conn=self.conn.take();
+        let result=conn.rollback();
+        conn.close();
+        sql_consume_conn(move conn);
+        return move result;
+    }
+    destructor() {
+        // Dropping a live Tx rolls back and closes, the
+        // Go Tx context-cancel shape; it never leaks an
+        // open transaction into a pool.
+        if !self.done && self.conn.is_some() {
+            let conn=self.conn.take();
+            if conn.in_tx {
+                let _rolled=conn.rollback();
+            }
+            conn.close();
+            sql_consume_conn(move conn);
+        }
+    }
+}
+
+class SqlDB {
+    public let config:SqlConfig;
+    public let idle:Vector<SqlConn>;
+    public let open_count:long long;
+    public let in_use:long long;
+    public let max_open:long long;
+    public let max_idle:long long;
+    public let conn_max_lifetime_ms:long long;
+    public let conn_max_idle_time_ms:long long;
+    public let wait_timeout_ms:long long;
+    public let closed:bool;
+    public let wait_count:long long;
+    public let wait_duration_ms:long long;
+    public let max_idle_closed:long long;
+    public let max_idle_time_closed:long long;
+    public let max_lifetime_closed:long long;
+    public let open_errors:long long;
+    public let queries:long long;
+    public let execs:long long;
+    public let last_error:String;
+    public constructor(config:SqlConfig) {
+        self.config=move config;
+        self.idle=Vector<SqlConn>();
+        self.open_count=0;
+        self.in_use=0;
+        self.max_open=0;
+        self.max_idle=2;
+        self.conn_max_lifetime_ms=0;
+        self.conn_max_idle_time_ms=0;
+        self.wait_timeout_ms=0;
+        self.closed=false;
+        self.wait_count=0;
+        self.wait_duration_ms=0;
+        self.max_idle_closed=0;
+        self.max_idle_time_closed=0;
+        self.max_lifetime_closed=0;
+        self.open_errors=0;
+        self.queries=0;
+        self.execs=0;
+        self.last_error=String();
+    }
+    public function apply_defaults():void {
+        let name=self.config.normalized_driver();
+        if name.equals_text("sqlite")
+            && self.config.path.equals_text(":memory:") {
+            self.max_open=1;
+            self.max_idle=1;
+        }
+    }
+    public const function driver_name():String {
+        return self.config.normalized_driver();
+    }
+    public const function driver_name_text():string {
+        let name=self.config.normalized_driver();
+        return name.to_string();
+    }
+    public function set_max_open_conns(n:long long):void {
+        if n<0 {self.max_open=0;}
+        else {self.max_open=n;}
+    }
+    public function set_max_idle_conns(n:long long):void {
+        if n<0 {self.max_idle=0;}
+        else {self.max_idle=n;}
+        self.reap_idle();
+    }
+    public function set_conn_max_lifetime_ms(
+            ms:long long):void {
+        self.conn_max_lifetime_ms=ms;
+        self.reap_idle();
+    }
+    public function set_conn_max_idle_time_ms(
+            ms:long long):void {
+        self.conn_max_idle_time_ms=ms;
+        self.reap_idle();
+    }
+    public function set_wait_timeout_ms(ms:long long):void {
+        self.wait_timeout_ms=ms;
+    }
+    public function reap_idle():void {
+        let now=sqli_now_ms();
+        let kept=Vector<SqlConn>();
+        while self.idle.length()>0 {
+            let conn=self.idle.remove(0);
+            let expired=false;
+            if self.conn_max_lifetime_ms>0
+                && now-conn.created_ms
+                    >=self.conn_max_lifetime_ms {
+                self.max_lifetime_closed=
+                    self.max_lifetime_closed+1;
+                expired=true;
+            }
+            if !expired
+                && self.conn_max_idle_time_ms>0
+                && now-conn.last_used_ms
+                    >=self.conn_max_idle_time_ms {
+                self.max_idle_time_closed=
+                    self.max_idle_time_closed+1;
+                expired=true;
+            }
+            if !expired
+                && kept.length()>=self.max_idle {
+                self.max_idle_closed=
+                    self.max_idle_closed+1;
+                expired=true;
+            }
+            if expired || conn.broken || conn.closed {
+                conn.close();
+                self.open_count=self.open_count-1;
+                sql_consume_conn(move conn);
+            }else {
+                kept.push(move conn);
+            }
+        }
+        self.idle.clear();
+        while kept.length()>0 {
+            self.idle.push(kept.remove(0));
+        }
+    }
+    public function checkout_ctx(ctx:Context,
+            has_ctx:bool):Result<SqlConn,int> {
+        if self.closed {
+            return Result<SqlConn,int>.err(2003);
+        }
+        if has_ctx && ctx.is_done() {
+            return Result<SqlConn,int>.err(
+                context_client_err(ctx.clone()));
+        }
+        let wait_start:long long=-1;
+        while true {
+            self.reap_idle();
+            if self.idle.length()>0 {
+                let conn=self.idle.pop();
+                let pong=conn.ping();
+                if pong.is_ok() {
+                    self.in_use=self.in_use+1;
+                    if wait_start>=0 {
+                        self.wait_duration_ms=
+                            self.wait_duration_ms
+                            +sqli_now_ms()-wait_start;
+                    }
+                    return Result<SqlConn,int>.ok(
+                        move conn);
+                }
+                conn.close();
+                self.open_count=self.open_count-1;
+                sql_consume_conn(move conn);
+                continue;
+            }
+            if self.max_open==0
+                || self.open_count<self.max_open {
+                let config=self.config.clone();
+                if has_ctx {
+                    let remaining=ctx.remaining_ms();
+                    if remaining>=0
+                        && remaining
+                            <config.connect_timeout_ms {
+                        config.connect_timeout_ms=
+                            remaining;
+                    }
+                }
+                let conn_r=sql_connect(move config);
+                if conn_r.is_err() {
+                    self.open_errors=
+                        self.open_errors+1;
+                    if has_ctx && ctx.is_done() {
+                        return Result<SqlConn,int>.err(
+                            context_client_err(
+                                ctx.clone()));
+                    }
+                    return Result<SqlConn,int>.err(
+                        conn_r.unwrap_err());
+                }
+                self.open_count=self.open_count+1;
+                self.in_use=self.in_use+1;
+                if wait_start>=0 {
+                    self.wait_duration_ms=
+                        self.wait_duration_ms
+                        +sqli_now_ms()-wait_start;
+                }
+                return move conn_r;
+            }
+            // Pool exhausted: wait (Go blocks here).
+            if wait_start<0 {
+                wait_start=sqli_now_ms();
+                self.wait_count=self.wait_count+1;
+            }
+            if has_ctx && ctx.is_done() {
+                self.wait_duration_ms=
+                    self.wait_duration_ms
+                    +sqli_now_ms()-wait_start;
+                return Result<SqlConn,int>.err(
+                    context_client_err(ctx.clone()));
+            }
+            if self.wait_timeout_ms>0
+                && sqli_now_ms()-wait_start
+                    >=self.wait_timeout_ms {
+                self.wait_duration_ms=
+                    self.wait_duration_ms
+                    +sqli_now_ms()-wait_start;
+                return Result<SqlConn,int>.err(2004);
+            }
+            sqli_sleep_ms(1);
+        }
+        return Result<SqlConn,int>.err(5);
+    }
+    public function checkin(conn:SqlConn):void {
+        self.in_use=self.in_use-1;
+        let now=sqli_now_ms();
+        let discard=false;
+        if self.closed || conn.broken || conn.closed
+            || conn.in_tx {
+            discard=true;
+        }
+        if self.conn_max_lifetime_ms>0
+            && now-conn.created_ms
+                >=self.conn_max_lifetime_ms {
+            self.max_lifetime_closed=
+                self.max_lifetime_closed+1;
+            discard=true;
+        }
+        if !discard
+            && self.idle.length()>=self.max_idle {
+            self.max_idle_closed=
+                self.max_idle_closed+1;
+            discard=true;
+        }
+        if discard {
+            conn.close();
+            self.open_count=self.open_count-1;
+            sql_consume_conn(move conn);
+        }else {
+            conn.last_used_ms=now;
+            self.idle.push(move conn);
+        }
+    }
+    public function discard(conn:SqlConn):void {
+        self.in_use=self.in_use-1;
+        conn.close();
+        self.open_count=self.open_count-1;
+        sql_consume_conn(move conn);
+    }
+    // Go DB.Conn / Conn.Close (return to pool).
+    public function conn():Result<SqlConn,int> {
+        return self.checkout_ctx(
+            context_background(),false);
+    }
+    public function conn_ctx(ctx:Context)
+            :Result<SqlConn,int> {
+        return self.checkout_ctx(ctx.clone(),true);
+    }
+    public function release_conn(conn:SqlConn):void {
+        self.checkin(move conn);
+    }
+    public function discard_conn(conn:SqlConn):void {
+        self.discard(move conn);
+    }
+    public function query(sql:string,args:Vector<SqlValue>)
+            :Result<SqlRows,int> {
+        return self.query_ctx(context_background(),false,
+                              sql,move args);
+    }
+    public function query_context(ctx:Context,sql:string,
+            args:Vector<SqlValue>):Result<SqlRows,int> {
+        return self.query_ctx(ctx.clone(),true,sql,
+                              move args);
+    }
+    public function query_ctx(ctx:Context,has_ctx:bool,
+            sql:string,args:Vector<SqlValue>)
+            :Result<SqlRows,int> {
+        let conn_r=self.checkout_ctx(ctx.clone(),has_ctx);
+        if conn_r.is_err() {
+            return Result<SqlRows,int>.err(
+                conn_r.unwrap_err());
+        }
+        let conn=conn_r.take();
+        self.queries=self.queries+1;
+        // ctx is background when has_ctx is false: never
+        // done, no deadline, so one path serves both.
+        let result=conn.query_ctx(ctx.clone(),sql,
+                                  move args);
+        if result.is_err() {
+            self.last_error.clear();
+            self.last_error.append_owned(
+                conn.last_error.clone());
+        }
+        if conn.broken {
+            self.discard(move conn);
+        }else {
+            self.checkin(move conn);
+        }
+        return move result;
+    }
+    public function exec(sql:string,args:Vector<SqlValue>)
+            :Result<SqlResult,int> {
+        return self.exec_ctx(context_background(),false,
+                             sql,move args);
+    }
+    public function exec_context(ctx:Context,sql:string,
+            args:Vector<SqlValue>):Result<SqlResult,int> {
+        return self.exec_ctx(ctx.clone(),true,sql,
+                             move args);
+    }
+    public function exec_ctx(ctx:Context,has_ctx:bool,
+            sql:string,args:Vector<SqlValue>)
+            :Result<SqlResult,int> {
+        self.execs=self.execs+1;
+        let rows_r=self.query_ctx(ctx.clone(),has_ctx,sql,
+                                  move args);
+        if rows_r.is_err() {
+            return Result<SqlResult,int>.err(
+                rows_r.unwrap_err());
+        }
+        let rows=rows_r.take();
+        return Result<SqlResult,int>.ok(
+            SqlResult(rows.affected,rows.insert_id));
+    }
+    public function query_row(sql:string,
+            args:Vector<SqlValue>):Result<SqlRow,int> {
+        let rows_r=self.query(sql,move args);
+        if rows_r.is_err() {
+            return Result<SqlRow,int>.err(
+                rows_r.unwrap_err());
+        }
+        let rows=rows_r.take();
+        if rows.row_count()==0 {
+            return Result<SqlRow,int>.err(2007);
+        }
+        return Result<SqlRow,int>.ok(rows.row_at(0));
+    }
+    public function query_row_context(ctx:Context,
+            sql:string,args:Vector<SqlValue>)
+            :Result<SqlRow,int> {
+        let rows_r=self.query_context(ctx.clone(),sql,
+                                      move args);
+        if rows_r.is_err() {
+            return Result<SqlRow,int>.err(
+                rows_r.unwrap_err());
+        }
+        let rows=rows_r.take();
+        if rows.row_count()==0 {
+            return Result<SqlRow,int>.err(2007);
+        }
+        return Result<SqlRow,int>.ok(rows.row_at(0));
+    }
+    public function ping():Result<long long,int> {
+        let conn_r=self.conn();
+        if conn_r.is_err() {
+            return Result<long long,int>.err(
+                conn_r.unwrap_err());
+        }
+        let conn=conn_r.take();
+        self.checkin(move conn);
+        return Result<long long,int>.ok(0);
+    }
+    public function ping_context(ctx:Context)
+            :Result<long long,int> {
+        let conn_r=self.conn_ctx(ctx.clone());
+        if conn_r.is_err() {
+            return Result<long long,int>.err(
+                conn_r.unwrap_err());
+        }
+        let conn=conn_r.take();
+        let pong=conn.ping_ctx(ctx.clone());
+        if conn.broken {
+            self.discard(move conn);
+        }else {
+            self.checkin(move conn);
+        }
+        return move pong;
+    }
+    public function begin():Result<SqlTx,int> {
+        return self.begin_ctx(context_background(),false,
+                              "");
+    }
+    public function begin_context(ctx:Context)
+            :Result<SqlTx,int> {
+        return self.begin_ctx(ctx.clone(),true,"");
+    }
+    public function begin_isolation(level:string)
+            :Result<SqlTx,int> {
+        return self.begin_ctx(context_background(),false,
+                              level);
+    }
+    public function begin_ctx(ctx:Context,has_ctx:bool,
+            level:string):Result<SqlTx,int> {
+        let conn_r=self.checkout_ctx(ctx.clone(),has_ctx);
+        if conn_r.is_err() {
+            return Result<SqlTx,int>.err(
+                conn_r.unwrap_err());
+        }
+        let conn=conn_r.take();
+        let begun=conn.begin_isolation(level);
+        if begun.is_err() {
+            self.last_error.clear();
+            self.last_error.append_owned(
+                conn.last_error.clone());
+            if conn.broken {
+                self.discard(move conn);
+            }else {
+                self.checkin(move conn);
+            }
+            return Result<SqlTx,int>.err(
+                begun.unwrap_err());
+        }
+        return Result<SqlTx,int>.ok(
+            SqlTx(some<SqlConn>(move conn)));
+    }
+    public function commit_tx(tx:SqlTx)
+            :Result<long long,int> {
+        if tx.done || tx.conn.is_none() {
+            return Result<long long,int>.err(2008);
+        }
+        tx.done=true;
+        let conn=tx.conn.take();
+        let result=conn.commit();
+        if result.is_err() {
+            self.last_error.clear();
+            self.last_error.append_owned(
+                conn.last_error.clone());
+        }
+        if conn.broken || conn.in_tx {
+            self.discard(move conn);
+        }else {
+            self.checkin(move conn);
+        }
+        return move result;
+    }
+    public function rollback_tx(tx:SqlTx)
+            :Result<long long,int> {
+        if tx.done || tx.conn.is_none() {
+            return Result<long long,int>.err(2008);
+        }
+        tx.done=true;
+        let conn=tx.conn.take();
+        let result=conn.rollback();
+        if conn.broken || conn.in_tx {
+            self.discard(move conn);
+        }else {
+            self.checkin(move conn);
+        }
+        return move result;
+    }
+    // Go DB.Prepare: validates against a pooled
+    // connection (native prepare, then close).
+    public function prepare(sql:string)
+            :Result<SqlStmt,int> {
+        return self.prepare_ctx(context_background(),
+                                false,sql);
+    }
+    public function prepare_context(ctx:Context,
+            sql:string):Result<SqlStmt,int> {
+        return self.prepare_ctx(ctx.clone(),true,sql);
+    }
+    public function prepare_ctx(ctx:Context,has_ctx:bool,
+            sql:string):Result<SqlStmt,int> {
+        let conn_r=self.checkout_ctx(ctx.clone(),has_ctx);
+        if conn_r.is_err() {
+            return Result<SqlStmt,int>.err(
+                conn_r.unwrap_err());
+        }
+        let conn=conn_r.take();
+        let native_r=conn.prepare(sql);
+        if native_r.is_err() {
+            self.last_error.clear();
+            self.last_error.append_owned(
+                conn.last_error.clone());
+            if conn.broken {
+                self.discard(move conn);
+            }else {
+                self.checkin(move conn);
+            }
+            return Result<SqlStmt,int>.err(
+                native_r.unwrap_err());
+        }
+        let native=native_r.take();
+        conn.close_prepared(move native);
+        self.checkin(move conn);
+        let driver=self.driver_name();
+        return Result<SqlStmt,int>.ok(SqlStmt(sql,
+            driver.to_string()));
+    }
+    public function query_prepared(stmt:SqlStmt,
+            args:Vector<SqlValue>):Result<SqlRows,int> {
+        return self.query_prepared_ctx(
+            context_background(),false,move stmt,
+            move args);
+    }
+    public function query_prepared_context(ctx:Context,
+            stmt:SqlStmt,args:Vector<SqlValue>)
+            :Result<SqlRows,int> {
+        return self.query_prepared_ctx(ctx.clone(),true,
+            move stmt,move args);
+    }
+    public function query_prepared_ctx(ctx:Context,
+            has_ctx:bool,stmt:SqlStmt,
+            args:Vector<SqlValue>):Result<SqlRows,int> {
+        if stmt.closed {
+            return Result<SqlRows,int>.err(2009);
+        }
+        let conn_r=self.checkout_ctx(ctx.clone(),has_ctx);
+        if conn_r.is_err() {
+            return Result<SqlRows,int>.err(
+                conn_r.unwrap_err());
+        }
+        let conn=conn_r.take();
+        let native_r=conn.prepare(
+            stmt.sql.to_string());
+        if native_r.is_err() {
+            if conn.broken {
+                self.discard(move conn);
+            }else {
+                self.checkin(move conn);
+            }
+            return Result<SqlRows,int>.err(
+                native_r.unwrap_err());
+        }
+        let native=native_r.take();
+        self.queries=self.queries+1;
+        let result=conn.query_prepared(native.clone(),
+                                       move args);
+        conn.close_prepared(move native);
+        if result.is_err() {
+            self.last_error.clear();
+            self.last_error.append_owned(
+                conn.last_error.clone());
+        }
+        if conn.broken {
+            self.discard(move conn);
+        }else {
+            self.checkin(move conn);
+        }
+        return move result;
+    }
+    public function exec_prepared(stmt:SqlStmt,
+            args:Vector<SqlValue>):Result<SqlResult,int> {
+        let rows_r=self.query_prepared(move stmt,
+                                       move args);
+        if rows_r.is_err() {
+            return Result<SqlResult,int>.err(
+                rows_r.unwrap_err());
+        }
+        let rows=rows_r.take();
+        return Result<SqlResult,int>.ok(
+            SqlResult(rows.affected,rows.insert_id));
+    }
+    public function exec_prepared_context(ctx:Context,
+            stmt:SqlStmt,args:Vector<SqlValue>)
+            :Result<SqlResult,int> {
+        let rows_r=self.query_prepared_context(
+            ctx.clone(),move stmt,move args);
+        if rows_r.is_err() {
+            return Result<SqlResult,int>.err(
+                rows_r.unwrap_err());
+        }
+        let rows=rows_r.take();
+        return Result<SqlResult,int>.ok(
+            SqlResult(rows.affected,rows.insert_id));
+    }
+
+    // ---- Migrations (0.93, types in sql_migrate.nx) ----
+    public function migrate_ensure()
+            :Result<long long,int> {
+        let made=self.exec(
+            "CREATE TABLE IF NOT EXISTS _nix_schema_migrations (version BIGINT PRIMARY KEY, name VARCHAR(255) NOT NULL, checksum VARCHAR(64) NOT NULL, applied_at_ms BIGINT NOT NULL)",
+            sql_args());
+        if made.is_err() {
+            return Result<long long,int>.err(
+                made.unwrap_err());
+        }
+        return Result<long long,int>.ok(0);
+    }
+    public function migrate_applied()
+            :Result<SqliApplied,int> {
+        let ensured=self.migrate_ensure();
+        if ensured.is_err() {
+            return Result<SqliApplied,int>.err(
+                ensured.unwrap_err());
+        }
+        let rows_r=self.query(
+            "SELECT version,checksum,applied_at_ms FROM _nix_schema_migrations ORDER BY version",
+            sql_args());
+        if rows_r.is_err() {
+            return Result<SqliApplied,int>.err(
+                rows_r.unwrap_err());
+        }
+        let rows=rows_r.take();
+        let out=SqliApplied();
+        while rows.next() {
+            let version=rows.scan_int(0);
+            let checksum=rows.scan_text(1);
+            let applied=rows.scan_int(2);
+            if version.is_err() || checksum.is_err()
+                || applied.is_err() {
+                return Result<SqliApplied,int>.err(2006);
+            }
+            out.versions.push(version.unwrap());
+            let checksum_text=checksum.take();
+            out.checksums.push(
+                checksum_text.to_string());
+            out.applied_at.push(applied.unwrap());
+        }
+        return Result<SqliApplied,int>.ok(move out);
+    }
+    public function migrate_status(
+            migrations:Vector<SqlMigration>)
+            :Result<Vector<SqlMigrationStatus>,int> {
+        let items=Vector<SqlMigration>();
+        while migrations.length()>0 {
+            items.push(migrations.remove(0));
+        }
+        let scratch=Vector<SqlMigration>();
+        let rotated=Vector<SqlMigration>();
+        while items.length()>0 {
+            let item=items.remove(0);
+            scratch.push(item.clone());
+            rotated.push(move item);
+        }
+        items.clear();
+        while rotated.length()>0 {
+            items.push(rotated.remove(0));
+        }
+        if !sqli_migrations_valid(move scratch) {
+            return Result<Vector<SqlMigrationStatus>,int>
+                .err(2006);
+        }
+        let applied_r=self.migrate_applied();
+        if applied_r.is_err() {
+            return Result<Vector<SqlMigrationStatus>,int>
+                .err(applied_r.unwrap_err());
+        }
+        let applied=applied_r.take();
+        let out=Vector<SqlMigrationStatus>();
+        while items.length()>0 {
+            let item=items.remove(0);
+            let at=applied.index_of(item.version);
+            if at<0 {
+                out.push(SqlMigrationStatus(item.version,
+                    item.name.clone(),false,true,0));
+            }else {
+                let ok=applied.checksums.at(at)
+                    ==item.checksum_text();
+                out.push(SqlMigrationStatus(item.version,
+                    item.name.clone(),true,ok,
+                    applied.applied_at.at(at)));
+            }
+            sql_consume_migration(move item);
+        }
+        return Result<Vector<SqlMigrationStatus>,int>.ok(
+            move out);
+    }
+    public function migrate_up(
+            migrations:Vector<SqlMigration>)
+            :Result<long long,int> {
+        return self.migrate_to(move migrations,0);
+    }
+    public function migrate_to(
+            migrations:Vector<SqlMigration>,
+            target:long long):Result<long long,int> {
+        let items=Vector<SqlMigration>();
+        while migrations.length()>0 {
+            items.push(migrations.remove(0));
+        }
+        let scratch=Vector<SqlMigration>();
+        let rotated=Vector<SqlMigration>();
+        while items.length()>0 {
+            let item=items.remove(0);
+            scratch.push(item.clone());
+            rotated.push(move item);
+        }
+        items.clear();
+        while rotated.length()>0 {
+            items.push(rotated.remove(0));
+        }
+        if !sqli_migrations_valid(move scratch) {
+            return Result<long long,int>.err(2006);
+        }
+        let applied_r=self.migrate_applied();
+        if applied_r.is_err() {
+            return Result<long long,int>.err(
+                applied_r.unwrap_err());
+        }
+        let applied=applied_r.take();
+        let count:long long=0;
+        while items.length()>0 {
+            let item=items.remove(0);
+            let at=applied.index_of(item.version);
+            if at>=0 {
+                if applied.checksums.at(at)
+                    !=item.checksum_text() {
+                    return Result<long long,int>
+                        .err(2006);
+                }
+                sql_consume_migration(move item);
+                continue;
+            }
+            if target>0 && item.version>target {
+                sql_consume_migration(move item);
+                continue;
+            }
+            let tx_r=self.begin();
+            if tx_r.is_err() {
+                return Result<long long,int>.err(
+                    tx_r.unwrap_err());
+            }
+            let tx=tx_r.take();
+            let ran=tx.exec(item.up.to_string(),
+                            sql_args());
+            if ran.is_err() {
+                let _rolled=self.rollback_tx(move tx);
+                return Result<long long,int>.err(
+                    ran.unwrap_err());
+            }
+            let args=sql_args();
+            args.push(sql_int(item.version));
+            args.push(SqlValue(4,0,0.0,false,
+                               item.name.clone()));
+            args.push(SqlValue(4,0,0.0,false,
+                               item.checksum()));
+            args.push(sql_int(sqli_now_ms()));
+            let recorded=tx.exec(
+                "INSERT INTO _nix_schema_migrations(version,name,checksum,applied_at_ms) VALUES(?,?,?,?)",move args);
+            if recorded.is_err() {
+                let _rolled=self.rollback_tx(move tx);
+                return Result<long long,int>.err(
+                    recorded.unwrap_err());
+            }
+            let committed=self.commit_tx(move tx);
+            if committed.is_err() {
+                return move committed;
+            }
+            count=count+1;
+            sql_consume_migration(move item);
+        }
+        return Result<long long,int>.ok(count);
+    }
+    public function migrate_down(
+            migrations:Vector<SqlMigration>,
+            steps:long long):Result<long long,int> {
+        let items=Vector<SqlMigration>();
+        while migrations.length()>0 {
+            items.push(migrations.remove(0));
+        }
+        let scratch=Vector<SqlMigration>();
+        let rotated=Vector<SqlMigration>();
+        while items.length()>0 {
+            let item=items.remove(0);
+            scratch.push(item.clone());
+            rotated.push(move item);
+        }
+        items.clear();
+        while rotated.length()>0 {
+            items.push(rotated.remove(0));
+        }
+        if !sqli_migrations_valid(move scratch) {
+            return Result<long long,int>.err(2006);
+        }
+        let applied_r=self.migrate_applied();
+        if applied_r.is_err() {
+            return Result<long long,int>.err(
+                applied_r.unwrap_err());
+        }
+        let applied=applied_r.take();
+        let want=steps;
+        if want<=0 {want=1;}
+        let count:long long=0;
+        let index=items.length()-1;
+        while index>=0 && count<want {
+            let item=items.remove(index);
+            let at=applied.index_of(item.version);
+            if at<0 {
+                index=index-1;
+                sql_consume_migration(move item);
+                continue;
+            }
+            if applied.checksums.at(at)
+                !=item.checksum_text() {
+                return Result<long long,int>.err(2006);
+            }
+            if item.down.length()==0 {
+                return Result<long long,int>.err(2006);
+            }
+            let tx_r=self.begin();
+            if tx_r.is_err() {
+                return Result<long long,int>.err(
+                    tx_r.unwrap_err());
+            }
+            let tx=tx_r.take();
+            let ran=tx.exec(item.down.to_string(),
+                            sql_args());
+            if ran.is_err() {
+                let _rolled=self.rollback_tx(move tx);
+                return Result<long long,int>.err(
+                    ran.unwrap_err());
+            }
+            let args=sql_args();
+            args.push(sql_int(item.version));
+            let recorded=tx.exec(
+                "DELETE FROM _nix_schema_migrations WHERE version=?",move args);
+            if recorded.is_err() {
+                let _rolled=self.rollback_tx(move tx);
+                return Result<long long,int>.err(
+                    recorded.unwrap_err());
+            }
+            let committed=self.commit_tx(move tx);
+            if committed.is_err() {
+                return move committed;
+            }
+            count=count+1;
+            index=index-1;
+            sql_consume_migration(move item);
+        }
+        return Result<long long,int>.ok(count);
+    }
+    public function migrate_version()
+            :Result<long long,int> {
+        let applied_r=self.migrate_applied();
+        if applied_r.is_err() {
+            return Result<long long,int>.err(
+                applied_r.unwrap_err());
+        }
+        let applied=applied_r.take();
+        if applied.versions.length()==0 {
+            return Result<long long,int>.ok(0);
+        }
+        return Result<long long,int>.ok(
+            applied.versions.at(
+                applied.versions.length()-1));
+    }
+    public function stats():SqlStats {
+        self.reap_idle();
+        let out=SqlStats();
+        out.max_open=self.max_open;
+        out.open=self.open_count;
+        out.in_use=self.in_use;
+        out.idle=self.idle.length();
+        out.wait_count=self.wait_count;
+        out.wait_duration_ms=self.wait_duration_ms;
+        out.max_idle_closed=self.max_idle_closed;
+        out.max_idle_time_closed=
+            self.max_idle_time_closed;
+        out.max_lifetime_closed=
+            self.max_lifetime_closed;
+        out.open_errors=self.open_errors;
+        out.queries=self.queries;
+        out.execs=self.execs;
+        return move out;
+    }
+    public function close():void {
+        if self.closed {return;}
+        self.closed=true;
+        while self.idle.length()>0 {
+            let conn=self.idle.pop();
+            conn.close();
+            self.open_count=self.open_count-1;
+            sql_consume_conn(move conn);
+        }
+    }
+    destructor() {self.close();}
+}
+function sql_open(driver:string,dsn:string)
+        :Result<SqlDB,int> {
+    let config_r=sql_parse_dsn(driver,dsn);
+    if config_r.is_err() {
+        return Result<SqlDB,int>.err(
+            config_r.unwrap_err());
+    }
+    let db=SqlDB(config_r.take());
+    db.apply_defaults();
+    return Result<SqlDB,int>.ok(move db);
+}
+function sql_open_config(config:SqlConfig)
+        :Result<SqlDB,int> {
+    let normalized=config.normalized_driver();
+    if normalized.length()==0 {
+        return Result<SqlDB,int>.err(2000);
+    }
+    let db=SqlDB(move config);
+    db.apply_defaults();
+    return Result<SqlDB,int>.ok(move db);
+}
+function sql_consume_db(db:SqlDB):void {
+}
+function sql_consume_tx(tx:SqlTx):void {
+}
+function sql_consume_stmt_value(stmt:SqlStmt):void {
+}

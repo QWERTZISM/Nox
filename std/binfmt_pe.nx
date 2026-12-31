@@ -1,0 +1,716 @@
+// SPDX-License-Identifier: MIT
+// PE32+ reader (item 15): BinfmtPeReader extends the ELF64
+// BinfmtReader in std/binfmt.nx with PE32+ header, section,
+// directory, export, import, and COFF-symbol queries. Same
+// error contract and ownership shape as the base reader;
+// see std/binfmt.nx header. Split into its own module for
+// the 1,200-line structure cap.
+import "binfmt.nx";
+
+class BinfmtPeReader extends BinfmtReader {
+    public constructor(bytes:String) {super(move bytes);}
+    public const function pe_header()
+            :Result<BinfmtPeHeader,int> {
+        let n=self.data.length();
+        if n<64 {
+            return Result<BinfmtPeHeader,int>.err(1);
+        }
+        if self.kind()!=2 {
+            return Result<BinfmtPeHeader,int>.err(2);
+        }
+        let e_lfanew=self.raw_u32(60,true);
+        if e_lfanew>=2147483648 {
+            return Result<BinfmtPeHeader,int>.err(4);
+        }
+        let sig_off=(long long)e_lfanew;
+        if sig_off+4>n {
+            return Result<BinfmtPeHeader,int>.err(1);
+        }
+        if self.data.byte_at(sig_off)!=80
+                || self.data.byte_at(sig_off+1)!=69
+                || self.data.byte_at(sig_off+2)!=0
+                || self.data.byte_at(sig_off+3)!=0 {
+            return Result<BinfmtPeHeader,int>.err(2);
+        }
+        let coff=sig_off+4;
+        if coff+20>n {
+            return Result<BinfmtPeHeader,int>.err(1);
+        }
+        let machine=(long long)self.raw_u16(coff,true);
+        let num_sections=(long long)self.raw_u16(coff+2,true);
+        let timestamp=self.raw_u32(coff+4,true);
+        let sym_ptr=self.raw_u32(coff+8,true);
+        let num_symbols=self.raw_u32(coff+12,true);
+        let opt_size=(long long)self.raw_u16(coff+16,true);
+        let characteristics=
+            (long long)self.raw_u16(coff+18,true);
+        if num_sections>96 {
+            return Result<BinfmtPeHeader,int>.err(4);
+        }
+        let opt=coff+20;
+        if opt+2>n {
+            return Result<BinfmtPeHeader,int>.err(1);
+        }
+        let magic=(long long)self.raw_u16(opt,true);
+        if magic==267 {
+            // 0x010b: PE32, recognized but unsupported.
+            return Result<BinfmtPeHeader,int>.err(3);
+        }
+        if magic!=523 {
+            return Result<BinfmtPeHeader,int>.err(2);
+        }
+        if opt_size<112 {
+            return Result<BinfmtPeHeader,int>.err(4);
+        }
+        if opt+opt_size>n {
+            return Result<BinfmtPeHeader,int>.err(1);
+        }
+        let sections=opt+opt_size;
+        if sections+num_sections*40>n {
+            return Result<BinfmtPeHeader,int>.err(1);
+        }
+        return Result<BinfmtPeHeader,int>.ok(BinfmtPeHeader(
+            machine,num_sections,timestamp,sym_ptr,
+            num_symbols,opt_size,characteristics,magic,
+            self.raw_u32(opt+16,true),
+            self.raw_u64(opt+24,true),
+            self.raw_u32(opt+32,true),
+            self.raw_u32(opt+36,true),
+            self.raw_u32(opt+56,true),
+            self.raw_u32(opt+60,true),
+            (long long)self.raw_u16(opt+68,true),
+            (long long)self.raw_u16(opt+70,true),
+            (long long)self.raw_u32(opt+108,true),
+            coff,opt,sections));
+    }
+    public const function pe_section(index:long long)
+            :Result<BinfmtPeSection,int> {
+        let hr=self.pe_header();
+        if hr.is_err() {
+            return Result<BinfmtPeSection,int>.err(
+                hr.unwrap_err());
+        }
+        let header=hr.unwrap();
+        if index<0 || index>=header.num_sections {
+            return Result<BinfmtPeSection,int>.err(5);
+        }
+        let base=header.sections_offset+index*40;
+        return Result<BinfmtPeSection,int>.ok(BinfmtPeSection(
+            self.raw_u32(base+8,true),
+            self.raw_u32(base+12,true),
+            self.raw_u32(base+16,true),
+            self.raw_u32(base+20,true),
+            self.raw_u32(base+36,true)));
+    }
+    // COFF string table location/size, bounds-checked.
+    private const function pe_string_table(
+            header:BinfmtPeHeader)
+            :Result<BinfmtPeDataDirectory,int> {
+        // Reuses the directory struct as (offset,size).
+        if header.symbol_table_ptr==0 {
+            return Result<BinfmtPeDataDirectory,int>.err(5);
+        }
+        let table_end=header.symbol_table_ptr
+            +header.num_symbols*18;
+        if table_end<header.symbol_table_ptr
+                || !self.range_ok(table_end,4) {
+            return Result<BinfmtPeDataDirectory,int>.err(1);
+        }
+        let size=self.raw_u32((long long)table_end,true);
+        if size<4
+                || !self.range_ok(table_end,size) {
+            return Result<BinfmtPeDataDirectory,int>.err(1);
+        }
+        return Result<BinfmtPeDataDirectory,int>.ok(
+            BinfmtPeDataDirectory(table_end,size));
+    }
+    private const function pe_coff_string(
+            header:BinfmtPeHeader,
+            offset:unsigned long long):Result<String,int> {
+        let tr=self.pe_string_table(header);
+        if tr.is_err() {
+            return Result<String,int>.err(tr.unwrap_err());
+        }
+        let table=tr.unwrap();
+        if offset<4 || offset>=table.size {
+            return Result<String,int>.err(6);
+        }
+        return self.cstr_at(table.rva+offset,
+            table.rva+table.size);
+    }
+    public const function pe_section_name(index:long long)
+            :Result<String,int> {
+        let hr=self.pe_header();
+        if hr.is_err() {
+            return Result<String,int>.err(hr.unwrap_err());
+        }
+        let header=hr.unwrap();
+        let sr=self.pe_section(index);
+        if sr.is_err() {
+            return Result<String,int>.err(sr.unwrap_err());
+        }
+        let checked=sr.unwrap();
+        if checked.raw_size>4294967295 {
+            return Result<String,int>.err(4);
+        }
+        let base=header.sections_offset+index*40;
+        // Long name form: '/' followed by a decimal offset
+        // into the COFF string table, filling the field.
+        if self.data.byte_at(base)==47 {
+            let offset:unsigned long long=0;
+            let digits:long long=0;
+            let valid=true;
+            for i in range(1,8) {
+                let byte=self.data.byte_at(base+i);
+                if byte==0 {break;}
+                if byte<48 || byte>57 {valid=false;break;}
+                offset=offset*10
+                    +(unsigned long long)((long long)byte-48);
+                digits=digits+1;
+            }
+            if valid && digits>0 {
+                return self.pe_coff_string(header,offset);
+            }
+        }
+        let out=String();
+        for i in range(0,8) {
+            let byte=self.data.byte_at(base+i);
+            if byte==0 {break;}
+            out.append_byte(byte);
+        }
+        return Result<String,int>.ok(move out);
+    }
+    public const function pe_section_data(index:long long)
+            :Result<String,int> {
+        let sr=self.pe_section(index);
+        if sr.is_err() {
+            return Result<String,int>.err(sr.unwrap_err());
+        }
+        let section=sr.unwrap();
+        return self.copy_range(section.raw_ptr,
+            section.raw_size);
+    }
+    public const function pe_data_directory(index:long long)
+            :Result<BinfmtPeDataDirectory,int> {
+        let hr=self.pe_header();
+        if hr.is_err() {
+            return Result<BinfmtPeDataDirectory,int>.err(
+                hr.unwrap_err());
+        }
+        let header=hr.unwrap();
+        if index<0 || index>=16
+                || index>=header.num_data_directories {
+            return Result<BinfmtPeDataDirectory,int>.err(5);
+        }
+        let off=header.optional_offset+112+index*8;
+        if off+8>header.optional_offset
+                +header.optional_header_size {
+            return Result<BinfmtPeDataDirectory,int>.err(4);
+        }
+        return Result<BinfmtPeDataDirectory,int>.ok(
+            BinfmtPeDataDirectory(
+                self.raw_u32(off,true),
+                self.raw_u32(off+4,true)));
+    }
+    public const function pe_rva_to_offset(
+            rva:unsigned long long)
+            :Result<unsigned long long,int> {
+        let hr=self.pe_header();
+        if hr.is_err() {
+            return Result<unsigned long long,int>.err(
+                hr.unwrap_err());
+        }
+        let header=hr.unwrap();
+        let n=(unsigned long long)self.data.length();
+        if rva<header.size_of_headers {
+            if rva>=n {
+                return Result<unsigned long long,int>.err(1);
+            }
+            return Result<unsigned long long,int>.ok(rva);
+        }
+        for i in range(0,header.num_sections) {
+            let sr=self.pe_section(i);
+            if sr.is_err() {
+                return Result<unsigned long long,int>.err(
+                    sr.unwrap_err());
+            }
+            let section=sr.unwrap();
+            let span=section.virtual_size;
+            if span==0 {span=section.raw_size;}
+            if rva>=section.virtual_address
+                    && rva-section.virtual_address<span {
+                let delta=rva-section.virtual_address;
+                if delta>=section.raw_size {
+                    // Zero-fill beyond the raw data.
+                    return Result<unsigned long long,int>
+                        .err(1);
+                }
+                let off=section.raw_ptr+delta;
+                if off>=n {
+                    return Result<unsigned long long,int>
+                        .err(1);
+                }
+                return Result<unsigned long long,int>.ok(off);
+            }
+        }
+        return Result<unsigned long long,int>.err(5);
+    }
+    // File offset of a contiguous range starting at an RVA.
+    private const function pe_rva_range(
+            rva:unsigned long long,
+            size:unsigned long long)
+            :Result<unsigned long long,int> {
+        let orr=self.pe_rva_to_offset(rva);
+        if orr.is_err() {
+            return Result<unsigned long long,int>.err(
+                orr.unwrap_err());
+        }
+        let off=orr.unwrap();
+        if !self.range_ok(off,size) {
+            return Result<unsigned long long,int>.err(1);
+        }
+        return Result<unsigned long long,int>.ok(off);
+    }
+    private const function pe_cstr_at_rva(
+            rva:unsigned long long):Result<String,int> {
+        if rva==0 {return Result<String,int>.err(5);}
+        let orr=self.pe_rva_to_offset(rva);
+        if orr.is_err() {
+            return Result<String,int>.err(orr.unwrap_err());
+        }
+        return self.cstr_at(orr.unwrap(),
+            (unsigned long long)self.data.length());
+    }
+    // ---- PE exports ----
+    private const function pe_export_table()
+            :Result<BinfmtPeDataDirectory,int> {
+        // Returns (file offset of export directory, its size)
+        // in the directory struct's fields.
+        let dr=self.pe_data_directory(0);
+        if dr.is_err() {
+            return Result<BinfmtPeDataDirectory,int>.err(
+                dr.unwrap_err());
+        }
+        let dir=dr.unwrap();
+        if dir.rva==0 {
+            return Result<BinfmtPeDataDirectory,int>.err(5);
+        }
+        if dir.size<40 {
+            return Result<BinfmtPeDataDirectory,int>.err(4);
+        }
+        let orr=self.pe_rva_range(dir.rva,40);
+        if orr.is_err() {
+            return Result<BinfmtPeDataDirectory,int>.err(
+                orr.unwrap_err());
+        }
+        let base=(long long)orr.unwrap();
+        let num_functions=self.raw_u32(base+20,true);
+        let num_names=self.raw_u32(base+24,true);
+        if num_names>num_functions {
+            return Result<BinfmtPeDataDirectory,int>.err(4);
+        }
+        // Validate the three tables up front.
+        if num_functions>0 {
+            let tr=self.pe_rva_range(
+                self.raw_u32(base+28,true),
+                num_functions*4);
+            if tr.is_err() {
+                return Result<BinfmtPeDataDirectory,int>.err(
+                    tr.unwrap_err());
+            }
+        }
+        if num_names>0 {
+            let tr=self.pe_rva_range(
+                self.raw_u32(base+32,true),num_names*4);
+            if tr.is_err() {
+                return Result<BinfmtPeDataDirectory,int>.err(
+                    tr.unwrap_err());
+            }
+            let tr2=self.pe_rva_range(
+                self.raw_u32(base+36,true),num_names*2);
+            if tr2.is_err() {
+                return Result<BinfmtPeDataDirectory,int>.err(
+                    tr2.unwrap_err());
+            }
+        }
+        return Result<BinfmtPeDataDirectory,int>.ok(
+            BinfmtPeDataDirectory(orr.unwrap(),dir.size));
+    }
+    public const function pe_export_count()
+            :Result<long long,int> {
+        let tr=self.pe_export_table();
+        if tr.is_err() {
+            return Result<long long,int>.err(tr.unwrap_err());
+        }
+        let table=tr.unwrap();
+        let base=(long long)table.rva;
+        return Result<long long,int>.ok(
+            (long long)self.raw_u32(base+20,true));
+    }
+    public const function pe_export_dll_name()
+            :Result<String,int> {
+        let tr=self.pe_export_table();
+        if tr.is_err() {
+            return Result<String,int>.err(tr.unwrap_err());
+        }
+        let table=tr.unwrap();
+        let base=(long long)table.rva;
+        return self.pe_cstr_at_rva(
+            self.raw_u32(base+12,true));
+    }
+    public const function pe_export(index:long long)
+            :Result<BinfmtPeExport,int> {
+        let dr=self.pe_data_directory(0);
+        if dr.is_err() {
+            return Result<BinfmtPeExport,int>.err(
+                dr.unwrap_err());
+        }
+        let dir=dr.unwrap();
+        let tr=self.pe_export_table();
+        if tr.is_err() {
+            return Result<BinfmtPeExport,int>.err(
+                tr.unwrap_err());
+        }
+        let table=tr.unwrap();
+        let base=(long long)table.rva;
+        let num_functions=self.raw_u32(base+20,true);
+        if index<0
+                || (unsigned long long)index>=num_functions {
+            return Result<BinfmtPeExport,int>.err(5);
+        }
+        let functions=self.pe_rva_range(
+            self.raw_u32(base+28,true),num_functions*4);
+        if functions.is_err() {
+            return Result<BinfmtPeExport,int>.err(
+                functions.unwrap_err());
+        }
+        let rva=self.raw_u32(
+            (long long)functions.unwrap()+index*4,true);
+        let forwarder:long long=0;
+        if rva>=dir.rva && rva-dir.rva<dir.size {
+            forwarder=1;
+        }
+        return Result<BinfmtPeExport,int>.ok(BinfmtPeExport(
+            self.raw_u32(base+16,true)
+                +(unsigned long long)index,
+            rva,forwarder));
+    }
+    public const function pe_export_name(index:long long)
+            :Result<String,int> {
+        let tr=self.pe_export_table();
+        if tr.is_err() {
+            return Result<String,int>.err(tr.unwrap_err());
+        }
+        let table=tr.unwrap();
+        let base=(long long)table.rva;
+        let num_names=self.raw_u32(base+24,true);
+        if num_names==0 {
+            return Result<String,int>.err(5);
+        }
+        let names=self.pe_rva_range(
+            self.raw_u32(base+32,true),num_names*4);
+        if names.is_err() {
+            return Result<String,int>.err(names.unwrap_err());
+        }
+        let ordinals=self.pe_rva_range(
+            self.raw_u32(base+36,true),num_names*2);
+        if ordinals.is_err() {
+            return Result<String,int>.err(
+                ordinals.unwrap_err());
+        }
+        let names_off=(long long)names.unwrap();
+        let ordinals_off=(long long)ordinals.unwrap();
+        let i:unsigned long long=0;
+        while i<num_names {
+            let ordinal=self.raw_u16(
+                ordinals_off+(long long)i*2,true);
+            if (long long)ordinal==index {
+                return self.pe_cstr_at_rva(self.raw_u32(
+                    names_off+(long long)i*4,true));
+            }
+            i=i+1;
+        }
+        return Result<String,int>.err(5);
+    }
+    public const function pe_export_forwarder(index:long long)
+            :Result<String,int> {
+        let er=self.pe_export(index);
+        if er.is_err() {
+            return Result<String,int>.err(er.unwrap_err());
+        }
+        let entry=er.unwrap();
+        if entry.is_forwarder==0 {
+            return Result<String,int>.err(5);
+        }
+        return self.pe_cstr_at_rva(entry.rva);
+    }
+    // ---- PE imports ----
+    private const function pe_import_descriptor_at(
+            index:long long)
+            :Result<BinfmtPeImportDescriptor,int> {
+        let dr=self.pe_data_directory(1);
+        if dr.is_err() {
+            return Result<BinfmtPeImportDescriptor,int>.err(
+                dr.unwrap_err());
+        }
+        let dir=dr.unwrap();
+        if dir.rva==0 {
+            return Result<BinfmtPeImportDescriptor,int>.err(5);
+        }
+        if index<0 || index>=4096 {
+            return Result<BinfmtPeImportDescriptor,int>.err(4);
+        }
+        let orr=self.pe_rva_range(
+            dir.rva+(unsigned long long)index*20,20);
+        if orr.is_err() {
+            return Result<BinfmtPeImportDescriptor,int>.err(
+                orr.unwrap_err());
+        }
+        let base=(long long)orr.unwrap();
+        return Result<BinfmtPeImportDescriptor,int>.ok(
+            BinfmtPeImportDescriptor(
+                self.raw_u32(base,true),
+                self.raw_u32(base+4,true),
+                self.raw_u32(base+8,true),
+                self.raw_u32(base+12,true),
+                self.raw_u32(base+16,true)));
+    }
+    private const function pe_import_is_null(
+            descriptor:BinfmtPeImportDescriptor):bool {
+        return descriptor.original_first_thunk==0
+            && descriptor.timestamp==0
+            && descriptor.forwarder_chain==0
+            && descriptor.name_rva==0
+            && descriptor.first_thunk==0;
+    }
+    public const function pe_import_count()
+            :Result<long long,int> {
+        let index:long long=0;
+        while index<4096 {
+            let dr=self.pe_import_descriptor_at(index);
+            if dr.is_err() {
+                return Result<long long,int>.err(
+                    dr.unwrap_err());
+            }
+            if self.pe_import_is_null(dr.unwrap()) {
+                return Result<long long,int>.ok(index);
+            }
+            index=index+1;
+        }
+        return Result<long long,int>.err(4);
+    }
+    public const function pe_import_descriptor(index:long long)
+            :Result<BinfmtPeImportDescriptor,int> {
+        let cr=self.pe_import_count();
+        if cr.is_err() {
+            return Result<BinfmtPeImportDescriptor,int>.err(
+                cr.unwrap_err());
+        }
+        if index<0 || index>=cr.unwrap() {
+            return Result<BinfmtPeImportDescriptor,int>.err(5);
+        }
+        return self.pe_import_descriptor_at(index);
+    }
+    public const function pe_import_name(index:long long)
+            :Result<String,int> {
+        let dr=self.pe_import_descriptor(index);
+        if dr.is_err() {
+            return Result<String,int>.err(dr.unwrap_err());
+        }
+        let descriptor=dr.unwrap();
+        return self.pe_cstr_at_rva(descriptor.name_rva);
+    }
+    private const function pe_thunk_rva(index:long long)
+            :Result<unsigned long long,int> {
+        let dr=self.pe_import_descriptor(index);
+        if dr.is_err() {
+            return Result<unsigned long long,int>.err(
+                dr.unwrap_err());
+        }
+        let descriptor=dr.unwrap();
+        let thunk=descriptor.original_first_thunk;
+        if thunk==0 {thunk=descriptor.first_thunk;}
+        if thunk==0 {
+            return Result<unsigned long long,int>.err(4);
+        }
+        return Result<unsigned long long,int>.ok(thunk);
+    }
+    private const function pe_thunk_entry(
+            descriptor_index:long long,entry_index:long long)
+            :Result<unsigned long long,int> {
+        let tr=self.pe_thunk_rva(descriptor_index);
+        if tr.is_err() {
+            return Result<unsigned long long,int>.err(
+                tr.unwrap_err());
+        }
+        if entry_index<0 || entry_index>=65536 {
+            return Result<unsigned long long,int>.err(4);
+        }
+        let orr=self.pe_rva_range(tr.unwrap()
+            +(unsigned long long)entry_index*8,8);
+        if orr.is_err() {
+            return Result<unsigned long long,int>.err(
+                orr.unwrap_err());
+        }
+        return Result<unsigned long long,int>.ok(
+            self.raw_u64((long long)orr.unwrap(),true));
+    }
+    public const function pe_import_entry_count(
+            descriptor_index:long long)
+            :Result<long long,int> {
+        let index:long long=0;
+        while index<65536 {
+            let er=self.pe_thunk_entry(descriptor_index,index);
+            if er.is_err() {
+                return Result<long long,int>.err(
+                    er.unwrap_err());
+            }
+            if er.unwrap()==0 {
+                return Result<long long,int>.ok(index);
+            }
+            index=index+1;
+        }
+        return Result<long long,int>.err(4);
+    }
+    public const function pe_import_entry(
+            descriptor_index:long long,entry_index:long long)
+            :Result<BinfmtPeImportEntry,int> {
+        let cr=self.pe_import_entry_count(descriptor_index);
+        if cr.is_err() {
+            return Result<BinfmtPeImportEntry,int>.err(
+                cr.unwrap_err());
+        }
+        if entry_index<0 || entry_index>=cr.unwrap() {
+            return Result<BinfmtPeImportEntry,int>.err(5);
+        }
+        let er=self.pe_thunk_entry(descriptor_index,
+            entry_index);
+        if er.is_err() {
+            return Result<BinfmtPeImportEntry,int>.err(
+                er.unwrap_err());
+        }
+        let value=er.unwrap();
+        if value>=9223372036854775808 {
+            return Result<BinfmtPeImportEntry,int>.ok(
+                BinfmtPeImportEntry(1,
+                    (long long)(value & 65535),0,0));
+        }
+        let name_rva=value & 2147483647;
+        let orr=self.pe_rva_range(name_rva,2);
+        if orr.is_err() {
+            return Result<BinfmtPeImportEntry,int>.err(
+                orr.unwrap_err());
+        }
+        let hint=(long long)self.raw_u16(
+            (long long)orr.unwrap(),true);
+        return Result<BinfmtPeImportEntry,int>.ok(
+            BinfmtPeImportEntry(0,0,hint,name_rva));
+    }
+    public const function pe_import_entry_name(
+            descriptor_index:long long,entry_index:long long)
+            :Result<String,int> {
+        let er=self.pe_import_entry(descriptor_index,
+            entry_index);
+        if er.is_err() {
+            return Result<String,int>.err(er.unwrap_err());
+        }
+        let entry=er.unwrap();
+        if entry.ordinal_flag==1 {
+            return Result<String,int>.err(5);
+        }
+        return self.pe_cstr_at_rva(entry.name_rva+2);
+    }
+    // ---- PE COFF symbols (raw records, aux included) ----
+    public const function pe_coff_symbol_count()
+            :Result<long long,int> {
+        let hr=self.pe_header();
+        if hr.is_err() {
+            return Result<long long,int>.err(hr.unwrap_err());
+        }
+        let header=hr.unwrap();
+        if header.num_symbols>0 {
+            if header.symbol_table_ptr==0 {
+                return Result<long long,int>.err(4);
+            }
+            if !self.range_ok(header.symbol_table_ptr,
+                    header.num_symbols*18) {
+                return Result<long long,int>.err(1);
+            }
+        }
+        return Result<long long,int>.ok(
+            (long long)header.num_symbols);
+    }
+    public const function pe_coff_symbol(index:long long)
+            :Result<BinfmtPeCoffSymbol,int> {
+        let hr=self.pe_header();
+        if hr.is_err() {
+            return Result<BinfmtPeCoffSymbol,int>.err(
+                hr.unwrap_err());
+        }
+        let header=hr.unwrap();
+        let cr=self.pe_coff_symbol_count();
+        if cr.is_err() {
+            return Result<BinfmtPeCoffSymbol,int>.err(
+                cr.unwrap_err());
+        }
+        if index<0 || index>=cr.unwrap() {
+            return Result<BinfmtPeCoffSymbol,int>.err(5);
+        }
+        let base=(long long)(header.symbol_table_ptr
+            +(unsigned long long)index*18);
+        let name_is_offset:long long=0;
+        let name_offset:unsigned long long=0;
+        if self.raw_u32(base,true)==0 {
+            name_is_offset=1;
+            name_offset=self.raw_u32(base+4,true);
+        }
+        let section_raw=self.raw_u16(base+12,true);
+        let section_number=(long long)section_raw;
+        if section_raw>=32768 {
+            section_number=section_number-65536;
+        }
+        return Result<BinfmtPeCoffSymbol,int>.ok(
+            BinfmtPeCoffSymbol(name_is_offset,name_offset,
+                self.raw_u32(base+8,true),section_number,
+                (long long)self.raw_u16(base+14,true),
+                (long long)self.raw_u8(base+16),
+                (long long)self.raw_u8(base+17)));
+    }
+    public const function pe_coff_symbol_name(index:long long)
+            :Result<String,int> {
+        let hr=self.pe_header();
+        if hr.is_err() {
+            return Result<String,int>.err(hr.unwrap_err());
+        }
+        let header=hr.unwrap();
+        let sr=self.pe_coff_symbol(index);
+        if sr.is_err() {
+            return Result<String,int>.err(sr.unwrap_err());
+        }
+        let symbol=sr.unwrap();
+        if symbol.name_is_offset==1 {
+            return self.pe_coff_string(header,
+                symbol.name_offset);
+        }
+        let base=(long long)(header.symbol_table_ptr
+            +(unsigned long long)index*18);
+        let out=String();
+        for i in range(0,8) {
+            let byte=self.data.byte_at(base+i);
+            if byte==0 {break;}
+            out.append_byte(byte);
+        }
+        return Result<String,int>.ok(move out);
+    }
+}
+
+function binfmt_pe_read_file(path:string,limit:long long)
+        :Result<BinfmtPeReader,int> {
+    let loaded=binfmt_load_bytes(path,limit);
+    if loaded.is_err() {
+        return Result<BinfmtPeReader,int>.err(
+            loaded.unwrap_err());
+    }
+    return Result<BinfmtPeReader,int>.ok(
+        BinfmtPeReader(loaded.take()));
+}

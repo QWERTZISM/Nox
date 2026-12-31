@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: MIT
+// Errgroup (0.92): Go golang.org/x/sync/errgroup equivalent
+// structured parallel tasks. go(job) starts a task, wait()
+// blocks until all finish and returns the first non-zero
+// error code; the first error cancels the group context so
+// siblings observing it stop early. Jobs return long long
+// error codes (0 = success) instead of Go error values, and
+// go_ctx passes the group context explicitly (Go captures it
+// from WithContext). set_limit(n) bounds concurrency;
+// try_go reports false instead of blocking when the limit
+// is reached (Go TryGo). Two engines, same contract:
+// ErrGroup on fibers (cooperative, one OS thread) and
+// ThreadErrGroup on OS threads (true parallelism, closure
+// captures Send-checked). A panic in a task kills the
+// process (0.80), it is not converted to an error code.
+import "async.nx";
+import "context.nx";
+import "sync_go.nx";
+import "thread_job.nx";
+import "vector.nx";
+
+closure once send ErrJob():long long;
+closure once send ErrJobCtx(ctx:Context):long long;
+
+function errgroup_code_text(code:long long):String {
+    let out=String.from("errgroup: task failed with code ");
+    if code==0 {out.append("0");return move out;}
+    let negative=code<0;
+    let value=code;
+    if negative {value=-value;}
+    let digits=Vector<long long>();
+    while value>0 {
+        digits.push(value%10);
+        value=value/10;
+    }
+    if negative {out.append("-");}
+    let i=digits.length()-1;
+    while i>=0 {
+        out.append_byte((unsigned char)(48+digits.at(i)));
+        i=i-1;
+    }
+    return move out;
+}
+// Record a task result: first non-zero wins and cancels.
+function errgroup_record(first:Mutex<long long>,
+                         cancel:CancelFunc,
+                         code:long long):void {
+    if code==0 {return;}
+    let rc=first.lock();
+    let current=first.get();
+    if current==0 {first.set(code);}
+    let rc2=first.unlock();
+    if current==0 {
+        let cause=errgroup_code_text(code);
+        let won=cancel.cancel_cause(cause.to_string());
+    }
+}
+
+class ErrGroup {
+    private let runtime:AsyncRuntime;
+    private let ctx:Context;
+    private let cancel:CancelFunc;
+    private let first:Mutex<long long>;
+    private let tasks:Vector<long long>;
+    private let limit:long long;
+    private let tokens:AsyncChannel<long long>;
+    private let has_tokens:bool;
+    private constructor(runtime:AsyncRuntime,
+                        pair:ContextPair) {
+        self.runtime=runtime;
+        self.ctx=pair.ctx.clone();
+        self.cancel=pair.cancel.clone();
+        self.first=Mutex<long long>.new(0);
+        self.tasks=Vector<long long>();
+        self.limit=0;
+        self.tokens=AsyncChannel<long long>(-1);
+        self.has_tokens=false;
+    }
+    public static function with_context(parent:Context,
+            runtime:AsyncRuntime):ErrGroup {
+        return ErrGroup(runtime,
+            context_with_cancel(move parent));
+    }
+    public static function new(runtime:AsyncRuntime):ErrGroup {
+        return ErrGroup.with_context(
+            context_background(),runtime);
+    }
+    public const function context():Context {
+        return self.ctx.clone();
+    }
+    // Cancel the group context: running jobs observing
+    // it stop early, queued jobs report the ctx error.
+    // wait() still joins every task (0.122 tranche E,
+    // for std/scoped.nx structured scopes).
+    public const function cancel_all():void {
+        let won=self.cancel.cancel();
+    }
+    // Bound concurrent tasks. Call before go(); with a limit,
+    // go() parks the calling fiber while full, so call it
+    // from inside a task (or use try_go from outside).
+    public function set_limit(limit:long long):void {
+        self.limit=limit;
+        if limit>0 {
+            self.tokens=AsyncChannel<long long>(limit);
+            self.has_tokens=true;
+            for i in range(0,limit) {
+                let rc=self.tokens.try_send(1);
+            }
+        }
+    }
+    public function go(job:ErrJob):void {
+        if self.has_tokens {
+            // Park until a slot frees. Only valid inside a
+            // fiber (documented above); try_go is the
+            // non-blocking form for outside callers.
+            let _got=self.tokens.recv();
+            let started=self.spawn_wrapped(move job,true);
+            return;
+        }
+        let started=self.spawn_wrapped(move job,false);
+    }
+    public function go_ctx(job:ErrJobCtx):void {
+        let group_ctx=self.ctx.clone();
+        let boxed=Option<ErrJobCtx>();
+        boxed.replace(move job);
+        let wrapped:ErrJob=closure once
+            [move boxed:Option<ErrJobCtx>,
+             move group_ctx:Context]():long long {
+            let inner=boxed.take();
+            return inner(group_ctx.clone());
+        };
+        self.go(move wrapped);
+    }
+    public function try_go(job:ErrJob):bool {
+        if self.has_tokens {
+            let got=self.tokens.try_recv();
+            if got.is_err() {return false;}
+            return self.spawn_wrapped(move job,true);
+        }
+        return self.spawn_wrapped(move job,false);
+    }
+    private function spawn_wrapped(job:ErrJob,
+                                   holds_token:bool):bool {
+        let ctx=self.ctx.clone();
+        let cancel=self.cancel.clone();
+        let first=self.first.clone();
+        let tokens=self.tokens.clone();
+        let boxed=Option<ErrJob>();
+        boxed.replace(move job);
+        let task=self.runtime.spawn_result(closure once
+            [move boxed:Option<ErrJob>,move ctx:Context,
+             move cancel:CancelFunc,
+             move first:Mutex<long long>,
+             move tokens:AsyncChannel<long long>,
+             copy holds_token:bool]():long long {
+            let previous=context_set_current(ctx.clone());
+            let code:long long=0;
+            if ctx.is_done() {
+                code=ctx.err();
+                let dropped=boxed.take();
+            }else {
+                let inner=boxed.take();
+                code=inner();
+            }
+            errgroup_record(first.clone(),cancel.clone(),
+                            code);
+            if holds_token {
+                let rc=tokens.try_send(1);
+            }
+            context_clear_current();
+            return code;
+        });
+        self.tasks.push(task.task_id);
+        return true;
+    }
+    // Join every task; return the first error code (0 when
+    // all succeeded). Cancels the group context on return,
+    // as Go does after Wait.
+    public function wait():long long {
+        for i in range(0,self.tasks.length()) {
+            let task=AsyncTask(self.tasks.at(i));
+            let rc=task.join();
+        }
+        let rc=self.first.lock();
+        let code=self.first.get();
+        let rc2=self.first.unlock();
+        let won=self.cancel.cancel();
+        return code;
+    }
+    public const function task_count():long long {
+        return self.tasks.length();
+    }
+}
+
+class ThreadErrGroup {
+    private let ctx:Context;
+    private let cancel:CancelFunc;
+    private let first:Mutex<long long>;
+    private let handles:Vector<ThreadJobHandle>;
+    private let limit:long long;
+    private let slots:WaitGroup;
+    private let running:AtomicLong;
+    private constructor(pair:ContextPair) {
+        self.ctx=pair.ctx.clone();
+        self.cancel=pair.cancel.clone();
+        self.first=Mutex<long long>.new(0);
+        self.handles=Vector<ThreadJobHandle>();
+        self.limit=0;
+        self.slots=WaitGroup.new();
+        self.running=atomic_long_new(0);
+    }
+    public static function with_context(
+            parent:Context):ThreadErrGroup {
+        return ThreadErrGroup(
+            context_with_cancel(move parent));
+    }
+    public static function new():ThreadErrGroup {
+        return ThreadErrGroup.with_context(
+            context_background());
+    }
+    public const function context():Context {
+        return self.ctx.clone();
+    }
+    // Cancel the group context: running jobs observing
+    // it stop early, queued jobs report the ctx error.
+    // wait() still joins every task (0.122 tranche E,
+    // for std/scoped.nx structured scopes).
+    public const function cancel_all():void {
+        let won=self.cancel.cancel();
+    }
+    public function set_limit(limit:long long):void {
+        self.limit=limit;
+    }
+    // Blocks while the limit is reached (Go Go with limit).
+    public function go(job:ErrJob):void {
+        while self.limit>0
+            && self.running.load()>=self.limit {
+            let _slept=time_sleep(0.001);
+        }
+        let started=self.try_go(move job);
+        if !started {panic("errgroup thread spawn failed");}
+    }
+    public function go_ctx(job:ErrJobCtx):void {
+        let group_ctx=self.ctx.clone();
+        let boxed=Option<ErrJobCtx>();
+        boxed.replace(move job);
+        let wrapped:ErrJob=closure once
+            [move boxed:Option<ErrJobCtx>,
+             move group_ctx:Context]():long long {
+            let inner=boxed.take();
+            return inner(group_ctx.clone());
+        };
+        self.go(move wrapped);
+    }
+    public function try_go(job:ErrJob):bool {
+        if self.limit>0
+            && self.running.fetch_add(1)>=self.limit {
+            let old=self.running.fetch_sub(1);
+            return false;
+        }
+        if self.limit<=0 {
+            let old=self.running.fetch_add(1);
+        }
+        let ctx=self.ctx.clone();
+        let cancel=self.cancel.clone();
+        let first=self.first.clone();
+        let running=self.running;
+        let boxed=Option<ErrJob>();
+        boxed.replace(move job);
+        let spawned=spawn_thread_job(closure once
+            [move boxed:Option<ErrJob>,move ctx:Context,
+             move cancel:CancelFunc,
+             move first:Mutex<long long>,
+             copy running:AtomicLong]():long long {
+            let previous=context_set_current(ctx.clone());
+            let code:long long=0;
+            if ctx.is_done() {
+                code=ctx.err();
+                let dropped=boxed.take();
+            }else {
+                let inner=boxed.take();
+                code=inner();
+            }
+            errgroup_record(first.clone(),cancel.clone(),
+                            code);
+            let old=running.fetch_sub(1);
+            context_clear_current();
+            return code;
+        });
+        if spawned.is_err() {
+            let old=self.running.fetch_sub(1);
+            return false;
+        }
+        self.handles.push(spawned.take());
+        return true;
+    }
+    public function wait():long long {
+        while self.handles.length()>0 {
+            let handle=self.handles.remove(0);
+            let rc=handle.join(-1);
+        }
+        let rc=self.first.lock();
+        let code=self.first.get();
+        let rc2=self.first.unlock();
+        let won=self.cancel.cancel();
+        return code;
+    }
+    public const function task_count():long long {
+        return self.handles.length();
+    }
+    destructor() {
+        while self.handles.length()>0 {
+            let handle=self.handles.remove(0);
+            let rc=handle.join(-1);
+        }
+        self.running.close();
+    }
+}

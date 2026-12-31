@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: MIT
+// Memory-mapped files (0.122 read-only; write support
+// added tranche D): map a regular file and read it in
+// place, without copying it into the heap or streaming it
+// through a buffer. Pages are faulted in by the OS on
+// touch and can be evicted under memory pressure, so
+// scanning a multi-GB file costs page cache, not RSS,
+// until the bytes are actually copied out with slice().
+// mmap_open() is read-only; mmap_open_write() maps an
+// existing file read/write (MAP_SHARED) and
+// mmap_create_write(path,size) creates or truncates to
+// exactly size bytes first (zero-filled past the old end).
+// Writable mappings support set_byte/write_at/fill (in
+// place, no copy of the file), sync() (msync MS_SYNC /
+// FlushViewOfFile+FlushFileBuffers) and resize() (truncate
+// + remap; growing zero-fills, shrinking discards the
+// tail). Writes through a read-only mapping fail with
+// err EROFS (30), never a trap; out-of-range offsets trap
+// like reads. Close/destructor unmap, which writes dirty
+// pages back eventually; call sync() when durability at a
+// point in time matters. There is no inter-process locking:
+// another process mapping/writing the same file races in
+// the usual shared-memory way.
+//
+// Host seam: nx2_mmap_* in std/nx_host/posix_fs.inc (POSIX,
+// tested) with a Windows twin in win_threads_fs.inc
+// (CreateFileMapping/MapViewOfFile; mingw compile and
+// bundled PE link verified, execution UNTESTED: no
+// Windows host and the local Wine prefix is broken). At
+// most 64
+// mappings may be open at once per process (fixed handle
+// table in the seam; the 65th open fails with EMFILE).
+//
+// Semantics and limits, honestly:
+//   - Regular files only. Directories fail with
+//     EISDIR (21), other non-regular files with EINVAL (22),
+//     a missing file with ENOENT (2): open errors are
+//     Result err = positive errno, like std/stream.nx.
+//   - An empty file maps successfully with length 0.
+//   - length() is the size snapshot at open, updated by
+//     resize(). External growth after open is not visible. If the file is truncated after
+//     mapping, touching a page past the new end raises
+//     SIGBUS (POSIX) / an access violation (Windows): that
+//     is inherent to mmap and cannot be turned into a
+//     Result without signal handling this layer does not do.
+//     Do not map files another process may truncate.
+//   - Access is bounds-checked in this layer and re-checked
+//     in the seam. Out-of-range or use-after-close is a
+//     programmer error and traps (panic, exit 101), like
+//     String.byte_at; it never reads outside the mapping.
+//   - slice()/copy_all() are explicit owned copies and
+//     allocate proportionally to the range copied. byte_at,
+//     find_byte and the view operations do not copy.
+//   - The destructor unmaps exactly once; close() is
+//     idempotent and reports unmap errors. A BorrowedView
+//     from view() is validated against the mapping length
+//     on every access and traps after close.
+import "string.nx";
+import "outcome.nx";
+
+extern function nx2_mmap_open(path:string):int;
+extern function nx2_mmap_open_mode(path:string,mode:int,
+    size:long long):int;
+extern function nx2_mmap_length(handle:int):long long;
+extern function nx2_mmap_byte(handle:int,
+    offset:long long):int;
+extern function nx2_mmap_copy(handle:int,offset:long long,
+    count:long long,addr:long long):long long;
+extern function nx2_mmap_find_byte(handle:int,needle:int,
+    start:long long):long long;
+extern function nx2_mmap_write_byte(handle:int,
+    offset:long long,byte:int):int;
+extern function nx2_mmap_write(handle:int,offset:long long,
+    addr:long long,src_lo:long long,
+    count:long long):long long;
+extern function nx2_mmap_fill(handle:int,offset:long long,
+    count:long long,byte:int):long long;
+extern function nx2_mmap_sync(handle:int):int;
+extern function nx2_mmap_resize(handle:int,
+    new_len:long long):int;
+extern function nx2_mmap_close(handle:int):int;
+
+class MappedFile {
+    private let handle:int;
+    private let size:long long;
+    private let closed:bool;
+    private let writable:bool;
+    // Internal: use mmap_open()/mmap_open_write()/
+    // mmap_create_write().
+    public constructor(handle:int,size:long long,
+            writable:bool) {
+        self.handle=handle;
+        self.size=size;
+        self.closed=false;
+        self.writable=writable;
+    }
+    public const function is_writable():bool {
+        return self.writable;
+    }
+    public const function length():long long {
+        return self.size;
+    }
+    public const function is_empty():bool {
+        return self.size==0;
+    }
+    public const function is_closed():bool {
+        return self.closed;
+    }
+    private const function check_open():void {
+        if self.closed {
+            panic("mapped file used after close");
+        }
+    }
+    private const function check_range(lo:long long,
+            hi:long long):void {
+        self.check_open();
+        if lo<0 || hi<lo || hi>self.size {
+            panic("mapped file range out of bounds");
+        }
+    }
+    // One byte in place; traps out of range / after close.
+    public const function byte_at(i:long long)
+            :unsigned char {
+        self.check_range(i,i+1);
+        let value:int=0;
+        unsafe {value=nx2_mmap_byte(self.handle,i);}
+        if value<0 {
+            panic("mapped file byte read failed");
+        }
+        return (unsigned char)value;
+    }
+    // Owned copy of [lo,hi); traps out of range. This is
+    // the only operation here that allocates per byte.
+    public const function slice(lo:long long,hi:long long)
+            :String {
+        self.check_range(lo,hi);
+        let out=String();
+        out.reserve(hi-lo);
+        let copied:long long=0;
+        unsafe {
+            copied=nx2_mmap_copy(self.handle,lo,hi-lo,
+                (long long)addr_of(out));
+        }
+        if copied!=hi-lo {
+            panic("mapped file slice copy failed");
+        }
+        return move out;
+    }
+    // Owned copy of the whole mapping; allocates length()
+    // bytes. Prefer slice()/find_byte() for large files.
+    public const function copy_all():String {
+        return self.slice(0,self.size);
+    }
+    // Index of needle at/after start (memchr over the
+    // mapping, no copy), or -1. start may equal length()
+    // (result -1); other out-of-range starts trap.
+    public const function find_byte(needle:unsigned char,
+            start:long long):long long {
+        self.check_range(start,start);
+        let at:long long=0;
+        unsafe {
+            at=nx2_mmap_find_byte(self.handle,
+                (int)needle,start);
+        }
+        if at==-1 {return -1;}
+        if at<-1 {
+            panic("mapped file find_byte failed");
+        }
+        return at;
+    }
+    // ---- Borrowed views over the mapping ----
+    public const function view(lo:long long,hi:long long)
+            :BorrowedView {
+        self.check_range(lo,hi);
+        return BorrowedView(lo,hi,0);
+    }
+    public const function view_all():BorrowedView {
+        self.check_open();
+        return BorrowedView(0,self.size,0);
+    }
+    private const function check_view(view:BorrowedView)
+            :void {
+        self.check_range(view.lo,view.hi);
+    }
+    public const function view_length(view:BorrowedView)
+            :long long {
+        self.check_view(view);
+        return view.hi-view.lo;
+    }
+    public const function view_byte_at(view:BorrowedView,
+            i:long long):unsigned char {
+        self.check_view(view);
+        if i<0 || i>=view.hi-view.lo {
+            panic("mapped file view index out of range");
+        }
+        return self.byte_at(view.lo+i);
+    }
+    public const function view_slice(view:BorrowedView,
+            lo:long long,hi:long long):BorrowedView {
+        self.check_view(view);
+        if lo<0 || hi<lo || hi>view.hi-view.lo {
+            panic("mapped file view slice out of range");
+        }
+        return BorrowedView(view.lo+lo,view.lo+hi,0);
+    }
+    // Relative index of needle in the view, or -1.
+    public const function view_find_byte(view:BorrowedView,
+            needle:unsigned char):long long {
+        self.check_view(view);
+        let at=self.find_byte(needle,view.lo);
+        if at<0 || at>=view.hi {return -1;}
+        return at-view.lo;
+    }
+    public const function view_equals_text(view:BorrowedView,
+            text:string):bool {
+        self.check_view(view);
+        let n=(long long)len(text);
+        if n!=view.hi-view.lo {return false;}
+        for i in range(0,n) {
+            if self.byte_at(view.lo+i)
+                    !=text_byte(text,i,n) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Explicit owned copy of the view.
+    public const function view_slice_copy(view:BorrowedView)
+            :String {
+        self.check_view(view);
+        return self.slice(view.lo,view.hi);
+    }
+
+    // ---- Writable mappings ----
+    // All write operations validate the full range before
+    // touching a byte. Bounds trap (like reads); a
+    // read-only mapping or an OS failure is err(errno),
+    // EROFS (30) for read-only. ok value is bytes written.
+    public function set_byte(i:long long,byte:unsigned char)
+            :Result<long long,int> {
+        self.check_range(i,i+1);
+        let rc:int=0;
+        unsafe {
+            rc=nx2_mmap_write_byte(self.handle,i,(int)byte);
+        }
+        if rc<0 {return Result<long long,int>.err(0-rc);}
+        return Result<long long,int>.ok(1);
+    }
+    // Copy data into the mapping at offset, in place.
+    public function write_at(offset:long long,data:String)
+            :Result<long long,int> {
+        self.check_range(offset,offset+data.length());
+        let done:long long=0;
+        unsafe {
+            done=nx2_mmap_write(self.handle,offset,
+                (long long)addr_of(data),0,data.length());
+        }
+        if done<0 {
+            return Result<long long,int>.err((int)(0-done));
+        }
+        return Result<long long,int>.ok(done);
+    }
+    public function write_text_at(offset:long long,
+            text:string):Result<long long,int> {
+        return self.write_at(offset,String.from(text));
+    }
+    // Fill [lo,hi) with one byte (memset over the mapping).
+    public function fill(lo:long long,hi:long long,
+            byte:unsigned char):Result<long long,int> {
+        self.check_range(lo,hi);
+        let done:long long=0;
+        unsafe {
+            done=nx2_mmap_fill(self.handle,lo,hi-lo,
+                (int)byte);
+        }
+        if done<0 {
+            return Result<long long,int>.err((int)(0-done));
+        }
+        return Result<long long,int>.ok(done);
+    }
+    // Flush dirty pages to the file. No-op ok(0) on a
+    // read-only mapping. ok value is the mapping length.
+    public function sync():Result<long long,int> {
+        self.check_open();
+        let rc:int=0;
+        unsafe {rc=nx2_mmap_sync(self.handle);}
+        if rc<0 {return Result<long long,int>.err(0-rc);}
+        return Result<long long,int>.ok(self.size);
+    }
+    // Truncate/extend the file and remap. Growing
+    // zero-fills; shrinking discards the tail. Existing
+    // BorrowedViews are revalidated against the new length
+    // on every access, as after any length change. On
+    // error the size is re-read from the seam (the old
+    // mapping is restored where possible; see seam notes).
+    public function resize(new_len:long long)
+            :Result<long long,int> {
+        self.check_open();
+        if new_len<0 {panic("mapped file resize negative");}
+        let rc:int=0;
+        unsafe {rc=nx2_mmap_resize(self.handle,new_len);}
+        let actual:long long=0;
+        unsafe {actual=nx2_mmap_length(self.handle);}
+        if actual>=0 {self.size=actual;}
+        if rc<0 {return Result<long long,int>.err(0-rc);}
+        return Result<long long,int>.ok(self.size);
+    }
+    // Idempotent; ok(0) when already closed.
+    public function close():Result<long long,int> {
+        if self.closed {
+            return Result<long long,int>.ok(0);
+        }
+        self.closed=true;
+        let rc:int=0;
+        unsafe {rc=nx2_mmap_close(self.handle);}
+        if rc<0 {
+            return Result<long long,int>.err(0-rc);
+        }
+        return Result<long long,int>.ok(0);
+    }
+    destructor() {
+        let _ignored=self.close();
+    }
+}
+
+// Map path read-only. Err is a positive errno (see header).
+function mmap_open(path:string):Result<MappedFile,int> {
+    return mmap_open_mode(path,0,0);
+}
+// Map an existing file read/write (MAP_SHARED). The file
+// must exist; use mmap_create_write to create/size it.
+function mmap_open_write(path:string)
+        :Result<MappedFile,int> {
+    return mmap_open_mode(path,1,0);
+}
+// Create path if needed, truncate/extend it to exactly
+// size bytes (zero-filled past the old end), map read/write.
+function mmap_create_write(path:string,size:long long)
+        :Result<MappedFile,int> {
+    if size<0 {return Result<MappedFile,int>.err(22);}
+    return mmap_open_mode(path,2,size);
+}
+function mmap_open_mode(path:string,mode:int,
+        size:long long):Result<MappedFile,int> {
+    let handle:int=0;
+    unsafe {handle=nx2_mmap_open_mode(path,mode,size);}
+    if handle<0 {return Result<MappedFile,int>.err(0-handle);}
+    let actual:long long=0;
+    unsafe {actual=nx2_mmap_length(handle);}
+    if actual<0 {
+        let rc:int=0;
+        unsafe {rc=nx2_mmap_close(handle);}
+        return Result<MappedFile,int>.err((int)(0-actual));
+    }
+    let mapped=MappedFile(handle,actual,mode!=0);
+    return Result<MappedFile,int>.ok(move mapped);
+}

@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: MIT
+import "vector.nx";
+
+// SlotMap<T>: stable generational keys over dense storage
+// (Blood slot_map row, item 13; clean-room Nox design, Blood
+// not executed). insert returns a SlotKey (slot index +
+// generation); the key stays valid across other inserts and
+// removals, and removing a value bumps its slot generation
+// before the slot is recycled, so a stale key is rejected by
+// every operation even after the slot is reused (ABA-safe:
+// the recycled slot carries a different generation, never
+// the stale key's). Generations start at 1; generation 0 and
+// negative indices are never issued, so SlotKey(-1,0) is a
+// null key that matches nothing. A slot whose generation
+// would pass slotmap_generation_max() is retired permanently
+// instead of wrapping, so no key can ever alias a later
+// occupant; insert then uses a fresh slot.
+//
+// Storage is dense (values in one Vector, slot<->dense index
+// maps beside it), so iteration visits exactly the live
+// values with no holes, and removal swap-fills the dense
+// hole in O(1). insert/get/contains/take/replace are O(1)
+// amortized; keys() is an O(n) snapshot in dense order
+// (insertion order except that removal swaps the last value
+// into the hole; dense order is observable, not a stability
+// guarantee). Values may be move-only: insert/replace
+// transfer ownership in, take/replace transfer it out,
+// remove/clear/destruction destroy each value exactly once.
+// get/get_or/value_at copy out and are copyable-T only:
+// calling them on a move-only SlotMap is rejected by the
+// frontend copy-out guard, exactly like HashMap.get. They
+// are non-const, unlike HashMap.get: Nox has no borrowed
+// element access and the frontend guard exempts only the
+// built-in containers' bodies, so a copy-out here swaps
+// the boxed entry out, copies, and restores the exact
+// dense order in O(1) before returning. There is no
+// borrowed get_mut in Nox (no
+// element references), so replace(key,value) returning the
+// old value is the mutation primitive: read-modify-write is
+// get+replace for copyable T and take+insert is NOT needed
+// (replace keeps the same key). Keys are plain copyable
+// structs; a forged key is just rejected unless it exactly
+// matches a live slot+generation, so forgery cannot reach
+// another value. Not thread-safe; share via std/sync.nx.
+function slotmap_generation_max():long long {
+    return 4611686018427387903;
+}
+
+struct SlotKey {
+    index:long long;
+    generation:long long;
+    const function is_null():bool {
+        return self.index<0 || self.generation<=0;
+    }
+    const function equals(other:SlotKey):bool {
+        return self.index==other.index &&
+            self.generation==other.generation;
+    }
+}
+
+function slot_key_null():SlotKey {return SlotKey(-1,0);}
+
+// Internal boxed value. peek() copies the payload out
+// through Option.get_or_insert (take, reinsert, copy);
+// it is only sound for copyable T and is called solely
+// from SlotMap.get/get_or/value_at, whose call sites the
+// frontend copy-out guard rejects for move-only T (the
+// phantom field below keeps that guard's field-position
+// heuristic aligned: field 1 is Vector<T>).
+class SlotMapValue<T> {
+    private let boxed:Option<T>;
+    public constructor(value:T) {
+        self.boxed=some<T>(move value);
+    }
+    public function peek():T {
+        let value=self.boxed.take();
+        return self.boxed.get_or_insert(move value);
+    }
+    public function take_value():T {return self.boxed.take();}
+}
+
+class SlotMap<T> {
+    private let generations:Vector<long long>;
+    // Always empty; see SlotMapValue comment (guard layout).
+    private let phantom:Vector<T>;
+    private let dense_of_slot:Vector<long long>;
+    private let slot_of_dense:Vector<long long>;
+    private let free_slots:Vector<long long>;
+    private let values:Vector<SlotMapValue<T>>;
+
+    public constructor() {
+        self.generations=Vector<long long>();
+        self.phantom=Vector<T>();
+        self.dense_of_slot=Vector<long long>();
+        self.slot_of_dense=Vector<long long>();
+        self.free_slots=Vector<long long>();
+        self.values=Vector<SlotMapValue<T>>();
+    }
+
+    public const function length():long long {
+        return self.values.length();
+    }
+    public const function is_empty():bool {
+        return self.values.is_empty();
+    }
+    // Total slots ever allocated (live + vacant + retired).
+    public const function slot_count():long long {
+        return self.generations.length();
+    }
+    public const function vacant_count():long long {
+        return self.free_slots.length();
+    }
+
+    // Dense index of a live key, or -1 for null/stale/forged.
+    private const function dense_index(key:SlotKey):long long {
+        if key.is_null() {return -1;}
+        if key.index>=self.generations.length() {return -1;}
+        if self.generations.at(key.index)!=key.generation {
+            return -1;
+        }
+        return self.dense_of_slot.at(key.index);
+    }
+    public const function contains(key:SlotKey):bool {
+        return self.dense_index(key)>=0;
+    }
+    // Copy the value at a dense index out, restoring the
+    // exact dense order (see header). Copyable T only;
+    // only called from the guarded copy-out methods below.
+    private function peek_dense(dense:long long):T {
+        let entry=self.values.swap_remove(dense);
+        let copy=entry.peek();
+        self.values.push(move entry);
+        if dense!=self.values.length()-1 {
+            let moved=self.values.swap_remove(dense);
+            self.values.push(move moved);
+        }
+        return move copy;
+    }
+    // Copy-out access (copyable T only, non-const).
+    public function get(key:SlotKey):Option<T> {
+        let dense=self.dense_index(key);
+        if dense<0 {return none<T>();}
+        return some<T>(self.peek_dense(dense));
+    }
+    public function get_or(key:SlotKey,fallback:T):T {
+        let dense=self.dense_index(key);
+        if dense<0 {return move fallback;}
+        let copy=self.peek_dense(dense);
+        // fallback destroyed by scope exit, exactly once.
+        return move copy;
+    }
+
+    // Pre-size dense storage and slot tables for `entries`
+    // live values. Vacant slots are reused before growing.
+    public function reserve(entries:long long):void {
+        if entries<=0 {return;}
+        self.values.reserve(entries);
+        self.slot_of_dense.reserve(entries);
+        if entries>self.generations.length() {
+            self.dense_of_slot.reserve(entries);
+            self.generations.reserve(entries);
+        }
+    }
+
+    public function insert(value:T):SlotKey {
+        let slot:long long=0;
+        if self.free_slots.is_empty() {
+            slot=self.generations.length();
+            self.generations.push(1);
+            self.dense_of_slot.push(-1);
+        }else {
+            slot=self.free_slots.pop();
+        }
+        let dense=self.values.length();
+        self.values.push(SlotMapValue<T>(move value));
+        self.slot_of_dense.push(slot);
+        self.dense_of_slot.set(slot,dense);
+        return SlotKey(slot,self.generations.at(slot));
+    }
+
+    // Shared removal tail: dense value already swap-removed,
+    // so the value now at `dense` (if any) came from the last
+    // dense position and its slot map needs the new index.
+    // The freed slot's generation bumps before recycling;
+    // at the generation ceiling the slot retires instead.
+    private function finish_remove(slot:long long,
+            dense:long long):void {
+        if dense<self.values.length() {
+            let moved_slot=self.slot_of_dense.at(dense);
+            self.dense_of_slot.set(moved_slot,dense);
+        }
+        self.dense_of_slot.set(slot,-1);
+        let generation=self.generations.at(slot);
+        if generation>=slotmap_generation_max() {
+            self.dense_of_slot.set(slot,-2);
+            return;
+        }
+        self.generations.set(slot,generation+1);
+        self.free_slots.push(slot);
+    }
+
+    // Transfer the value out; the key is stale afterwards.
+    // none for null/stale/forged keys (nothing is removed).
+    public function take(key:SlotKey):Option<T> {
+        let dense=self.dense_index(key);
+        if dense<0 {return none<T>();}
+        let entry=self.values.swap_remove(dense);
+        self.slot_of_dense.swap_remove(dense);
+        self.finish_remove(key.index,dense);
+        return some<T>(entry.take_value());
+    }
+    // Discard the value (destroyed exactly once, move-only T
+    // included). False for null/stale/forged keys.
+    public function erase(key:SlotKey):bool {
+        let dense=self.dense_index(key);
+        if dense<0 {return false;}
+        let entry=self.values.swap_remove(dense);
+        let value=entry.take_value();
+        // value destroyed by scope exit, exactly once.
+        self.slot_of_dense.swap_remove(dense);
+        self.finish_remove(key.index,dense);
+        return true;
+    }
+    // HashMap-shaped spelling of erase. The frontend
+    // copy-out guard rejects remove() calls on move-only
+    // maps (like HashMap.remove); use erase()/take() there.
+    public function remove(key:SlotKey):bool {
+        return self.erase(key);
+    }
+    // get_mut equivalent: swap a new value in under the same
+    // key, returning the old value. The key stays valid.
+    // none (and `value` is destroyed) for stale keys; use
+    // contains() first if the value must survive a miss, or
+    // insert() to allocate a fresh key instead.
+    public function replace(key:SlotKey,value:T):Option<T> {
+        let dense=self.dense_index(key);
+        if dense<0 {
+            // `value` is destroyed by scope exit, exactly once.
+            return none<T>();
+        }
+        let old_entry=self.values.swap_remove(dense);
+        self.values.push(SlotMapValue<T>(move value));
+        // The new value landed at the last dense index; move
+        // the slot bookkeeping to match: the swapped-in value
+        // (if any) now sits at `dense`, ours at the end.
+        let last=self.values.length()-1;
+        if dense!=last {
+            let moved_slot=self.slot_of_dense.at(last);
+            self.dense_of_slot.set(moved_slot,dense);
+            self.slot_of_dense.set(dense,moved_slot);
+            self.slot_of_dense.set(last,key.index);
+            self.dense_of_slot.set(key.index,last);
+        }
+        return some<T>(old_entry.take_value());
+    }
+    // Insert-or-replace under an existing key without
+    // returning the old value (destroyed exactly once).
+    // False, destroying `value`, for stale keys.
+    public function update(key:SlotKey,value:T):bool {
+        let old=self.replace(key,move value);
+        if old.is_none() {return false;}
+        let discarded=old.take();
+        // discarded destroyed by scope exit, exactly once.
+        return true;
+    }
+
+    // Dense-order iteration surface (see header for order).
+    public const function indices():IndexIterator {
+        return self.values.indices();
+    }
+    public const function key_at(dense:long long):SlotKey {
+        let slot=self.slot_of_dense.at(dense);
+        return SlotKey(slot,self.generations.at(slot));
+    }
+    // Copy-out (copyable T only, non-const; traps out of
+    // range like Vector.at).
+    public function value_at(dense:long long):T {
+        return self.peek_dense(dense);
+    }
+    // Snapshot of live keys in dense order; later mutation
+    // does not update it, and keys removed afterwards are
+    // rejected as stale when used.
+    public const function keys():Vector<SlotKey> {
+        let out=Vector<SlotKey>();
+        out.reserve(self.values.length());
+        for i in range(0,self.values.length()) {
+            out.push(self.key_at(i));
+        }
+        return move out;
+    }
+
+    // Destroy every value and invalidate every issued key:
+    // each live slot's generation bumps (or retires at the
+    // ceiling) before joining the free list, so no pre-clear
+    // key can match a post-clear occupant. Slot capacity is
+    // kept for reuse.
+    public function clear():void {
+        self.values.clear();
+        self.slot_of_dense.clear();
+        self.free_slots.clear();
+        for slot in range(0,self.generations.length()) {
+            if self.dense_of_slot.at(slot)==-2 {continue;}
+            let was_live=self.dense_of_slot.at(slot)>=0;
+            self.dense_of_slot.set(slot,-1);
+            if was_live {
+                let generation=self.generations.at(slot);
+                if generation>=slotmap_generation_max() {
+                    self.dense_of_slot.set(slot,-2);
+                    continue;
+                }
+                self.generations.set(slot,generation+1);
+            }
+            self.free_slots.push(slot);
+        }
+    }
+
+    // O(n) structural self-check for tests/debug: dense and
+    // slot maps are mutual inverses, live generations are
+    // positive, free slots are vacant and listed once.
+    // Returns false instead of trapping on any violation.
+    public const function validate():bool {
+        if self.slot_of_dense.length()!=self.values.length() {
+            return false;
+        }
+        if self.dense_of_slot.length()!=
+                self.generations.length() {return false;}
+        for dense in range(0,self.values.length()) {
+            let slot=self.slot_of_dense.at(dense);
+            if slot<0 || slot>=self.generations.length() {
+                return false;
+            }
+            if self.dense_of_slot.at(slot)!=dense {return false;}
+            if self.generations.at(slot)<=0 {return false;}
+        }
+        let vacant:long long=0;
+        for slot in range(0,self.generations.length()) {
+            let dense=self.dense_of_slot.at(slot);
+            if dense==-1 {vacant=vacant+1;}
+            else {
+                if dense!=-2 && (dense<0 ||
+                        dense>=self.values.length()) {
+                    return false;
+                }
+            }
+        }
+        if vacant!=self.free_slots.length() {return false;}
+        for i in range(0,self.free_slots.length()) {
+            let slot=self.free_slots.at(i);
+            if slot<0 || slot>=self.generations.length() {
+                return false;
+            }
+            if self.dense_of_slot.at(slot)!=-1 {return false;}
+            for j in range(i+1,self.free_slots.length()) {
+                if self.free_slots.at(j)==slot {return false;}
+            }
+        }
+        return true;
+    }
+}

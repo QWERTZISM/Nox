@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: MIT
+// SHA-256 hardware compression (item 15 group C): x86 SHA-NI
+// (sha256rnds2/sha256msg1/sha256msg2) behind runtime CPUID
+// detection, with the scalar core in std/nx/hashlib.nx as the
+// always-present fallback. This is std software-hash
+// acceleration, NOT audited crypto: where an audited path is
+// required, OpenSSL (already linked by hosted programs via
+// the host seam) remains that path; digests here are exact
+// SHA-256 and differential-tested against Python hashlib.
+//
+// Why chunked asm_i64: the existing inline-asm surface caps a
+// template at 512 bytes, takes at most 4 i64 inputs, and
+// rejects control flow (no loop inside one template), so a
+// whole 64-round block cannot be one template. Each chunk
+// below is one 4-round group (or setup/finalize); xmm state
+// (ABEF/CDGH + the 4-word message ring) is spilled to a
+// per-call scratch String between chunks, so no xmm value
+// has to survive a chunk boundary and the code is
+// thread-safe (scratch is per call; the only shared state is
+// the detection cache, whose racing writes all write the
+// same value). Chunks use asm_i64 with a dummy zero output,
+// checked by caller, rather than asm_void/memory operands:
+// those were landing concurrently in another group and this
+// file deliberately depends only on the older surface.
+// Register prefix is a single % in templates, and numeric
+// immediates cross as "i" operands (bare-$ immediates are
+// rejected by the placeholder validator), so this file
+// needs only the landed asm_i64_x86 surface: at most 4 inputs,
+// no asm_void inputs, no memory operands, no target gate.
+//
+// Scratch layout (432 bytes, little-endian u32 words):
+//   0 ABEF   16 CDGH   32..95 MSG0..3 (byte-swapped W ring)
+//   96 saved ABEF   112 saved CDGH (feed-forward)
+//   128..383 K table   384 byte-swap mask   400 h0..h7 in/out
+// Addresses cross into asm as data pointers resolved once
+// from addr_of(String) descriptor first words. That
+// descriptor layout is the one contained assumption,
+// counted in the unsafe audit in evidence/item15-group-c.md.
+//
+// Dispatch is the caller's for performance, but not for
+// safety (item 26): sha256_hw_compress_blocks re-checks
+// sha256_hw_available() itself and panics rather than
+// execute SHA-NI on a CPU without it (or silently return
+// the input state on a non-x86 target). hashlib uses
+// this path only for
+// >=8 blocks (512 bytes) so scratch/K setup amortizes;
+// HMAC pads, PBKDF2 iterations and padding tails stay on
+// the scalar core. Detection requires CPUID max leaf >=7,
+// SSSE3 + SSE4.1 (pshufb/pblendw/palignr) and SHA (leaf 7
+// EBX bit 29); anything else is scalar. The generic SSE2
+// default is unchanged: no SHA-NI instruction executes
+// without the runtime check, and non-importers are
+// untouched. Known limitation, labelled: the templates are
+// x86-64 assembly, and there is no source-level target
+// conditional in the language today, so building a program
+// that imports this module for aarch64/armv7/riscv64 fails
+// in the assembler; x86-64 Linux/Windows/macOS assemble
+// (only caller-saved xmm0-xmm7/rax are used, all declared
+// as clobbers). Coordinator: gate this module per target
+// when the asm-operand work lands a target conditional.
+import "string.nx";
+
+// Detection cache: 0 unknown, 1 scalar, 2 SHA-NI.
+static let sha256_hw_cache:long long=0;
+// Test hook override: 0 auto, 1 force scalar. Forcing can
+// only disable the hardware path, never enable it past
+// CPUID, so a forced test cannot fault on a CPU without
+// SHA-NI. (No env knob: declaring nx_py_getenv here would
+// duplicate the extern in std/nx/os.nx/common.nx and break
+// co-import; the hook is the labelled test surface.)
+static let sha256_hw_forced_scalar:long long=0;
+
+function sha256_hw_force_scalar_for_test(force:bool):void {
+    // Atomic cache access (item28-B, --strict-threads).
+    unsafe {
+        let forced=&sha256_hw_forced_scalar;
+        let flag:long long=0;
+        if force {flag=1;}
+        atomic_store(forced,flag,release);
+        let cache=&sha256_hw_cache;
+        atomic_store(cache,0,release);
+    }
+}
+function sha256_hw_path_name():string {
+    if sha256_hw_available() {return "sha-ni";}
+    return "scalar";
+}
+
+// CPUID leaves. Each is one asm_i64; +{rax} pins the leaf
+// input, {rcx} the subleaf; cpuid writes rax/rbx/rcx/rdx,
+// so rbx/rcx/rdx are all declared clobbered (item 26:
+// rcx was missing, an under-declared asm contract).
+function sha256_hw_cpuid_max_leaf():long long {
+    unsafe {
+        return asm_i64_x86("cpuid;mov %rax,$0",
+            "+{rax},{rcx}","rbx,rcx,rdx",0,0);
+    }
+}
+function sha256_hw_cpuid_leaf1_ecx():long long {
+    unsafe {
+        return asm_i64_x86("cpuid;movl %ecx,%eax;mov %rax,$0",
+            "+{rax},{rcx}","rbx,rcx,rdx",1,0);
+    }
+}
+function sha256_hw_cpuid_leaf7_ebx():long long {
+    unsafe {
+        return asm_i64_x86("cpuid;movl %ebx,%eax;mov %rax,$0",
+            "+{rax},{rcx}","rbx,rcx,rdx",7,0);
+    }
+}
+function sha256_hw_detect():bool {
+    unsafe {let forced=&sha256_hw_forced_scalar;
+        if atomic_load(forced,acquire)!=0 {return false;}}
+    if !target_is_x86_64() {return false;}
+    if sha256_hw_cpuid_max_leaf()<7 {return false;}
+    let ecx=sha256_hw_cpuid_leaf1_ecx();
+    // SSSE3 bit 9 (512), SSE4.1 bit 19 (524288).
+    if (ecx&512)==0 || (ecx&524288)==0 {return false;}
+    let ebx=sha256_hw_cpuid_leaf7_ebx();
+    // SHA bit 29 (536870912).
+    if (ebx&536870912)==0 {return false;}
+    return true;
+}
+function sha256_hw_available():bool {
+    unsafe {
+        let cache=&sha256_hw_cache;
+        let value=atomic_load(cache,acquire);
+        if value==0 {
+            value=1;
+            if sha256_hw_detect() {value=2;}
+            atomic_store(cache,value,release);
+        }
+        return value==2;
+    }
+}
+
+// Item 26 containment: the raw-scratch helpers below are
+// private statics of Sha256Hw. They take a raw scratch
+// address as a plain integer, so as free functions they
+// were callable from safe code with a forged address
+// (demonstrated SIGSEGV); private members are rejected
+// by the checker outside this class, and the only entry
+// is compress_blocks, which owns the scratch. The
+// public free function after the class is unchanged.
+// One asm chunk; the dummy output must come back zero.
+class Sha256Hw {
+// Namespace only; never instantiated (the field keeps
+// the class non-empty for the checker).
+private let unused:long long;
+private constructor() {self.unused=0;}
+private static function check(d:long long):void {
+    if d!=0 {panic("sha256 hw chunk fault");}
+}
+
+// Fill the K table (scratch 128..383) from immediate
+// operands: 22 chunks x up to 3 words (the asm surface
+// caps inputs at 4 and rejects bare-$ immediates in the
+// template, so constants cross as "i" operands). No table
+// literal exists in source (string literals have no hex
+// escapes for arbitrary bytes), and filling per call keeps
+// scratch per-thread.
+private static function k_setup(scratch:long long):void {
+    unsafe {
+        let d:long long=0;
+        d=asm_i64_x86("movl $2,128($1);movl $3,132($1);movl $4,136($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,1116352408,1899447441,3049323471);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,140($1);movl $3,144($1);movl $4,148($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,3921009573,961987163,1508970993);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,152($1);movl $3,156($1);movl $4,160($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,2453635748,2870763221,3624381080);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,164($1);movl $3,168($1);movl $4,172($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,310598401,607225278,1426881987);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,176($1);movl $3,180($1);movl $4,184($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,1925078388,2162078206,2614888103);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,188($1);movl $3,192($1);movl $4,196($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,3248222580,3835390401,4022224774);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,200($1);movl $3,204($1);movl $4,208($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,264347078,604807628,770255983);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,212($1);movl $3,216($1);movl $4,220($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,1249150122,1555081692,1996064986);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,224($1);movl $3,228($1);movl $4,232($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,2554220882,2821834349,2952996808);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,236($1);movl $3,240($1);movl $4,244($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,3210313671,3336571891,3584528711);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,248($1);movl $3,252($1);movl $4,256($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,113926993,338241895,666307205);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,260($1);movl $3,264($1);movl $4,268($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,773529912,1294757372,1396182291);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,272($1);movl $3,276($1);movl $4,280($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,1695183700,1986661051,2177026350);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,284($1);movl $3,288($1);movl $4,292($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,2456956037,2730485921,2820302411);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,296($1);movl $3,300($1);movl $4,304($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,3259730800,3345764771,3516065817);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,308($1);movl $3,312($1);movl $4,316($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,3600352804,4094571909,275423344);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,320($1);movl $3,324($1);movl $4,328($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,430227734,506948616,659060556);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,332($1);movl $3,336($1);movl $4,340($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,883997877,958139571,1322822218);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,344($1);movl $3,348($1);movl $4,352($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,1537002063,1747873779,1955562222);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,356($1);movl $3,360($1);movl $4,364($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,2024104815,2227730452,2361852424);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,368($1);movl $3,372($1);movl $4,376($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i,i","memory,rax",scratch,2428436474,2756734187,3204031479);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movl $2,380($1);xor %eax,%eax;mov %rax,$0","=r,r,i","memory,rax",scratch,3329325298);
+        Sha256Hw.check(d);
+    }
+}
+
+// h0..h7 -> ABEF/CDGH (+ saved copies), two chunks so
+// shuffle immediates cross as "i" operands within the
+// 4-input cap. The byte-swap mask at scratch 384 is
+// filled by the caller with set_byte.
+private static function init(scratch:long long):void {
+    unsafe {
+        let d=asm_i64_x86("movdqu 400($1),%xmm1;movdqu 416($1),%xmm2;pshufd $2,%xmm1,%xmm3;pshufd $3,%xmm2,%xmm2;movdqu %xmm3,96($1);movdqu %xmm2,16($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i",
+            "memory,rax,xmm1,xmm2,xmm3",scratch,177,27);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movdqu 96($1),%xmm3;movdqu 16($1),%xmm2;movdqa %xmm3,%xmm1;palignr $2,%xmm2,%xmm1;pblendw $3,%xmm3,%xmm2;movdqu %xmm1,($1);movdqu %xmm2,16($1);movdqu %xmm1,96($1);movdqu %xmm2,112($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i",
+            "memory,rax,xmm1,xmm2,xmm3",scratch,8,240);
+        Sha256Hw.check(d);
+    }
+}
+
+// Load one 64-byte block at data_ptr, byte-swap into
+// the MSG ring. Range is validated by the caller once.
+private static function load_block(scratch:long long,
+        data_ptr:long long):void {
+    unsafe {
+        let d=asm_i64_x86("movdqu ($2),%xmm3;movdqu 16($2),%xmm4;movdqu 32($2),%xmm5;movdqu 48($2),%xmm6;pshufb 384($1),%xmm3;pshufb 384($1),%xmm4;pshufb 384($1),%xmm5;pshufb 384($1),%xmm6;movdqu %xmm3,32($1);movdqu %xmm4,48($1);movdqu %xmm5,64($1);movdqu %xmm6,80($1);xor %eax,%eax;mov %rax,$0","=r,r,r",
+            "memory,rax,xmm3,xmm4,xmm5,xmm6",
+            scratch,data_ptr);
+        Sha256Hw.check(d);
+    }
+}
+
+// Feed-forward, refresh saved state for the next block,
+// and unshuffle ABEF/CDGH back to h0..h7 at scratch 400
+// (two chunks, immediates as "i" operands).
+private static function finalize_block(scratch:long long):void {
+    unsafe {
+        let d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;paddd 96($1),%xmm1;paddd 112($1),%xmm2;movdqu %xmm1,($1);movdqu %xmm2,16($1);movdqu %xmm1,96($1);movdqu %xmm2,112($1);pshufd $2,%xmm1,%xmm3;pshufd $3,%xmm2,%xmm2;movdqu %xmm3,400($1);movdqu %xmm2,416($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i",
+            "memory,rax,xmm1,xmm2,xmm3",scratch,27,177);
+        Sha256Hw.check(d);
+        d=asm_i64_x86("movdqu 400($1),%xmm3;movdqu 416($1),%xmm2;movdqa %xmm2,%xmm1;palignr $2,%xmm3,%xmm1;pblendw $3,%xmm2,%xmm3;movdqu %xmm3,400($1);movdqu %xmm1,416($1);xor %eax,%eax;mov %rax,$0","=r,r,i,i",
+            "memory,rax,xmm1,xmm2,xmm3",scratch,8,240);
+        Sha256Hw.check(d);
+    }
+}
+
+// Compress `blocks` 64-byte blocks at data[offset] into the
+// 32-byte little-endian state `state`, returned updated
+// (String parameters are move-only, so in/out is by return).
+// The range is re-validated here and availability is
+// re-checked here (item 26), so this entry is safe
+// standalone: blocks > 0 without SHA-NI panics instead
+// of faulting (SIGILL) or returning a wrong digest.
+// Consumes data (descriptor address is taken while the
+// binding is live and unmoved for the whole call).
+public static function compress_blocks(data:String,
+        offset:long long,blocks:long long,
+        state:String):String {
+    if offset<0 || blocks<0 || offset>data.length()
+            || blocks>(data.length()-offset)/64
+            || state.length()!=32 {
+        panic("sha256 hw compress range out of bounds"); }
+    if blocks>0 && !sha256_hw_available() {
+        panic("sha256 hw compress: SHA-NI unavailable"); }
+    let scratch=String();
+    scratch.resize(432,0);
+    for i in range(0,32) {
+        scratch.set_byte(400+i,state.byte_at(i));
+    }
+    // Byte-swap mask at 384: 3,2,1,0, 7,6,5,4, ...
+    for i in range(0,16) {
+        scratch.set_byte(384+i,
+            (unsigned char)((i/4)*4+(3-i%4)));
+    }
+    let scratch_desc:long long=0;
+    let data_desc:long long=0;
+    unsafe {
+        scratch_desc=(long long)addr_of(scratch);
+        data_desc=(long long)addr_of(data);
+    }
+    // Resolve descriptor first words (data pointers) once;
+    // chunk templates then address scratch/data directly.
+    let scratch_ptr:long long=0;
+    let data_ptr:long long=0;
+    unsafe {
+        scratch_ptr=asm_i64_x86("mov ($1),%rax;mov %rax,$0",
+            "=r,r","memory,rax",scratch_desc);
+        data_ptr=asm_i64_x86("mov ($1),%rax;mov %rax,$0",
+            "=r,r","memory,rax",data_desc);
+    }
+    if blocks>0 {
+        Sha256Hw.k_setup(scratch_ptr);
+        Sha256Hw.init(scratch_ptr);
+        let done:long long=0;
+        while done<blocks {
+            Sha256Hw.load_block(scratch_ptr,
+                data_ptr+offset+done*64);
+            // 16 chunks x 4 rounds, inlined: xmm1=ABEF,
+            // xmm2=CDGH, xmm3..6=MSG0..3, xmm0=WK (implicit
+            // sha256rnds2 operand), xmm7=schedule tmp. Groups
+            // 0..11 advance the message schedule into the ring
+            // slot just consumed. State spills to scratch
+            // between chunks (see header).
+            unsafe {
+                let d:long long=0;
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 128($1),%xmm0;paddd %xmm3,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;sha256msg1 %xmm4,%xmm3;movdqa %xmm6,%xmm7;palignr $3,%xmm5,%xmm7;paddd %xmm7,%xmm3;sha256msg2 %xmm6,%xmm3;movdqu %xmm1,($1);movdqu %xmm2,16($1);movdqu %xmm3,32($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 144($1),%xmm0;paddd %xmm4,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;sha256msg1 %xmm5,%xmm4;movdqa %xmm3,%xmm7;palignr $3,%xmm6,%xmm7;paddd %xmm7,%xmm4;sha256msg2 %xmm3,%xmm4;movdqu %xmm1,($1);movdqu %xmm2,16($1);movdqu %xmm4,48($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 160($1),%xmm0;paddd %xmm5,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;sha256msg1 %xmm6,%xmm5;movdqa %xmm4,%xmm7;palignr $3,%xmm3,%xmm7;paddd %xmm7,%xmm5;sha256msg2 %xmm4,%xmm5;movdqu %xmm1,($1);movdqu %xmm2,16($1);movdqu %xmm5,64($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 176($1),%xmm0;paddd %xmm6,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;sha256msg1 %xmm3,%xmm6;movdqa %xmm5,%xmm7;palignr $3,%xmm4,%xmm7;paddd %xmm7,%xmm6;sha256msg2 %xmm5,%xmm6;movdqu %xmm1,($1);movdqu %xmm2,16($1);movdqu %xmm6,80($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 192($1),%xmm0;paddd %xmm3,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;sha256msg1 %xmm4,%xmm3;movdqa %xmm6,%xmm7;palignr $3,%xmm5,%xmm7;paddd %xmm7,%xmm3;sha256msg2 %xmm6,%xmm3;movdqu %xmm1,($1);movdqu %xmm2,16($1);movdqu %xmm3,32($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 208($1),%xmm0;paddd %xmm4,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;sha256msg1 %xmm5,%xmm4;movdqa %xmm3,%xmm7;palignr $3,%xmm6,%xmm7;paddd %xmm7,%xmm4;sha256msg2 %xmm3,%xmm4;movdqu %xmm1,($1);movdqu %xmm2,16($1);movdqu %xmm4,48($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 224($1),%xmm0;paddd %xmm5,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;sha256msg1 %xmm6,%xmm5;movdqa %xmm4,%xmm7;palignr $3,%xmm3,%xmm7;paddd %xmm7,%xmm5;sha256msg2 %xmm4,%xmm5;movdqu %xmm1,($1);movdqu %xmm2,16($1);movdqu %xmm5,64($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 240($1),%xmm0;paddd %xmm6,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;sha256msg1 %xmm3,%xmm6;movdqa %xmm5,%xmm7;palignr $3,%xmm4,%xmm7;paddd %xmm7,%xmm6;sha256msg2 %xmm5,%xmm6;movdqu %xmm1,($1);movdqu %xmm2,16($1);movdqu %xmm6,80($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 256($1),%xmm0;paddd %xmm3,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;sha256msg1 %xmm4,%xmm3;movdqa %xmm6,%xmm7;palignr $3,%xmm5,%xmm7;paddd %xmm7,%xmm3;sha256msg2 %xmm6,%xmm3;movdqu %xmm1,($1);movdqu %xmm2,16($1);movdqu %xmm3,32($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 272($1),%xmm0;paddd %xmm4,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;sha256msg1 %xmm5,%xmm4;movdqa %xmm3,%xmm7;palignr $3,%xmm6,%xmm7;paddd %xmm7,%xmm4;sha256msg2 %xmm3,%xmm4;movdqu %xmm1,($1);movdqu %xmm2,16($1);movdqu %xmm4,48($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 288($1),%xmm0;paddd %xmm5,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;sha256msg1 %xmm6,%xmm5;movdqa %xmm4,%xmm7;palignr $3,%xmm3,%xmm7;paddd %xmm7,%xmm5;sha256msg2 %xmm4,%xmm5;movdqu %xmm1,($1);movdqu %xmm2,16($1);movdqu %xmm5,64($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 304($1),%xmm0;paddd %xmm6,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;sha256msg1 %xmm3,%xmm6;movdqa %xmm5,%xmm7;palignr $3,%xmm4,%xmm7;paddd %xmm7,%xmm6;sha256msg2 %xmm5,%xmm6;movdqu %xmm1,($1);movdqu %xmm2,16($1);movdqu %xmm6,80($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 320($1),%xmm0;paddd %xmm3,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;movdqu %xmm1,($1);movdqu %xmm2,16($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 336($1),%xmm0;paddd %xmm4,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;movdqu %xmm1,($1);movdqu %xmm2,16($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 352($1),%xmm0;paddd %xmm5,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;movdqu %xmm1,($1);movdqu %xmm2,16($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+                d=asm_i64_x86("movdqu ($1),%xmm1;movdqu 16($1),%xmm2;movdqu 32($1),%xmm3;movdqu 48($1),%xmm4;movdqu 64($1),%xmm5;movdqu 80($1),%xmm6;movdqu 368($1),%xmm0;paddd %xmm6,%xmm0;sha256rnds2 %xmm1,%xmm2;pshufd $2,%xmm0,%xmm0;sha256rnds2 %xmm2,%xmm1;movdqu %xmm1,($1);movdqu %xmm2,16($1);xor %eax,%eax;mov %rax,$0",
+                    "=r,r,i,i","memory,rax,xmm0,xmm1,xmm2,xmm3,xmm4,xmm5,xmm6,xmm7",scratch_ptr,14,4);
+                Sha256Hw.check(d);
+            }
+            Sha256Hw.finalize_block(scratch_ptr);
+            done=done+1;
+        }
+    }
+    let out_state=state.clone();
+    for i in range(0,32) {
+        out_state.set_byte(i,scratch.byte_at(400+i));
+    }
+    return move out_state;
+}
+}
+
+// Public entry, unchanged signature (hashlib's dispatch
+// and tests call this); the implementation is the class
+// above so the raw helpers stay private.
+function sha256_hw_compress_blocks(data:String,
+        offset:long long,blocks:long long,
+        state:String):String {
+    return Sha256Hw.compress_blocks(move data,offset,
+        blocks,move state);
+}

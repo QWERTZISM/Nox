@@ -1,0 +1,113 @@
+# `std/nx/decimal.nx`
+
+Import: `import "std/nx/decimal.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 94 top-level, 10 methods.
+
+- `class PyDecimal` — `class PyDecimal {`
+- `struct PyDecimalContext` — `struct PyDecimalContext { prec:long long; rounding:string; }`
+- `function decimal_ROUND_HALF_EVEN` — `function decimal_ROUND_HALF_EVEN():string {return "ROUND_HALF_EVEN";}`
+- `function decimal_ROUND_HALF_UP` — `function decimal_ROUND_HALF_UP():string {return "ROUND_HALF_UP";}`
+- `function decimal_ROUND_HALF_DOWN` — `function decimal_ROUND_HALF_DOWN():string {return "ROUND_HALF_DOWN";}`
+- `function decimal_ROUND_UP` — `function decimal_ROUND_UP():string {return "ROUND_UP";}`
+- `function decimal_ROUND_DOWN` — `function decimal_ROUND_DOWN():string {return "ROUND_DOWN";}`
+- `function decimal_ROUND_CEILING` — `function decimal_ROUND_CEILING():string {return "ROUND_CEILING";}`
+- `function decimal_ROUND_FLOOR` — `function decimal_ROUND_FLOOR():string {return "ROUND_FLOOR";}`
+- `function decimal_ROUND_05UP` — `function decimal_ROUND_05UP():string {return "ROUND_05UP";}`
+- `function pyi_dec_valid_rounding` — `function pyi_dec_valid_rounding(mode:string):bool {`
+- `function decimal_context` — `function decimal_context(prec:long long,rounding:string):Result<PyDecimalContext,int> {`
+- `function decimal_default_context` — `function decimal_default_context():PyDecimalContext {`
+- `function decimal_getcontext` — `function decimal_getcontext():PyDecimalContext {`
+- `function decimal_setcontext` — `function decimal_setcontext(context:PyDecimalContext):Result<long long,int> {`
+- `function pyi_dec_strip_leading` — `function pyi_dec_strip_leading(digits:String):String {`
+- `function pyi_dec_cmp_mag` — `function pyi_dec_cmp_mag(a:string,b:string):long long {`
+- `function pyi_dec_add_mag` — `function pyi_dec_add_mag(a:string,b:string):String {`
+- `function pyi_dec_sub_mag` — `function pyi_dec_sub_mag(a:string,b:string):String {`
+- `function pyi_dec_mul_mag` — `function pyi_dec_mul_mag(a:string,b:string):String {`
+- `function pyi_dec_mul_small` — `function pyi_dec_mul_small(a:string,m:long long):String {`
+- `function pyi_dec_add_small` — `function pyi_dec_add_small(a:string,m:long long):String {`
+- `class PyDecDivMod` — `class PyDecDivMod {`
+- `function pyi_dec_divmod_mag` — `function pyi_dec_divmod_mag(a:string,b:string):PyDecDivMod {`
+- `function pyi_dec_round_exp` — `function pyi_dec_round_exp(sign:long long,digits:String,exponent:long long,target_exp:long long,mode:string,sticky:bool):PyDecimal {`
+- `function pyi_dec_apply_context` — `function pyi_dec_apply_context(sign:long long,digits:String,exponent:long long,context:PyDecimalContext,sticky:bool):PyDecimal {`
+- `function decimal_from_int` — `function decimal_from_int(value:long long):PyDecimal {`
+- `function decimal_zero` — `function decimal_zero():PyDecimal {`
+- `function decimal_one` — `function decimal_one():PyDecimal {`
+- `function decimal_from_string` — `function decimal_from_string(text:string):Result<PyDecimal,int> {`
+- `function decimal_from_double` — `function decimal_from_double(value:double):Result<PyDecimal,int> {`
+- `function decimal_to_string` — `function decimal_to_string(value:PyDecimal):String {`
+- `function decimal_repr` — `function decimal_repr(value:PyDecimal):String {`
+- `function decimal_to_eng_string` — `function decimal_to_eng_string(value:PyDecimal):String {`
+- `function decimal_compare` — `function decimal_compare(a:PyDecimal,b:PyDecimal):long long {`
+- `function decimal_eq` — `function decimal_eq(a:PyDecimal,b:PyDecimal):bool {`
+- `function decimal_ne` — `function decimal_ne(a:PyDecimal,b:PyDecimal):bool {`
+- `function decimal_lt` — `function decimal_lt(a:PyDecimal,b:PyDecimal):bool {`
+- `function decimal_le` — `function decimal_le(a:PyDecimal,b:PyDecimal):bool {`
+- `function decimal_gt` — `function decimal_gt(a:PyDecimal,b:PyDecimal):bool {`
+- `function decimal_ge` — `function decimal_ge(a:PyDecimal,b:PyDecimal):bool {`
+- `function decimal_max_ctx` — `function decimal_max_ctx(a:PyDecimal,b:PyDecimal,context:PyDecimalContext):PyDecimal {`
+- `function decimal_min_ctx` — `function decimal_min_ctx(a:PyDecimal,b:PyDecimal,context:PyDecimalContext):PyDecimal {`
+- `function pyi_dec_addsub` — `function pyi_dec_addsub(a:PyDecimal,b:PyDecimal,subtract:bool,context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_add_ctx` — `function decimal_add_ctx(a:PyDecimal,b:PyDecimal,context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_sub_ctx` — `function decimal_sub_ctx(a:PyDecimal,b:PyDecimal,context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_add` — `function decimal_add(a:PyDecimal,b:PyDecimal):Result<PyDecimal,int> {`
+- `function decimal_sub` — `function decimal_sub(a:PyDecimal,b:PyDecimal):Result<PyDecimal,int> {`
+- `function decimal_mul_ctx` — `function decimal_mul_ctx(a:PyDecimal,b:PyDecimal,context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_mul` — `function decimal_mul(a:PyDecimal,b:PyDecimal):Result<PyDecimal,int> {`
+- `function decimal_div_ctx` — `function decimal_div_ctx(a:PyDecimal,b:PyDecimal,context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_div` — `function decimal_div(a:PyDecimal,b:PyDecimal):Result<PyDecimal,int> {`
+- `function decimal_copy_negate` — `function decimal_copy_negate(a:PyDecimal):PyDecimal {`
+- `function decimal_copy_abs` — `function decimal_copy_abs(a:PyDecimal):PyDecimal {`
+- `function decimal_copy_sign` — `function decimal_copy_sign(a:PyDecimal,b:PyDecimal):PyDecimal {`
+- `function decimal_neg_ctx` — `function decimal_neg_ctx(a:PyDecimal,context:PyDecimalContext):PyDecimal {`
+- `function decimal_abs_ctx` — `function decimal_abs_ctx(a:PyDecimal,context:PyDecimalContext):PyDecimal {`
+- `function decimal_plus_ctx` — `function decimal_plus_ctx(a:PyDecimal,context:PyDecimalContext):PyDecimal {`
+- `function decimal_neg` — `function decimal_neg(a:PyDecimal):PyDecimal {`
+- `function decimal_abs` — `function decimal_abs(a:PyDecimal):PyDecimal {`
+- `function decimal_normalize_ctx` — `function decimal_normalize_ctx(a:PyDecimal,context:PyDecimalContext):PyDecimal {`
+- `function decimal_normalize` — `function decimal_normalize(a:PyDecimal):PyDecimal {`
+- `function decimal_quantize_ctx` — `function decimal_quantize_ctx(a:PyDecimal,target_exp:long long,context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_quantize` — `function decimal_quantize(a:PyDecimal,target_exp:long long):Result<PyDecimal,int> {`
+- `function decimal_quantize_like_ctx` — `function decimal_quantize_like_ctx(a:PyDecimal,template:PyDecimal,context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_to_integral_value_ctx` — `function decimal_to_integral_value_ctx(a:PyDecimal,context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_scaleb` — `function decimal_scaleb(a:PyDecimal,shift:long long):Result<PyDecimal,int> {`
+- `function decimal_to_int` — `function decimal_to_int(a:PyDecimal):Result<long long,int> {`
+- `function decimal_to_double` — `function decimal_to_double(a:PyDecimal):double {`
+- `function decimal_is_finite` — `function decimal_is_finite(a:PyDecimal):bool {return true;}`
+- `function decimal_is_infinite` — `function decimal_is_infinite(a:PyDecimal):bool {return false;}`
+- `function decimal_is_nan` — `function decimal_is_nan(a:PyDecimal):bool {return false;}`
+- `function decimal_is_normal` — `function decimal_is_normal(a:PyDecimal):bool {return !a.is_zero();}`
+- `function decimal_is_subnormal` — `function decimal_is_subnormal(a:PyDecimal):bool {return false;}`
+- `function decimal_compare_total` — `function decimal_compare_total(a:PyDecimal,b:PyDecimal):long long {`
+- `function decimal_to_integral_exact` — `function decimal_to_integral_exact(a:PyDecimal,rounding:string) :Result<PyDecimal,int> {`
+- `function pyi_dec_remainder` — `function pyi_dec_remainder(a:PyDecimal,b:PyDecimal, context:PyDecimalContext,near:bool):Result<PyDecimal,int> {`
+- `function decimal_remainder_ctx` — `function decimal_remainder_ctx(a:PyDecimal,b:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_remainder_near_ctx` — `function decimal_remainder_near_ctx(a:PyDecimal,b:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_fma_ctx` — `function decimal_fma_ctx(a:PyDecimal,b:PyDecimal,c:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_sqrt_ctx` — `function decimal_sqrt_ctx(a:PyDecimal,context:PyDecimalContext) :Result<PyDecimal,int> {`
+- `function decimal_pow_int_ctx` — `function decimal_pow_int_ctx(a:PyDecimal,exponent:long long, context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function pyi_dec_coefficient` — `function pyi_dec_coefficient(a:PyDecimal,prec:long long):String {`
+- `function decimal_rotate_ctx` — `function decimal_rotate_ctx(a:PyDecimal,places:long long, context:PyDecimalContext):PyDecimal {`
+- `function decimal_shift_ctx` — `function decimal_shift_ctx(a:PyDecimal,places:long long, context:PyDecimalContext):PyDecimal {`
+- `function pyi_dec_logical_operand` — `function pyi_dec_logical_operand(a:PyDecimal,prec:long long):bool {`
+- `function pyi_dec_logical` — `function pyi_dec_logical(a:PyDecimal,b:PyDecimal, context:PyDecimalContext,op:long long):Result<PyDecimal,int> {`
+- `function decimal_logical_and_ctx` — `function decimal_logical_and_ctx(a:PyDecimal,b:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_logical_or_ctx` — `function decimal_logical_or_ctx(a:PyDecimal,b:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_logical_xor_ctx` — `function decimal_logical_xor_ctx(a:PyDecimal,b:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_logical_invert_ctx` — `function decimal_logical_invert_ctx(a:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_next_plus_ctx` — `function decimal_next_plus_ctx(a:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_next_minus_ctx` — `function decimal_next_minus_ctx(a:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {`
+- `function decimal_next_toward_ctx` — `function decimal_next_toward_ctx(a:PyDecimal,b:PyDecimal, context:PyDecimalContext):Result<PyDecimal,int> {`
+
+## Methods
+
+- `clone():PyDecimal`
+- `sign():long long`
+- `digits():String`
+- `exponent():long long`
+- `is_zero():bool`
+- `is_signed():bool`
+- `adjusted():long long`
+- `is_integral():bool`
+- `quotient():String`
+- `remainder():String`

@@ -1,0 +1,1198 @@
+// SPDX-License-Identifier: MIT
+// MessagePack encode/decode (item 13 tranche D,
+// Blood msgpack row; clean-room from the MessagePack
+// specification, Blood not executed; std/cbor.nx is
+// the shape template). MsgpackValue is a tagged
+// move-only tree: kind 0 nil, 1 bool, 2 int (i64),
+// 3 uint (u64, for values above i64 max), 4 double,
+// 5 str, 6 bin, 7 array, 8 map, 9 ext. Children are
+// stored as encoded MessagePack bytes concatenated
+// in one blob with an offset table (no
+// self-referential generic fields in the compiler);
+// at()/key_at()/value_at() decode on access and
+// return fresh values.
+//
+// Encoding is canonical smallest-form: positive ints
+// use fixint/uint8/16/32/64 by magnitude, negative
+// ints fixint/int8/16/32/64, str/bin/array/map/ext
+// use the smallest header that fits. Decoding
+// accepts every spec form including non-canonical
+// widths (a uint8 holding 5 decodes to 5 and
+// re-encodes as fixint); the reserved marker 0xc1
+// is err 2. Floats: from_double encodes float64
+// (0xcb), from_float32 encodes float32 (0xca) and a
+// decoded float32 re-encodes as float32, so width
+// round-trips; NaN payloads ride through the bit
+// pattern. Str payloads are validated as strict
+// UTF-8 on decode and by from_text_checked (err 6);
+// plain from_text trusts the caller, like CBOR.
+// Ext values carry a signed type byte (-128..127);
+// the timestamp extension (-1) has dedicated
+// constructors/accessors covering the 32/64/96-bit
+// forms, choosing the smallest that fits. Map order
+// is insertion order; put() replaces an existing
+// equal key (by canonical encoding). encode_sorted()
+// additionally sorts map entries by encoded key
+// bytes at every level, for deterministic output.
+//
+// Limits, labelled: input capped at
+// msgpack_max_input() bytes, nesting at
+// msgpack_max_depth() (128) containers, and every
+// declared length/count is checked against the
+// bytes actually remaining before allocating, so a
+// hostile header cannot force a huge allocation.
+// Errors are must-use Result err codes: 1 truncated
+// or invalid, 2 reserved marker 0xc1, 3 trailing
+// bytes after the top-level value, 4 depth over
+// cap, 5 length/count over cap or remaining bytes,
+// 6 invalid UTF-8 in str, 7 type mismatch in an
+// as_* accessor or append/put on the wrong kind,
+// 8 ext type or timestamp field out of range.
+// Remainder, labelled: no streaming/incremental
+// decoder (MsgpackDecoder walks a whole buffer and
+// can parse concatenated values one by one), no
+// schema/typed derive codec, and describe() is a
+// diagnostic rendering, not JSON (floats render as
+// bit patterns). Not thread-safe to share a decoder.
+import "string.nx";
+import "outcome.nx";
+import "vector.nx";
+
+function msgpack_max_input():long long {return 16777216;}
+function msgpack_max_depth():long long {return 128;}
+function msgpack_kind_nil():long long {return 0;}
+function msgpack_kind_bool():long long {return 1;}
+function msgpack_kind_int():long long {return 2;}
+function msgpack_kind_uint():long long {return 3;}
+function msgpack_kind_double():long long {return 4;}
+function msgpack_kind_str():long long {return 5;}
+function msgpack_kind_bin():long long {return 6;}
+function msgpack_kind_array():long long {return 7;}
+function msgpack_kind_map():long long {return 8;}
+function msgpack_kind_ext():long long {return 9;}
+
+union MsgpackDoubleBits { uv:uint64_t; dv:double; }
+union MsgpackFloatBits { uv:uint32_t; fv:float; }
+union MsgpackIntBits {
+    sv:long long; uv:unsigned long long;
+}
+function msgpacki_double_bits(v:double)
+        :unsigned long long {
+    let word=MsgpackDoubleBits(0);
+    let out:unsigned long long=0;
+    unsafe {word.dv=v;out=word.uv;}
+    return out;
+}
+function msgpacki_bits_double(u:unsigned long long)
+        :double {
+    let word=MsgpackDoubleBits(0);
+    let out:double=0.0;
+    unsafe {word.uv=u;out=word.dv;}
+    return out;
+}
+function msgpacki_float_bits(v:double)
+        :unsigned long long {
+    let word=MsgpackFloatBits(0);
+    let out:unsigned long long=0;
+    unsafe {word.fv=(float)v;out=(unsigned long long)word.uv;}
+    return out;
+}
+function msgpacki_bits_float(u:unsigned long long)
+        :double {
+    let word=MsgpackFloatBits(0);
+    let out:double=0.0;
+    unsafe {word.uv=(unsigned int)u;out=(double)word.fv;}
+    return out;
+}
+function msgpacki_int_bits(v:long long)
+        :unsigned long long {
+    let word=MsgpackIntBits(0);
+    let out:unsigned long long=0;
+    unsafe {word.sv=v;out=word.uv;}
+    return out;
+}
+function msgpacki_bits_int(u:unsigned long long)
+        :long long {
+    let word=MsgpackIntBits(0);
+    let out:long long=0;
+    unsafe {word.uv=u;out=word.sv;}
+    return out;
+}
+// Append value as n big-endian bytes.
+function msgpacki_append_be(out:String,
+        value:unsigned long long,n:long long):String {
+    for j in range(0,n) {
+        let shift=(n-1-j)*8;
+        out.append_byte((unsigned char)(
+            (value>>(unsigned long long)shift)%256));
+    }
+    return move out;
+}
+function msgpacki_valid_utf8(data:String):bool {
+    let n=data.length();
+    let i:long long=0;
+    while i<n {
+        let b=(long long)data.byte_at(i);
+        if b<128 {i=i+1;continue;}
+        let need:long long=0;
+        let cp:long long=0;
+        let min_cp:long long=0;
+        if b>=194 && b<=223 {
+            need=1;cp=b-192;min_cp=128;
+        }
+        if b>=224 && b<=239 {
+            need=2;cp=b-224;min_cp=2048;
+        }
+        if b>=240 && b<=244 {
+            need=3;cp=b-240;min_cp=65536;
+        }
+        if need==0 {return false;}
+        if i+need>=n {return false;}
+        for j in range(1,need+1) {
+            let c=(long long)data.byte_at(i+j);
+            if c<128 || c>191 {return false;}
+            cp=cp*64+(c-128);
+        }
+        if cp<min_cp || cp>1114111 {return false;}
+        if cp>=55296 && cp<=57343 {return false;}
+        i=i+need+1;
+    }
+    return true;
+}
+
+class MsgpackTimestamp {
+    public let seconds:long long;
+    public let nanos:long long;
+    public constructor(seconds:long long, nanos:long long) {
+        self.seconds=seconds;
+        self.nanos=nanos;
+    }
+}
+
+class MsgpackValue {
+    public let kind:long long;
+    public let bool_value:bool;
+    public let int_value:long long;
+    public let uint_value:unsigned long long;
+    public let double_value:double;
+    public let float32:bool;
+    public let ext_type:long long;
+    private let payload:String;
+    private let items_blob:String;
+    private let item_offsets:Vector<long long>;
+    private let keys_blob:String;
+    private let key_offsets:Vector<long long>;
+    public constructor(k:long long) {
+        self.kind=k;
+        self.bool_value=false;
+        self.int_value=0;
+        self.uint_value=0;
+        self.double_value=0.0;
+        self.float32=false;
+        self.ext_type=0;
+        self.payload=String();
+        self.items_blob=String();
+        self.item_offsets=Vector<long long>();
+        self.keys_blob=String();
+        self.key_offsets=Vector<long long>();
+    }
+    private const function item_count():long long {
+        return self.item_offsets.length();
+    }
+    private const function key_count():long long {
+        return self.key_offsets.length();
+    }
+    private const function item_clone_at(i:long long)
+            :String {
+        let start=self.item_offsets.at(i);
+        let end=self.items_blob.length();
+        if i+1<self.item_offsets.length() {
+            end=self.item_offsets.at(i+1);
+        }
+        return self.items_blob.substring(start,end);
+    }
+    private const function key_clone_at(i:long long)
+            :String {
+        let start=self.key_offsets.at(i);
+        let end=self.keys_blob.length();
+        if i+1<self.key_offsets.length() {
+            end=self.key_offsets.at(i+1);
+        }
+        return self.keys_blob.substring(start,end);
+    }
+    private function push_item(encoded:String):void {
+        self.item_offsets.push(self.items_blob.length());
+        self.items_blob.append_owned(move encoded);
+    }
+    private function push_key(encoded:String):void {
+        self.key_offsets.push(self.keys_blob.length());
+        self.keys_blob.append_owned(move encoded);
+    }
+    private function replace_item(i:long long, encoded:String):void {
+        let start=self.item_offsets.at(i);
+        let end=self.items_blob.length();
+        if i+1<self.item_offsets.length() {
+            end=self.item_offsets.at(i+1);
+        }
+        let delta=encoded.length()-(end-start);
+        let rebuilt=self.items_blob.substring(0,start);
+        rebuilt.append_owned(move encoded);
+        rebuilt.append_owned(self.items_blob.substring(
+            end,self.items_blob.length()));
+        self.items_blob.clear();
+        self.items_blob.append_owned(move rebuilt);
+        for j in range(i+1,self.item_offsets.length()) {
+            self.item_offsets.set(j, self.item_offsets.at(j)+delta);
+        }
+    }
+
+    // ---- constructors ----
+    public static function nil_value():MsgpackValue {
+        return MsgpackValue(0); }
+    public static function from_bool(v:bool)
+            :MsgpackValue {
+        let out=MsgpackValue(1);
+        out.bool_value=v;
+        return move out;
+    }
+    public static function from_int(v:long long)
+            :MsgpackValue {
+        let out=MsgpackValue(2);
+        out.int_value=v;
+        return move out;
+    }
+    public static function from_uint( v:unsigned long long):MsgpackValue {
+        // Values that fit i64 stay uint kind; encode
+        // is the same smallest form either way.
+        let out=MsgpackValue(3);
+        out.uint_value=v;
+        return move out;
+    }
+    public static function from_double(v:double)
+            :MsgpackValue {
+        let out=MsgpackValue(4);
+        out.double_value=v;
+        return move out;
+    }
+    public static function from_float32(v:double)
+            :MsgpackValue {
+        let out=MsgpackValue(4);
+        out.double_value=msgpacki_bits_float( msgpacki_float_bits(v));
+        out.float32=true;
+        return move out;
+    }
+    // Caller-trusted UTF-8 (see header).
+    public static function from_text(v:String)
+            :MsgpackValue {
+        let out=MsgpackValue(5);
+        out.payload.append_owned(move v);
+        return move out;
+    }
+    public static function from_text_checked(v:String)
+            :Result<MsgpackValue,int> {
+        if !msgpacki_valid_utf8(v.clone()) {
+            return Result<MsgpackValue,int>.err(6);
+        }
+        return Result<MsgpackValue,int>.ok( MsgpackValue.from_text(move v));
+    }
+    public static function from_bytes(v:String)
+            :MsgpackValue {
+        let out=MsgpackValue(6);
+        out.payload.append_owned(move v);
+        return move out;
+    }
+    public static function array_value():MsgpackValue {
+        return MsgpackValue(7);
+    }
+    public static function map_value():MsgpackValue {
+        return MsgpackValue(8);
+    }
+    public static function from_ext(ext_type:long long, payload:String)
+            :Result<MsgpackValue,int> {
+        if ext_type<0-128 || ext_type>127 {
+            return Result<MsgpackValue,int>.err(8);
+        }
+        let out=MsgpackValue(9);
+        out.ext_type=ext_type;
+        out.payload.append_owned(move payload);
+        return Result<MsgpackValue,int>.ok(move out);
+    }
+    // Timestamp ext (-1), smallest form that fits:
+    // 32-bit (nanos 0, seconds u32), 64-bit (30-bit
+    // nanos, 34-bit seconds), else 96-bit (i64
+    // seconds). Nanos must be 0..999999999.
+    public static function timestamp(seconds:long long, nanos:long long)
+            :Result<MsgpackValue,int> {
+        if nanos<0 || nanos>999999999 {
+            return Result<MsgpackValue,int>.err(8);
+        }
+        let payload=String();
+        if nanos==0 && seconds>=0
+                && seconds<=4294967295 {
+            payload.append_owned(msgpacki_append_be(
+                String(),(unsigned long long)seconds,4));
+        } else {
+            if seconds>=0 && seconds<17179869184 {
+                let word=(unsigned long long)nanos
+                    *17179869184
+                    +(unsigned long long)seconds;
+                payload.append_owned(msgpacki_append_be(String(),word,8));
+            } else {
+                payload.append_owned(msgpacki_append_be(String(),
+                        (unsigned long long)nanos,4));
+                payload.append_owned(msgpacki_append_be(String(),
+                        msgpacki_int_bits(seconds),8));
+            }
+        }
+        return MsgpackValue.from_ext(0-1,move payload);
+    }
+
+    // ---- accessors ----
+    public const function is_nil():bool {
+        return self.kind==0; }
+    public const function length():long long {
+        if self.kind==7 || self.kind==8 {
+            return self.item_count();
+        }
+        if self.kind==5 || self.kind==6
+                || self.kind==9 {
+            return self.payload.length();
+        }
+        return 0;
+    }
+    public const function as_bool():Result<bool,int> {
+        if self.kind!=1 {
+            return Result<bool,int>.err(7);
+        }
+        return Result<bool,int>.ok(self.bool_value);
+    }
+    public const function as_int()
+            :Result<long long,int> {
+        if self.kind==2 {
+            return Result<long long,int>.ok( self.int_value);
+        }
+        if self.kind==3
+                && self.uint_value<=9223372036854775807 {
+            return Result<long long,int>.ok( (long long)self.uint_value);
+        }
+        return Result<long long,int>.err(7);
+    }
+    public const function as_uint()
+            :Result<unsigned long long,int> {
+        if self.kind==3 {
+            return Result<unsigned long long,int>.ok( self.uint_value);
+        }
+        if self.kind==2 && self.int_value>=0 {
+            return Result<unsigned long long,int>.ok(
+                (unsigned long long)self.int_value);
+        }
+        return Result<unsigned long long,int>.err(7);
+    }
+    public const function as_double()
+            :Result<double,int> {
+        if self.kind==4 {
+            return Result<double,int>.ok( self.double_value);
+        }
+        if self.kind==2 {
+            return Result<double,int>.ok( (double)self.int_value);
+        }
+        if self.kind==3 {
+            return Result<double,int>.ok( (double)self.uint_value);
+        }
+        return Result<double,int>.err(7);
+    }
+    public const function as_text()
+            :Result<String,int> {
+        if self.kind!=5 {
+            return Result<String,int>.err(7);
+        }
+        return Result<String,int>.ok( self.payload.clone());
+    }
+    public const function as_bytes()
+            :Result<String,int> {
+        if self.kind!=6 && self.kind!=9 {
+            return Result<String,int>.err(7);
+        }
+        return Result<String,int>.ok( self.payload.clone());
+    }
+    public const function as_timestamp()
+            :Result<MsgpackTimestamp,int> {
+        if self.kind!=9 || self.ext_type!=0-1 {
+            return Result<MsgpackTimestamp,int>.err(7);
+        }
+        let n=self.payload.length();
+        if n==4 {
+            let sec:unsigned long long=0;
+            for i in range(0,4) {
+                sec=sec*256+(unsigned long long)
+                    self.payload.byte_at(i);
+            }
+            return Result<MsgpackTimestamp,int>.ok(
+                MsgpackTimestamp((long long)sec,0));
+        }
+        if n==8 {
+            let word:unsigned long long=0;
+            for i in range(0,8) {
+                word=word*256+(unsigned long long)
+                    self.payload.byte_at(i);
+            }
+            let nanos=(long long)(word/17179869184);
+            let sec=(long long)(word%17179869184);
+            if nanos>999999999 {
+                return Result<MsgpackTimestamp,int> .err(8);
+            }
+            return Result<MsgpackTimestamp,int>.ok(
+                MsgpackTimestamp(sec,nanos));
+        }
+        if n==12 {
+            let nanos_u:unsigned long long=0;
+            for i in range(0,4) {
+                nanos_u=nanos_u*256
+                    +(unsigned long long)
+                    self.payload.byte_at(i);
+            }
+            if nanos_u>999999999 {
+                return Result<MsgpackTimestamp,int> .err(8);
+            }
+            let sec_u:unsigned long long=0;
+            for i in range(4,12) {
+                sec_u=sec_u*256+(unsigned long long)
+                    self.payload.byte_at(i);
+            }
+            return Result<MsgpackTimestamp,int>.ok( MsgpackTimestamp(
+                    msgpacki_bits_int(sec_u), (long long)nanos_u));
+        }
+        return Result<MsgpackTimestamp,int>.err(8);
+    }
+
+    // ---- building ----
+    // False (value dropped) when not an array.
+    public function append(value:MsgpackValue):bool {
+        if self.kind!=7 {return false;}
+        self.push_item(value.encode());
+        return true;
+    }
+    // False when not a map. Equal keys replace.
+    public function put(key:MsgpackValue, value:MsgpackValue):bool {
+        if self.kind!=8 {return false;}
+        let encoded_key=key.encode();
+        for i in range(0,self.key_count()) {
+            let existing=self.key_clone_at(i);
+            if existing.equals_owned( encoded_key.clone()) {
+                self.replace_item(i,value.encode());
+                return true;
+            }
+        }
+        self.push_key(move encoded_key);
+        self.push_item(value.encode());
+        return true;
+    }
+    // Insert without dedup (wire maps may carry
+    // duplicate keys; get() finds the first).
+    public function put_raw(key:MsgpackValue, value:MsgpackValue):bool {
+        if self.kind!=8 {return false;}
+        self.push_key(key.encode());
+        self.push_item(value.encode());
+        return true;
+    }
+    public function put_text(key:String, value:MsgpackValue):bool {
+        return self.put( MsgpackValue.from_text(move key), move value);
+    }
+    public function at(index:long long)
+            :Option<MsgpackValue> {
+        if self.kind!=7 {return none<MsgpackValue>();}
+        return self.value_at(index);
+    }
+    public function value_at(index:long long)
+            :Option<MsgpackValue> {
+        if self.kind!=7 && self.kind!=8 {
+            return none<MsgpackValue>();
+        }
+        let idx=index;
+        if idx<0 {idx=idx+self.item_count();}
+        if idx<0 || idx>=self.item_count() {
+            return none<MsgpackValue>();
+        }
+        let parsed=msgpack_decode( self.item_clone_at(idx));
+        if parsed.is_err() {
+            return none<MsgpackValue>();
+        }
+        return some<MsgpackValue>(parsed.take());
+    }
+    public function key_at(index:long long)
+            :Option<MsgpackValue> {
+        if self.kind!=8 {return none<MsgpackValue>();}
+        let idx=index;
+        if idx<0 {idx=idx+self.key_count();}
+        if idx<0 || idx>=self.key_count() {
+            return none<MsgpackValue>();
+        }
+        let parsed=msgpack_decode( self.key_clone_at(idx));
+        if parsed.is_err() {
+            return none<MsgpackValue>();
+        }
+        return some<MsgpackValue>(parsed.take());
+    }
+    public function get(key:MsgpackValue)
+            :Option<MsgpackValue> {
+        if self.kind!=8 {return none<MsgpackValue>();}
+        let encoded_key=key.encode();
+        for i in range(0,self.key_count()) {
+            let existing=self.key_clone_at(i);
+            if existing.equals_owned( encoded_key.clone()) {
+                return self.value_at(i);
+            }
+        }
+        return none<MsgpackValue>();
+    }
+    public function get_text(key:string)
+            :Option<MsgpackValue> {
+        return self.get(MsgpackValue.from_text( String.from(key)));
+    }
+    public function clone():MsgpackValue {
+        let out=MsgpackValue(self.kind);
+        out.bool_value=self.bool_value;
+        out.int_value=self.int_value;
+        out.uint_value=self.uint_value;
+        out.double_value=self.double_value;
+        out.float32=self.float32;
+        out.ext_type=self.ext_type;
+        out.payload.append_owned(self.payload.clone());
+        out.items_blob.append_owned( self.items_blob.clone());
+        for i in range(0,self.item_offsets.length()) {
+            out.item_offsets.push( self.item_offsets.at(i));
+        }
+        out.keys_blob.append_owned( self.keys_blob.clone());
+        for i in range(0,self.key_offsets.length()) {
+            out.key_offsets.push( self.key_offsets.at(i));
+        }
+        return move out;
+    }
+
+    // ---- encoding ----
+    public function encode():String {
+        return self.encode_inner(false);
+    }
+    public function encode_sorted():String {
+        return self.encode_inner(true);
+    }
+    private function encode_inner(sorted:bool):String {
+        let out=String();
+        if self.kind==0 {
+            out.append_byte((unsigned char)192);
+            return move out;
+        }
+        if self.kind==1 {
+            if self.bool_value {
+                out.append_byte((unsigned char)195);
+            } else {
+                out.append_byte((unsigned char)194);
+            }
+            return move out;
+        }
+        if self.kind==2 {
+            return self.encode_int(move out);
+        }
+        if self.kind==3 {
+            return self.encode_uint(move out, self.uint_value);
+        }
+        if self.kind==4 {
+            if self.float32 {
+                out.append_byte((unsigned char)202);
+                out.append_owned(msgpacki_append_be( String(),
+                    msgpacki_float_bits( self.double_value),4));
+            } else {
+                out.append_byte((unsigned char)203);
+                out.append_owned(msgpacki_append_be( String(),
+                    msgpacki_double_bits( self.double_value),8));
+            }
+            return move out;
+        }
+        if self.kind==5 {
+            let n=self.payload.length();
+            if n<32 {
+                out.append_byte( (unsigned char)(160+n));
+            } else {
+                if n<256 {
+                    out.append_byte((unsigned char)217);
+                    out.append_owned(msgpacki_append_be(String(),
+                            (unsigned long long)n,1));
+                } else {
+                    if n<65536 {
+                        out.append_byte( (unsigned char)218);
+                        out.append_owned(msgpacki_append_be(String(),
+                                (unsigned long long)n,2));
+                    } else {
+                        out.append_byte( (unsigned char)219);
+                        out.append_owned(msgpacki_append_be(String(),
+                                (unsigned long long)n,4));
+                    }
+                }
+            }
+            out.append_owned(self.payload.clone());
+            return move out;
+        }
+        if self.kind==6 {
+            let n=self.payload.length();
+            if n<256 {
+                out.append_byte((unsigned char)196);
+                out.append_owned(msgpacki_append_be(
+                    String(),(unsigned long long)n,1));
+            } else {
+                if n<65536 {
+                    out.append_byte((unsigned char)197);
+                    out.append_owned(msgpacki_append_be(String(),
+                            (unsigned long long)n,2));
+                } else {
+                    out.append_byte((unsigned char)198);
+                    out.append_owned(msgpacki_append_be(String(),
+                            (unsigned long long)n,4));
+                }
+            }
+            out.append_owned(self.payload.clone());
+            return move out;
+        }
+        if self.kind==7 {
+            let n=self.item_count();
+            if n<16 {
+                out.append_byte( (unsigned char)(144+n));
+            } else {
+                if n<65536 {
+                    out.append_byte((unsigned char)220);
+                    out.append_owned(msgpacki_append_be(String(),
+                            (unsigned long long)n,2));
+                } else {
+                    out.append_byte((unsigned char)221);
+                    out.append_owned(msgpacki_append_be(String(),
+                            (unsigned long long)n,4));
+                }
+            }
+            if sorted {
+                for i in range(0,n) {
+                    let child_r=msgpack_decode( self.item_clone_at(i));
+                    let child=child_r.take();
+                    out.append_owned( child.encode_inner(true));
+                }
+            } else {
+                out.append_owned( self.items_blob.clone());
+            }
+            return move out;
+        }
+        if self.kind==8 {
+            let n=self.key_count();
+            if n<16 {
+                out.append_byte( (unsigned char)(128+n));
+            } else {
+                if n<65536 {
+                    out.append_byte((unsigned char)222);
+                    out.append_owned(msgpacki_append_be(String(),
+                            (unsigned long long)n,2));
+                } else {
+                    out.append_byte((unsigned char)223);
+                    out.append_owned(msgpacki_append_be(String(),
+                            (unsigned long long)n,4));
+                }
+            }
+            let order=Vector<long long>();
+            for i in range(0,n) {order.push(i);}
+            if sorted {
+                // Insertion sort by encoded key bytes.
+                for i in range(1,n) {
+                    let j=i;
+                    while j>0 && self.key_less( order.at(j),order.at(j-1)) {
+                        let tmp=order.at(j);
+                        order.set(j,order.at(j-1));
+                        order.set(j-1,tmp);
+                        j=j-1;
+                    }
+                }
+            }
+            for oi in range(0,n) {
+                let i=order.at(oi);
+                if sorted {
+                    let kr=msgpack_decode( self.key_clone_at(i));
+                    let k=kr.take();
+                    out.append_owned( k.encode_inner(true));
+                    let vr=msgpack_decode( self.item_clone_at(i));
+                    let v=vr.take();
+                    out.append_owned( v.encode_inner(true));
+                } else {
+                    out.append_owned( self.key_clone_at(i));
+                    out.append_owned( self.item_clone_at(i));
+                }
+            }
+            return move out;
+        }
+        // Ext.
+        let n=self.payload.length();
+        let type_value=self.ext_type;
+        if type_value<0 {type_value=type_value+256;}
+        let type_byte=(unsigned char)type_value;
+        let fixext:long long=0-1;
+        if n==1 {fixext=212;}
+        if n==2 {fixext=213;}
+        if n==4 {fixext=214;}
+        if n==8 {fixext=215;}
+        if n==16 {fixext=216;}
+        if fixext>=0 {
+            out.append_byte((unsigned char)fixext);
+        } else {
+            if n<256 {
+                out.append_byte((unsigned char)199);
+                out.append_owned(msgpacki_append_be(
+                    String(),(unsigned long long)n,1));
+            } else {
+                if n<65536 {
+                    out.append_byte((unsigned char)200);
+                    out.append_owned(msgpacki_append_be(String(),
+                            (unsigned long long)n,2));
+                } else {
+                    out.append_byte((unsigned char)201);
+                    out.append_owned(msgpacki_append_be(String(),
+                            (unsigned long long)n,4));
+                }
+            }
+        }
+        out.append_byte(type_byte);
+        out.append_owned(self.payload.clone());
+        return move out;
+    }
+    // Encoded key i sorts before encoded key j.
+    private const function key_less(i:long long, j:long long):bool {
+        let a=self.key_clone_at(i);
+        let b=self.key_clone_at(j);
+        let n=a.length();
+        if b.length()<n {n=b.length();}
+        for k in range(0,n) {
+            let x=(long long)a.byte_at(k);
+            let y=(long long)b.byte_at(k);
+            if x!=y {return x<y;}
+        }
+        return a.length()<b.length();
+    }
+    private function encode_uint(out:String,
+            value:unsigned long long):String {
+        if value<128 {
+            out.append_byte((unsigned char)value);
+            return move out;
+        }
+        if value<256 {
+            out.append_byte((unsigned char)204);
+            out.append_owned(msgpacki_append_be( String(),value,1));
+            return move out;
+        }
+        if value<65536 {
+            out.append_byte((unsigned char)205);
+            out.append_owned(msgpacki_append_be( String(),value,2));
+            return move out;
+        }
+        if value<4294967296 {
+            out.append_byte((unsigned char)206);
+            out.append_owned(msgpacki_append_be( String(),value,4));
+            return move out;
+        }
+        out.append_byte((unsigned char)207);
+        out.append_owned(msgpacki_append_be( String(),value,8));
+        return move out;
+    }
+    private function encode_int(out:String):String {
+        let v=self.int_value;
+        if v>=0 {
+            return self.encode_uint(move out, (unsigned long long)v);
+        }
+        if v>=0-32 {
+            out.append_byte( (unsigned char)(256+v));
+            return move out;
+        }
+        if v>=0-128 {
+            out.append_byte((unsigned char)208);
+            out.append_owned(msgpacki_append_be(
+                String(),msgpacki_int_bits(v),1));
+            return move out;
+        }
+        if v>=0-32768 {
+            out.append_byte((unsigned char)209);
+            out.append_owned(msgpacki_append_be(
+                String(),msgpacki_int_bits(v),2));
+            return move out;
+        }
+        if v>=0-2147483648 {
+            out.append_byte((unsigned char)210);
+            out.append_owned(msgpacki_append_be(
+                String(),msgpacki_int_bits(v),4));
+            return move out;
+        }
+        out.append_byte((unsigned char)211);
+        out.append_owned(msgpacki_append_be(
+            String(),msgpacki_int_bits(v),8));
+        return move out;
+    }
+    // Diagnostic rendering (not JSON; see header).
+    public function describe():String {
+        let out=String();
+        if self.kind==0 {out.append("nil");}
+        if self.kind==1 {
+            if self.bool_value {out.append("true");}
+            if !self.bool_value {out.append("false");}
+        }
+        if self.kind==2 {
+            out.append_i64(self.int_value);
+        }
+        if self.kind==3 {
+            out.append_u64(self.uint_value);
+        }
+        if self.kind==4 {
+            if self.float32 {out.append("f32:");}
+            if !self.float32 {out.append("f64:");}
+            out.append_u64(msgpacki_double_bits( self.double_value));
+        }
+        if self.kind==5 {
+            out.append("\"");
+            out.append_owned(self.payload.clone());
+            out.append("\"");
+        }
+        if self.kind==6 {
+            out.append("bin:");
+            out.append_i64(self.payload.length());
+        }
+        if self.kind==7 {
+            out.append("[");
+            for i in range(0,self.item_count()) {
+                if i>0 {out.append(",");}
+                let child_opt=self.value_at(i);
+                let child=child_opt.take();
+                out.append_owned(child.describe());
+            }
+            out.append("]");
+        }
+        if self.kind==8 {
+            out.append("{");
+            for i in range(0,self.key_count()) {
+                if i>0 {out.append(",");}
+                let k_opt=self.key_at(i);
+                let k=k_opt.take();
+                out.append_owned(k.describe());
+                out.append(":");
+                let v_opt=self.value_at(i);
+                let v=v_opt.take();
+                out.append_owned(v.describe());
+            }
+            out.append("}");
+        }
+        if self.kind==9 {
+            out.append("ext");
+            out.append_i64(self.ext_type);
+            out.append(":");
+            out.append_i64(self.payload.length());
+        }
+        return move out;
+    }
+}
+
+// Whole-buffer decoder; parse_value can be called
+// repeatedly for concatenated values.
+class MsgpackDecoder {
+    private let data:String;
+    private let pos:long long;
+    public constructor(data:String) {
+        self.data=move data;
+        self.pos=0;
+    }
+    public const function position():long long {
+        return self.pos;
+    }
+    public const function remaining():long long {
+        return self.data.length()-self.pos;
+    }
+    public const function at_end():bool {
+        return self.pos>=self.data.length();
+    }
+    private function read_byte()
+            :Result<long long,int> {
+        if self.pos>=self.data.length() {
+            return Result<long long,int>.err(1);
+        }
+        let b=(long long)self.data.byte_at(self.pos);
+        self.pos=self.pos+1;
+        return Result<long long,int>.ok(b);
+    }
+    private function read_be(n:long long)
+            :Result<unsigned long long,int> {
+        if self.remaining()<n {
+            return Result<unsigned long long,int>.err(1);
+        }
+        let value:unsigned long long=0;
+        for i in range(0,n) {
+            value=value*256+(unsigned long long)
+                self.data.byte_at(self.pos);
+            self.pos=self.pos+1;
+        }
+        return Result<unsigned long long,int>.ok(value);
+    }
+    private function read_bytes(n:long long)
+            :Result<String,int> {
+        if n<0 || n>self.remaining() {
+            return Result<String,int>.err(5);
+        }
+        let out=self.data.substring(self.pos, self.pos+n);
+        self.pos=self.pos+n;
+        return Result<String,int>.ok(move out);
+    }
+    public function parse_value()
+            :Result<MsgpackValue,int> {
+        if self.data.length()>msgpack_max_input() {
+            return Result<MsgpackValue,int>.err(5);
+        }
+        return self.parse_inner(0);
+    }
+    private function parse_inner(depth:long long)
+            :Result<MsgpackValue,int> {
+        let marker_r=self.read_byte();
+        if marker_r.is_err() {
+            return Result<MsgpackValue,int>.err( marker_r.unwrap_err());
+        }
+        let marker=marker_r.unwrap();
+        if marker<128 {
+            return Result<MsgpackValue,int>.ok(
+                MsgpackValue.from_int(marker));
+        }
+        if marker>=224 {
+            return Result<MsgpackValue,int>.ok(
+                MsgpackValue.from_int(marker-256));
+        }
+        if marker>=128 && marker<144 {
+            return self.parse_map(marker-128,depth);
+        }
+        if marker>=144 && marker<160 {
+            return self.parse_array(marker-144,depth);
+        }
+        if marker>=160 && marker<192 {
+            return self.parse_str(marker-160);
+        }
+        if marker==192 {
+            return Result<MsgpackValue,int>.ok( MsgpackValue.nil_value());
+        }
+        if marker==193 {
+            return Result<MsgpackValue,int>.err(2);
+        }
+        if marker==194 || marker==195 {
+            return Result<MsgpackValue,int>.ok(
+                MsgpackValue.from_bool(marker==195));
+        }
+        if marker>=196 && marker<=198 {
+            let widths=Vector<long long>();
+            widths.push(1);widths.push(2);
+            widths.push(4);
+            let n_r=self.read_be(widths.at(marker-196));
+            if n_r.is_err() {
+                return Result<MsgpackValue,int>.err( n_r.unwrap_err());
+            }
+            let n=n_r.unwrap();
+            if n>(unsigned long long)self.remaining() {
+                return Result<MsgpackValue,int>.err(5);
+            }
+            let payload_r=self.read_bytes((long long)n);
+            if payload_r.is_err() {
+                return Result<MsgpackValue,int>.err(
+                    payload_r.unwrap_err());
+            }
+            return Result<MsgpackValue,int>.ok( MsgpackValue.from_bytes(
+                    payload_r.take()));
+        }
+        if marker>=199 && marker<=201 {
+            let widths=Vector<long long>();
+            widths.push(1);widths.push(2);
+            widths.push(4);
+            let n_r=self.read_be(widths.at(marker-199));
+            if n_r.is_err() {
+                return Result<MsgpackValue,int>.err( n_r.unwrap_err());
+            }
+            let n=n_r.unwrap();
+            return self.parse_ext_payload(n);
+        }
+        if marker==202 {
+            let bits_r=self.read_be(4);
+            if bits_r.is_err() {
+                return Result<MsgpackValue,int>.err( bits_r.unwrap_err());
+            }
+            let out=MsgpackValue(4);
+            out.double_value=msgpacki_bits_float( bits_r.unwrap());
+            out.float32=true;
+            return Result<MsgpackValue,int>.ok(move out);
+        }
+        if marker==203 {
+            let bits_r=self.read_be(8);
+            if bits_r.is_err() {
+                return Result<MsgpackValue,int>.err( bits_r.unwrap_err());
+            }
+            return Result<MsgpackValue,int>.ok( MsgpackValue.from_double(
+                    msgpacki_bits_double( bits_r.unwrap())));
+        }
+        if marker>=204 && marker<=207 {
+            let widths=Vector<long long>();
+            widths.push(1);widths.push(2);
+            widths.push(4);widths.push(8);
+            let bits_r=self.read_be( widths.at(marker-204));
+            if bits_r.is_err() {
+                return Result<MsgpackValue,int>.err( bits_r.unwrap_err());
+            }
+            let num=bits_r.unwrap();
+            if num<=9223372036854775807 {
+                return Result<MsgpackValue,int>.ok( MsgpackValue.from_int(
+                        (long long)num));
+            }
+            return Result<MsgpackValue,int>.ok(
+                MsgpackValue.from_uint(num));
+        }
+        if marker>=208 && marker<=211 {
+            let widths=Vector<long long>();
+            widths.push(1);widths.push(2);
+            widths.push(4);widths.push(8);
+            let width=widths.at(marker-208);
+            let bits_r=self.read_be(width);
+            if bits_r.is_err() {
+                return Result<MsgpackValue,int>.err( bits_r.unwrap_err());
+            }
+            let raw=bits_r.unwrap();
+            // Sign-extend to 64 raw.
+            let num=msgpacki_bits_int(raw);
+            if width==1 && raw>=128 {
+                num=(long long)raw-256;
+            }
+            if width==2 && raw>=32768 {
+                num=(long long)raw-65536;
+            }
+            if width==4 && raw>=2147483648 {
+                num=(long long)raw-4294967296;
+            }
+            return Result<MsgpackValue,int>.ok( MsgpackValue.from_int(num));
+        }
+        if marker>=212 && marker<=216 {
+            let sizes=Vector<long long>();
+            sizes.push(1);sizes.push(2);sizes.push(4);
+            sizes.push(8);sizes.push(16);
+            return self.parse_ext_payload( (unsigned long long)
+                sizes.at(marker-212));
+        }
+        if marker>=217 && marker<=219 {
+            let widths=Vector<long long>();
+            widths.push(1);widths.push(2);
+            widths.push(4);
+            let n_r=self.read_be(widths.at(marker-217));
+            if n_r.is_err() {
+                return Result<MsgpackValue,int>.err( n_r.unwrap_err());
+            }
+            let n=n_r.unwrap();
+            if n>(unsigned long long)self.remaining() {
+                return Result<MsgpackValue,int>.err(5);
+            }
+            return self.parse_str((long long)n);
+        }
+        if marker==220 || marker==221 {
+            let n_r=self.read_be((marker-219)*2);
+            if n_r.is_err() {
+                return Result<MsgpackValue,int>.err( n_r.unwrap_err());
+            }
+            let n=n_r.unwrap();
+            if n>(unsigned long long)self.remaining() {
+                return Result<MsgpackValue,int>.err(5);
+            }
+            return self.parse_array((long long)n,depth);
+        }
+        if marker==222 || marker==223 {
+            let n_r=self.read_be((marker-221)*2);
+            if n_r.is_err() {
+                return Result<MsgpackValue,int>.err( n_r.unwrap_err());
+            }
+            let n=n_r.unwrap();
+            if n>(unsigned long long)(self.remaining()/2) {
+                return Result<MsgpackValue,int>.err(5);
+            }
+            return self.parse_map((long long)n,depth);
+        }
+        return Result<MsgpackValue,int>.err(1);
+    }
+    private function parse_str(n:long long)
+            :Result<MsgpackValue,int> {
+        let payload_r=self.read_bytes(n);
+        if payload_r.is_err() {
+            return Result<MsgpackValue,int>.err( payload_r.unwrap_err());
+        }
+        let payload=payload_r.take();
+        if !msgpacki_valid_utf8(payload.clone()) {
+            return Result<MsgpackValue,int>.err(6);
+        }
+        return Result<MsgpackValue,int>.ok(
+            MsgpackValue.from_text(move payload));
+    }
+    private function parse_ext_payload( n:unsigned long long)
+            :Result<MsgpackValue,int> {
+        if n>(unsigned long long)self.remaining() {
+            return Result<MsgpackValue,int>.err(5);
+        }
+        let type_r=self.read_byte();
+        if type_r.is_err() {
+            return Result<MsgpackValue,int>.err( type_r.unwrap_err());
+        }
+        let type_byte=type_r.unwrap();
+        let ext_type=type_byte;
+        if type_byte>=128 {ext_type=type_byte-256;}
+        let payload_r=self.read_bytes((long long)n);
+        if payload_r.is_err() {
+            return Result<MsgpackValue,int>.err( payload_r.unwrap_err());
+        }
+        return MsgpackValue.from_ext(ext_type, payload_r.take());
+    }
+    private function parse_array(count:long long, depth:long long)
+            :Result<MsgpackValue,int> {
+        if depth>=msgpack_max_depth() {
+            return Result<MsgpackValue,int>.err(4);
+        }
+        let out=MsgpackValue.array_value();
+        for i in range(0,count) {
+            let child_r=self.parse_inner(depth+1);
+            if child_r.is_err() {
+                return Result<MsgpackValue,int>.err( child_r.unwrap_err());
+            }
+            let added=out.append(child_r.take());
+        }
+        return Result<MsgpackValue,int>.ok(move out);
+    }
+    private function parse_map(count:long long, depth:long long)
+            :Result<MsgpackValue,int> {
+        if depth>=msgpack_max_depth() {
+            return Result<MsgpackValue,int>.err(4);
+        }
+        let out=MsgpackValue.map_value();
+        for i in range(0,count) {
+            let key_r=self.parse_inner(depth+1);
+            if key_r.is_err() {
+                return Result<MsgpackValue,int>.err( key_r.unwrap_err());
+            }
+            let value_r=self.parse_inner(depth+1);
+            if value_r.is_err() {
+                return Result<MsgpackValue,int>.err( value_r.unwrap_err());
+            }
+            // Bypass put() dedup: wire maps may carry
+            // duplicate keys; keep both, get() finds
+            // the first. push via a fresh encode.
+            let added=out.put_raw(key_r.take(), value_r.take());
+        }
+        return Result<MsgpackValue,int>.ok(move out);
+    }
+}
+
+// Decode exactly one value; trailing bytes are err 3.
+function msgpack_decode(data:String)
+        :Result<MsgpackValue,int> {
+    let decoder=MsgpackDecoder(move data);
+    let result=decoder.parse_value();
+    if result.is_err() {return move result;}
+    if !decoder.at_end() {
+        return Result<MsgpackValue,int>.err(3);
+    }
+    return move result;
+}
+function msgpack_validate(data:String):bool {
+    let result=msgpack_decode(move data);
+    return result.is_ok(); }

@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: MIT
+import "ansi.nx";
+import "terminal_screen.nx";
+import "terminal_input.nx";
+
+// Facade: re-exports (by transitive import)
+// std/terminal_screen.nx, std/terminal_input.nx, split out for the
+// 1,200-line file cap. API unchanged.
+
+// Terminal core (item 13 tranche C): cell model,
+// screen buffer with a minimal-redraw diff encoder,
+// incremental input event parser (keys, SGR mouse,
+// bracketed paste, focus, kitty CSI-u subset), and
+// raw mode / size query / fd IO over termios.
+// Clean-room Nox design; Blood not executed/copied.
+//
+// Cells are all scalars (codepoint, one combining
+// codepoint, fg/bg color encodings from std/ansi.nx,
+// attribute bits) so TermCell is copyable and
+// Vector<TermCell> supports at()/set(). A wide
+// character occupies a lead cell plus a continuation
+// cell with cp == -1. Only ONE combining codepoint
+// is stored per cell; a second combining mark
+// replaces the first (labelled -- grapheme clusters
+// with stacked marks lose marks here and in vt/tui).
+//
+// Diff encoder: diff_encode(prev) consumes prev
+// (clone it first if you still need it) and emits
+// only changed runs: cursor moves only when the
+// next changed cell is not where the cursor already
+// is, SGR only on style change, ESC[K for a
+// trailing run of blank default cells, and a final
+// reset if a non-default style was left active. A
+// size change falls back to clear + full redraw.
+// The encoder assumes the terminal currently shows
+// exactly prev with the cursor anywhere; it leaves
+// the cursor after the last emitted cell (callers
+// position it explicitly, as the tui demo does).
+//
+// Input parser: feed() accepts arbitrary byte chunks
+// (sequences may split across feeds, including
+// inside bracketed paste and UTF-8 characters) and
+// returns the events completed by that chunk. A
+// lone ESC is held pending (it may start a sequence
+// or Alt+key); flush() forces it out as Escape --
+// callers with a read timeout flush on timeout, the
+// usual ESC-disambiguation tradeoff, labelled: a
+// slow Alt+key arriving after the timeout reads as
+// Escape then key. Ctrl+letter is char(cp, ctrl)
+// except the aliased controls: CR is Enter (not
+// Ctrl+M), LF is Enter with ctrl (Ctrl+J), Tab is
+// Tab (not Ctrl+I), ESC is Escape (not Ctrl+[),
+// DEL and BS are Backspace (BS with ctrl, labelled:
+// terminals send one or the other for the key).
+// CR immediately followed by LF in the same feed is
+// one Enter; split across feeds it is Enter then
+// Enter-with-ctrl, because CR is never held back
+// waiting for a possible LF.
+//
+// Raw mode: term_raw_enter(fd) saves the termios,
+// applies cfmakeraw-equivalent flags (VMIN=0,
+// VTIME=0) and returns a RawTerminal whose
+// destructor restores the saved state exactly once;
+// restore() is idempotent and reports errors. This
+// is Linux/glibc struct termios layout (60 bytes in
+// a 256-byte owned buffer, flags at fixed offsets);
+// other platforms fail at tcgetattr with the libc
+// errno and there is no fallback yet (labelled,
+// same shape as std/watch.nx inotify). Size query
+// is ioctl TIOCGWINSZ only; no COLUMNS/LINES env
+// fallback and no SIGWINCH handling -- poll
+// term_size() (the demo does, on its read timeout).
+//
+// Unsafe/FFI, narrow and counted: 9 externs
+// (tcgetattr, tcsetattr from libc, nx2_ioctl_ptr the
+// host-seam shim for variadic ioctl;
+// nx2_async_ptr_read for the String data pointer,
+// nx2_fd_read, nx2_fd_write from the host seam;
+// nx_py_errno, nx_py_sleep_ns, nx_py_isatty) and
+// 13 unsafe blocks, each wrapping exactly one
+// extern call. The
+// termios/winsize buffers are owned Strings sized
+// before the call, the std/stream.nx contract.
+extern function tcgetattr(fd:int,addr:long long):int;
+extern function tcsetattr(fd:int,action:int,
+    addr:long long):int;
+// Fixed-arity C shim for the variadic ioctl (item 26:
+// a fixed-form extern declaration of a variadic libc
+// function does not zero AL on SysV). The shim lives in
+// the host seam (posix_fs.inc); std/pty.nx uses it too.
+extern function nx2_ioctl_ptr(fd:int,request:long long,
+    addr:long long):int;
+extern function nx2_async_ptr_read(addr:long long,
+    offset:long long):long long;
+extern function nx2_fd_read(fd:int,addr:long long,
+    max:long long):long long;
+extern function nx2_fd_write(fd:int,addr:long long,
+    offset:long long,count:long long):long long;
+extern function nx_py_errno():int;
+extern function nx_py_sleep_ns(ns:long long):int;
+extern function nx_py_isatty(fd:int):int;
+
+function termi_errno():int {
+    let e:int=0;
+    unsafe {e=nx_py_errno();}
+    if e==0 {e=5;}
+    return e;
+}
+
+// ---- raw mode, size, fd IO ----
+class TermSize {
+    public let rows:long long;
+    public let cols:long long;
+    public constructor(rows:long long,cols:long long) {
+        self.rows=rows;
+        self.cols=cols;
+    }
+    public const function clone():TermSize {
+        return TermSize(self.rows,self.cols);
+    }
+}
+function term_is_tty(fd:int):bool {
+    let n:int=0;
+    unsafe {n=nx_py_isatty(fd);}
+    return n!=0;
+}
+// ioctl TIOCGWINSZ. Ok with rows/cols 0 when the
+// terminal reports no size (fresh pty); callers
+// pick a fallback. Err is errno (25 ENOTTY when
+// fd is not a terminal).
+function term_size(fd:int):Result<TermSize,int> {
+    let winsize=String();
+    winsize.resize(8,0);
+    let ptr:long long=0;
+    unsafe {
+        ptr=nx2_async_ptr_read(
+            (long long)addr_of(winsize),0);
+    }
+    let rc:int=0;
+    unsafe {rc=nx2_ioctl_ptr(fd,21523,ptr);}
+    if rc<0 {
+        return Result<TermSize,int>.err(termi_errno());
+    }
+    let rows=(long long)winsize.byte_at(0)
+        +(long long)winsize.byte_at(1)*256;
+    let cols=(long long)winsize.byte_at(2)
+        +(long long)winsize.byte_at(3)*256;
+    return Result<TermSize,int>.ok(
+        TermSize(rows,cols));
+}
+class RawTerminal {
+    private let fd:int;
+    private let saved:String;
+    private let active:bool;
+    // Private (item 26): a forged RawTerminal with a
+    // short `saved` string made tcsetattr read a full
+    // 60-byte termios past the allocation. Only enter()
+    // mints one, with a 256-byte saved buffer; apply_raw
+    // and restore also re-check the length (defense in
+    // depth, err 22) before any tcsetattr call.
+    private constructor(fd:int,saved:String) {
+        self.fd=fd;
+        self.saved=move saved;
+        self.active=false;
+    }
+    public const function is_active():bool {
+        return self.active;
+    }
+    public const function fd_value():int {
+        return self.fd;
+    }
+    // Apply raw flags derived from the saved state.
+    // Linux/glibc termios offsets: c_iflag 0,
+    // c_oflag 4, c_cflag 8, c_lflag 12, c_cc 17
+    // (VMIN index 6, VTIME index 5).
+    public function apply_raw():Result<long long,int> {
+        if self.saved.length()<256 {
+            return Result<long long,int>.err(22);
+        }
+        let work=self.edited_raw();
+        let ptr:long long=0;
+        unsafe {
+            ptr=nx2_async_ptr_read(
+                (long long)addr_of(work),0);
+        }
+        let rc:int=0;
+        unsafe {rc=tcsetattr(self.fd,0,ptr);}
+        if rc<0 {
+            return Result<long long,int>.err(
+                termi_errno());
+        }
+        self.active=true;
+        return Result<long long,int>.ok(0);
+    }
+    // cfmakeraw equivalent on a copy of the saved
+    // termios: input flags off (IGNBRK|BRKINT|
+    // PARMRK|ISTRIP|INLCR|IGNCR|ICRNL|IXON), OPOST
+    // off, local flags off (ECHO|ECHONL|ICANON|ISIG|
+    // IEXTEN), CS8 with parity off, VMIN=0 VTIME=0
+    // so reads return immediately with what arrived.
+    private const function edited_raw():String {
+        let work=self.saved.clone();
+        let offsets=Vector<long long>();
+        offsets.push(0); offsets.push(4);
+        offsets.push(8); offsets.push(12);
+        let clear_masks=Vector<long long>();
+        clear_masks.push(1+2+8+32+64+128+256+1024);
+        clear_masks.push(1);
+        clear_masks.push(48+256);
+        clear_masks.push(8+64+2+1+32768);
+        let set_masks=Vector<long long>();
+        set_masks.push(0); set_masks.push(0);
+        set_masks.push(48); set_masks.push(0);
+        for field in range(0,4) {
+            let offset=offsets.at(field);
+            let value:long long=0;
+            let place:long long=1;
+            for k in range(0,4) {
+                value=value
+                    +(long long)work.byte_at(offset+k)
+                    *place;
+                place=place*256;
+            }
+            value=value&~clear_masks.at(field);
+            value=value|set_masks.at(field);
+            for k in range(0,4) {
+                work.set_byte(offset+k,
+                    (unsigned char)(value%256));
+                value=value/256;
+            }
+        }
+        work.set_byte(17+6,0);
+        work.set_byte(17+5,0);
+        return move work;
+    }
+    // Restore the saved termios exactly once;
+    // idempotent ok(0) afterwards. The destructor
+    // calls this, so dropping a RawTerminal always
+    // restores the terminal.
+    public function restore():Result<long long,int> {
+        if !self.active {
+            return Result<long long,int>.ok(0);
+        }
+        if self.saved.length()<256 {
+            return Result<long long,int>.err(22);
+        }
+        self.active=false;
+        let work=self.saved.clone();
+        let ptr:long long=0;
+        unsafe {
+            ptr=nx2_async_ptr_read(
+                (long long)addr_of(work),0);
+        }
+        let rc:int=0;
+        unsafe {rc=tcsetattr(self.fd,0,ptr);}
+        if rc<0 {
+            return Result<long long,int>.err(
+                termi_errno());
+        }
+        return Result<long long,int>.ok(0);
+    }
+    // Save fd's termios and switch it to raw mode.
+    // Err is errno (25 ENOTTY for a pipe/file). The
+    // returned RawTerminal restores on drop.
+    public static function enter(fd:int)
+            :Result<RawTerminal,int> {
+    let saved=String();
+    saved.resize(256,0);
+    let ptr:long long=0;
+    unsafe {
+        ptr=nx2_async_ptr_read(
+            (long long)addr_of(saved),0);
+    }
+    let rc:int=0;
+    unsafe {rc=tcgetattr(fd,ptr);}
+    if rc<0 {
+        return Result<RawTerminal,int>.err(
+            termi_errno());
+    }
+    let raw=RawTerminal(fd,move saved);
+    let applied=raw.apply_raw();
+    if applied.is_err() {
+        return Result<RawTerminal,int>.err(
+            applied.take_err());
+    }
+    let ok_value=applied.take();
+    return Result<RawTerminal,int>.ok(move raw);
+}
+    destructor() {
+        let _ignored=self.restore();
+    }
+}
+
+// Save fd's termios and switch it to raw mode; see
+// RawTerminal.enter. Signature unchanged (item 26).
+function term_raw_enter(fd:int)
+        :Result<RawTerminal,int> {
+    return RawTerminal.enter(fd);
+}
+// Write all of data to fd (looping over short
+// writes). Ok(bytes written), err errno.
+function term_write(fd:int,data:String)
+        :Result<long long,int> {
+    let total=data.length();
+    let done:long long=0;
+    while done<total {
+        let n:long long=0;
+        unsafe {
+            n=nx2_fd_write(fd,
+                (long long)addr_of(data),done,
+                total-done);
+        }
+        if n<0 {
+            return Result<long long,int>.err(
+                (int)(0-n));
+        }
+        if n==0 {
+            return Result<long long,int>.err(5);
+        }
+        done=done+n;
+    }
+    return Result<long long,int>.ok(done);
+}
+class TermRead {
+    public let data:String;
+    public let eof:bool;
+    public constructor(data:String,eof:bool) {
+        self.data=move data;
+        self.eof=eof;
+    }
+    public const function clone():TermRead {
+        return TermRead(self.data.clone(),self.eof);
+    }
+}
+// Read whatever input arrives within timeout_ms
+// (0 = one immediate try). Ok with empty data and
+// eof=false on timeout; eof=true when a non-tty fd
+// is at end of input (a raw tty returning 0 bytes
+// means "nothing yet", never EOF -- a closed pty
+// surfaces as an EIO error instead). Err is errno.
+// The fd must already be raw/nonblocking for the
+// timeout to be honored; a canonical-mode tty read
+// blocks inside the kernel (labelled).
+function term_read(fd:int,timeout_ms:long long)
+        :Result<TermRead,int> {
+    if timeout_ms<0 {
+        return Result<TermRead,int>.err(22);
+    }
+    let waited:long long=0;
+    while true {
+        let buf=String();
+        buf.reserve(65536);
+        let n:long long=0;
+        unsafe {
+            n=nx2_fd_read(fd,
+                (long long)addr_of(buf),65536);
+        }
+        if n>0 {
+            return Result<TermRead,int>.ok(
+                TermRead(move buf,false));
+        }
+        if n<0 && n!=-11 {
+            return Result<TermRead,int>.err(
+                (int)(0-n));
+        }
+        if n==0 && !term_is_tty(fd) {
+            return Result<TermRead,int>.ok(
+                TermRead(String(),true));
+        }
+        if waited>=timeout_ms {
+            return Result<TermRead,int>.ok(
+                TermRead(String(),false));
+        }
+        let slice=timeout_ms-waited;
+        if slice>5 {slice=5;}
+        let slept:int=0;
+        unsafe {
+            slept=nx_py_sleep_ns(slice*1000000);
+        }
+        waited=waited+slice;
+    }
+    return Result<TermRead,int>.ok(
+        TermRead(String(),false));
+}

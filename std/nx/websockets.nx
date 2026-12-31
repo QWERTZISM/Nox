@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MIT
+// Python websockets library (0.69 tier 3) client subset,
+// RFC 6455: HTTP upgrade handshake with Sec-WebSocket-Accept
+// verification (SHA-1 + base64, pure Nox), masked client
+// frames, text/binary send/recv, ping/pong, close handshake.
+// The server side already exists in std/web (0.68).
+// Errors: Result err = errno for socket failures, 1 protocol
+// error, 2 closed by peer, 22 bad argument.
+// Remainder: TLS (wss) via ssl wrap, permessage-deflate,
+// subprotocols beyond echoing one, fragmented-message send
+// (recv reassembles fragments), async API (see asyncio subset).
+import "socket.nx";
+import "hashlib.nx";
+import "base64.nx";
+import "os.nx";
+
+class PyWebSocketMessage {
+    public let opcode:long long;
+    public let data:String;
+    public constructor(opcode:long long,data:String) {
+        self.opcode=opcode;
+        self.data=move data;
+    }
+    public const function is_text():bool {return self.opcode==1;}
+    public const function is_binary():bool {return self.opcode==2;}
+    public const function is_close():bool {return self.opcode==8;}
+}
+
+class PyWebSocket {
+    private let sock:PySocket;
+    private let closed:bool;
+    private let close_code:long long;
+    // Internal: use websockets_connect().
+    public constructor(sock:PySocket) {
+        self.sock=move sock;
+        self.closed=false;
+        self.close_code=1006;
+    }
+    public const function is_closed():bool {return self.closed;}
+    public const function get_close_code():long long {
+        return self.close_code;
+    }
+    public function settimeout_ms(ms:long long):Result<long long,int> {
+        return self.sock.settimeout_ms(ms);
+    }
+    private function send_frame(opcode:long long,
+                                payload:String):Result<long long,int> {
+        if self.closed {return Result<long long,int>.err(2);}
+        let mask_r=os_urandom(4);
+        if mask_r.is_err() {
+            return Result<long long,int>.err(mask_r.unwrap_err());
+        }
+        let mask=mask_r.take();
+        let frame=String();
+        frame.append_byte((unsigned char)(128+opcode));
+        let length=payload.length();
+        if length<126 {
+            frame.append_byte((unsigned char)(128+length));
+        }else {
+            if length<65536 {
+                frame.append_byte(254);
+                frame.append_byte((unsigned char)(length/256));
+                frame.append_byte((unsigned char)(length%256));
+            }else {
+                frame.append_byte(255);
+                let shift:long long=56;
+                while shift>=0 {
+                    frame.append_byte((unsigned char)(
+                        (length>>shift)%256));
+                    shift=shift-8;
+                }
+            }
+        }
+        for i in range(0,4) {frame.append_byte(mask.byte_at(i));}
+        for i in range(0,length) {
+            frame.append_byte(payload.byte_at(i)
+                ^ mask.byte_at(i%4));
+        }
+        return self.sock.sendall(move frame);
+    }
+    public function send_text(text:string):Result<long long,int> {
+        return self.send_frame(1,String.from(text));
+    }
+    public function send_bytes(data:String):Result<long long,int> {
+        return self.send_frame(2,move data);
+    }
+    public function ping(payload:String):Result<long long,int> {
+        return self.send_frame(9,move payload);
+    }
+    // Receive one complete message (fragments reassembled, ping
+    // answered with pong automatically). Close frame returns a
+    // message with opcode 8; EOF before close is err 2.
+    public function recv():Result<PyWebSocketMessage,int> {
+        let assembled=String();
+        let message_opcode:long long=-1;
+        while true {
+            let head_r=self.sock.recv_exactly(2);
+            if head_r.is_err() {
+                self.closed=true;
+                return Result<PyWebSocketMessage,int>.err(2);
+            }
+            let head=head_r.take();
+            let b0=(long long)head.byte_at(0);
+            let b1=(long long)head.byte_at(1);
+            let fin=b0>=128;
+            let opcode=b0%16;
+            let masked=b1>=128;
+            let length=b1%128;
+            if length==126 {
+                let ext_r=self.sock.recv_exactly(2);
+                if ext_r.is_err() {
+                    return Result<PyWebSocketMessage,int>.err(2);
+                }
+                let ext=ext_r.take();
+                length=(long long)ext.byte_at(0)*256
+                    +(long long)ext.byte_at(1);
+            }else {
+                if length==127 {
+                    let ext_r=self.sock.recv_exactly(8);
+                    if ext_r.is_err() {
+                        return Result<PyWebSocketMessage,int>.err(2);
+                    }
+                    let ext=ext_r.take();
+                    length=0;
+                    for i in range(0,8) {
+                        length=length*256+(long long)ext.byte_at(i);
+                        if length>67108864 {
+                            return Result<PyWebSocketMessage,int>.err(1);
+                        }
+                    }
+                }
+            }
+            if length>67108864 {
+                return Result<PyWebSocketMessage,int>.err(1);
+            }
+            let mask=String();
+            if masked {
+                let mask_r=self.sock.recv_exactly(4);
+                if mask_r.is_err() {
+                    return Result<PyWebSocketMessage,int>.err(2);
+                }
+                mask.append_owned(mask_r.take());
+            }
+            let payload=String();
+            if length>0 {
+                let data_r=self.sock.recv_exactly(length);
+                if data_r.is_err() {
+                    return Result<PyWebSocketMessage,int>.err(2);
+                }
+                payload.append_owned(data_r.take());
+            }
+            if masked {
+                for i in range(0,payload.length()) {
+                    payload.set_byte(i,payload.byte_at(i)
+                        ^ mask.byte_at(i%4));
+                }
+            }
+            if opcode==9 {
+                let _pong=self.send_frame(10,payload.clone());
+                continue;
+            }
+            if opcode==10 {continue;}
+            if opcode==8 {
+                self.closed=true;
+                if payload.length()>=2 {
+                    self.close_code=(long long)payload.byte_at(0)*256
+                        +(long long)payload.byte_at(1);
+                }else {self.close_code=1005;}
+                return Result<PyWebSocketMessage,int>.ok(
+                    PyWebSocketMessage(8,move payload));
+            }
+            if opcode==1 || opcode==2 {
+                message_opcode=opcode;
+                assembled.append_owned(move payload);
+            }else {
+                if opcode==0 {
+                    assembled.append_owned(move payload);
+                }else {
+                    return Result<PyWebSocketMessage,int>.err(1);
+                }
+            }
+            if fin {
+                return Result<PyWebSocketMessage,int>.ok(
+                    PyWebSocketMessage(message_opcode,move assembled));
+            }
+        }
+        return Result<PyWebSocketMessage,int>.err(1);
+    }
+    public function close(code:long long):Result<long long,int> {
+        if self.closed {return Result<long long,int>.ok(0);}
+        let payload=String();
+        payload.append_byte((unsigned char)(code/256));
+        payload.append_byte((unsigned char)(code%256));
+        let sent=self.send_frame(8,move payload);
+        self.closed=true;
+        self.close_code=code;
+        self.sock.close_graceful();
+        if sent.is_err() {
+            return Result<long long,int>.err(sent.unwrap_err());
+        }
+        return Result<long long,int>.ok(sent.unwrap());
+    }
+}
+
+// ws://host:port/path connect (plain TCP; wss is remainder).
+function websockets_connect(host:string,port:long long,
+                            path:string):Result<PyWebSocket,int> {
+    if port<1 || port>65535 {
+        return Result<PyWebSocket,int>.err(22);
+    }
+    let sock_r=socket_create_connection(host,port,10000);
+    if sock_r.is_err() {
+        return Result<PyWebSocket,int>.err(sock_r.unwrap_err());
+    }
+    let sock=sock_r.take();
+    let nonce_r=os_urandom(16);
+    if nonce_r.is_err() {
+        return Result<PyWebSocket,int>.err(nonce_r.unwrap_err());
+    }
+    let key=base64_b64encode(nonce_r.take());
+    let request=String.from("GET ");
+    if (long long)len(path)==0 {request.append("/");}
+    else {request.append(path);}
+    request.append(" HTTP/1.1\r\nHost: ");
+    request.append(host);
+    request.append(":");
+    request.append_owned(pyi_i64_text(port));
+    request.append("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
+    request.append_owned(key.clone());
+    request.append("\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    let sent=sock.sendall(move request);
+    if sent.is_err() {
+        return Result<PyWebSocket,int>.err(sent.unwrap_err());
+    }
+    // Read response head line by line until blank line.
+    let status=sock.recv_line(8192);
+    if status.is_err() {
+        return Result<PyWebSocket,int>.err(status.unwrap_err());
+    }
+    let status_line=status.take();
+    if pyi_find(status_line.to_string(),"101",0)<0 {
+        return Result<PyWebSocket,int>.err(1);
+    }
+    let accept=String();
+    while true {
+        let line_r=sock.recv_line(8192);
+        if line_r.is_err() {
+            return Result<PyWebSocket,int>.err(line_r.unwrap_err());
+        }
+        let line=line_r.take();
+        if line.length()<=2 {break;} // blank line is "\r\n"
+        let lower=pyi_ascii_lower(line.to_string());
+        if pyi_starts_with(lower,"sec-websocket-accept:") {
+            let colon=line.find_byte(58);
+            let value=line.substring(colon+1,line.length());
+            accept.clear();
+            accept.append(pyi_trim(value.to_string()));
+        }
+    }
+    let expected_input=key.clone();
+    expected_input.append("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let expected=base64_b64encode(hashlib_sha1(move expected_input));
+    if !accept.equals_owned(move expected) {
+        return Result<PyWebSocket,int>.err(1);
+    }
+    return Result<PyWebSocket,int>.ok(PyWebSocket(move sock));
+}

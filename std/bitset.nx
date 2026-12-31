@@ -1,0 +1,748 @@
+// SPDX-License-Identifier: MIT
+import "hashmap.nx";
+import "outcome.nx";
+
+// BitSet: a growable set of bits over 64-bit words
+// (Blood bit/bits rows, item 13; clean-room Nox
+// design, Blood not executed), plus 64-bit word
+// helpers (bits_*). std/bit.nx keeps the scalar
+// rotate32/popcount32/bitfield surface; this module
+// is the multi-word one. Labelled remainder against
+// the Blood bit row: no BitMatrix, no fixed-width
+// Flags8/16/32/64 types, no derive; against the
+// bits row: no wide (128-bit) mul/div.
+//
+// Semantics, precisely. A BitSet has a logical
+// length in bits and ceil(length/64) words; bits at
+// or past length in the last word are always zero
+// (masked after every operation). Index operations
+// mirror Python's int bit operations where that is
+// unambiguous:
+//   set(i)    grows length to i+1 when i>=length
+//   flip(i)   grows the same way (xor with 1<<i)
+//   clear(i)  never grows; i>=length is a no-op
+//   test(i)   false at or past length, never grows
+// set/clear/flip return the previous bit, test the
+// current bit, all as must-use Result<bool,int>:
+// err 1 = negative index or index/length past the
+// cap below. The cap is bitset_max_bits() =
+// 2^30 bits (128 MiB of words): growth past it is
+// err 1, never a checked-arithmetic trap or a
+// silent wrap, and every length computation is
+// compared against the cap before adding.
+// Algebra length rules: union, symmetric_difference
+// (xor) and difference keep max(self,other) /
+// self.length() respectively (difference keeps the
+// receiver length), intersection keeps
+// min(self,other). equals compares set bits only,
+// ignoring length (trailing zero words), like int
+// equality; complement flips exactly the bits in
+// [0,length). shift_left(n) grows length by n
+// (err 1 past the cap or n<0); shift_right(n)
+// shrinks length to max(0,length-n). resize(n)
+// sets the exact length, truncating bits at or
+// past n; grow(n) only ever extends. clear()
+// resets to length 0; clear_all() zeroes the bits
+// and keeps the length. Parameters are owned (the
+// Nox collection idiom): union(other) consumes
+// other, clone it first to keep it. Not
+// thread-safe; share via std/sync.nx.
+function bitset_max_bits():long long {
+    return 1073741824;
+}
+
+// ---- 64-bit word helpers (bits row) ----
+// All total functions: no traps, counts are in
+// 0..64, rotate counts are taken modulo 64.
+function bits_popcount64(x:unsigned long long):long long {
+    let count:long long=0;
+    let v=x;
+    while v!=0 {
+        v=v&(v-1);
+        count=count+1;
+    }
+    return count;
+}
+function bits_count_trailing_zeros64(
+        x:unsigned long long):long long {
+    if x==0 {return 64;}
+    let count:long long=0;
+    let v=x;
+    while (v&1)==0 {
+        v=v>>1;
+        count=count+1;
+    }
+    return count;
+}
+function bits_count_leading_zeros64(
+        x:unsigned long long):long long {
+    if x==0 {return 64;}
+    let count:long long=0;
+    let v=x;
+    let top:unsigned long long=9223372036854775808;
+    while (v&top)==0 {
+        v=v<<1;
+        count=count+1;
+    }
+    return count;
+}
+function bits_rotate_left64(x:unsigned long long,
+        count:long long):unsigned long long {
+    let n=count%64;
+    if n<0 {n=n+64;}
+    if n==0 {return x;}
+    return (x<<(unsigned long long)n)|
+        (x>>(unsigned long long)(64-n));
+}
+function bits_rotate_right64(x:unsigned long long,
+        count:long long):unsigned long long {
+    let n=count%64;
+    if n<0 {n=n+64;}
+    if n==0 {return x;}
+    return (x>>(unsigned long long)n)|
+        (x<<(unsigned long long)(64-n));
+}
+function bits_reverse64(x:unsigned long long
+        ):unsigned long long {
+    let out:unsigned long long=0;
+    let v=x;
+    for i in range(0,64) {
+        out=(out<<1)|(v&1);
+        v=v>>1;
+    }
+    return out;
+}
+// Index of the lowest set bit, or -1 when x==0.
+function bits_lowest_set64(x:unsigned long long):long long {
+    if x==0 {return -1;}
+    return bits_count_trailing_zeros64(x);
+}
+// Index of the highest set bit, or -1 when x==0.
+function bits_highest_set64(x:unsigned long long):long long {
+    if x==0 {return -1;}
+    return 63-bits_count_leading_zeros64(x);
+}
+
+class BitSet {
+    private let words:Vector<unsigned long long>;
+    private let bit_length:long long;
+    public constructor() {
+        self.words=Vector<unsigned long long>();
+        self.bit_length=0;
+    }
+    // Zero bits of the given length; err 1 when
+    // length<0 or past bitset_max_bits().
+    public static function with_length(
+            length:long long):Result<BitSet,int> {
+        if length<0 || length>bitset_max_bits() {
+            return Result<BitSet,int>.err(1);
+        }
+        let out=BitSet();
+        let _g=out.grow(length);
+        return Result<BitSet,int>.ok(move out);
+    }
+    // `length` copies of `value`.
+    public static function filled(length:long long,
+            value:bool):Result<BitSet,int> {
+        let made=BitSet.with_length(length);
+        if made.is_err() {return Result<BitSet,int>.err(1);}
+        let out=made.take();
+        if value && length>0 {
+            let _r=out.set_range(0,length);
+        }
+        return Result<BitSet,int>.ok(move out);
+    }
+    // From raw words and a logical length. Err 1
+    // when length<0, past the cap, or more than
+    // words.length()*64 (the words are consumed
+    // either way). Bits past length are masked off;
+    // surplus words past ceil(length/64) are dropped.
+    public static function from_words(
+            words:Vector<unsigned long long>,
+            length:long long):Result<BitSet,int> {
+        if length<0 || length>bitset_max_bits() ||
+                length>words.length()*64 {
+            return Result<BitSet,int>.err(1);
+        }
+        let out=BitSet();
+        let need=(length+63)/64;
+        for i in range(0,need) {out.words.push(words.at(i));}
+        out.bit_length=length;
+        out.mask_tail();
+        return Result<BitSet,int>.ok(move out);
+    }
+    // Set exactly the given indices (duplicates
+    // collapse); err 1 on a negative or over-cap
+    // index, with no partial result returned. The
+    // vector is consumed either way.
+    public static function from_indices(
+            indices:Vector<long long>):Result<BitSet,int> {
+        let out=BitSet();
+        for i in range(0,indices.length()) {
+            let r=out.set(indices.at(i));
+            if r.is_err() {
+                return Result<BitSet,int>.err(1);
+            }
+        }
+        return Result<BitSet,int>.ok(move out);
+    }
+    public const function length():long long {
+        return self.bit_length;
+    }
+    public const function is_empty():bool {
+        return self.bit_length==0;
+    }
+    public const function word_count():long long {
+        return self.words.length();
+    }
+    // Bits covered by the allocated words; may
+    // exceed length() after clear_all/resize down
+    // until shrink_to_fit.
+    public const function capacity_bits():long long {
+        return self.words.length()*64;
+    }
+    private function mask_tail():void {
+        let rem=self.bit_length%64;
+        if rem==0 || self.words.is_empty() {return;}
+        let last=self.words.length()-1;
+        let mask=((unsigned long long)1<<
+            (unsigned long long)rem)-1;
+        self.words.set(last,self.words.at(last)&mask);
+    }
+    // Extend words/length to cover `length` bits;
+    // never shrinks. Err 1 past the cap.
+    public function grow(length:long long
+            ):Result<long long,int> {
+        if length<0 || length>bitset_max_bits() {
+            return Result<long long,int>.err(1);
+        }
+        if length<=self.bit_length {
+            return Result<long long,int>.ok(self.bit_length);
+        }
+        let need=(length+63)/64;
+        while self.words.length()<need {
+            self.words.push(0);
+        }
+        self.bit_length=length;
+        return Result<long long,int>.ok(self.bit_length);
+    }
+    // Set the exact length: extends with zero bits
+    // or truncates bits at or past `length`.
+    public function resize(length:long long
+            ):Result<long long,int> {
+        if length<0 || length>bitset_max_bits() {
+            return Result<long long,int>.err(1);
+        }
+        if length>self.bit_length {
+            return self.grow(length);
+        }
+        self.bit_length=length;
+        let need=(length+63)/64;
+        while self.words.length()>need {
+            let _w=self.words.pop();
+        }
+        self.mask_tail();
+        return Result<long long,int>.ok(self.bit_length);
+    }
+    // Drop words past ceil(length/64); length and
+    // bits unchanged.
+    public function shrink_to_fit():void {
+        let need=(self.bit_length+63)/64;
+        while self.words.length()>need {
+            let _w=self.words.pop();
+        }
+    }
+    public function clear():void {
+        self.words.clear();
+        self.bit_length=0;
+    }
+    // Zero every bit, keep the length.
+    public function clear_all():void {
+        for i in range(0,self.words.length()) {
+            self.words.set(i,0);
+        }
+    }
+    public const function clone():BitSet {
+        let out=BitSet();
+        out.words.reserve(self.words.length());
+        for i in range(0,self.words.length()) {
+            out.words.push(self.words.at(i));
+        }
+        out.bit_length=self.bit_length;
+        return move out;
+    }
+    // Raw word i, or none past the allocated words.
+    public const function word_at(i:long long
+            ):Option<unsigned long long> {
+        return self.words.get(i);
+    }
+    // Snapshot of the ceil(length/64) words.
+    public const function to_words(
+            ):Vector<unsigned long long> {
+        let out=Vector<unsigned long long>();
+        let need=(self.bit_length+63)/64;
+        out.reserve(need);
+        for i in range(0,need) {out.push(self.words.at(i));}
+        return move out;
+    }
+    private const function bit_at(i:long long):bool {
+        let word=self.words.at(i/64);
+        let mask=(unsigned long long)1<<
+            (unsigned long long)(i%64);
+        return (word&mask)!=0;
+    }
+    // Current bit; false at or past length.
+    // Err 1 on a negative index.
+    public const function test(i:long long
+            ):Result<bool,int> {
+        if i<0 {return Result<bool,int>.err(1);}
+        if i>=self.bit_length {
+            return Result<bool,int>.ok(false);
+        }
+        return Result<bool,int>.ok(self.bit_at(i));
+    }
+    // Set bit i, growing length to i+1 when needed.
+    // Returns the previous bit.
+    public function set(i:long long):Result<bool,int> {
+        if i<0 || i>=bitset_max_bits() {
+            return Result<bool,int>.err(1);
+        }
+        if i>=self.bit_length {
+            let _g=self.grow(i+1);
+            let word_index=i/64;
+            let mask=(unsigned long long)1<<
+                (unsigned long long)(i%64);
+            self.words.set(word_index,
+                self.words.at(word_index)|mask);
+            return Result<bool,int>.ok(false);
+        }
+        let previous=self.bit_at(i);
+        let word_index=i/64;
+        let mask=(unsigned long long)1<<
+            (unsigned long long)(i%64);
+        self.words.set(word_index,
+            self.words.at(word_index)|mask);
+        return Result<bool,int>.ok(previous);
+    }
+    // Clear bit i; never grows, a no-op at or past
+    // length. Returns the previous bit.
+    public function clear_bit(i:long long
+            ):Result<bool,int> {
+        if i<0 {return Result<bool,int>.err(1);}
+        if i>=self.bit_length {
+            return Result<bool,int>.ok(false);
+        }
+        let previous=self.bit_at(i);
+        let word_index=i/64;
+        let mask=(unsigned long long)1<<
+            (unsigned long long)(i%64);
+        self.words.set(word_index,
+            self.words.at(word_index)&~mask);
+        return Result<bool,int>.ok(previous);
+    }
+    // Arity overload of clear(): clear(i) is
+    // clear_bit(i), clear() resets the length.
+    public function clear(i:long long):Result<bool,int> {
+        return self.clear_bit(i);
+    }
+    // Flip bit i, growing length to i+1 when needed
+    // (the grown bit becomes 1). Returns the new bit.
+    public function flip(i:long long):Result<bool,int> {
+        if i<0 || i>=bitset_max_bits() {
+            return Result<bool,int>.err(1);
+        }
+        if i>=self.bit_length {
+            let _s=self.set(i);
+            return Result<bool,int>.ok(true);
+        }
+        let word_index=i/64;
+        let mask=(unsigned long long)1<<
+            (unsigned long long)(i%64);
+        self.words.set(word_index,
+            self.words.at(word_index)^mask);
+        return Result<bool,int>.ok(self.bit_at(i));
+    }
+    // Range forms over [lo,hi): set_range grows to
+    // hi, clear_range never grows, flip_range grows
+    // to hi. Err 1 on lo<0, hi<lo, or hi past the
+    // cap (clear_range: hi past the cap is still
+    // err 1, so ranges are validated uniformly).
+    // Ok value is hi-lo, the range width.
+    private const function check_range(lo:long long,
+            hi:long long):bool {
+        return lo>=0 && hi>=lo && hi<=bitset_max_bits();
+    }
+    // Word mask of [lo,hi) inside word `word_index`;
+    // caller guarantees the word overlaps the range.
+    private const function range_mask(lo:long long,
+            hi:long long,word_index:long long
+            ):unsigned long long {
+        let word_lo=word_index*64;
+        let start=lo-word_lo;
+        if start<0 {start=0;}
+        let end=hi-word_lo;
+        if end>64 {end=64;}
+        let high:unsigned long long=18446744073709551615;
+        if end<64 {
+            high=((unsigned long long)1<<
+                (unsigned long long)end)-1;
+        }
+        let low:unsigned long long=0;
+        if start>0 {
+            low=((unsigned long long)1<<
+                (unsigned long long)start)-1;
+        }
+        return high&~low;
+    }
+    // mode: 0 clear, 1 set, 2 flip. Range validated
+    // and (for set/flip) grown by the caller; words
+    // past the allocation are skipped for clear.
+    private function apply_range(lo:long long,hi:long long,
+            mode:long long):void {
+        if hi<=lo {return;}
+        let first=lo/64;
+        let last=(hi-1)/64;
+        let i=first;
+        while i<=last && i<self.words.length() {
+            let mask=self.range_mask(lo,hi,i);
+            let word=self.words.at(i);
+            if mode==0 {word=word&~mask;}
+            if mode==1 {word=word|mask;}
+            if mode==2 {word=word^mask;}
+            self.words.set(i,word);
+            i=i+1;
+        }
+        self.mask_tail();
+    }
+    public function set_range(lo:long long,hi:long long
+            ):Result<long long,int> {
+        if !self.check_range(lo,hi) {
+            return Result<long long,int>.err(1);
+        }
+        if hi>self.bit_length {let _g=self.grow(hi);}
+        self.apply_range(lo,hi,1);
+        return Result<long long,int>.ok(hi-lo);
+    }
+    public function clear_range(lo:long long,hi:long long
+            ):Result<long long,int> {
+        if !self.check_range(lo,hi) {
+            return Result<long long,int>.err(1);
+        }
+        self.apply_range(lo,hi,0);
+        return Result<long long,int>.ok(hi-lo);
+    }
+    public function flip_range(lo:long long,hi:long long
+            ):Result<long long,int> {
+        if !self.check_range(lo,hi) {
+            return Result<long long,int>.err(1);
+        }
+        if hi>self.bit_length {let _g=self.grow(hi);}
+        self.apply_range(lo,hi,2);
+        return Result<long long,int>.ok(hi-lo);
+    }
+    // Number of set bits (popcount over all words).
+    public const function count():long long {
+        let total:long long=0;
+        for i in range(0,self.words.length()) {
+            total=total+bits_popcount64(self.words.at(i));
+        }
+        return total;
+    }
+    // Set bits in [lo,hi); indices past length count
+    // as zero. Err 1 on an invalid range.
+    public const function count_range(lo:long long,
+            hi:long long):Result<long long,int> {
+        if !self.check_range(lo,hi) {
+            return Result<long long,int>.err(1);
+        }
+        let end=hi;
+        if end>self.bit_length {end=self.bit_length;}
+        if end<=lo {
+            return Result<long long,int>.ok(0);
+        }
+        let total:long long=0;
+        let i=lo/64;
+        let last=(end-1)/64;
+        while i<=last {
+            total=total+bits_popcount64(
+                self.words.at(i)&self.range_mask(lo,end,i));
+            i=i+1;
+        }
+        return Result<long long,int>.ok(total);
+    }
+    public const function any():bool {
+        for i in range(0,self.words.length()) {
+            if self.words.at(i)!=0 {return true;}
+        }
+        return false;
+    }
+    public const function none_set():bool {
+        return !self.any();
+    }
+    // Every bit in [0,length) set; vacuously true
+    // at length 0.
+    public const function all():bool {
+        return self.count()==self.bit_length;
+    }
+    // Smallest set index, or none.
+    public const function first_set():Option<long long> {
+        for i in range(0,self.words.length()) {
+            let word=self.words.at(i);
+            if word!=0 {
+                return some<long long>(
+                    i*64+bits_count_trailing_zeros64(word));
+            }
+        }
+        return none<long long>();
+    }
+    // Largest set index, or none.
+    public const function last_set():Option<long long> {
+        let i=self.words.length()-1;
+        while i>=0 {
+            let word=self.words.at(i);
+            if word!=0 {
+                return some<long long>(
+                    i*64+bits_highest_set64(word));
+            }
+            i=i-1;
+        }
+        return none<long long>();
+    }
+    // Smallest set index >= from, or none. A
+    // negative `from` is treated as 0. Pair with
+    // first_set for allocation-free iteration:
+    // next_set(last+1) until none.
+    public const function next_set(from:long long
+            ):Option<long long> {
+        let start=from;
+        if start<0 {start=0;}
+        if start>=self.bit_length {
+            return none<long long>();
+        }
+        let word_index=start/64;
+        let word=self.words.at(word_index);
+        // Mask off bits below start in its word.
+        let offset=start%64;
+        if offset>0 {
+            word=word&(~(((unsigned long long)1<<
+                (unsigned long long)offset)-1));
+        }
+        while true {
+            if word!=0 {
+                return some<long long>(word_index*64+
+                    bits_count_trailing_zeros64(word));
+            }
+            word_index=word_index+1;
+            if word_index>=self.words.length() {
+                return none<long long>();
+            }
+            word=self.words.at(word_index);
+        }
+        return none<long long>();
+    }
+    // Ascending snapshot of every set index.
+    public const function set_bits():Vector<long long> {
+        let out=Vector<long long>();
+        let index:long long=-1;
+        while true {
+            let cursor=self.next_set(index+1);
+            if cursor.is_none() {break;}
+            index=cursor.unwrap();
+            out.push(index);
+        }
+        return move out;
+    }
+    // Flip exactly the bits in [0,length).
+    public const function complement():BitSet {
+        let out=self.clone();
+        for i in range(0,out.words.length()) {
+            out.words.set(i,~out.words.at(i));
+        }
+        out.mask_tail();
+        return move out;
+    }
+    // ---- algebra: returning forms (receiver
+    // read-only, other consumed; clone to keep) ----
+    public const function union(other:BitSet):BitSet {
+        let out=self.clone();
+        out.union_with(move other);
+        return move out;
+    }
+    public const function intersection(other:BitSet):BitSet {
+        let out=self.clone();
+        out.intersection_with(move other);
+        return move out;
+    }
+    public const function difference(other:BitSet):BitSet {
+        let out=self.clone();
+        out.difference_with(move other);
+        return move out;
+    }
+    public const function symmetric_difference(
+            other:BitSet):BitSet {
+        let out=self.clone();
+        out.symmetric_difference_with(move other);
+        return move out;
+    }
+    // ---- algebra: in-place forms (other consumed).
+    // Length rules are in the module header. ----
+    public function union_with(other:BitSet):void {
+        if other.bit_length>self.bit_length {
+            let _g=self.grow(other.bit_length);
+        }
+        for i in range(0,other.words.length()) {
+            if i<self.words.length() {
+                self.words.set(i,
+                    self.words.at(i)|other.words.at(i));
+            }
+        }
+        self.mask_tail();
+    }
+    public function intersection_with(other:BitSet):void {
+        if other.bit_length<self.bit_length {
+            let _r=self.resize(other.bit_length);
+        }
+        for i in range(0,self.words.length()) {
+            let theirs:unsigned long long=0;
+            if i<other.words.length() {
+                theirs=other.words.at(i);
+            }
+            self.words.set(i,self.words.at(i)&theirs);
+        }
+        self.mask_tail();
+    }
+    public function difference_with(other:BitSet):void {
+        let limit=self.words.length();
+        if other.words.length()<limit {
+            limit=other.words.length();
+        }
+        for i in range(0,limit) {
+            self.words.set(i,
+                self.words.at(i)&~other.words.at(i));
+        }
+        self.mask_tail();
+    }
+    public function symmetric_difference_with(
+            other:BitSet):void {
+        if other.bit_length>self.bit_length {
+            let _g=self.grow(other.bit_length);
+        }
+        for i in range(0,other.words.length()) {
+            if i<self.words.length() {
+                self.words.set(i,
+                    self.words.at(i)^other.words.at(i));
+            }
+        }
+        self.mask_tail();
+    }
+    // ---- relations (other consumed; clone to keep).
+    // All compare set bits, ignoring length. ----
+    public const function is_subset(other:BitSet):bool {
+        for i in range(0,self.words.length()) {
+            let theirs:unsigned long long=0;
+            if i<other.words.length() {
+                theirs=other.words.at(i);
+            }
+            if (self.words.at(i)&~theirs)!=0 {
+                return false;
+            }
+        }
+        return true;
+    }
+    public const function is_superset(other:BitSet):bool {
+        for i in range(0,other.words.length()) {
+            let mine:unsigned long long=0;
+            if i<self.words.length() {
+                mine=self.words.at(i);
+            }
+            if (other.words.at(i)&~mine)!=0 {
+                return false;
+            }
+        }
+        return true;
+    }
+    public const function is_disjoint(other:BitSet):bool {
+        let limit=self.words.length();
+        if other.words.length()<limit {
+            limit=other.words.length();
+        }
+        for i in range(0,limit) {
+            if (self.words.at(i)&other.words.at(i))!=0 {
+                return false;
+            }
+        }
+        return true;
+    }
+    public const function equals(other:BitSet):bool {
+        let limit=self.words.length();
+        if other.words.length()>limit {
+            limit=other.words.length();
+        }
+        for i in range(0,limit) {
+            let mine:unsigned long long=0;
+            let theirs:unsigned long long=0;
+            if i<self.words.length() {
+                mine=self.words.at(i);
+            }
+            if i<other.words.length() {
+                theirs=other.words.at(i);
+            }
+            if mine!=theirs {return false;}
+        }
+        return true;
+    }
+    // ---- shifts: returning forms. Err 1 on n<0 or
+    // a result length past the cap. ----
+    public const function shift_left(n:long long
+            ):Result<BitSet,int> {
+        if n<0 || n>bitset_max_bits()-self.bit_length {
+            return Result<BitSet,int>.err(1);
+        }
+        let out=BitSet();
+        let _g=out.grow(self.bit_length+n);
+        let word_shift=n/64;
+        let bit_shift=n%64;
+        for i in range(0,self.words.length()) {
+            let word=self.words.at(i);
+            if word==0 {continue;}
+            let target=i+word_shift;
+            out.words.set(target,out.words.at(target)|
+                (word<<(unsigned long long)bit_shift));
+            if bit_shift>0 && target+1<out.words.length() {
+                out.words.set(target+1,
+                    out.words.at(target+1)|
+                    (word>>(unsigned long long)(64-bit_shift)));
+            }
+        }
+        out.mask_tail();
+        return Result<BitSet,int>.ok(move out);
+    }
+    public const function shift_right(n:long long
+            ):Result<BitSet,int> {
+        if n<0 {return Result<BitSet,int>.err(1);}
+        let new_length=self.bit_length-n;
+        if new_length<0 {new_length=0;}
+        let out=BitSet();
+        let _g=out.grow(new_length);
+        if n>=self.bit_length {
+            return Result<BitSet,int>.ok(move out);
+        }
+        let word_shift=n/64;
+        let bit_shift=n%64;
+        for i in range(0,out.words.length()) {
+            let source=i+word_shift;
+            let word:unsigned long long=0;
+            if source<self.words.length() {
+                word=self.words.at(source)>>
+                    (unsigned long long)bit_shift;
+            }
+            if bit_shift>0 && source+1<self.words.length() {
+                word=word|(self.words.at(source+1)<<
+                    (unsigned long long)(64-bit_shift));
+            }
+            out.words.set(i,word);
+        }
+        out.mask_tail();
+        return Result<BitSet,int>.ok(move out);
+    }
+}

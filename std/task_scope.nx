@@ -1,0 +1,710 @@
+// SPDX-License-Identifier: MIT
+// Structured concurrency combinators (item 14 group A,
+// 0.122.0 local): scope/fork with all / race /
+// race_ok / with_timeout / par_map, a typed CancelToken
+// and a linear-ish Task<T> handle, as a library over the
+// existing fiber scheduler (std/async.nx), contexts
+// (std/context.nx, std/context_async.nx) and the
+// ErrGroup/ScopedTasks contract (std/errgroup.nx,
+// std/scoped.nx). No new syntax.
+//
+// A job is a caller-declared named closure type
+//   closure once send MyJob(tok:CancelToken)
+//       :Result<T,long long>;
+// fork<T,MyJob>(job) erases it into the scheduler, so
+// captures are Send-checked at the fork site (S6.12) and
+// T:Send is required. There are no generic closure
+// declarations in Nox, so the job type is an explicit
+// type argument, exactly as std/option.nx combinators;
+// ScopeJobLL below is the ready-made long long form.
+// Error codes: 0 is never an error; 1 cancelled and
+// 2 deadline/timeout match Context.err(); user codes
+// are any other non-zero value; the negative codes
+// -1001..-1004 are reserved by this module (below).
+//
+// Cancellation is cooperative (S6.11/S6.14), labelled:
+// cancelling a token or a task only sets flags. A job
+// observes them at token.check()/token.sleep_ms(),
+// async_yield()/async_sleep_ms(), channel/select/join
+// points and context checks; defer/destructor cleanup
+// then runs on the job's stack exactly as on normal
+// return. A job that never awaits cannot be stopped:
+// race/all/fork_timeout/scope destruction cancel the
+// losers and then join them, so such a job blocks the
+// combinator. There is no stack-unwinding kill and no
+// preemptive cancellation. A panic in a job kills the
+// process (S0.6, exit 101, task id/name in the message);
+// it is never converted into an error code.
+//
+// Task<T> is linear-ish, runtime-enforced (no generic
+// compile-time must-consume hook exists; see
+// std/scoped.nx Obligation): join() consumes the result
+// exactly once and a second join() panics; dropping a
+// Task unjoined cancels and joins it, so no forked task
+// outlives its handle. TaskScope destruction cancels
+// the scope context and joins every forked task, so no
+// task outlives its scope either; wait() joins without
+// cancelling first and closes the scope (fork after
+// wait returns an already-failed Task with code -1002,
+// job dropped unrun, instead of a detached task).
+// Combinators poll completion and must be called from
+// inside a fiber task (the async_main/spawn_result
+// pattern), like ErrGroup.set_limit go(); from outside
+// the scheduler they cannot drive it. Polling is a
+// 1 ms sleep slice, so a combinator observes completion
+// within ~1 ms; ties in one scan resolve to the lowest
+// fork index. Result payloads cross a capacity-1
+// channel, so T must be trivially relocatable and
+// zero-drop safe (scalars, String, Vector<T>,
+// Option/Result of those; S6.11 channel contract).
+import "async.nx";
+import "context.nx";
+import "context_async.nx";
+import "option.nx";
+import "outcome.nx";
+import "string.nx";
+import "sync.nx";
+import "vector.nx";
+
+// Reserved negative error codes of this module.
+function task_scope_empty_code():long long {return -1001;}
+function task_scope_closed_code():long long {return -1002;}
+function task_scope_bad_limit_code():long long {return -1003;}
+function task_scope_lost_code():long long {return -1004;}
+
+// Typed cancellation capability handed to every job:
+// the observe side (check/is_cancelled/err/sleep_ms)
+// plus cancel() for the owner. Clone shares the same
+// underlying context; cancelling a parent scope token
+// cancels every child token forked from it (context
+// parent propagation, S6.14), first cancel wins and
+// records the cause.
+class CancelToken {
+    private let ctx:Context;
+    private let cancel_func:CancelFunc;
+    public constructor(ctx:Context,cancel:CancelFunc) {
+        self.ctx=move ctx;
+        self.cancel_func=move cancel;
+    }
+    public static function new_root():CancelToken {
+        let pair=context_cancel_root();
+        return CancelToken(pair.ctx.clone(),
+                           pair.cancel.clone());
+    }
+    public static function child_of(parent:Context)
+            :CancelToken {
+        let pair=context_with_cancel(parent.clone());
+        return CancelToken(pair.ctx.clone(),
+                           pair.cancel.clone());
+    }
+    public const function clone():CancelToken {
+        return CancelToken(self.ctx.clone(),
+                           self.cancel_func.clone());
+    }
+    public const function context():Context {
+        return self.ctx.clone();
+    }
+    public const function is_cancelled():bool {
+        return self.ctx.is_done();
+    }
+    // 0 live, 1 cancelled, 2 deadline exceeded.
+    public const function err():long long {
+        return self.ctx.err();
+    }
+    // The code a job should return when it observes
+    // cancellation: 0 while live, else err().
+    public const function check():long long {
+        return self.ctx.err();
+    }
+    public const function cause():String {
+        return self.ctx.cause();
+    }
+    public const function remaining_ms():long long {
+        return self.ctx.remaining_ms();
+    }
+    // Idempotent; first call wins. True when this call
+    // was the one that cancelled. Cooperative: jobs
+    // observe it at their next await/check point.
+    public const function cancel():bool {
+        return self.cancel_func.cancel();
+    }
+    public const function cancel_cause(cause:string):bool {
+        return self.cancel_func.cancel_cause(cause);
+    }
+    // Sleep that wakes early on cancellation:
+    // 0 slept fully, 1 cancelled, 2 deadline.
+    public const function sleep_ms(ms:long long):int {
+        return async_sleep_ctx(self.ctx.clone(),ms);
+    }
+}
+
+// Ready-made job type for long long results; declare
+// the same shape with your own T for other payloads.
+closure once send ScopeJobLL(tok:CancelToken)
+    :Result<long long,long long>;
+
+// Linear-ish handle to one forked job. join() exactly
+// once (second join panics); drop unjoined cancels and
+// joins. The completion state/code atomics let the
+// combinators peek an error before joining, which is
+// what makes first-error-cancels-rest possible without
+// consuming results out of order.
+class Task<T> {
+    private let task_id:long long;
+    private let chan:AsyncChannel<Result<T,long long>>;
+    private let tok:CancelToken;
+    private let state:AtomicLong;
+    private let code:AtomicLong;
+    private let joined:bool;
+    public constructor(task_id:long long,
+            chan:AsyncChannel<Result<T,long long>>,
+            tok:CancelToken,state:AtomicLong,
+            code:AtomicLong) {
+        self.task_id=task_id;
+        self.chan=chan.clone();
+        self.tok=tok.clone();
+        self.state=state;
+        self.code=code;
+        self.joined=false;
+    }
+    public const function id():long long {
+        return self.task_id;
+    }
+    public const function token():CancelToken {
+        return self.tok.clone();
+    }
+    public const function is_joined():bool {
+        return self.joined;
+    }
+    public function is_done():bool {
+        if self.task_id<0 {return true;}
+        let task=AsyncTask(self.task_id);
+        return task.is_done();
+    }
+    // Cooperative cancel of this task only: its token
+    // (observed at check/sleep/channel points) and the
+    // scheduler flag (observed at yield/sleep/channel/
+    // select/join points, S6.11). True when the token
+    // cancel was the winning one.
+    public function cancel():bool {
+        let won=self.tok.cancel();
+        if self.task_id>=0 {
+            let task=AsyncTask(self.task_id);
+            let rc=task.cancel();
+        }
+        return won;
+    }
+    // Completion peek for combinators: 0 pending,
+    // 1 done ok, 2 done with error (peek_code()).
+    // A task cancelled before it started never runs its
+    // wrapper, so state stays 0 while is_done() is
+    // true; that reads as error 1 (or the token err).
+    public function peek_state():long long {
+        let s=self.state.load();
+        if s!=0 {return s;}
+        if self.is_done() {return 2;}
+        return 0;
+    }
+    public function peek_code():long long {
+        let s=self.state.load();
+        if s==2 {return self.code.load();}
+        if s==1 {return 0;}
+        let err=self.tok.err();
+        if err!=0 {return err;}
+        return 1;
+    }
+    // Join and take the result. Exactly once: a second
+    // join() panics (labelled linear-handle misuse,
+    // process panic 101, not a recoverable error).
+    public function join():Result<T,long long> {
+        if self.joined {
+            panic("task already joined");
+        }
+        self.joined=true;
+        if self.task_id>=0 {
+            let task=AsyncTask(self.task_id);
+            let rc=task.join();
+        }
+        let got=self.chan.try_recv();
+        let _freed=self.chan.destroy();
+        self.state.close();
+        self.code.close();
+        if got.is_err() {
+            // Cancelled before it started: the wrapper
+            // never sent a result. Report the token err
+            // (1 cancelled / 2 deadline), never block.
+            let err=self.tok.err();
+            if err==0 {err=1;}
+            return Result<T,long long>.err(err);
+        }
+        return got.take();
+    }
+    // Join with a deadline. On timeout returns err 2
+    // and the handle stays unjoined: join() later, or
+    // drop it to cancel+join. timeout_ms<0 is join().
+    public function join_timeout(timeout_ms:long long)
+            :Result<T,long long> {
+        if self.joined {
+            panic("task already joined");
+        }
+        if timeout_ms<0 {return self.join();}
+        let deadline=async_deadline_ms(timeout_ms);
+        while !self.is_done() {
+            let left=deadline-async_now_ms();
+            if left<=0 {
+                return Result<T,long long>.err(2);
+            }
+            let slice=left;
+            if slice>5 {slice=5;}
+            let rc=async_sleep_ms(slice);
+        }
+        return self.join();
+    }
+    destructor() {
+        if !self.joined {
+            let won=self.cancel();
+            let _dropped=self.join();
+        }
+    }
+}
+
+// One structured scope: every fork gets a child token
+// of the scope context, so scope cancel/deadline
+// propagates to all children and nested scopes.
+// Destruction cancels and joins everything forked.
+class TaskScope {
+    private let runtime:AsyncRuntime;
+    private let tok:CancelToken;
+    private let ids:Vector<long long>;
+    private let closed:bool;
+    private constructor(runtime:AsyncRuntime,
+            tok:CancelToken) {
+        self.runtime=runtime;
+        self.tok=tok.clone();
+        self.ids=Vector<long long>();
+        self.closed=false;
+    }
+    public static function new(runtime:AsyncRuntime)
+            :TaskScope {
+        return TaskScope(runtime,CancelToken.new_root());
+    }
+    public static function with_context(parent:Context,
+            runtime:AsyncRuntime):TaskScope {
+        return TaskScope(runtime,
+            CancelToken.child_of(parent.clone()));
+    }
+    // Scope with a deadline: children observing their
+    // token see err 2 when it passes; wait() still
+    // joins every task. Timeout saturates (context.nx).
+    public static function with_timeout(parent:Context,
+            runtime:AsyncRuntime,timeout_ms:long long)
+            :TaskScope {
+        let pair=context_with_timeout(parent.clone(),
+                                      timeout_ms);
+        return TaskScope(runtime,
+            CancelToken(pair.ctx.clone(),
+                        pair.cancel.clone()));
+    }
+    public const function token():CancelToken {
+        return self.tok.clone();
+    }
+    public const function context():Context {
+        return self.tok.context();
+    }
+    public const function task_count():long long {
+        return self.ids.length();
+    }
+    public const function is_closed():bool {
+        return self.closed;
+    }
+    public function cancel():void {
+        let won=self.tok.cancel();
+    }
+    // Fork one job. The job's ambient context is its
+    // child token context, so context_current() and
+    // nested scopes inherit cancellation. Forking into
+    // a waited/closed scope drops the job unrun and
+    // returns a failed Task (code -1002).
+    public function fork<T:Send,F:Send>(job:F):Task<T> {
+        let child=CancelToken.child_of(
+            self.tok.context());
+        let chan=AsyncChannel<Result<T,long long>>(1);
+        let state=atomic_long_new(0);
+        let code=atomic_long_new(0);
+        if self.closed {
+            let rc=chan.try_send(
+                Result<T,long long>.err(
+                    task_scope_closed_code()));
+            let boxed=Option<F>();
+            boxed.replace(move job);
+            let dropped=boxed.take();
+            state.store(2);
+            code.store(task_scope_closed_code());
+            return Task<T>(-1,move chan,move child,state,code);
+        }
+        let boxed=Option<F>();
+        boxed.replace(move job);
+        let held=child.clone();
+        let task=self.runtime.spawn_result(closure once
+            [move boxed:Option<F>,move held:CancelToken,
+             copy chan:AsyncChannel<Result<T,long long>>,
+             copy state:AtomicLong,
+             copy code:AtomicLong]():long long {
+            let previous=context_set_current(
+                held.context());
+            let holder=Option<Result<T,long long>>();
+            if held.is_cancelled() {
+                // Scope cancelled before start: drop the
+                // job unrun (captures cleaned up exactly
+                // once), report the token err. Mirrors
+                // ErrGroup's queued-job contract.
+                let dropped=boxed.take();
+                holder.replace(
+                    Result<T,long long>.err(held.err()));
+            }else {
+                let inner=boxed.take();
+                holder.replace(inner(held.clone()));
+            }
+            let result=holder.take();
+            if result.is_err() {
+                code.store(result.unwrap_err());
+                state.store(2);
+            }else {
+                state.store(1);
+            }
+            let rc=chan.try_send(move result);
+            context_clear_current();
+            return 0;
+        });
+        self.ids.push(task.task_id);
+        return Task<T>(task.task_id,move chan,
+                       move child,state,code);
+    }
+    // Fork with a name shown in panic messages (0.80).
+    public function fork_named<T:Send,F:Send>(
+            name:string,job:F):Task<T> {
+        let task=self.fork<T,F>(move job);
+        if task.id()>=0 {
+            let handle=AsyncTask(task.id());
+            let rc=handle.set_name(name);
+        }
+        return move task;
+    }
+    // Join every forked task without cancelling first,
+    // then close the scope. Idempotent. Results belong
+    // to the Task handles; this only guarantees no
+    // task outlives the scope. A job that never awaits
+    // blocks wait() (cooperative, labelled above).
+    public function wait():void {
+        self.closed=true;
+        for i in range(0,self.ids.length()) {
+            let task=AsyncTask(self.ids.at(i));
+            let rc=task.join();
+        }
+    }
+    // Cancel the scope context, then join everything.
+    public function cancel_and_wait():void {
+        self.cancel();
+        self.wait();
+    }
+// One job with a deadline: fork, wait up to
+// timeout_ms, on expiry cancel the job (cooperative)
+// and join it before returning err 2, so the loser
+// is actually stopped, not detached. A job that
+// ignores cancellation blocks the join (labelled in
+// the header). timeout_ms<0 waits forever (plain
+// fork+join). The deadline is the real monotonic
+// clock; there is no fake-clock seam in the scheduler.
+public function fork_timeout<T:Send,F:Send>(
+        timeout_ms:long long,job:F)
+        :Result<T,long long> {
+    let task=self.fork<T,F>(move job);
+    if timeout_ms<0 {return task.join();}
+    let deadline=async_deadline_ms(timeout_ms);
+    while !task.is_done() {
+        let left=deadline-async_now_ms();
+        if left<=0 {
+            let won=task.cancel();
+            let _dropped=task.join();
+            return Result<T,long long>.err(2);
+        }
+        let slice=left;
+        if slice>5 {slice=5;}
+        let rc=async_sleep_ms(slice);
+    }
+    return task.join();
+}
+
+// Bounded parallel map over a vector of jobs: at most
+// `limit` jobs run at once, refilled as each finishes
+// (not wave-scheduled), values in job order. Each
+// element is a job closure capturing its own input:
+// Nox closures are move-only and there is no generic
+// closure declaration, so one shared map closure
+// cannot be forked per element (language ceiling,
+// labelled). First error cancels the running jobs,
+// drops the unstarted jobs unrun, and is returned
+// after joining everything started. limit<1 is err
+// -1003 with every job dropped unrun. Empty input is
+// ok with an empty vector.
+public function par_map<T:Send,F:Send>(
+        jobs:Vector<F>,limit:long long)
+        :Result<Vector<T>,long long> {
+    let count=jobs.length();
+    if limit<1 {
+        while jobs.length()>0 {
+            let dropped=jobs.remove(0);
+        }
+        return Result<Vector<T>,long long>.err(
+            task_scope_bad_limit_code());
+    }
+    if count==0 {
+        return Result<Vector<T>,long long>.ok(
+            Vector<T>());
+    }
+    // Indexed result slots, filled out of order.
+    let slots=Vector<Option<T>>();
+    for i in range(0,count) {slots.push(none<T>());}
+    let active=Vector<Task<T>>();
+    let active_index=Vector<long long>();
+    let next:long long=0;
+    let finished:long long=0;
+    let first_error:long long=0;
+    while finished<count && first_error==0 {
+        while next<count && active.length()<limit {
+            let job=jobs.remove(0);
+            let task=self.fork<T,F>(move job);
+            active.push(move task);
+            active_index.push(next);
+            next=next+1;
+        }
+        let progressed=false;
+        let scan=active.length();
+        for i in range(0,scan) {
+            let task=active.remove(0);
+            let index=active_index.remove(0);
+            if task.peek_state()!=0 {
+                let result=task.join();
+                finished=finished+1;
+                progressed=true;
+                if result.is_ok() {
+                    slots.set(index,
+                              some<T>(result.take()));
+                    let _discard=move result;
+                }else {
+                    if first_error==0 {
+                        first_error=result.unwrap_err();
+                    }
+                    let _discard=move result;
+                }
+                let _done=move task;
+            }else {
+                active.push(move task);
+                active_index.push(index);
+            }
+        }
+        if !progressed && first_error==0 {
+            task_scope_poll();
+        }
+    }
+    if first_error!=0 {
+        let acount=active.length();
+        for ci in range(0,acount) {
+            let ctask=active.remove(0);
+            let won=ctask.cancel();
+            active.push(move ctask);
+        }
+        task_scope_join_discard<T>(move active);
+        while jobs.length()>0 {
+            let dropped=jobs.remove(0);
+        }
+        return Result<Vector<T>,long long>.err(
+            first_error);
+    }
+    let values=Vector<T>();
+    while slots.length()>0 {
+        let slot=slots.remove(0);
+        values.push(slot.take());
+    }
+    return Result<Vector<T>,long long>.ok(move values);
+}
+
+    destructor() {
+        if !self.closed && self.ids.length()>0 {
+            self.cancel_and_wait();
+        }
+    }
+}
+
+// Poll slice shared by the combinators.
+function task_scope_poll():void {
+    let rc=async_sleep_ms(1);
+}
+
+// Handles are move-only, so a Vector<Task<T>> cannot be
+// indexed (at() copies out); the combinators rotate it
+// as a queue (remove(0) + push back), which preserves
+// fork order after every full scan. O(n^2) handle moves
+// per scan, no allocation beyond the vector's own.
+
+// Join every task, discarding results (each payload
+// dropped exactly once by its join).
+function task_scope_join_discard<T>(
+        tasks:Vector<Task<T>>):void {
+    while tasks.length()>0 {
+        let task=tasks.remove(0);
+        let _dropped=task.join();
+    }
+}
+
+// Join all: values in fork order on success. The
+// first error observed cancels the rest (cooperative)
+// and is returned after every task has been joined,
+// so no task leaks on the error path either. Empty
+// input is ok with an empty vector.
+function task_all<T>(tasks:Vector<Task<T>>)
+        :Result<Vector<T>,long long> {
+    let count=tasks.length();
+    if count==0 {
+        return Result<Vector<T>,long long>.ok(
+            Vector<T>());
+    }
+    let first_error:long long=0;
+    while true {
+        let done:long long=0;
+        for i in range(0,count) {
+            let task=tasks.remove(0);
+            let state=task.peek_state();
+            if state!=0 {
+                done=done+1;
+                if state==2 && first_error==0 {
+                    first_error=task.peek_code();
+                }
+            }
+            tasks.push(move task);
+        }
+        if first_error!=0 {
+            for ci in range(0,count) {
+                let ctask=tasks.remove(0);
+                let won=ctask.cancel();
+                tasks.push(move ctask);
+            }
+            break;
+        }
+        if done==count {break;}
+        task_scope_poll();
+    }
+    let values=Vector<T>();
+    while tasks.length()>0 {
+        let task=tasks.remove(0);
+        let result=task.join();
+        if result.is_ok() {
+            values.push(result.take());
+            let _discard=move result;
+        }else {
+            let _discard=move result;
+        }
+    }
+    if first_error!=0 {
+        return Result<Vector<T>,long long>.err(
+            first_error);
+    }
+    return Result<Vector<T>,long long>.ok(move values);
+}
+
+// Race: first completion wins, success or error;
+// losers are cancelled (cooperative) and joined
+// before returning, their results discarded. Empty
+// input is err -1001 (no winner exists).
+function task_race<T>(tasks:Vector<Task<T>>)
+        :Result<T,long long> {
+    let count=tasks.length();
+    if count==0 {
+        return Result<T,long long>.err(
+            task_scope_empty_code());
+    }
+    let winner:long long=-1;
+    while winner<0 {
+        for i in range(0,count) {
+            let task=tasks.remove(0);
+            if winner<0 && task.peek_state()!=0 {
+                winner=i;
+            }
+            tasks.push(move task);
+        }
+        if winner<0 {task_scope_poll();}
+    }
+    for ci in range(0,count) {
+                let ctask=tasks.remove(0);
+                let won=ctask.cancel();
+                tasks.push(move ctask);
+            }
+    let outcome=Option<Result<T,long long>>();
+    for i in range(0,count) {
+        let task=tasks.remove(0);
+        let result=task.join();
+        if i==winner {
+            outcome.replace(move result);
+        }else {
+            let _discard=move result;
+        }
+    }
+    return outcome.take();
+}
+
+// Race for first success: errors are collected (in
+// fork order) and only returned when every task
+// failed, as err(Vector<code>). On a success the
+// remaining tasks are cancelled and joined, results
+// discarded. Empty input is err of an empty vector.
+function task_race_ok<T>(tasks:Vector<Task<T>>)
+        :Result<T,Vector<long long>> {
+    let count=tasks.length();
+    if count==0 {
+        return Result<T,Vector<long long>>.err(
+            Vector<long long>());
+    }
+    let winner:long long=-1;
+    while winner<0 {
+        let done:long long=0;
+        for i in range(0,count) {
+            let task=tasks.remove(0);
+            let state=task.peek_state();
+            if state!=0 {done=done+1;}
+            if winner<0 && state==1 {winner=i;}
+            tasks.push(move task);
+        }
+        if winner>=0 {break;}
+        if done==count {break;}
+        task_scope_poll();
+    }
+    if winner>=0 {
+        for ci in range(0,count) {
+                let ctask=tasks.remove(0);
+                let won=ctask.cancel();
+                tasks.push(move ctask);
+            }
+    }
+    let outcome=Option<Result<T,long long>>();
+    let errors=Vector<long long>();
+    for i in range(0,count) {
+        let task=tasks.remove(0);
+        let result=task.join();
+        if i==winner {
+            outcome.replace(move result);
+        }else {
+            if result.is_err() {
+                errors.push(result.unwrap_err());
+            }
+            let _discard=move result;
+        }
+    }
+    if winner>=0 {
+        let won=outcome.take();
+        return Result<T,Vector<long long>>.ok(
+            won.take());
+    }
+    return Result<T,Vector<long long>>.err(
+        move errors);
+}
+

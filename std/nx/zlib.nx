@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MIT
+// Python zlib module (0.67 tier 2) subset. Deflate/inflate run
+// in the zlib host seam (labelled); crc32/adler32 are pure Nox.
+// Errors: Result err 1 data error, 2 output cap exceeded
+// (zip-bomb guard, default cap 256 MiB), 22 bad argument.
+// Streaming inflate (0.122 P4, ZlibInflateStream below) adds
+// err 24 (too many open streams) and 38 (seam unavailable).
+// Streaming deflate (0.122 tranche E) is pure Nox in
+// std/deflate_stream.nx (no host seam; fixed-Huffman,
+// dictionary resets per feed -- see that header).
+import "seam.nx";
+import "../deflate_stream.nx";
+
+function zlib_Z_BEST_COMPRESSION():long long {return 9;}
+function zlib_Z_BEST_SPEED():long long {return 1;}
+function zlib_Z_DEFAULT_COMPRESSION():long long {return -1;}
+
+function pyi2_zlib_compress_wbits(data:String,level:long long,wbits:long long):Result<String,int> {
+    if level<-1 || level>9 {return Result<String,int>.err(22);}
+    pyi2_stage(move data);
+    let n:int=0;
+    unsafe {n=nx2_zlib_compress((int)level,(int)wbits);}
+    if n<0 {return Result<String,int>.err(1);}
+    return Result<String,int>.ok(pyi2_out_string());
+}
+function pyi2_zlib_decompress_wbits(data:String,wbits:long long,max_out:long long):Result<String,int> {
+    pyi2_stage(move data);
+    let n:int=0;
+    unsafe {n=nx2_zlib_decompress((int)wbits,max_out);}
+    if n==-1001 {return Result<String,int>.err(2);}
+    if n<0 {return Result<String,int>.err(1);}
+    return Result<String,int>.ok(pyi2_out_string());
+}
+function zlib_compress(data:String):Result<String,int> {
+    return pyi2_zlib_compress_wbits(move data,-1,15);
+}
+function zlib_compress_level(data:String,level:long long):Result<String,int> {
+    return pyi2_zlib_compress_wbits(move data,level,15);
+}
+function zlib_decompress(data:String):Result<String,int> {
+    return pyi2_zlib_decompress_wbits(move data,15,268435456);
+}
+function zlib_decompress_capped(data:String,max_out:long long):Result<String,int> {
+    return pyi2_zlib_decompress_wbits(move data,15,max_out);
+}
+// Raw deflate stream (zip entries), wbits=-15 in Python terms.
+function zlib_raw_deflate(data:String,level:long long):Result<String,int> {
+    return pyi2_zlib_compress_wbits(move data,level,-15);
+}
+function zlib_raw_inflate(data:String,max_out:long long):Result<String,int> {
+    return pyi2_zlib_decompress_wbits(move data,-15,max_out);
+}
+function zlib_crc32(data:String):unsigned long long {
+    return pyi2_crc32(move data);
+}
+function zlib_crc32_value(data:String,value:unsigned long long):unsigned long long {
+    return pyi2_crc32_update(value,move data);
+}
+function zlib_adler32(data:String):unsigned long long {
+    return pyi2_adler32(move data);
+}
+
+// ---- Streaming inflate (0.122 P4) ----
+// ZlibInflateStream is the chunked counterpart of
+// zlib_decompress: feed() consumes one input chunk and
+// returns one output chunk of at most 65536 bytes;
+// drain() returns further output from input already fed.
+// Loop: while !is_ended(), drain while output_pending(),
+// otherwise feed the next input chunk; after the last
+// input chunk and draining, finish() validates the stream
+// really ended (err 1 if truncated). If drain() returns
+// an empty chunk with output_pending() still true, the
+// decoder needs more input to make progress: feed more
+// (or finish() if there is none) instead of draining in a
+// loop. Feeding while output is pending is allowed but
+// the seam retains at most 1 MiB of unconsumed input
+// (err 22 beyond that); draining first is the bounded
+// pattern. Memory: one <=64 KiB output chunk, the fed
+// chunk (at most 1 MiB, err 22 above that), <=1 MiB seam
+// pending input, and zlib's window/state; the whole
+// inflated output is never materialized by the stream.
+// max_out caps total delivered bytes (zip-bomb guard):
+// bytes up to the cap are delivered, then err 2 surfaces
+// on the next drain/feed; likewise bytes produced before
+// a data error are delivered before err 1 surfaces. Errors: 1 = data error or truncated stream,
+// 2 = output cap, 22 = bad argument or state (oversized
+// chunk, feed after end/finish/close, finish while output
+// pending), 24 = too many open streams (64), 38 = seam
+// unavailable on this platform (Windows). After an error
+// the stream is poisoned: close() it (the destructor also
+// closes exactly once). Trailing bytes past the stream end
+// are not consumed: unused_input() counts them once
+// is_ended() is true. This is the labelled host seam
+// (libz inflate), like zlib_decompress; framing, caps and
+// state checks are here in Nox.
+class ZlibInflateStream {
+    private let id:int;
+    private let closed:bool;
+    private let ended:bool;
+    private let finished:bool;
+    private let pending:bool;
+    private let delivered:long long;
+    // Internal: use zlib_inflate_open[_capped] /
+    // zlib_raw_inflate_open_capped.
+    public constructor(id:int) {
+        self.id=id;
+        self.closed=false;
+        self.ended=false;
+        self.finished=false;
+        self.pending=false;
+        self.delivered=0;
+    }
+    public const function is_ended():bool {return self.ended;}
+    public const function is_closed():bool {return self.closed;}
+    public const function output_pending():bool {
+        return self.pending;
+    }
+    public const function total_out():long long {
+        return self.delivered;
+    }
+    public function unused_input():long long {
+        if self.closed {return 0;}
+        let n:long long=0;
+        unsafe {n=nx2_inflate_unused(self.id);}
+        if n<0 {return 0;}
+        return n;
+    }
+    public function close():void {
+        if !self.closed {
+            self.closed=true;
+            unsafe {nx2_inflate_close(self.id);}
+        }
+    }
+    destructor() {self.close();}
+    private function step_result(rc:int):Result<String,int> {
+        if rc==-1001 {return Result<String,int>.err(2);}
+        if rc==-28 {return Result<String,int>.err(24);}
+        if rc==-38 {return Result<String,int>.err(38);}
+        if rc==-22 {return Result<String,int>.err(22);}
+        if rc<0 {return Result<String,int>.err(1);}
+        self.pending=rc==1;
+        if rc==2 {self.ended=true;}
+        let chunk=pyi2_out_string();
+        self.delivered=self.delivered+chunk.length();
+        return Result<String,int>.ok(move chunk);
+    }
+    public function feed(chunk:String):Result<String,int> {
+        if self.closed || self.ended || self.finished {
+            return Result<String,int>.err(22);
+        }
+        if chunk.length()>1048576 {
+            return Result<String,int>.err(22);
+        }
+        pyi2_stage(move chunk);
+        let rc:int=0;
+        unsafe {rc=nx2_inflate_feed(self.id);}
+        return self.step_result(rc);
+    }
+    public function drain():Result<String,int> {
+        if self.closed || self.finished {
+            return Result<String,int>.err(22);
+        }
+        if self.ended {
+            return Result<String,int>.ok(String());
+        }
+        let rc:int=0;
+        unsafe {rc=nx2_inflate_drain(self.id);}
+        return self.step_result(rc);
+    }
+    // Signal no more input. Ok only if the stream ended;
+    // err 1 if truncated, err 22 if output is still pending
+    // (drain first). After finish(), feed/drain are err 22.
+    public function finish():Result<long long,int> {
+        if self.closed || self.finished {
+            return Result<long long,int>.err(22);
+        }
+        if self.pending {
+            return Result<long long,int>.err(22);
+        }
+        self.finished=true;
+        let rc:int=0;
+        unsafe {rc=nx2_inflate_finish(self.id);}
+        if rc==2 {
+            self.ended=true;
+            return Result<long long,int>.ok(self.delivered);
+        }
+        if rc==1 {return Result<long long,int>.err(22);}
+        if rc==-38 {return Result<long long,int>.err(38);}
+        return Result<long long,int>.err(1);
+    }
+}
+function pyi2_inflate_open(wbits:long long,max_out:long long)
+        :Result<ZlibInflateStream,int> {
+    if max_out<0 {
+        return Result<ZlibInflateStream,int>.err(22);
+    }
+    let id:int=0;
+    unsafe {id=nx2_inflate_open((int)wbits,max_out);}
+    if id==-28 {return Result<ZlibInflateStream,int>.err(24);}
+    if id==-38 {return Result<ZlibInflateStream,int>.err(38);}
+    if id==-22 {return Result<ZlibInflateStream,int>.err(22);}
+    if id<0 {return Result<ZlibInflateStream,int>.err(1);}
+    return Result<ZlibInflateStream,int>.ok(
+        ZlibInflateStream(id));
+}
+// zlib framing (wbits=15), total output capped at max_out.
+function zlib_inflate_open_capped(max_out:long long)
+        :Result<ZlibInflateStream,int> {
+    return pyi2_inflate_open(15,max_out);
+}
+// Default cap 256 MiB, as zlib_decompress.
+function zlib_inflate_open():Result<ZlibInflateStream,int> {
+    return pyi2_inflate_open(15,268435456);
+}
+// Raw deflate stream (zip entries), wbits=-15.
+function zlib_raw_inflate_open_capped(max_out:long long)
+        :Result<ZlibInflateStream,int> {
+    return pyi2_inflate_open(-15,max_out);
+}
+// Streaming deflate openers (pure Nox, see header).
+// level 0..9; -1 means the default level 6 here, as in
+// zlib_compress_level. Err 22 for other levels.
+function zlib_deflate_open(level:long long)
+        :Result<DeflateStream,int> { let chosen=level; if chosen==-1 {chosen=6;}
+    return deflate_stream_open(chosen,15);
+} function zlib_raw_deflate_open(level:long long)
+        :Result<DeflateStream,int> { let chosen=level; if chosen==-1 {chosen=6;}
+    return deflate_stream_open(chosen,-15);
+}

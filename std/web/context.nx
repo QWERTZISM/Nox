@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: MIT
+// Web framework context (0.68 backend tranche, Go replacement):
+// request/response value, route params, query/form/cookie parsing,
+// JSON helpers, validation, multipart, signed-cookie sessions.
+// Pure Nox over std/nx tier 1+2. See WEB.md.
+import "../nx/http_common.nx";
+import "../nx/json.nx";
+import "../nx/base64.nx";
+import "../nx/hashlib.nx";
+import "../nx/secrets.nx";
+import "../context.nx";
+
+function web_url_decode(text:string,plus_space:bool):String {
+    // Fast path (0.111): nothing to decode, one copy.
+    let whole=String.from(text);
+    if whole.find_byte(37)<0
+            && (!plus_space || whole.find_byte(43)<0) {
+        return move whole;
+    }
+    let out=String();
+    let n=(long long)len(text);
+    let i:long long=0;
+    while i<n {
+        let b=text[i];
+        if b==37 && i+2<n {
+            let hi=pyi_hex_value(text[i+1]);
+            let lo=pyi_hex_value(text[i+2]);
+            if hi>=0 && lo>=0 {
+                out.append_byte((unsigned char)(hi*16+lo));
+                i=i+3;
+                continue;
+            }
+        }
+        if b==43 && plus_space {out.append_byte(32);}
+        else {out.append_byte(b);}
+        i=i+1;
+    }
+    return move out;
+}
+// URL-decode path[lo:hi] to legacy text (router params,
+// 0.113): no decode needed -> one substring + arena copy;
+// % present -> full decode of the slice.
+function web_decode_range(path:String,lo:long long,
+                          hi:long long):string {
+    if path.find_byte_range(37,lo,hi)<0 {
+        let slice=path.substring(lo,hi);
+        return slice.to_string();
+    }
+    let slice=path.substring(lo,hi);
+    return web_decode_text(slice.to_string(),false);
+}
+function web_decode_text(text:string,plus_space:bool):string {
+    let decoded=web_url_decode(text,plus_space);
+    return decoded.to_string();
+}
+function web_url_encode(text:string):String {
+    let out=String();
+    let hex="0123456789ABCDEF";
+    for i in range(0,(long long)len(text)) {
+        let b=text[i];
+        if pyi_is_alnum(b) || b==45 || b==95 || b==46 || b==126 {
+            out.append_byte(b);
+        }else {
+            out.append_byte(37);
+            out.append_byte(hex[(long long)b/16]);
+            out.append_byte(hex[(long long)b%16]);
+        }
+    }
+    return move out;
+}
+function web_html_escape(text:string):String {
+    let out=String();
+    for i in range(0,(long long)len(text)) {
+        let b=text[i];
+        if b==38 {out.append("&amp;");}
+        else {
+            if b==60 {out.append("&lt;");}
+            else {
+                if b==62 {out.append("&gt;");}
+                else {
+                    if b==34 {out.append("&quot;");}
+                    else {
+                        if b==39 {out.append("&#39;");}
+                        else {out.append_byte(b);}
+                    }
+                }
+            }
+        }
+    }
+    return move out;
+}
+// Parse a=b&c=d pairs into parallel vectors (decoded).
+function web_parse_pairs(text:string):Vector<string> {
+    let names=Vector<string>();
+    let values=Vector<string>();
+    let n=(long long)len(text);
+    let start:long long=0;
+    let i:long long=0;
+    while i<=n {
+        if i==n || text[i]==38 {
+            if i>start {
+                let whole=String.from(text);
+                let pair=whole.substring(start,i);
+                let eq=pair.find_byte(61);
+                if eq<0 {
+                    names.push(web_decode_text(pair.to_string(),true));
+                    values.push("");
+                }else {
+                    let name=pair.substring(0,eq);
+                    let value=pair.substring(eq+1,pair.length());
+                    names.push(web_decode_text(name.to_string(),true));
+                    values.push(web_decode_text(value.to_string(),true));
+                }
+            }
+            start=i+1;
+        }
+        i=i+1;
+    }
+    let pairs=Vector<string>();
+    for k in range(0,names.length()) {
+        pairs.push(names.at(k));
+        pairs.push(values.at(k));
+    }
+    return move pairs;
+}
+function web_pairs_get(pairs:Vector<string>,
+                       name:string):Option<String> {
+    let i:long long=0;
+    while i+1<pairs.length() {
+        if pairs.at(i)==name {
+            return some<String>(String.from(pairs.at(i+1)));
+        }
+        i=i+2;
+    }
+    return none<String>();
+}
+
+class WebPart {
+    public let name:String;
+    public let filename:String;
+    public let content_type:String;
+    public let data:String;
+    public constructor(name:String,filename:String,
+                       content_type:String,data:String) {
+        self.name=move name;
+        self.filename=move filename;
+        self.content_type=move content_type;
+        self.data=move data;
+    }
+    public function clone():WebPart {
+        return WebPart(self.name.clone(),self.filename.clone(),
+                       self.content_type.clone(),self.data.clone());
+    }
+}
+
+class WebContext {
+    public let method:String;
+    public let path:String;
+    public let query_text:String;
+    public let headers:PyHeaders;
+    public let body:String;
+    public let remote:String;
+    public let route_id:long long;
+    public let param_names:Vector<string>;
+    public let param_values:Vector<string>;
+    public let status:long long;
+    public let response_headers:PyHeaders;
+    public let response_body:String;
+    public let responded:bool;
+    public let upgrade:long long;
+    public let sse_events:Vector<string>;
+    // 0.111 SSE fast path: sse_send appends framed events
+    // directly here (one buffer, one send); sse_events stays
+    // for compatibility with handlers that push frames.
+    public let sse_buffer:String;
+    // Set by the request parser when the header block is
+    // complete (drives the header/body deadline phase).
+    public let head_complete:bool;
+    // 0.113: bytes after the parsed request (pipelined next
+    // request), set by web_parse_request which consumes the
+    // connection buffer instead of cloning it per request.
+    // On need-more/error it holds the whole buffer back.
+    public let leftover:String;
+    // 0.91: protocol label ("HTTP/1.1", "h2"), dispatch start
+    // (monotonic ms, set by the server), and middleware items
+    // (per-request key/value passed along the chain).
+    public let protocol:String;
+    public let started_ms:long long;
+    public let item_names:Vector<string>;
+    public let item_values:Vector<string>;
+    // 0.92 request context (Go r.Context()): created by the
+    // server dispatch with the app request timeout, ambient
+    // via context_current() inside middleware/handlers, and
+    // cancelled when dispatch returns. Middleware enriches
+    // it with set_ctx_value(); handlers pass ctx() to DB/HTTP
+    // clients and errgroups so cancellation propagates.
+    public let request_ctx:Context;
+    public constructor(method:String,path:String,query_text:String,
+                       headers:PyHeaders,body:String,remote:String) {
+        self.method=move method;
+        self.path=move path;
+        self.query_text=move query_text;
+        self.headers=move headers;
+        self.body=move body;
+        self.remote=move remote;
+        self.route_id=-1;
+        self.param_names=Vector<string>();
+        self.param_values=Vector<string>();
+        self.status=200;
+        self.response_headers=PyHeaders();
+        self.response_body=String();
+        self.responded=false;
+        self.upgrade=0;
+        self.sse_events=Vector<string>();
+        self.sse_buffer=String();
+        self.head_complete=false;
+        self.leftover=String();
+        self.protocol=String.from("HTTP/1.1");
+        self.started_ms=0;
+        self.item_names=Vector<string>();
+        self.item_values=Vector<string>();
+        self.request_ctx=context_background();
+    }
+    public const function ctx():Context {
+        return self.request_ctx.clone();
+    }
+    public function set_ctx_value(name:string,
+                                  value:string):void {
+        let parent=self.request_ctx.clone();
+        let child=context_with_value(move parent,name,value);
+        self.request_ctx.assign(move child);
+        let previous=context_set_current(
+            self.request_ctx.clone());
+    }
+    public function set_ctx_value_long(name:string,
+                                       value:long long):void {
+        let parent=self.request_ctx.clone();
+        let child=context_with_value_long(
+            move parent,name,value);
+        self.request_ctx.assign(move child);
+        let previous=context_set_current(
+            self.request_ctx.clone());
+    }
+    public function set_item(name:string,value:string):void {
+        for i in range(0,self.item_names.length()) {
+            if self.item_names.at(i)==name {
+                self.item_values.set(i,value);
+                return;
+            }
+        }
+        self.item_names.push(name);
+        self.item_values.push(value);
+    }
+    public const function get_item(name:string):Option<String> {
+        for i in range(0,self.item_names.length()) {
+            if self.item_names.at(i)==name {
+                return some<String>(
+                    String.from(self.item_values.at(i)));
+            }
+        }
+        return none<String>();
+    }
+    public const function param(name:string):Option<String> {
+        for i in range(0,self.param_names.length()) {
+            if self.param_names.at(i)==name {
+                return some<String>(
+                    String.from(self.param_values.at(i)));
+            }
+        }
+        return none<String>();
+    }
+    public const function param_or(name:string,fallback:string):String {
+        let value=self.param(name);
+        if value.is_none() {return String.from(fallback);}
+        return value.take();
+    }
+    public const function query(name:string):Option<String> {
+        let pairs=web_parse_pairs(self.query_text.to_string());
+        return web_pairs_get(move pairs,name);
+    }
+    public const function query_or(name:string,fallback:string):String {
+        let value=self.query(name);
+        if value.is_none() {return String.from(fallback);}
+        return value.take();
+    }
+    public const function header(name:string):Option<String> {
+        return self.headers.get(name);
+    }
+    public const function form(name:string):Option<String> {
+        let pairs=web_parse_pairs(self.body.to_string());
+        return web_pairs_get(move pairs,name);
+    }
+    public const function cookie(name:string):Option<String> {
+        let header=self.headers.get("Cookie");
+        if header.is_none() {return none<String>();}
+        let text=header.take();
+        let start:long long=0;
+        let n=text.length();
+        let i:long long=0;
+        while i<=n {
+            if i==n || text.byte_at(i)==59 {
+                let pair=text.substring(start,i);
+                let trimmed=pyi_trim(pair.to_string());
+                let pair_text=String.from(trimmed);
+                let eq=pair_text.find_byte(61);
+                if eq>0 {
+                    let key=pair_text.substring(0,eq);
+                    if key.equals_text(name) {
+                        let value=pair_text.substring(
+                            eq+1,(long long)len(trimmed));
+                        return some<String>(move value);
+                    }
+                }
+                start=i+1;
+            }
+            i=i+1;
+        }
+        return none<String>();
+    }
+    public function set_cookie(name:string,value:string,
+                               max_age:long long,http_only:bool,
+                               secure:bool):void {
+        let cookie=String.from(name);
+        cookie.append("=");
+        cookie.append(value);
+        cookie.append("; Path=/; SameSite=Lax");
+        if max_age>=0 {
+            cookie.append("; Max-Age=");
+            cookie.append_owned(pyi_i64_text(max_age));
+        }
+        if http_only {cookie.append("; HttpOnly");}
+        if secure {cookie.append("; Secure");}
+        self.response_headers.add("Set-Cookie",cookie.to_string());
+    }
+    public function json_body():Result<PyJsonValue,long long> {
+        return json_loads_owned(self.body.clone());
+    }
+    public function respond(status:long long,content_type:string,
+                            body:String):void {
+        self.status=status;
+        self.response_headers.set("Content-Type",content_type);
+        self.response_body.clear();
+        self.response_body.append_owned(move body);
+        self.responded=true;
+    }
+    public function text(status:long long,body:string):void {
+        self.respond(status,"text/plain; charset=utf-8",
+                     String.from(body));
+    }
+    public function html(status:long long,body:String):void {
+        self.respond(status,"text/html; charset=utf-8",move body);
+    }
+    public function json(status:long long,value:PyJsonValue):void {
+        let body=json_dumps(move value);
+        self.respond(status,"application/json",move body);
+    }
+    public function json_error(status:long long,message:string):void {
+        let value=json_object();
+        value.put(String.from("error"),json_string(String.from(message)));
+        self.json(status,move value);
+    }
+    public function redirect(location:string):void {
+        self.status=302;
+        self.response_headers.set("Location",location);
+        self.response_body.clear();
+        self.responded=true;
+    }
+    // Validation: returns error message or empty string.
+    public const function require_param(name:string):String {
+        let value=self.param(name);
+        if value.is_none() {
+            let message=String.from("missing parameter: ");
+            message.append(name);
+            return move message;
+        }
+        return String();
+    }
+    public const function require_query(name:string):String {
+        let value=self.query(name);
+        let empty=value.is_none();
+        if !empty {
+            let text=value.take();
+            empty=text.length()==0;
+        }
+        if empty {
+            let message=String.from("missing query: ");
+            message.append(name);
+            return move message;
+        }
+        return String();
+    }
+    public const function require_json_field(value:PyJsonValue,
+                                             name:string):String {
+        let field=value.get(name);
+        if field.is_none() {
+            let message=String.from("missing field: ");
+            message.append(name);
+            return move message;
+        }
+        return String();
+    }
+    // Multipart/form-data parts (size already capped by server).
+    // Zero-copy scan (0.113): the body is borrowed through
+    // find_owned/find receivers; only the delimiter (small),
+    // each part head, and each part data are copied. Previously
+    // the whole body was cloned once per web_find call.
+    public const function multipart_parts():Vector<WebPart> {
+        let parts=Vector<WebPart>();
+        let content_type=self.headers.get_or("Content-Type","");
+        let marker=content_type.find_byte(61);
+        if marker<0 {return move parts;}
+        let boundary=content_type.substring(
+            marker+1,content_type.length());
+        let delimiter=String.from("--");
+        delimiter.append_owned(move boundary);
+        let delim_len=delimiter.length();
+        let body_len=self.body.length();
+        let pos:long long=0;
+        while true {
+            let at=self.body.find_owned(delimiter.clone(),pos);
+            if at<0 {break;}
+            let start=at+delim_len;
+            if start+1<body_len
+                && self.body.byte_at(start)==45
+                && self.body.byte_at(start+1)==45 {break;}
+            if start+1<body_len
+                && self.body.byte_at(start)==13
+                && self.body.byte_at(start+1)==10 {start=start+2;}
+            let head_end=self.body.find("\r\n\r\n",start);
+            if head_end<0 {break;}
+            let head=self.body.substring(start,head_end);
+            let data_start=head_end+4;
+            let next=self.body.find_owned(
+                delimiter.clone(),data_start);
+            if next<0 {break;}
+            let data_end=next;
+            if data_end>=2
+                && self.body.byte_at(data_end-2)==13
+                && self.body.byte_at(data_end-1)==10 {
+                data_end=data_end-2;
+            }
+            let name=web_disposition_value(head.clone(),"name");
+            let filename=web_disposition_value(head.clone(),
+                                               "filename");
+            let part_type=String.from("text/plain");
+            let type_at=web_find_ci(head.clone(),
+                                    "content-type:");
+            if type_at>=0 {
+                let line_end=head.find("\r\n",type_at);
+                if line_end<0 {line_end=head.length();}
+                part_type.clear();
+                part_type.append_owned(
+                    head.substring(type_at+13,line_end));
+                let trimmed=pyi_trim(part_type.to_string());
+                part_type.clear();
+                part_type.append(trimmed);
+            }
+            parts.push(WebPart(move name,move filename,
+                               move part_type,
+                               self.body.substring(
+                                   data_start,data_end)));
+            pos=next;
+        }
+        return move parts;
+    }
+    // Signed-cookie session: value =
+    // base64url("v1:<expiry-unix>:<payload>").
+    // base64url(hmac-sha256). Item 28-G: expiry is inside
+    // the signed payload and enforced server-side in
+    // session(); Max-Age alone is client advice and a stolen
+    // cookie previously replayed forever. max_age < 0 (a
+    // browser-session cookie) still gets a 12-hour server
+    // expiry. Cookies minted before this change (no v1
+    // prefix) are rejected. Secure stays caller/deployment
+    // policy (plain-HTTP local development); HttpOnly and
+    // SameSite=Lax are always set by set_cookie.
+    public function set_session(secret:string,payload:string,
+                                max_age:long long):void {
+        let ttl=max_age;
+        if ttl<0 {ttl=43200;}
+        let body=String.from("v1:");
+        body.append_i64((long long)time_time()+ttl);
+        body.append(":");
+        body.append(payload);
+        let value=web_session_encode(secret,body.to_string());
+        self.set_cookie("nix_session",value.to_string(),max_age,
+                        true,false);
+    }
+    public const function session(secret:string):Option<String> {
+        let cookie=self.cookie("nix_session");
+        if cookie.is_none() {return none<String>();}
+        let text=cookie.take();
+        let decoded=web_session_decode(secret,text.to_string());
+        if decoded.is_none() {return none<String>();}
+        let body=decoded.take();
+        if !body.starts_with_text("v1:") {
+            return none<String>();
+        }
+        let rest=body.substring(3,body.length());
+        let colon=rest.find_byte(58);
+        if colon<=0 {return none<String>();}
+        let expiry_text=rest.substring(0,colon);
+        let expiry=pyi_parse_i64(expiry_text.to_string());
+        if expiry.is_err()
+                || expiry.unwrap()<=(long long)time_time() {
+            return none<String>();
+        }
+        return some<String>(
+            rest.substring(colon+1,rest.length()));
+    }
+    public function upgrade_websocket():void {self.upgrade=1;}
+    public function upgrade_sse():void {self.upgrade=2;}
+    public function sse_send(event:string,data:string):void {
+        if len(event)>0 {
+            self.sse_buffer.append("event: ");
+            self.sse_buffer.append(event);
+            self.sse_buffer.append("\n");
+        }
+        self.sse_buffer.append("data: ");
+        self.sse_buffer.append(data);
+        self.sse_buffer.append("\n\n");
+    }
+}
+// Consumes both Strings (0.113: delegates to the borrowed-
+// receiver find_owned; callers on hot paths use find_owned /
+// find directly on a field receiver to avoid cloning the
+// haystack at all).
+function web_find(haystack:String,needle:String,
+                  from:long long):long long {
+    if needle.length()==0 {return from;}
+    return haystack.find_owned(move needle,from);
+}
+// Case-insensitive substring search without a lowered copy.
+function web_find_ci(haystack:String,needle:string):long long {
+    let n=haystack.length();
+    let m=(long long)len(needle);
+    if m==0 {return 0;}
+    if m>n {return -1;}
+    for i in range(0,n-m+1) {
+        let ok=true;
+        for j in range(0,m) {
+            if pyi_lower_byte(haystack.byte_at(i+j))
+                    !=pyi_lower_byte(needle[j]) {
+                ok=false;
+                break;
+            }
+        }
+        if ok {return i;}
+    }
+    return -1;
+}
+function web_disposition_value(head:String,key:string):String {
+    let needle=String.from(key);
+    needle.append("=\"");
+    let needle_len=needle.length();
+    let at=head.find_owned(move needle,0);
+    if at<0 {return String();}
+    let start=at+needle_len;
+    let end=start;
+    while end<head.length() && head.byte_at(end)!=34 {
+        end=end+1;
+    }
+    return head.substring(start,end);
+}
+function web_session_encode(secret:string,payload:string):String {
+    let encoded=base64_urlsafe_b64encode(String.from(payload));
+    let mac=hashlib_hmac_sha256(String.from(secret),
+                                encoded.clone());
+    let signature=base64_urlsafe_b64encode(move mac);
+    encoded.append(".");
+    encoded.append_owned(move signature);
+    return move encoded;
+}
+function web_session_decode(secret:string,
+                            value:string):Option<String> {
+    let whole=String.from(value);
+    let dot=whole.find_byte(46);
+    if dot<0 {return none<String>();}
+    let encoded=whole.substring(0,dot);
+    let signature=whole.substring(dot+1,(long long)len(value));
+    let mac=hashlib_hmac_sha256(String.from(secret),
+                                encoded.clone());
+    let expected=base64_urlsafe_b64encode(move mac);
+    if !secrets_compare_digest(expected.clone(),
+                               signature.clone()) {
+        return none<String>();
+    }
+    let decoded=base64_urlsafe_b64decode(encoded.to_string());
+    if decoded.is_err() {return none<String>();}
+    return some<String>(decoded.take());
+}
+
+// Case-insensitive substring test without allocating a
+// lowered copy (0.111 hot path: Connection/Transfer-Encoding).
+function web_contains_ci(text:String,needle:string):bool {
+    let n=text.length();
+    let m=(long long)len(needle);
+    if m==0 {return true;}
+    if m>n {return false;}
+    for i in range(0,n-m+1) {
+        let ok=true;
+        for j in range(0,m) {
+            if pyi_lower_byte(text.byte_at(i+j))
+                    !=pyi_lower_byte(needle[j]) {
+                ok=false;
+                break;
+            }
+        }
+        if ok {return true;}
+    }
+    return false;
+}
+// Parse reactor event lines "fd\tmask\n" into flat
+// [fd,mask,fd,mask...] with no per-event allocation
+// (0.111: replaces lf_to_crlf + split_lines + parse_i64).
+function web_parse_events(text:String):Vector<long long> {
+    let out=Vector<long long>();
+    out.reserve(64);
+    let i:long long=0;
+    let n=text.length();
+    while i<n {
+        let fd:long long=0;
+        let digits=false;
+        while i<n && text.byte_at(i)>=48
+                && text.byte_at(i)<=57 {
+            fd=fd*10+(long long)text.byte_at(i)-48;
+            digits=true;
+            i=i+1;
+        }
+        if !digits {break;}
+        if i<n && text.byte_at(i)==9 {i=i+1;}
+        let mask:long long=0;
+        while i<n && text.byte_at(i)>=48
+                && text.byte_at(i)<=57 {
+            mask=mask*10+(long long)text.byte_at(i)-48;
+            i=i+1;
+        }
+        out.push(fd);
+        out.push(mask);
+        while i<n && text.byte_at(i)!=10 {i=i+1;}
+        if i<n {i=i+1;}
+    }
+    return move out;
+}

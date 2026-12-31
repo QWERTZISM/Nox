@@ -1,0 +1,1032 @@
+// SPDX-License-Identifier: MIT
+// JSON derive-style codec (item 13 tranche B; clean-room
+// Nox design, Blood not executed or copied). There is no
+// macro/derive syntax in Nox, so the derive surface is an
+// explicit field-spec arena the caller builds once:
+//
+//   let codec=json_codec("User");
+//   let user=codec.root_spec();
+//   let name=codec.field(user,"name","string");
+//   let age=codec.field(user,"age","int");
+//   let ranged=codec.field_range(age,0,150);
+//   let role=codec.field_default(user,"role","string",
+//                                "\"user\"");
+//   let nick=codec.optional_field(user,"nick","string");
+//   codec.set_strict_unknown(true);
+//   let decoded=codec.decode(text);   // must-use Result
+//   let encoded=codec.encode(value);  // must-use Result
+//
+// Specs are flat arenas (owner index per field) because
+// recursive classes are not expressible; nested objects
+// and arrays-of-objects name a child spec index from
+// add_spec(). Kinds: "int" "float" "string" "bool"
+// "null" "any" "object" "array". Array element kind and
+// object child spec are set with field_elem(). A field
+// is required unless optional_field()/field_default();
+// defaults are JSON texts, parsed and validated on every
+// decode/encode and inserted into the normalized value.
+// field_nullable() additionally admits JSON null for a
+// present field (absent optional and present null stay
+// distinct). field_renamed() separates the program-side
+// field name from the wire (JSON) name; paths and the
+// normalized object use the wire name. field_range()
+// bounds int fields (and float fields, by value);
+// field_length() bounds string length in Unicode scalar
+// values; field_choices() restricts a string/int field
+// to a JSON array of allowed values.
+//
+// Decode and encode share one validator, so encode can
+// never emit what decode would reject: normalized output
+// is in spec order, unknown fields are appended in input
+// order when allowed and rejected when strict (codec
+// level, overridable per spec), float fields promote an
+// int value to double, int fields reject doubles even
+// when integral, and non-finite doubles are rejected at
+// any depth (including inside "any") instead of emitting
+// the invalid JSON tokens NaN/Infinity. Errors are
+// must-use Result err codes with a field path in
+// last_error(): 1 parse, 2 type mismatch, 3 missing
+// required, 4 unknown field, 5 range/length/choice,
+// 6 spec error, 7 non-finite float. Example:
+// "$.user.age: expected int, got string".
+//
+// Parsing/escaping is delegated to std/nx/json.nx and
+// inherits its strictness: invalid UTF-8, lone/invalid
+// \u surrogate escapes and unescaped controls are parse
+// errors; valid surrogate pairs decode to their scalar;
+// duplicate object keys are last-wins there, so a
+// duplicate wire name is not detectable at this layer
+// (labelled). Integers are i64: a JSON integer outside
+// i64 parses as double in nx/json and therefore fails
+// an "int" field as a type mismatch, never wraps.
+// Float formatting is nx/json's shortest round-trip
+// form, so encode->decode preserves the exact double.
+// Non-finite doubles inside a PyJsonValue container
+// are stored by that type as bare Infinity/NaN
+// canonical text, which its own get/at cannot re-parse
+// (inherited limitation); validate() therefore scans
+// the canonical text first and reports err 7 at "$"
+// instead of panicking, at the cost of the exact field
+// path for that one case. The jc_* getters on a field
+// holding a non-finite value inherit the same panic.
+//
+// Remainder -- what a true derive would add: generating
+// this spec (and typed struct construction/accessors)
+// from a struct declaration, per-field attributes in
+// source syntax (rename/default/skip/flatten/tagged
+// unions), generic containers (map fields, nested
+// arrays beyond one element kind, optional-of-array),
+// enum variants, and compile-time spec checking. Here
+// the spec is runtime data validated by validate_spec(),
+// values stay PyJsonValue trees read through the jc_*
+// typed getters, and flatten/union/enum shapes must be
+// modelled as nested object specs by hand.
+import "nx/json.nx";
+
+function jc_type_name(kind:long long):string {
+    if kind==0 {return "null";}
+    if kind==1 {return "bool";}
+    if kind==2 {return "int";}
+    if kind==3 {return "float";}
+    if kind==4 {return "string";}
+    if kind==5 {return "array";}
+    if kind==6 {return "object";}
+    return "unknown";
+}
+function jc_kind_ok(kind:string):bool {
+    return kind=="int" || kind=="float" || kind=="string"
+        || kind=="bool" || kind=="null" || kind=="any"
+        || kind=="object" || kind=="array";
+}
+// Path segment for a wire name: .name when identifier-like,
+// ["na\"me"] otherwise (JSON-escaped via nx/json).
+function jc_path_field(path:String,name:string):String {
+    let ident=(long long)len(name)>0;
+    for i in range(0,(long long)len(name)) {
+        let b=name[i];
+        let ok=(b>=65 && b<=90) || (b>=97 && b<=122)
+            || b==95 || (i>0 && b>=48 && b<=57);
+        if !ok {ident=false;}
+    }
+    let out=path.clone();
+    if ident {
+        out.append(".");
+        out.append(name);
+        return move out;
+    }
+    out.append("[");
+    let escaped=pyi_json_escaped(String.from(name),true);
+    out.append_owned(move escaped);
+    out.append("]");
+    return move out;
+}
+function jc_path_index(path:String,index:long long):String {
+    let out=path.clone();
+    out.append("[");
+    out.append_i64(index);
+    out.append("]");
+    return move out;
+}
+// Unicode scalar count of a UTF-8 string (leading bytes).
+function jc_scalar_count(text:String):long long {
+    let count:long long=0;
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if b<128 || b>=192 {count=count+1;}
+    }
+    return count;
+}
+
+// Bare Infinity/-Infinity/NaN tokens outside strings in
+// canonical JSON text (see header: PyJsonValue storage).
+function jc_has_nonfinite(text:String):bool {
+    let n=text.length();
+    let in_string=false;
+    let i:long long=0;
+    while i<n {
+        let b=text.byte_at(i);
+        if in_string {
+            if b==92 {i=i+2;continue;}
+            if b==34 {in_string=false;}
+            i=i+1;continue;
+        }
+        if b==34 {in_string=true;i=i+1;continue;}
+        let rest=text.substring(i,n);
+        if yl_starts_jc(rest.clone(),"Infinity")
+                || yl_starts_jc(rest.clone(),"-Infinity")
+                || yl_starts_jc(rest.clone(),"NaN") {
+            return true;
+        }
+        i=i+1;
+    }
+    return false;
+}
+function yl_starts_jc(text:String,prefix:string):bool {
+    return text.starts_with_text(prefix);
+}
+function jc_root_names(name:string):Vector<string> {
+    let out=Vector<string>();
+    out.push(name);
+    return move out;
+}
+function jc_root_strict():Vector<long long> {
+    let out=Vector<long long>();
+    out.push(-1);
+    return move out;
+}
+class JsonCodec {
+    private let spec_names:Vector<string>;
+    private let spec_strict:Vector<long long>; // -1 inherit
+    private let f_owner:Vector<long long>;
+    private let f_name:Vector<string>;
+    private let f_wire:Vector<string>;
+    private let f_kind:Vector<string>;
+    private let f_elem:Vector<string>;
+    private let f_child:Vector<long long>;
+    private let f_required:Vector<long long>;
+    private let f_nullable:Vector<long long>;
+    private let f_has_default:Vector<long long>;
+    private let f_default:Vector<string>;
+    private let f_has_range:Vector<long long>;
+    private let f_lo:Vector<long long>;
+    private let f_hi:Vector<long long>;
+    private let f_min_len:Vector<long long>; // -1 unset
+    private let f_max_len:Vector<long long>;
+    private let f_choices:Vector<string>; // "" or JSON array
+    private let strict_unknown:bool;
+    private let error_text:String;
+    public constructor(name:string) {
+        self.spec_names=jc_root_names(name);
+        self.spec_strict=jc_root_strict();
+        self.f_owner=Vector<long long>();
+        self.f_name=Vector<string>();
+        self.f_wire=Vector<string>();
+        self.f_kind=Vector<string>();
+        self.f_elem=Vector<string>();
+        self.f_child=Vector<long long>();
+        self.f_required=Vector<long long>();
+        self.f_nullable=Vector<long long>();
+        self.f_has_default=Vector<long long>();
+        self.f_default=Vector<string>();
+        self.f_has_range=Vector<long long>();
+        self.f_lo=Vector<long long>();
+        self.f_hi=Vector<long long>();
+        self.f_min_len=Vector<long long>();
+        self.f_max_len=Vector<long long>();
+        self.f_choices=Vector<string>();
+        self.strict_unknown=false;
+        self.error_text=String();
+    }
+    public const function root_spec():long long {return 0;}
+    public const function spec_count():long long {
+        return self.spec_names.length();
+    }
+    public const function field_count():long long {
+        return self.f_owner.length();
+    }
+    public const function last_error():String {
+        return self.error_text.clone();
+    }
+    public function set_strict_unknown(strict:bool):void {
+        self.strict_unknown=strict;
+    }
+    // Per-spec override of the codec unknown-field policy.
+    public function spec_strict_unknown(spec:long long,
+                                        strict:bool):bool {
+        if spec<0 || spec>=self.spec_names.length() {
+            return false;
+        }
+        if strict {self.spec_strict.set(spec,1);}
+        else {self.spec_strict.set(spec,0);}
+        return true;
+    }
+    public function add_spec(name:string):long long {
+        self.spec_names.push(name);
+        self.spec_strict.push(-1);
+        return self.spec_names.length()-1;
+    }
+    private function push_field(spec:long long,name:string,
+            wire:string,kind:string,required:bool,
+            has_default:bool,default_json:string):long long {
+        if spec<0 || spec>=self.spec_names.length() {
+            return -1;
+        }
+        self.f_owner.push(spec);
+        self.f_name.push(name);
+        self.f_wire.push(wire);
+        self.f_kind.push(kind);
+        self.f_elem.push("any");
+        self.f_child.push(-1);
+        if required {self.f_required.push(1);}
+        else {self.f_required.push(0);}
+        self.f_nullable.push(0);
+        if has_default {self.f_has_default.push(1);}
+        else {self.f_has_default.push(0);}
+        self.f_default.push(default_json);
+        self.f_has_range.push(0);
+        self.f_lo.push(0);
+        self.f_hi.push(0);
+        self.f_min_len.push(-1);
+        self.f_max_len.push(-1);
+        self.f_choices.push("");
+        return self.f_owner.length()-1;
+    }
+    // Required field; returns the field index or -1 for a
+    // bad spec index (validate_spec reports the rest).
+    public function field(spec:long long,name:string,
+                          kind:string):long long {
+        return self.push_field(spec,name,name,kind,true,
+                               false,"");
+    }
+    public function optional_field(spec:long long,name:string,
+                                   kind:string):long long {
+        return self.push_field(spec,name,name,kind,false,
+                               false,"");
+    }
+    // Field with a JSON-text default, inserted when absent.
+    public function field_default(spec:long long,name:string,
+            kind:string,default_json:string):long long {
+        return self.push_field(spec,name,name,kind,false,
+                               true,default_json);
+    }
+    // Required field whose wire name differs from the
+    // program-side name (derive rename).
+    public function field_renamed(spec:long long,name:string,
+            wire:string,kind:string):long long {
+        return self.push_field(spec,name,wire,kind,true,
+                               false,"");
+    }
+    public function object_field(spec:long long,name:string,
+                                 child:long long):long long {
+        let index=self.field(spec,name,"object");
+        if index>=0 {
+            let ok=self.field_elem(index,"object",child);
+        }
+        return index;
+    }
+    public function array_field(spec:long long,name:string,
+                                elem_kind:string):long long {
+        let index=self.field(spec,name,"array");
+        if index>=0 {
+            let ok=self.field_elem(index,elem_kind,-1);
+        }
+        return index;
+    }
+    public function array_object_field(spec:long long,
+            name:string,child:long long):long long {
+        let index=self.field(spec,name,"array");
+        if index>=0 {
+            let ok=self.field_elem(index,"object",child);
+        }
+        return index;
+    }
+    private function valid_field(index:long long):bool {
+        return index>=0 && index<self.f_owner.length();
+    }
+    // Element kind for "array" fields; child spec index
+    // for "object" fields and object elements (-1: any
+    // object shape, still deep-checked for finite floats).
+    public function field_elem(index:long long,elem_kind:string,
+                               child:long long):bool {
+        if !self.valid_field(index) {return false;}
+        self.f_elem.set(index,elem_kind);
+        self.f_child.set(index,child);
+        return true;
+    }
+    public function field_nullable(index:long long,
+                                   nullable:bool):bool {
+        if !self.valid_field(index) {return false;}
+        if nullable {self.f_nullable.set(index,1);}
+        else {self.f_nullable.set(index,0);}
+        return true;
+    }
+    public function field_required(index:long long,
+                                   required:bool):bool {
+        if !self.valid_field(index) {return false;}
+        if required {self.f_required.set(index,1);}
+        else {self.f_required.set(index,0);}
+        return true;
+    }
+    // Inclusive numeric bounds (checked arithmetic: the
+    // comparison itself never traps).
+    public function field_range(index:long long,lo:long long,
+                                hi:long long):bool {
+        if !self.valid_field(index) {return false;}
+        self.f_has_range.set(index,1);
+        self.f_lo.set(index,lo);
+        self.f_hi.set(index,hi);
+        return true;
+    }
+    // String length bounds in Unicode scalars; -1 unset.
+    public function field_length(index:long long,
+            min_len:long long,max_len:long long):bool {
+        if !self.valid_field(index) {return false;}
+        self.f_min_len.set(index,min_len);
+        self.f_max_len.set(index,max_len);
+        return true;
+    }
+    // Allowed values as a JSON array text, e.g.
+    // "[\"fast\",\"safe\"]" or "[1,2,3]".
+    public function field_choices(index:long long,
+                                  choices_json:string):bool {
+        if !self.valid_field(index) {return false;}
+        self.f_choices.set(index,choices_json);
+        return true;
+    }
+    public function clone():JsonCodec {
+        let out=JsonCodec(self.spec_names.at(0));
+        out.spec_names.clear();
+        out.spec_strict.clear();
+        for i in range(0,self.spec_names.length()) {
+            out.spec_names.push(self.spec_names.at(i));
+            out.spec_strict.push(self.spec_strict.at(i));
+        }
+        for i in range(0,self.f_owner.length()) {
+            out.f_owner.push(self.f_owner.at(i));
+            out.f_name.push(self.f_name.at(i));
+            out.f_wire.push(self.f_wire.at(i));
+            out.f_kind.push(self.f_kind.at(i));
+            out.f_elem.push(self.f_elem.at(i));
+            out.f_child.push(self.f_child.at(i));
+            out.f_required.push(self.f_required.at(i));
+            out.f_nullable.push(self.f_nullable.at(i));
+            out.f_has_default.push(self.f_has_default.at(i));
+            out.f_default.push(self.f_default.at(i));
+            out.f_has_range.push(self.f_has_range.at(i));
+            out.f_lo.push(self.f_lo.at(i));
+            out.f_hi.push(self.f_hi.at(i));
+            out.f_min_len.push(self.f_min_len.at(i));
+            out.f_max_len.push(self.f_max_len.at(i));
+            out.f_choices.push(self.f_choices.at(i));
+        }
+        out.strict_unknown=self.strict_unknown;
+        return move out;
+    }
+    private function set_error(code:long long,path:String,
+                               message:string):long long {
+        self.error_text.clear();
+        self.error_text.append_owned(path.clone());
+        self.error_text.append(": ");
+        self.error_text.append(message);
+        return code;
+    }
+    private function spec_error(message:string):long long {
+        self.error_text.clear();
+        self.error_text.append("json codec spec error: ");
+        self.error_text.append(message);
+        return 6;
+    }
+    // Spec sanity: kinds, child indices, duplicate wire
+    // names per spec, range/length ordering, default and
+    // choices JSON parses and matches the field kind
+    // shallowly (full check runs on decode/encode).
+    public function validate_spec():Result<long long,int> {
+        for i in range(0,self.f_owner.length()) {
+            let kind=self.f_kind.at(i);
+            if !jc_kind_ok(kind) {
+                let msg=String.from("unknown kind '");
+                msg.append(kind);
+                msg.append("' for field '");
+                msg.append(self.f_name.at(i));
+                msg.append("'");
+                let code=self.spec_error(msg.to_string());
+                return Result<long long,int>.err((int)code);
+            }
+            if !jc_kind_ok(self.f_elem.at(i)) {
+                let code=self.spec_error(
+                    "unknown element kind");
+                return Result<long long,int>.err((int)code);
+            }
+            let child=self.f_child.at(i);
+            if child<-1 || child>=self.spec_names.length() {
+                let code=self.spec_error(
+                    "child spec index out of range");
+                return Result<long long,int>.err((int)code);
+            }
+            if (long long)len(self.f_wire.at(i))==0 {
+                let code=self.spec_error("empty wire name");
+                return Result<long long,int>.err((int)code);
+            }
+            for j in range(i+1,self.f_owner.length()) {
+                if self.f_owner.at(j)==self.f_owner.at(i)
+                        && self.f_wire.at(j)
+                            ==self.f_wire.at(i) {
+                    let msg=String.from(
+                        "duplicate wire name '");
+                    msg.append(self.f_wire.at(i));
+                    msg.append("'");
+                    let code=self.spec_error(msg.to_string());
+                    return Result<long long,int>.err(
+                        (int)code);
+                }
+            }
+            if self.f_has_range.at(i)==1
+                    && self.f_lo.at(i)>self.f_hi.at(i) {
+                let code=self.spec_error(
+                    "range lower bound above upper bound");
+                return Result<long long,int>.err((int)code);
+            }
+            if self.f_min_len.at(i)>=0
+                    && self.f_max_len.at(i)>=0
+                    && self.f_min_len.at(i)
+                        >self.f_max_len.at(i) {
+                let code=self.spec_error(
+                    "length lower bound above upper bound");
+                return Result<long long,int>.err((int)code);
+            }
+            if self.f_has_default.at(i)==1 {
+                let parsed=json_loads(self.f_default.at(i));
+                if parsed.is_err() {
+                    let code=self.spec_error(
+                        "default is not valid JSON");
+                    return Result<long long,int>.err(
+                        (int)code);
+                }
+                let value=parsed.take();
+                if !self.kind_matches(kind,value.kind) {
+                    let code=self.spec_error(
+                        "default does not match field kind");
+                    return Result<long long,int>.err(
+                        (int)code);
+                }
+            }
+            if (long long)len(self.f_choices.at(i))>0 {
+                let parsed=json_loads(self.f_choices.at(i));
+                if parsed.is_err() {
+                    let code=self.spec_error(
+                        "choices is not valid JSON");
+                    return Result<long long,int>.err(
+                        (int)code);
+                }
+                let value=parsed.take();
+                if value.kind!=5 || value.length()==0 {
+                    let code=self.spec_error(
+                        "choices must be a non-empty array");
+                    return Result<long long,int>.err(
+                        (int)code);
+                }
+            }
+        }
+        return Result<long long,int>.ok(1);
+    }
+    private function kind_matches(kind:string,
+                                  value_kind:long long):bool {
+        if kind=="any" {return true;}
+        if kind=="int" {return value_kind==2;}
+        if kind=="float" {
+            return value_kind==3 || value_kind==2;
+        }
+        if kind=="string" {return value_kind==4;}
+        if kind=="bool" {return value_kind==1;}
+        if kind=="null" {return value_kind==0;}
+        if kind=="array" {return value_kind==5;}
+        if kind=="object" {return value_kind==6;}
+        return false;
+    }
+    private function finite_ok(value:PyJsonValue):bool {
+        if value.kind==3 {
+            let v=value.double_value;
+            return v==v && v<=1.7976931348623157e308
+                && v>=-1.7976931348623157e308;
+        }
+        return true;
+    }
+    // Deep finite check for "any" / untyped object shapes.
+    private function deep_finite(value:PyJsonValue,
+            path:String):Result<PyJsonValue,int> {
+        if value.kind==3 && !self.finite_ok(value.clone()) {
+            let code=self.set_error(7,path.clone(),
+                "non-finite float is not valid JSON");
+            return Result<PyJsonValue,int>.err((int)code);
+        }
+        if value.kind==5 {
+            let out=json_array();
+            for i in range(0,value.length()) {
+                let child_opt=value.at(i);
+                let child=child_opt.take();
+                let child_path=jc_path_index(path.clone(),i);
+                let checked=self.deep_finite(move child,
+                                             move child_path);
+                if checked.is_err() {return move checked;}
+                out.append(checked.take());
+            }
+            return Result<PyJsonValue,int>.ok(move out);
+        }
+        if value.kind==6 {
+            let out=json_object();
+            for i in range(0,value.length()) {
+                let key_opt=value.key_at(i);
+                let key=key_opt.take();
+                let child_opt=value.value_at(i);
+                let child=child_opt.take();
+                let child_path=jc_path_field(
+                    path.clone(),key.to_string());
+                let checked=self.deep_finite(move child,
+                                             move child_path);
+                if checked.is_err() {return move checked;}
+                out.put(move key,checked.take());
+            }
+            return Result<PyJsonValue,int>.ok(move out);
+        }
+        return Result<PyJsonValue,int>.ok(move value);
+    }
+    // Validate one value against a kind (+ child spec for
+    // objects, element kind for arrays). field_index -1
+    // means no range/length/choices/nullable extras.
+    private function check_value(kind:string,elem:string,
+            child_spec:long long,field_index:long long,
+            value:PyJsonValue,
+            path:String):Result<PyJsonValue,int> {
+        if value.kind==0 && field_index>=0
+                && self.f_nullable.at(field_index)==1 {
+            return Result<PyJsonValue,int>.ok(move value);
+        }
+        if !self.kind_matches(kind,value.kind) {
+            let msg=String.from("expected ");
+            msg.append(kind);
+            msg.append(", got ");
+            msg.append(jc_type_name(value.kind));
+            let code=self.set_error(2,path.clone(),
+                                    msg.to_string());
+            return Result<PyJsonValue,int>.err((int)code);
+        }
+        if kind=="any" {
+            return self.deep_finite(move value,path.clone());
+        }
+        if kind=="float" {
+            let v=value.double_value;
+            if value.kind==2 {v=(double)value.int_value;}
+            if v!=v || v>1.7976931348623157e308
+                    || v<-1.7976931348623157e308 {
+                let code=self.set_error(7,path.clone(),
+                    "non-finite float is not valid JSON");
+                return Result<PyJsonValue,int>.err((int)code);
+            }
+            if field_index>=0
+                    && self.f_has_range.at(field_index)==1 {
+                let lo=(double)self.f_lo.at(field_index);
+                let hi=(double)self.f_hi.at(field_index);
+                if v<lo || v>hi {
+                    let msg=String.from("float ");
+                    let text=pyi_double_text(v);
+                    msg.append_owned(move text);
+                    msg.append(" out of range [");
+                    msg.append_i64(self.f_lo.at(field_index));
+                    msg.append(", ");
+                    msg.append_i64(self.f_hi.at(field_index));
+                    msg.append("]");
+                    let code=self.set_error(5,path.clone(),
+                                            msg.to_string());
+                    return Result<PyJsonValue,int>.err(
+                        (int)code);
+                }
+            }
+            return Result<PyJsonValue,int>.ok(json_double(v));
+        }
+        if kind=="int" && field_index>=0 {
+            let v=value.int_value;
+            if self.f_has_range.at(field_index)==1
+                    && (v<self.f_lo.at(field_index)
+                        || v>self.f_hi.at(field_index)) {
+                let msg=String.from("int ");
+                msg.append_i64(v);
+                msg.append(" out of range [");
+                msg.append_i64(self.f_lo.at(field_index));
+                msg.append(", ");
+                msg.append_i64(self.f_hi.at(field_index));
+                msg.append("]");
+                let code=self.set_error(5,path.clone(),
+                                        msg.to_string());
+                return Result<PyJsonValue,int>.err((int)code);
+            }
+        }
+        if kind=="string" && field_index>=0 {
+            let text_opt=value.as_string();
+            let text=text_opt.take();
+            let scalars=jc_scalar_count(text.clone());
+            let min_len=self.f_min_len.at(field_index);
+            let max_len=self.f_max_len.at(field_index);
+            if (min_len>=0 && scalars<min_len)
+                    || (max_len>=0 && scalars>max_len) {
+                let msg=String.from("string length ");
+                msg.append_i64(scalars);
+                msg.append(" out of bounds [");
+                msg.append_i64(min_len);
+                msg.append(", ");
+                msg.append_i64(max_len);
+                msg.append("]");
+                let code=self.set_error(5,path.clone(),
+                                        msg.to_string());
+                return Result<PyJsonValue,int>.err((int)code);
+            }
+        }
+        if field_index>=0
+                && (long long)len(
+                    self.f_choices.at(field_index))>0 {
+            let parsed=json_loads(
+                self.f_choices.at(field_index));
+            let choices=parsed.take();
+            let wanted=json_dumps(value.clone());
+            let found=false;
+            for i in range(0,choices.length()) {
+                let item_opt=choices.at(i);
+                let item=item_opt.take();
+                let item_text=json_dumps(move item);
+                if item_text.equals_owned(wanted.clone()) {
+                    found=true;
+                }
+            }
+            if !found {
+                let msg=String.from("value ");
+                msg.append_owned(wanted.clone());
+                msg.append(" is not one of ");
+                msg.append(self.f_choices.at(field_index));
+                let code=self.set_error(5,path.clone(),
+                                        msg.to_string());
+                return Result<PyJsonValue,int>.err((int)code);
+            }
+        }
+        if kind=="array" {
+            let out=json_array();
+            for i in range(0,value.length()) {
+                let child_opt=value.at(i);
+                let child=child_opt.take();
+                let child_path=jc_path_index(path.clone(),i);
+                let checked=self.check_value(elem,"any",
+                    child_spec,-1,move child,move child_path);
+                if checked.is_err() {return move checked;}
+                out.append(checked.take());
+            }
+            return Result<PyJsonValue,int>.ok(move out);
+        }
+        if kind=="object" {
+            if child_spec>=0 {
+                return self.check_object(child_spec,
+                                         move value,
+                                         path.clone());
+            }
+            return self.deep_finite(move value,path.clone());
+        }
+        return Result<PyJsonValue,int>.ok(move value);
+    }
+    private function strict_for(spec:long long):bool {
+        let flag=self.spec_strict.at(spec);
+        if flag==1 {return true;}
+        if flag==0 {return false;}
+        return self.strict_unknown;
+    }
+    private function check_object(spec:long long,
+            value:PyJsonValue,
+            path:String):Result<PyJsonValue,int> {
+        if value.kind!=6 {
+            let msg=String.from("expected object, got ");
+            msg.append(jc_type_name(value.kind));
+            let code=self.set_error(2,path.clone(),
+                                    msg.to_string());
+            return Result<PyJsonValue,int>.err((int)code);
+        }
+        let out=json_object();
+        // Known fields, in spec order.
+        for i in range(0,self.f_owner.length()) {
+            if self.f_owner.at(i)!=spec {continue;}
+            let wire=self.f_wire.at(i);
+            let field_path=jc_path_field(path.clone(),wire);
+            let present=value.get(wire);
+            if present.is_none() {
+                if self.f_has_default.at(i)==1 {
+                    let parsed=json_loads(
+                        self.f_default.at(i));
+                    let default_value=parsed.take();
+                    let checked=self.check_value(
+                        self.f_kind.at(i),self.f_elem.at(i),
+                        self.f_child.at(i),i,
+                        move default_value,
+                        field_path.clone());
+                    if checked.is_err() {
+                        return move checked;
+                    }
+                    out.put(String.from(wire),
+                            checked.take());
+                    continue;
+                }
+                if self.f_required.at(i)==1 {
+                    let code=self.set_error(3,move field_path,
+                        "missing required field");
+                    return Result<PyJsonValue,int>.err(
+                        (int)code);
+                }
+                continue;
+            }
+            let field_value=present.take();
+            let checked=self.check_value(self.f_kind.at(i),
+                self.f_elem.at(i),self.f_child.at(i),i,
+                move field_value,field_path.clone());
+            if checked.is_err() {return move checked;}
+            out.put(String.from(wire),checked.take());
+        }
+        // Unknown fields: reject when strict, else append
+        // in input order (deep finite-checked).
+        for i in range(0,value.length()) {
+            let key_opt=value.key_at(i);
+            let key=key_opt.take();
+            let known=false;
+            for j in range(0,self.f_owner.length()) {
+                if self.f_owner.at(j)==spec
+                        && self.f_wire.at(j)
+                            ==key.to_string() {
+                    known=true;
+                }
+            }
+            if known {continue;}
+            let field_path=jc_path_field(path.clone(),
+                                         key.to_string());
+            if self.strict_for(spec) {
+                let code=self.set_error(4,move field_path,
+                                        "unknown field");
+                return Result<PyJsonValue,int>.err((int)code);
+            }
+            let child_opt=value.value_at(i);
+            let child=child_opt.take();
+            let checked=self.deep_finite(move child,
+                                         move field_path);
+            if checked.is_err() {return move checked;}
+            out.put(move key,checked.take());
+        }
+        return Result<PyJsonValue,int>.ok(move out);
+    }
+    // Validate/normalize a value against a spec (root by
+    // default through decode/encode; explicit spec here).
+    public function validate(spec:long long,
+            value:PyJsonValue):Result<PyJsonValue,int> {
+        let valid=self.validate_spec();
+        if valid.is_err() {
+            return Result<PyJsonValue,int>.err(
+                valid.unwrap_err());
+        }
+        let used=valid.unwrap();
+        if spec<0 || spec>=self.spec_names.length() {
+            let code=self.spec_error(
+                "spec index out of range");
+            return Result<PyJsonValue,int>.err((int)code);
+        }
+        self.error_text.clear();
+        let canonical=json_dumps(value.clone());
+        if jc_has_nonfinite(move canonical) {
+            let code=self.set_error(7,String.from("$"),
+                "non-finite float is not valid JSON (inside a container)");
+            return Result<PyJsonValue,int>.err((int)code);
+        }
+        return self.check_object(spec,move value,
+                                 String.from("$"));
+    }
+    public function decode_value(
+            value:PyJsonValue):Result<PyJsonValue,int> {
+        return self.validate(0,move value);
+    }
+    // Parse JSON text and validate against the root spec.
+    public function decode(text:string)
+            :Result<PyJsonValue,int> {
+        let parsed=json_loads(text);
+        if parsed.is_err() {
+            let offset=parsed.unwrap_err();
+            let msg=String.from("invalid JSON at byte ");
+            msg.append_i64(offset-1);
+            let code=self.set_error(1,String.from("$"),
+                                    msg.to_string());
+            return Result<PyJsonValue,int>.err((int)code);
+        }
+        return self.validate(0,parsed.take());
+    }
+    public function decode_owned(text:String)
+            :Result<PyJsonValue,int> {
+        let parsed=json_loads_owned(move text);
+        if parsed.is_err() {
+            let offset=parsed.unwrap_err();
+            let msg=String.from("invalid JSON at byte ");
+            msg.append_i64(offset-1);
+            let code=self.set_error(1,String.from("$"),
+                                    msg.to_string());
+            return Result<PyJsonValue,int>.err((int)code);
+        }
+        return self.validate(0,parsed.take());
+    }
+    // Validate then emit compact JSON. ensure_ascii form
+    // (surrogate pairs above the BMP), like json_dumps.
+    public function encode(value:PyJsonValue)
+            :Result<String,int> {
+        let checked=self.validate(0,move value);
+        if checked.is_err() {
+            return Result<String,int>.err(
+                checked.unwrap_err());
+        }
+        return Result<String,int>.ok(
+            json_dumps(checked.take()));
+    }
+    public function encode_utf8(value:PyJsonValue)
+            :Result<String,int> {
+        let checked=self.validate(0,move value);
+        if checked.is_err() {
+            return Result<String,int>.err(
+                checked.unwrap_err());
+        }
+        return Result<String,int>.ok(
+            json_dumps_utf8(checked.take()));
+    }
+    public function encode_indent(value:PyJsonValue,
+            indent:long long):Result<String,int> {
+        let checked=self.validate(0,move value);
+        if checked.is_err() {
+            return Result<String,int>.err(
+                checked.unwrap_err());
+        }
+        return Result<String,int>.ok(
+            json_dumps_indent(checked.take(),indent));
+    }
+    // Encode a value against a non-root spec.
+    public function encode_spec(spec:long long,
+            value:PyJsonValue):Result<String,int> {
+        let checked=self.validate(spec,move value);
+        if checked.is_err() {
+            return Result<String,int>.err(
+                checked.unwrap_err());
+        }
+        return Result<String,int>.ok(
+            json_dumps(checked.take()));
+    }
+}
+function json_codec(name:string):JsonCodec {
+    return JsonCodec(name);
+}
+
+// ---- typed builder (encode side) ----
+// Build a struct-shaped object field by field; insertion
+// order is kept, re-setting a name replaces its value.
+// The result still goes through JsonCodec.encode, so
+// builder mistakes are caught with the same paths.
+class JsonObjectBuilder {
+    private let value:PyJsonValue;
+    public constructor() {self.value=json_object();}
+    public function set_value(name:string,
+                              field_value:PyJsonValue):void {
+        self.value.put(String.from(name),move field_value);
+    }
+    public function set_int(name:string,v:long long):void {
+        self.set_value(name,json_int(v));
+    }
+    public function set_float(name:string,v:double):void {
+        self.set_value(name,json_double(v));
+    }
+    public function set_string(name:string,v:string):void {
+        self.set_value(name,json_string(String.from(v)));
+    }
+    public function set_string_owned(name:string,
+                                     v:String):void {
+        self.set_value(name,json_string(move v));
+    }
+    public function set_bool(name:string,v:bool):void {
+        self.set_value(name,json_bool(v));
+    }
+    public function set_null(name:string):void {
+        self.set_value(name,json_null());
+    }
+    public function build():PyJsonValue {
+        return self.value.clone();
+    }
+}
+function json_object_builder():JsonObjectBuilder {
+    return JsonObjectBuilder();
+}
+
+// ---- typed getters (decode side) ----
+// Each consumes a clone-able value parameter: pass
+// value.clone() to keep the object. Err 3 = absent,
+// err 2 = wrong kind (same codes as the codec).
+function jc_has(value:PyJsonValue,name:string):bool {
+    let found=value.get(name);
+    return found.is_some();
+}
+function jc_get(value:PyJsonValue,name:string)
+        :Result<PyJsonValue,int> {
+    let found=value.get(name);
+    if found.is_none() {
+        return Result<PyJsonValue,int>.err(3);
+    }
+    return Result<PyJsonValue,int>.ok(found.take());
+}
+function jc_get_int(value:PyJsonValue,name:string)
+        :Result<long long,int> {
+    let found=jc_get(move value,name);
+    if found.is_err() {
+        return Result<long long,int>.err(found.unwrap_err());
+    }
+    let field_value=found.take();
+    if field_value.kind!=2 {
+        return Result<long long,int>.err(2);
+    }
+    return Result<long long,int>.ok(field_value.int_value);
+}
+function jc_get_float(value:PyJsonValue,name:string)
+        :Result<double,int> {
+    let found=jc_get(move value,name);
+    if found.is_err() {
+        return Result<double,int>.err(found.unwrap_err());
+    }
+    let field_value=found.take();
+    if field_value.kind==2 {
+        return Result<double,int>.ok(
+            (double)field_value.int_value);
+    }
+    if field_value.kind!=3 {
+        return Result<double,int>.err(2);
+    }
+    return Result<double,int>.ok(field_value.double_value);
+}
+function jc_get_string(value:PyJsonValue,name:string)
+        :Result<String,int> {
+    let found=jc_get(move value,name);
+    if found.is_err() {
+        return Result<String,int>.err(found.unwrap_err());
+    }
+    let field_value=found.take();
+    if field_value.kind!=4 {
+        return Result<String,int>.err(2);
+    }
+    let text=field_value.as_string();
+    return Result<String,int>.ok(text.take());
+}
+function jc_get_bool(value:PyJsonValue,name:string)
+        :Result<bool,int> {
+    let found=jc_get(move value,name);
+    if found.is_err() {
+        return Result<bool,int>.err(found.unwrap_err());
+    }
+    let field_value=found.take();
+    if field_value.kind!=1 {
+        return Result<bool,int>.err(2);
+    }
+    return Result<bool,int>.ok(field_value.bool_value);
+}
+function jc_get_array(value:PyJsonValue,name:string)
+        :Result<PyJsonValue,int> {
+    let found=jc_get(move value,name);
+    if found.is_err() {
+        return Result<PyJsonValue,int>.err(found.unwrap_err());
+    }
+    let field_value=found.take();
+    if field_value.kind!=5 {
+        return Result<PyJsonValue,int>.err(2);
+    }
+    return Result<PyJsonValue,int>.ok(move field_value);
+}
+function jc_get_object(value:PyJsonValue,name:string)
+        :Result<PyJsonValue,int> {
+    let found=jc_get(move value,name);
+    if found.is_err() {
+        return Result<PyJsonValue,int>.err(found.unwrap_err());
+    }
+    let field_value=found.take();
+    if field_value.kind!=6 {
+        return Result<PyJsonValue,int>.err(2);
+    }
+    return Result<PyJsonValue,int>.ok(move field_value);
+}

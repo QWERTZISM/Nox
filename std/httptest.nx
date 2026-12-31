@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: MIT
+// httptest (0.97): Go `net/http/httptest` parity for the
+// std/web framework. Two shapes, like Go:
+//
+// - HttptestRecorder<T>: in-process dispatch. Build a
+//   request with httptest_new_request, serve it through
+//   the recorder (full WebServer dispatch: middleware,
+//   routing, observability opt-ins), inspect the returned
+//   WebContext status/headers/body. No sockets.
+// - httptest_new_server(app): a real loopback HTTP server
+//   on an ephemeral 127.0.0.1 port, serving on a thread;
+//   server.url() is the base URL, server.close() stops it
+//   and joins the thread. One request per connection
+//   (Connection: close; no keep-alive, no TLS — Go's
+//   NewTLSServer has no equivalent yet, labelled).
+//
+// The app type is the user's WebApp subclass, generic over
+// WebServer<T> exactly as production serving. Error codes:
+// 4301 bind/listen failure, 4302 spawn failure.
+import "nx/http_client.nx";
+import "nx/seam.nx";
+import "nx/socket.nx";
+import "sync.nx";
+import "testing_core.nx";
+import "thread_job.nx";
+import "web/web.nx";
+
+// Go httptest.NewRequest: target may carry a query string;
+// Host is example.com and RemoteAddr 192.0.2.1:1234, as Go.
+function httptest_new_request(method:string,target:string,
+                              body:String):WebContext {
+    let target_text=String.from(target);
+    let qmark=target_text.find_byte(63);
+    let path=target_text.clone();
+    let query=String();
+    if qmark>=0 {
+        path.clear();
+        path.append_owned(target_text.substring(0,qmark));
+        query.append_owned(target_text.substring(
+            qmark+1,target_text.length()));
+    }
+    let headers=PyHeaders();
+    headers.add("Host","example.com");
+    if body.length()>0 {
+        let length_text=pyi_i64_text(body.length());
+        headers.add("Content-Length",length_text.to_string());
+    }
+    return WebContext(String.from(method),move path,
+        move query,move headers,body.clone(),
+        String.from("192.0.2.1:1234"));
+}
+function httptest_new_request_text(method:string,
+        target:string,body:string):WebContext {
+    return httptest_new_request(method,target,
+                                String.from(body));
+}
+
+// Snapshot of a recorder dispatch (Go ResponseRecorder
+// .Result()): cloneable, unlike WebContext.
+class HttptestResult {
+    public let status:long long;
+    public let body:String;
+    public let header_names:Vector<String>;
+    public let header_values:Vector<String>;
+    public constructor(status:long long,body:String) {
+        self.status=status;
+        self.body=move body;
+        self.header_names=Vector<String>();
+        self.header_values=Vector<String>();
+    }
+    public function header(name:string):Option<String> {
+        for i in range(0,self.header_names.length()) {
+            let entry=self.header_names.remove(0);
+            let value=self.header_values.remove(0);
+            let matched=entry.equals_text(name);
+            self.header_names.push(move entry);
+            self.header_values.push(move value);
+            if matched {
+                let found=self.header_values.remove(
+                    self.header_values.length()-1);
+                let copy=found.clone();
+                self.header_values.push(move found);
+                return some<String>(move copy);
+            }
+        }
+        return none<String>();
+    }
+}
+function httptest_result(ctx:WebContext):HttptestResult {
+    let result=HttptestResult(ctx.status,
+                              ctx.response_body.clone());
+    for i in range(0,ctx.response_headers.length()) {
+        result.header_names.push(String.from(
+            ctx.response_headers.name_at(i)));
+        result.header_values.push(String.from(
+            ctx.response_headers.value_at(i)));
+    }
+    return move result;
+}
+
+class HttptestRecorder<T> {
+    public let server:Option<WebServer<T>>;
+    public constructor(app:T) {
+        self.server=httptest_box_server<T>(move app);
+    }
+    // Dispatch one request in-process; returns the context
+    // with status/response_headers/response_body filled.
+    public function serve(ctx:WebContext):WebContext {
+        let server=self.server.take();
+        let out=server.dispatch(move ctx);
+        self.server.replace(move server);
+        return move out;
+    }
+    public function get(target:string):WebContext {
+        return self.serve(httptest_new_request_text(
+            "GET",target,""));
+    }
+    public function post(target:string,
+                         body:string):WebContext {
+        return self.serve(httptest_new_request_text(
+            "POST",target,body));
+    }
+    public function serve_result(ctx:WebContext
+            ):HttptestResult {
+        return httptest_result(self.serve(move ctx));
+    }
+    public function get_result(target:string
+            ):HttptestResult {
+        return httptest_result(self.get(target));
+    }
+    public function post_result(target:string,body:string
+            ):HttptestResult {
+        return httptest_result(self.post(target,body));
+    }
+}
+function httptest_box_server<T>(app:T):Option<WebServer<T>> {
+    let boxed=Option<WebServer<T>>();
+    boxed.replace(WebServer<T>(move app,WebServerConfig()));
+    return move boxed;
+}
+
+// Assertion helpers against a recorder result.
+function httptest_expect_status(t:TestT,ctx:HttptestResult,
+                                expected:long long):bool {
+    if ctx.status==expected {return true;}
+    let message=String.from("status got ");
+    message.append_owned(pyi_i64_text(ctx.status));
+    message.append(", want ");
+    message.append_owned(pyi_i64_text(expected));
+    message.append(", body: ");
+    message.append_owned(ctx.body.clone());
+    t.error(message.to_string());
+    return false;
+}
+function httptest_expect_body_contains(t:TestT,ctx:HttptestResult,
+                                       needle:string):bool {
+    if ctx.body.find(needle)>=0 {return true;}
+    let message=String.from("body \"");
+    message.append_owned(ctx.body.clone());
+    message.append("\" does not contain \"");
+    message.append(needle);
+    message.append("\"");
+    t.error(message.to_string());
+    return false;
+}
+function httptest_expect_header(t:TestT,ctx:HttptestResult,
+        name:string,expected:string):bool {
+    let value=ctx.header(name);
+    if value.is_some() {
+        let text=value.take();
+        if text.equals_text(expected) {return true;}
+        let message=String.from("header ");
+        message.append(name);
+        message.append(" got \"");
+        message.append_owned(text.clone());
+        message.append("\", want \"");
+        message.append(expected);
+        message.append("\"");
+        t.error(message.to_string());
+        return false;
+    }
+    let message=String.from("header ");
+    message.append(name);
+    message.append(" missing, want \"");
+    message.append(expected);
+    message.append("\"");
+    t.error(message.to_string());
+    return false;
+}
+
+class HttptestServer {
+    public let port:long long;
+    public let stop:AtomicBool;
+    public let handle:Option<ThreadJobHandle>;
+    public let closed:bool;
+    public constructor(port:long long,stop:AtomicBool,
+                       handle:ThreadJobHandle) {
+        self.port=port;
+        self.stop=stop;
+        self.handle=httptest_box_handle(move handle);
+        self.closed=false;
+    }
+    public const function url():String {
+        let out=String.from("http://127.0.0.1:");
+        out.append_owned(pyi_i64_text(self.port));
+        return move out;
+    }
+    public const function get(path:string
+            ):Result<PyHttpResponse,int> {
+        let url=self.url();
+        url.append(path);
+        return http_client_get(url.to_string(),5000);
+    }
+    public const function request(method:string,path:string,
+            body:String,headers:PyHeaders
+            ):Result<PyHttpResponse,int> {
+        let url=self.url();
+        url.append(path);
+        return http_client_request(method,url.to_string(),
+                                   body.clone(),move headers,
+                                   5000);
+    }
+    // Stop accepting, wake the accept loop, join the
+    // serving thread. Idempotent.
+    public function close():void {
+        if self.closed {return;}
+        self.closed=true;
+        self.stop.store(true);
+        let wake=socket_create_connection(
+            "127.0.0.1",self.port,1000);
+        if wake.is_ok() {
+            let conn=wake.take();
+            conn.close();
+        }
+        let handle=self.handle.take();
+        let rc=handle.join(5000);
+        let _rc=rc;
+        self.stop.close();
+    }
+}
+function httptest_box_handle(
+        handle:ThreadJobHandle):Option<ThreadJobHandle> {
+    let boxed=Option<ThreadJobHandle>();
+    boxed.replace(move handle);
+    return move boxed;
+}
+
+closure once HttptestJob():long long;
+// Spawn the serving thread through the seam directly.
+// WebApp is not Send (its route tables are Vector<string>
+// legacy views), so the Send-checked spawn_thread_job
+// rejects it; but the transfer here is exclusive ownership
+// — the app is moved into the thread, never shared, and
+// route strings are set before spawn and only read after.
+// That is the same ownership argument the production
+// supervisor makes across processes, applied to a thread.
+function httptest_spawn(job:HttptestJob
+        ):Result<ThreadJobHandle,int> {
+    let id:int=0;
+    unsafe {
+        let addr=(long long)addr_of(job);
+        id=nx2_thread_start_closure(
+            nx2_word_read(addr,0),nx2_word_read(addr,8),
+            nx2_word_read(addr,16),nx2_word_read(addr,24),1);
+        if id>=0 {
+            let _disowned=nx2_word_write(addr,24,0);
+        }
+    }
+    if id<0 {return Result<ThreadJobHandle,int>.err(-id);}
+    return Result<ThreadJobHandle,int>.ok(
+        ThreadJobHandle(id));
+}
+
+// Go httptest.NewServer: real loopback server, ephemeral
+// port, serving thread. The app is consumed (Go does not
+// return the handler either).
+function httptest_new_server<T>(app:T
+        ):Result<HttptestServer,int> {
+    let listener_result=socket_socket(socket_AF_INET(),
+                                      socket_SOCK_STREAM());
+    if listener_result.is_err() {
+        return Result<HttptestServer,int>.err(4301);
+    }
+    let listener=listener_result.take();
+    let _reuse=listener.setsockopt(socket_SOL_SOCKET(),
+                                  socket_SO_REUSEADDR(),1);
+    let bound=listener.bind("127.0.0.1",0);
+    if bound.is_err() {
+        listener.close();
+        return Result<HttptestServer,int>.err(4301);
+    }
+    let listening=listener.listen(128);
+    if listening.is_err() {
+        listener.close();
+        return Result<HttptestServer,int>.err(4301);
+    }
+    let address=listener.getsockname();
+    if address.is_err() {
+        listener.close();
+        return Result<HttptestServer,int>.err(4301);
+    }
+    let sock_addr=address.take();
+    let port=sock_addr.port;
+    let _timeout=listener.settimeout_ms(200);
+    let stop=atomic_bool_new(false);
+    let stop_copy=stop;
+    let boxed=httptest_box_server<T>(move app);
+    let job=closure once
+        [move listener:PySocket,
+         move boxed:Option<WebServer<T>>,
+         copy stop_copy:AtomicBool]():long long {
+        let server=boxed.take();
+        while !stop_copy.load() {
+            let accepted=listener.accept();
+            if accepted.is_err() {continue;}
+            let conn=accepted.take();
+            if stop_copy.load() {
+                conn.close();
+                break;
+            }
+            let _conn_timeout=conn.settimeout_ms(5000);
+            let buffer=String();
+            let served=false;
+            while !served {
+                let ctx=WebContext(String.from("GET"),
+                    String.from("/"),String(),PyHeaders(),
+                    String(),String.from("127.0.0.1"));
+                let parsed=web_parse_request(
+                    buffer.take(),65536,10485760,
+                    String.from("127.0.0.1"),move ctx);
+                buffer.append_owned(parsed.leftover.clone());
+                if parsed.status>0 {
+                    let out=server.dispatch(move parsed);
+                    let bytes=web_response_bytes(
+                        move out,false);
+                    let _=conn.sendall(bytes.clone());
+                    served=true;
+                }else {
+                    let parse_status=parsed.status;
+                    drop(parsed);
+                    if parse_status<0 {
+                        let bytes=web_error_bytes(
+                            -parse_status,"bad request");
+                        let _=conn.sendall(bytes.clone());
+                        served=true;
+                    }else {
+                        let chunk=conn.recv(65536);
+                        if chunk.is_err() {
+                            served=true;
+                        }else {
+                            let data=chunk.take();
+                            if data.length()==0 {
+                                drop(data);
+                                served=true;
+                            }else {
+                                buffer.append_owned(move data);
+                            }
+                        }
+                    }
+                }
+            }
+            conn.close();
+        }
+        listener.close();
+        return 0;
+    };
+    let spawned=httptest_spawn(move job);
+    if spawned.is_err() {
+        stop.close();
+        return Result<HttptestServer,int>.err(4302);
+    }
+    return Result<HttptestServer,int>.ok(
+        HttptestServer(port,stop,spawned.take()));
+}

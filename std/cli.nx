@@ -1,0 +1,701 @@
+// SPDX-License-Identifier: MIT
+// CLI depth (item 13): nested subcommands with aliases,
+// per-command args/help, required/optional/positional/
+// variadic (nargs 1/?/*/+), choices, defaults, env
+// fallback, --help/--version, and bash/zsh/fish
+// completion generation, all from one CliApp spec
+// (single source of truth). Layered on
+// std/nx/argparse.nx: values land in its PyNamespace,
+// parse errors are must-use Result err 2 with
+// "usage: ...\n<prog> [cmd]: error: ..." in
+// last_error() (argparse exit code; bad input never
+// panics), help is err 1007 and version err 1008 with
+// the text in last_error() (argparse.nx help shape;
+// Python prints and exits 0), spec errors are err 22.
+// Env fallback is labelled: help shows [env: NAME]
+// and CliResult.source(dest) reports "argv",
+// "env:NAME" or "default"; env satisfies required
+// and is type/choice validated (defaults are not
+// choice-validated, Python parity). parse() reads
+// the real environment for declared vars only;
+// parse_with_env() takes "K=V" pairs and reads
+// nothing. Append/variadic env/default values split
+// on commas. Commands form a flat arena (parent
+// index; root is 0) because recursive classes are
+// not expressible; add_command returns the index.
+// A subcommand word wins over positionals only
+// before any positional value at that level; after
+// that it is a positional value. Global args (root
+// or any ancestor, arg_global) stay visible in
+// descendants; other parent options must precede
+// the subcommand (Python parity). Long-option
+// abbreviations work when unambiguous (Python
+// allow_abbrev). "help [cmd ...]" is a builtin
+// unless a real "help" command exists (extra vs
+// Python). Parse state lives in the CliApp, so one
+// app is not reentrant/concurrent; clone() it per
+// thread. Remainder: mutually exclusive groups,
+// type callables, derive form (item 14), dynamic
+// value completion beyond choices/files.
+// Split for the 1,200-line file cap (facade pattern
+// of std/http_depth2.nx): this file keeps CliApp and
+// its parse state machine, re-exporting (by
+// transitive import) std/cli_core.nx (exit codes,
+// CliArg/CliCommand/CliResult, and the internal
+// CliSpec holding the command arena, builders,
+// validate_spec, help and completions). Import
+// "std/cli.nx".
+import "cli_core.nx";
+class CliApp {
+    private let spec:CliSpec;
+    // Parse state (one app is not reentrant; clone per
+    // thread). Reset by every parse entry point.
+    private let p_ns:PyNamespace; private let p_sources:PyNamespace; private let p_seen:Vector<string>;
+    private let p_extras:Vector<String>; private let p_path:Vector<long long>;
+    private let p_current:long long; private let p_pos_index:long long; private let p_pos_started:bool;
+    private let p_known:bool; private let p_env_pairs:Vector<string>; private let p_deferred:Vector<string>;
+    private let p_use_real_env:bool;
+    public constructor(prog:string,version:string,
+            description:string) {
+        self.spec=CliSpec(prog,version,description);
+        self.p_ns=PyNamespace();
+        self.p_sources=PyNamespace();
+        self.p_seen=Vector<string>();
+        self.p_extras=Vector<String>();
+        self.p_path=Vector<long long>();
+        self.p_current=0; self.p_pos_index=0;
+        self.p_pos_started=false; self.p_known=false;
+        self.p_env_pairs=Vector<string>();
+        self.p_deferred=Vector<string>();
+        self.p_use_real_env=false;
+    }
+    public const function prog_name():String {
+        return self.spec.prog_name();
+    }
+    public const function version_text():String {
+        return self.spec.version_text();
+    }
+    public const function command_count():long long {
+        return self.spec.command_count();
+    }
+    public const function last_error():String {
+        return self.spec.last_error();
+    }
+    public function clone():CliApp {
+        let out=CliApp(self.spec.prog.to_string(),
+            self.spec.version.to_string(),
+            self.spec.description.to_string());
+        out.spec.commands.clear();
+        for i in range(0,self.spec.commands.length()) {
+            out.spec.commands.push(self.spec.cmd_at(i));
+        }
+        return move out;
+    }
+    public function add_command(parent:long long, name:string, help_text:string):long long {
+        return self.spec.add_command(parent,name,help_text);
+    }
+    public function add_alias(cmd:long long, alias:string):bool {
+        return self.spec.add_alias(cmd,alias);
+    }
+    public function set_subcommand_required(cmd:long long,required:bool):bool {
+        return self.spec.set_subcommand_required(cmd,required);
+    }
+    public function add_option(cmd:long long,name:string, short_name:string,value_type:string, help_text:string):long long {
+        return self.spec.add_option(cmd,name,short_name,value_type,help_text);
+    }
+    public function add_flag(cmd:long long,name:string, short_name:string,help_text:string):long long {
+        return self.spec.add_flag(cmd,name,short_name,help_text);
+    }
+    public function add_flag_false(cmd:long long, name:string,short_name:string, help_text:string):long long {
+        return self.spec.add_flag_false(cmd,name,short_name,help_text);
+    }
+    public function add_count(cmd:long long,name:string, short_name:string,help_text:string):long long {
+        return self.spec.add_count(cmd,name,short_name,help_text);
+    }
+    public function add_append(cmd:long long,name:string, short_name:string,value_type:string, help_text:string):long long {
+        return self.spec.add_append(cmd,name,short_name,value_type,help_text);
+    }
+    public function add_positional(cmd:long long, name:string,value_type:string, help_text:string):long long {
+        return self.spec.add_positional(cmd,name,value_type,help_text);
+    }
+    public function add_positional_optional(cmd:long long, name:string,value_type:string, help_text:string):long long {
+        return self.spec.add_positional_optional(cmd,name,value_type,help_text);
+    }
+    public function add_variadic(cmd:long long, name:string,value_type:string,required:bool, help_text:string):long long {
+        return self.spec.add_variadic(cmd,name,value_type,required,help_text);
+    }
+    public function arg_required(cmd:long long, index:long long,required:bool):bool {
+        return self.spec.arg_required(cmd,index,required);
+    }
+    public function arg_default(cmd:long long, index:long long,value:string):bool {
+        return self.spec.arg_default(cmd,index,value);
+    }
+    public function arg_env(cmd:long long,index:long long, var_name:string):bool {
+        return self.spec.arg_env(cmd,index,var_name);
+    }
+    public function arg_global(cmd:long long, index:long long,global_arg:bool):bool {
+        return self.spec.arg_global(cmd,index,global_arg);
+    }
+    public function arg_metavar(cmd:long long, index:long long,metavar:string):bool {
+        return self.spec.arg_metavar(cmd,index,metavar);
+    }
+    public function arg_dest(cmd:long long,index:long long, dest:string):bool {
+        return self.spec.arg_dest(cmd,index,dest);
+    }
+    public function arg_nargs(cmd:long long, index:long long,nargs:string, const_value:string):bool {
+        return self.spec.arg_nargs(cmd,index,nargs,const_value);
+    }
+    public function arg_choices(cmd:long long, index:long long, choices:Vector<string>):bool {
+        return self.spec.arg_choices(cmd,index,move choices);
+    }
+    public function children_of(cmd:long long):Vector<long long> {
+        return self.spec.children_of(cmd);
+    }
+    public function find_child(cmd:long long, token:string):long long {
+        return self.spec.find_child(cmd,token);
+    }
+    public function command_path(cmd:long long):String {
+        return self.spec.command_path(cmd);
+    }
+    public function validate_spec():Result<long long,int> {
+        return self.spec.validate_spec();
+    }
+    public function format_usage(cmd:long long):String {
+        return self.spec.format_usage(cmd);
+    }
+    public function format_help(cmd:long long):String {
+        return self.spec.format_help(cmd);
+    }
+    public function completion_bash():String {
+        return self.spec.completion_bash();
+    }
+    public function completion_zsh():String {
+        return self.spec.completion_zsh();
+    }
+    public function completion_fish():String {
+        return self.spec.completion_fish();
+    }
+    public function completion(shell:string):Result<String,int> {
+        return self.spec.completion(shell);
+    }
+    // Sets error_text to usage + "prog [cmd]: error:
+    // msg") and returns the exit code 2.
+    private function parse_fail(cmd:long long, message:string):long long {
+        let out=self.spec.usage_line(cmd); let pp=self.spec.prog_path(cmd); out.append(pp.to_string());
+        out.append(": error: "); out.append(message); out.append("\n"); self.spec.error_text.clear();
+        self.spec.error_text.append(out.to_string()); return 2;
+    }
+    private function validate_value(spec_arg:CliArg, value:string):bool {
+        if spec_arg.value_type.equals_text("int") {
+            let parsed=pyi_parse_i64(value);
+            if parsed.is_err() {
+                self.spec.error_text.clear(); self.spec.error_text.append("argument ");
+                self.spec.error_text.append(spec_arg.name.to_string());
+                self.spec.error_text.append( ": invalid int value: '"); self.spec.error_text.append(value);
+                self.spec.error_text.append("'"); return false;
+            }
+        }
+        if spec_arg.value_type.equals_text("double") || spec_arg.value_type.equals_text("float") {
+            let parsed=pyi_parse_double(value);
+            if parsed.is_err() {
+                self.spec.error_text.clear(); self.spec.error_text.append("argument ");
+                self.spec.error_text.append(spec_arg.name.to_string());
+                self.spec.error_text.append( ": invalid float value: '"); self.spec.error_text.append(value);
+                self.spec.error_text.append("'"); return false;
+            }
+        }
+        if spec_arg.choices.length()>0 {
+            let found=false;
+            for i in range(0,spec_arg.choices.length()) {
+                if spec_arg.choices.at(i)==value {found=true;}
+            }
+            if !found {
+                self.spec.error_text.clear(); self.spec.error_text.append("argument ");
+                self.spec.error_text.append(spec_arg.name.to_string());
+                self.spec.error_text.append(": invalid choice: '"); self.spec.error_text.append(value);
+                self.spec.error_text.append("' (choose from ");
+                for i in range(0,spec_arg.choices.length()) {
+                    if i>0 {self.spec.error_text.append(", ");}
+                    self.spec.error_text.append("'"); self.spec.error_text.append( spec_arg.choices.at(i));
+                    self.spec.error_text.append("'");
+                }
+                self.spec.error_text.append(")"); return false;
+            }
+        }
+        return true;
+    }
+    private function mark_seen(dest:string, source:string):void {
+        let found=false;
+        for i in range(0,self.p_seen.length()) {
+            if self.p_seen.at(i)==dest {found=true;}
+        }
+        if !found {self.p_seen.push(dest);}
+        self.p_sources.set_value(dest,source);
+    }
+    private function is_seen(dest:string):bool {
+        for i in range(0,self.p_seen.length()) {
+            if self.p_seen.at(i)==dest {return true;}
+        }
+        return false;
+    }
+    // Store already-validated values from argv.
+    private function store_argv_values(spec_arg:CliArg, values:Vector<string>):void {
+        let dest=spec_arg.dest.to_string();
+        let multi=spec_arg.kind.equals_text("append") || spec_arg.nargs.equals_text("*")
+            || spec_arg.nargs.equals_text("+");
+        let prior_source=self.p_sources.get_string_or(dest,"");
+        if multi && spec_arg.kind.equals_text("option") && self.is_seen(dest)
+            && prior_source.equals_text("argv") {
+            // Repeated variadic option overwrites
+            // (Python store semantics).
+            let removed=self.p_ns.remove_value(dest);
+        }
+        for i in range(0,values.length()) {
+            if multi {
+                self.p_ns.append_value(dest,values.at(i));
+            }else {
+                self.p_ns.set_value(dest,values.at(i));
+            }
+        }
+        self.mark_seen(dest,"argv");
+    }
+    private function apply_flag_count(spec_arg:CliArg, source:string):void {
+        let dest=spec_arg.dest.to_string();
+        if spec_arg.kind.equals_text("flag") {
+            self.p_ns.set_value(dest,"true");
+        }
+        if spec_arg.kind.equals_text("flag_false") {
+            self.p_ns.set_value(dest,"false");
+        }
+        if spec_arg.kind.equals_text("count") {
+            let current=self.p_ns.get_int(dest); let count:long long=0;
+            if current.is_ok() {count=current.unwrap();}
+            let text=pyi_i64_text(count+1); self.p_ns.set_value(dest,text.to_string());
+        }
+        self.mark_seen(dest,source);
+    }
+    // Value-taking option: inline value (has_inline)
+    // and/or following tokens from index i (the option
+    // token itself is at i-1). Returns the next index,
+    // or -2 on error (error_text set).
+    private function handle_value_arg(spec_arg:CliArg, inline_value:string,has_inline:bool,
+            toks:Vector<string>,i:long long):long long {
+        let values=Vector<string>(); let next=i;
+        if has_inline {values.push(inline_value);}
+        if spec_arg.nargs.equals_text("?") && !has_inline {
+            if next<toks.length() && !cli_is_option_like(toks.at(next)) {
+                values.push(toks.at(next)); next=next+1;
+            }else {
+                values.push(spec_arg.const_value.to_string());
+            }
+        }
+        if spec_arg.nargs.equals_text("*") || spec_arg.nargs.equals_text("+") {
+            while next<toks.length() && !cli_is_option_like(toks.at(next)) {
+                values.push(toks.at(next)); next=next+1;
+            }
+            if spec_arg.nargs.equals_text("+") && values.length()==0 {
+                let code=self.parse_fail(self.p_current,
+                    cli_cat2(cli_cat2("argument ",spec_arg.name.to_string()),": expected at least one argument"));
+                return -2;
+            }
+        }
+        if spec_arg.nargs.equals_text("1") && !has_inline {
+            if next>=toks.length() || cli_is_option_like(toks.at(next)) {
+                let code=self.parse_fail(self.p_current,
+                    cli_cat2(cli_cat2("argument ",spec_arg.name.to_string()),": expected one argument"));
+                return -2;
+            }
+            values.push(toks.at(next)); next=next+1;
+        }
+        for v in range(0,values.length()) {
+            if !self.validate_value(spec_arg.clone(), values.at(v)) {
+                let bare=self.spec.error_text.clone(); let code=self.parse_fail(self.p_current, bare.to_string());
+                return -2;
+            }
+        }
+        self.store_argv_values(spec_arg.clone(),move values); return next;
+    }
+    // One option-like token at index i. Returns the
+    // next index, -2 error, -1007 help, -1008 version.
+    private function handle_option(token:string, toks:Vector<string>,i:long long):long long {
+        let name_part=token; let inline_value=""; let has_inline=false; let eq=pyi_find(token,"=",0);
+        if eq>0 {
+            name_part=substr(token,0,eq); inline_value=substr(token,eq+1, (long long)len(token));
+            has_inline=true;
+        }
+        let found=self.spec.find_option(self.p_current, name_part);
+        if found==-4 {
+            let bare=self.spec.error_text.clone(); let code=self.parse_fail(self.p_current, bare.to_string());
+            return -2;
+        }
+        if found==-2 || (found==-1 && !has_inline && (token=="-h" || token=="--help")) {
+            self.spec.error_text.clear(); let help=self.spec.format_help(self.p_current);
+            self.spec.error_text.append(help.to_string()); return -1007;
+        }
+        if found==-3 || (found==-1 && !has_inline && self.p_current==0 && self.spec.version.length()>0
+                && (token=="-V" || token=="--version")) {
+            self.spec.error_text.clear(); self.spec.error_text.append(self.spec.prog.to_string());
+            self.spec.error_text.append(" "); self.spec.error_text.append(self.spec.version.to_string());
+            self.spec.error_text.append("\n"); return -1008;
+        }
+        if found>=0 {
+            let spec_arg=self.spec.packed_arg(found);
+            if !spec_arg.takes_value() {
+                if has_inline {
+                    let code=self.parse_fail(self.p_current,
+                        cli_cat2(cli_cat2("argument ",spec_arg.name.to_string()),cli_cat2(cli_cat2(": ignored explicit argument '",inline_value),"'")));
+                    return -2;
+                }
+                self.apply_flag_count(spec_arg.clone(),"argv"); return i+1;
+            }
+            return self.handle_value_arg(spec_arg.clone(), inline_value,has_inline,move toks,i+1);
+        }
+        // Unknown: combined short flags / -ovalue.
+        if len(token)>2 && token[1]!=45 && !has_inline {
+            let pos:long long=1;
+            while pos<(long long)len(token) {
+                let short_token=String.from("-"); short_token.append_byte(token[pos]);
+                let short_found=self.spec.find_option( self.p_current,short_token.to_string());
+                if short_found==-2 || short_token.equals_text("-h") {
+                    if short_found<0 && !short_token.equals_text("-h") {
+                        break;
+                    }
+                    self.spec.error_text.clear(); let help=self.spec.format_help( self.p_current);
+                    self.spec.error_text.append(help.to_string()); return -1007;
+                }
+                if short_found<0 {
+                    if short_token.equals_text("-V") && self.p_current==0 && self.spec.version.length()>0 {
+                        self.spec.error_text.clear(); self.spec.error_text.append( self.spec.prog.to_string());
+                        self.spec.error_text.append(" "); self.spec.error_text.append( self.spec.version.to_string());
+                        self.spec.error_text.append("\n"); return -1008;
+                    }
+                    if self.p_known {
+                        self.p_extras.push( String.from(token)); return i+1;
+                    }
+                    self.p_deferred.push( short_token.to_string()); return i+1;
+                }
+                let spec_arg=self.spec.packed_arg(short_found);
+                if !spec_arg.takes_value() {
+                    self.apply_flag_count(spec_arg.clone(), "argv"); pos=pos+1; continue;
+                }
+                let rest=substr(token,pos+1, (long long)len(token));
+                if len(rest)>0 && rest[0]==61 {
+                    rest=substr(rest,1,(long long)len(rest));
+                }
+                if len(rest)>0 {
+                    return self.handle_value_arg( spec_arg.clone(),rest,true,move toks, i+1);
+                }
+                return self.handle_value_arg(spec_arg.clone(), "",false,move toks,i+1);
+            }
+            return i+1;
+        }
+        if self.p_known {
+            self.p_extras.push(String.from(token)); return i+1;
+        }
+        self.p_deferred.push(token); return i+1;
+    }
+    private function env_lookup( var_name:string):Option<String> {
+        if self.p_use_real_env {
+            return os_getenv(var_name);
+        }
+        let found=none<String>();
+        for i in range(0,self.p_env_pairs.length()) {
+            let env_pair=self.p_env_pairs.at(i); let eq=pyi_find(env_pair,"=",0);
+            if eq>0 && substr(env_pair,0,eq)==var_name {
+                found.replace(String.from( substr(env_pair,eq+1,(long long)len(env_pair))));
+            }
+        }
+        return move found;
+    }
+    // Env/default application. Returns 0 or 2.
+    private function apply_fallback_value(spec_arg:CliArg, raw:string,source:string,
+            check_choices:bool):long long {
+        let dest=spec_arg.dest.to_string();
+        if spec_arg.kind.equals_text("flag") || spec_arg.kind.equals_text("flag_false") {
+            let parsed=cli_bool_text(raw);
+            if parsed<0 {
+                return self.parse_fail(self.p_current,
+                    cli_cat2(cli_cat2(cli_cat2("argument ",spec_arg.name.to_string()),cli_cat2(": invalid bool value: '",raw)),cli_cat2("' (from ",cli_cat2(source,")"))));
+            }
+            if parsed==1 {
+                self.p_ns.set_value(dest,"true");
+            }else {
+                self.p_ns.set_value(dest,"false");
+            }
+            self.mark_seen(dest,source); return 0;
+        }
+        if spec_arg.kind.equals_text("count") {
+            let parsed=pyi_parse_i64(raw);
+            if parsed.is_err() || parsed.unwrap()<0 {
+                return self.parse_fail(self.p_current,
+                    cli_cat2(cli_cat2(cli_cat2("argument ",spec_arg.name.to_string()),cli_cat2(": invalid int value: '",raw)),cli_cat2("' (from ",cli_cat2(source,")"))));
+            }
+            let text=pyi_i64_text(parsed.unwrap()); self.p_ns.set_value(dest,text.to_string());
+            self.mark_seen(dest,source); return 0;
+        }
+        let multi=spec_arg.kind.equals_text("append") || spec_arg.nargs.equals_text("*")
+            || spec_arg.nargs.equals_text("+");
+        let values=Vector<string>();
+        if multi {
+            if len(raw)>0 {
+                let begin:long long=0;
+                for i in range(0,(long long)len(raw)+1) {
+                    if i==(long long)len(raw) || raw[i]==44 {
+                        values.push(substr(raw,begin,i)); begin=i+1;
+                    }
+                }
+            }
+        }else {
+            values.push(raw);
+        }
+        for v in range(0,values.length()) {
+            let check_arg=spec_arg.clone();
+            if !check_choices {
+                check_arg.choices.clear();
+            }
+            if !self.validate_value(check_arg.clone(), values.at(v)) {
+                let bare=self.spec.error_text.clone();
+                return self.parse_fail(self.p_current,
+                    cli_cat2(bare.to_string(),cli_cat2(" (from ",cli_cat2(source,")"))));
+            }
+        }
+        for v in range(0,values.length()) {
+            if multi {
+                self.p_ns.append_value(dest,values.at(v));
+            }else {
+                self.p_ns.set_value(dest,values.at(v));
+            }
+        }
+        self.mark_seen(dest,source); return 0;
+    }
+ private function parse_core(argv:Vector<String>, env_pairs:Vector<String>,use_real_env:bool,
+            known:bool):Result<CliResult,int> {
+        let valid=self.spec.validate_spec();
+        if valid.is_err() {
+            return Result<CliResult,int>.err(22);
+        }
+        self.p_ns.clear(); self.p_sources.clear(); self.p_seen.clear(); self.p_extras.clear();
+        self.p_path.clear(); self.p_path.push(0); self.p_current=0; self.p_pos_index=0;
+        self.p_pos_started=false; self.p_known=known; self.p_use_real_env=use_real_env;
+        self.p_env_pairs.clear(); self.p_deferred.clear(); let env_total=env_pairs.length();
+        let env_at:long long=0;
+        while env_at<env_total {
+            let entry=env_pairs.remove(0); env_pairs.push(entry.clone());
+            self.p_env_pairs.push(entry.to_string()); env_at=env_at+1;
+        }
+        let toks=Vector<string>(); let argv_total=argv.length();
+        for i in range(0,argv_total) {
+            let token=argv.remove(0); argv.push(token.clone()); toks.push(token.to_string());
+        }
+        let only_positional=false; let i:long long=0;
+        while i<toks.length() {
+            let token=toks.at(i);
+            if !only_positional && token=="--" {
+                only_positional=true; i=i+1; continue;
+            }
+            if !only_positional && cli_is_option_like(token) {
+                let next=self.handle_option(token, toks.clone(),i);
+                if next<0 {
+                    return Result<CliResult,int>.err( (int)(0-next));
+                }
+                i=next; continue;
+            }
+            // Bare token: subcommand, help, positional.
+            let kids=self.spec.children_of(self.p_current);
+            if !only_positional && !self.p_pos_started && kids.length()>0 {
+                let child=self.spec.find_child(self.p_current, token);
+                if child>=0 {
+                    self.p_current=child; self.p_path.push(child); self.p_pos_index=0;
+                    self.p_pos_started=false; i=i+1; continue;
+                }
+                if token=="help" {
+                    let target=self.p_current; let j=i+1; let bad="";
+                    while j<toks.length() {
+                        let step=self.spec.find_child(target, toks.at(j));
+                        if step<0 {
+                            bad=toks.at(j); break;
+                        }
+                        target=step; j=j+1;
+                    }
+                    if len(bad)>0 {
+                        let choices=String(); let target_kids=self.spec.children_of( target);
+                        for k in range(0, target_kids.length()) {
+                            let kid=self.spec.cmd_at( target_kids.at(k));
+                            if choices.length()>0 {
+                                choices.append(", ");
+                            }
+                            choices.append("'"); choices.append( kid.name.to_string()); choices.append("'");
+                            for a in range(0, kid.aliases.length()) {
+                                choices.append(", '"); choices.append( kid.aliases.at(a));
+                                choices.append("'");
+                            }
+                        }
+                        let code=self.parse_fail(target,
+                            cli_cat2(cli_cat2("argument command: invalid choice: '",bad),cli_cat2("' (choose from ",cli_cat2(choices.to_string(),")"))));
+                        return Result<CliResult,int>.err(2);
+                    }
+                    self.spec.error_text.clear(); let help=self.spec.format_help(target);
+                    self.spec.error_text.append(help.to_string()); return Result<CliResult,int>.err(1007);
+                }
+            }
+            let current_cmd=self.spec.cmd_at(self.p_current); let pos_specs=Vector<long long>();
+            for a in range(0,current_cmd.args.length()) {
+                let probe=current_cmd.arg_clone(a);
+                if probe.is_positional() {
+                    pos_specs.push(a);
+                }
+            }
+            if self.p_pos_index<pos_specs.length() {
+                let spec_arg=current_cmd.arg_clone( pos_specs.at(self.p_pos_index));
+                if !self.validate_value(spec_arg.clone(), token) {
+                    let bare=self.spec.error_text.clone();
+                    let code=self.parse_fail( self.p_current,bare.to_string());
+                    return Result<CliResult,int>.err(2);
+                }
+                let values=Vector<string>(); values.push(token);
+                self.store_argv_values(spec_arg.clone(), move values); self.p_pos_started=true;
+                if !spec_arg.nargs.equals_text("*") && !spec_arg.nargs.equals_text("+") {
+                    self.p_pos_index=self.p_pos_index+1;
+                }
+                i=i+1; continue;
+            }
+            if kids.length()>0 && !self.p_pos_started && !only_positional {
+                if known {
+                    self.p_extras.push(String.from(token)); i=i+1; continue;
+                }
+                let choices=String();
+                for k in range(0,kids.length()) {
+                    let kid=self.spec.cmd_at(kids.at(k));
+                    if choices.length()>0 {
+                        choices.append(", ");
+                    }
+                    choices.append("'"); choices.append(kid.name.to_string()); choices.append("'");
+                    for a in range(0,kid.aliases.length()) {
+                        choices.append(", '"); choices.append(kid.aliases.at(a)); choices.append("'");
+                    }
+                }
+                let code=self.parse_fail(self.p_current,
+                    cli_cat2(cli_cat2("argument command: invalid choice: '",token),cli_cat2("' (choose from ",cli_cat2(choices.to_string(),")"))));
+                return Result<CliResult,int>.err(2);
+            }
+            if known {
+                self.p_extras.push(String.from(token)); i=i+1; continue;
+            }
+            self.p_deferred.push(token); i=i+1; continue;
+        }
+        // Env then default fallback, leaf first so a
+        // child fallback beats a parent default for the
+        // same dest. Argv always wins (seen check).
+        let p=self.p_path.length()-1;
+        while p>=0 {
+            let owner=self.p_path.at(p); let c=self.spec.cmd_at(owner);
+            for a in range(0,c.args.length()) {
+                let spec_arg=c.arg_clone(a);
+                if self.is_seen(spec_arg.dest.to_string()) {
+                    continue;
+                }
+                let applied=false;
+                if spec_arg.env_var.length()>0 {
+                    let env_value=self.env_lookup( spec_arg.env_var.to_string());
+                    if env_value.is_some() {
+                        let raw=env_value.take();
+                        let code=self.apply_fallback_value( spec_arg.clone(),raw.to_string(),
+                            cli_cat2("env:",spec_arg.env_var.to_string()), true);
+                        if code!=0 {
+                            return Result<CliResult,int>.err(2);
+                        }
+                        applied=true;
+                    }
+                }
+                if !applied && spec_arg.has_default {
+                    let code=self.apply_fallback_value( spec_arg.clone(), spec_arg.default_value.to_string(),
+                        "default",false);
+                    if code!=0 {
+                        return Result<CliResult,int>.err(2);
+                    }
+                }
+            }
+            p=p-1;
+        }
+        // Required checks over the chosen path.
+        let missing=Vector<string>();
+        for q in range(0,self.p_path.length()) {
+            let c=self.spec.cmd_at(self.p_path.at(q));
+            for a in range(0,c.args.length()) {
+                let spec_arg=c.arg_clone(a);
+                if !spec_arg.required {continue;}
+                let satisfied=false;
+                if spec_arg.nargs.equals_text("+") {
+                    let all=self.p_ns.get_all( spec_arg.dest.to_string()); satisfied=all.length()>0;
+                }else {
+                    satisfied=self.is_seen( spec_arg.dest.to_string());
+                }
+                if !satisfied {
+                    missing.push(spec_arg.name.to_string());
+                }
+            }
+        }
+        let final_cmd=self.spec.cmd_at(self.p_current); let final_kids=self.spec.children_of(self.p_current);
+        let command_missing=final_cmd.sub_required && final_kids.length()>0;
+        if command_missing {missing.push(")command");}
+        if missing.length()>0 {
+            let message=String.from( "the following arguments are required: ");
+            for m in range(0,missing.length()) {
+                if m>0 {message.append(", ");}
+                message.append(missing.at(m));
+            }
+            if command_missing {
+                message.append(" (choose from ");
+                for k in range(0,final_kids.length()) {
+                    if k>0 {message.append(", ");}
+                    message.append("'"); let kid=self.spec.cmd_at(final_kids.at(k));
+                    message.append(kid.name.to_string()); message.append("'");
+                }
+                message.append(")");
+            }
+            let code=self.parse_fail(self.p_current, message.to_string());
+            return Result<CliResult,int>.err(2);
+        }
+        if self.p_deferred.length()>0 {
+            let message=String.from( "unrecognized arguments:");
+            for m in range(0,self.p_deferred.length()) {
+                message.append(" "); message.append(self.p_deferred.at(m));
+            }
+            let code=self.parse_fail(self.p_current, message.to_string());
+            return Result<CliResult,int>.err(2);
+        }
+        let extras_copy=Vector<String>();
+        for e in range(0,self.p_extras.length()) {
+            let extra=self.p_extras.remove(0); extras_copy.push(extra.clone());
+            self.p_extras.push(move extra);
+        }
+        return Result<CliResult,int>.ok(CliResult( self.spec.command_path(self.p_current),
+            self.p_current,self.p_ns.clone(), self.p_sources.clone(),move extras_copy));
+    }
+    public function parse( argv:Vector<String>):Result<CliResult,int> {
+        return self.parse_core(move argv, Vector<String>(),true,false);
+    }
+    public function parse_known( argv:Vector<String>):Result<CliResult,int> {
+        return self.parse_core(move argv, Vector<String>(),true,true);
+    }
+    // Deterministic env: "K=V" pairs, real environment
+    // is not read.
+    public function parse_with_env(argv:Vector<String>, env_pairs:Vector<String>):Result<CliResult,int> {
+        return self.parse_core(move argv,move env_pairs, false,false);
+    }
+    public function parse_known_with_env( argv:Vector<String>,
+            env_pairs:Vector<String>):Result<CliResult,int> {
+        return self.parse_core(move argv,move env_pairs, false,true);
+    }
+}
+ function cli_app(prog:string,version:string, description:string):CliApp {
+    return CliApp(prog,version,description);
+}
+// Process argv without the program name.
+function cli_argv():Vector<String> {
+    let out=Vector<String>();
+    for i in range(1,argc()) {
+        out.push(String.from(arg(i)));
+    }
+    return move out;
+}

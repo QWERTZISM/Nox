@@ -1,0 +1,1198 @@
+// SPDX-License-Identifier: MIT
+// bootstrap/frontend_core.nx -- frontend layer: scanner, debug-info emission, IR line helpers, tag/table access, binding identities, CFG state.
+// Split from frontend.nx in 0.73.0-dev, order preserved.
+// Owns source/token/cursor/bad/writing/serial and binding/CFG globals. Interface: scan_token/take/need/identifier, reject, line/fresh/jump/label/branch/guard, find/payload, binding_* accessors, register_binding, cfg_block/edge/enter/begin. Later layers call these; this layer calls only diag/tables/runtime/text/result. Acyclic: earlier layers only (tests/modules.py).
+// Guard budgets (0.107, SEMANTICS S8.2): source 4 MiB,
+// indexing tokens 2097152, scanned 16777216, per-body
+// bindings 8192, modules 256, enums/interfaces 32768,
+// callbacks 65536; dense input gets a located diagnostic.
+global const LIMIT: long long = 4194304;
+static let check_only:bool=false;
+static let separate_units:bool=false;
+static let report_layout:bool=false;
+static let library_mode:bool=false;
+static let show_tir:bool=false;
+static let show_tree:bool=false;
+static let show_cfg:bool=false;
+
+// Index function headers, validate all bodies, then stream LLVM.
+static let source: string = "";
+static let token: string = "";
+static let cursor: long long = 0;
+static let start: long long = 0;
+static let bad: bool = false;
+static let writing: bool = false;
+static let serial: long long = 0;
+static let slots: long long = 0;
+// P0.2 complete: stable binding identities are the only local state.
+// Segmented binding table (0.122): bt_tail+bt_chunks+
+// bt_big+binding_table(base), newest first, bt_overlay for
+// state changes until materialized. Prepends copy only a
+// bounded tail (whole-table copy was quadratic retained
+// arena); captures hold segment references, no copy. Edge
+// windows are [lo,hi); merge scans only the local prefix.
+static let binding_table:string="";
+static let binding_table_len:long long=0;
+static let binding_table_version:long long=0;
+static let bt_tail:string="";static let bt_chunks:string="";
+static let bt_big:string="";static let bt_overlay:string="";
+static let bt_base_len:long long=0;static let bt_tail_len:long long=0;
+static let bt_chunks_len:long long=0;static let bt_big_len:long long=0;
+static let bt_overlay_len:long long=0;static let bt_state_serial:long long=0;
+static let bt_tail_off:long long=0;static let bt_chunks_off:long long=0;
+static let bt_big_off:long long=0;static let bt_base_off:long long=0;
+static let bt_mat_serial:long long=0;
+// Module-suffix index (0.122 tranche C): bt_suffix_code is 0
+// unless the table is known to end with the module bindings,
+// else module_serial*2+pad (pad=1: "|" bar before the suffix;
+// pad=0: suffix only, after an edge restore). Prepends,
+// overlay and materialize preserve it; set_binding_table
+// clears it; restore re-derives it from the capture window.
+// find_binding then scans only the local prefix and probes
+// the mb_* hash index instead of every module binding.
+static let bt_suffix_code:long long=0;
+static let module_bindings_serial:long long=0;
+static let mb_index_serial:long long=-1;static let mb_index_ok:bool=false;
+static let bt_structure_serial:long long=0;
+struct BindingCapture { base:string; tail:string; chunks:string;
+    big:string; overlay:string; base_len:long long;
+    tail_len:long long; chunks_len:long long; big_len:long long;
+    overlay_len:long long; state_serial:long long;
+    tail_off:long long; chunks_off:long long; big_off:long long;
+    base_off:long long; lo:long long; hi:long long;
+    local_hi:long long; mat_serial:long long; suffix_code:long long; }
+function bt_clear_pending():void {
+    bt_tail="";bt_chunks="";bt_big="";bt_overlay="";
+    bt_tail_len=0;bt_chunks_len=0;bt_big_len=0;bt_overlay_len=0;
+    bt_tail_off=0;bt_chunks_off=0;bt_big_off=0;
+}
+function set_binding_table(table:string):void {
+    binding_table=table;bt_base_len=(long long)len(table);bt_base_off=0;
+    bt_clear_pending();binding_table_len=bt_base_len;
+    binding_table_version=binding_table_version+1;
+    bt_state_serial=bt_state_serial+1;bt_suffix_code=0;bt_structure_serial=bt_structure_serial+1;
+}
+// Local prefix end; module entries are immutable inside
+// a body, so merge only needs [lo,local_hi).
+function binding_local_hi():long long {
+    if bt_suffix_code!=0 {
+        return binding_table_len-module_bindings_len-(bt_suffix_code%2);
+    }
+    let hi=binding_table_len-module_bindings_len-1;
+    if hi<0 {return binding_table_len;}
+    return hi;
+}
+function binding_capture():BindingCapture {
+    return BindingCapture(binding_table,bt_tail,bt_chunks,bt_big,
+        bt_overlay,bt_base_len,bt_tail_len,bt_chunks_len,bt_big_len,
+        bt_overlay_len,bt_state_serial,bt_tail_off,bt_chunks_off,
+        bt_big_off,bt_base_off,0,binding_table_len,
+        binding_local_hi(),bt_mat_serial,bt_suffix_code);
+}
+function binding_window(lo:long long,hi:long long):BindingCapture {
+    let cap=binding_capture();cap.lo=lo;cap.hi=hi;return cap;
+}
+function binding_edge_capture():BindingCapture {
+    return binding_window(binding_first_bar()+1,binding_table_len);
+}
+function bt_trim(off:long long,n:long long,start:long long,
+        lo:long long,hi:long long):long long {
+    // Returns packed new_start*2^32+new_len for one segment.
+    let a=off;if a<lo {a=lo;}
+    let b=off+n;if b>hi {b=hi;}
+    if b<=a {return 0;}
+    return (start+a-off)*4294967296+(b-a);
+}
+function binding_restore(cap:BindingCapture):void {
+    binding_table=cap.base;bt_tail=cap.tail;bt_chunks=cap.chunks;
+    bt_big=cap.big;bt_overlay=cap.overlay;
+    let t=bt_trim(0,cap.tail_len,cap.tail_off,cap.lo,cap.hi);
+    bt_tail_off=t/4294967296;bt_tail_len=t%4294967296;
+    t=bt_trim(cap.tail_len,cap.chunks_len,cap.chunks_off,cap.lo,cap.hi);
+    bt_chunks_off=t/4294967296;bt_chunks_len=t%4294967296;
+    t=bt_trim(cap.tail_len+cap.chunks_len,cap.big_len,cap.big_off,cap.lo,cap.hi);
+    bt_big_off=t/4294967296;bt_big_len=t%4294967296;
+    t=bt_trim(cap.tail_len+cap.chunks_len+cap.big_len,cap.base_len,
+        cap.base_off,cap.lo,cap.hi);
+    bt_base_off=t/4294967296;bt_base_len=t%4294967296;
+    bt_overlay_len=cap.overlay_len;
+    bt_state_serial=cap.state_serial;
+    bt_suffix_code=0;
+    if cap.suffix_code!=0 && cap.hi==cap.tail_len+cap.chunks_len+cap.big_len+cap.base_len &&
+            cap.lo<=cap.local_hi+(cap.suffix_code%2) {
+        let pad=0;if cap.suffix_code%2==1 && cap.lo<=cap.local_hi {pad=1;}
+        bt_suffix_code=(cap.suffix_code/2)*2+pad;
+    }
+    binding_table_len=cap.hi-cap.lo;
+    binding_table_version=binding_table_version+1;bt_structure_serial=bt_structure_serial+1;
+}
+function binding_reset_modules():void {
+    binding_table=module_bindings;bt_base_len=module_bindings_len;
+    bt_base_off=0;bt_clear_pending();bt_tail="|";bt_tail_len=1;
+    binding_table_len=bt_base_len+1;
+    binding_table_version=binding_table_version+1;
+    bt_state_serial=bt_state_serial+1;
+    bt_suffix_code=module_bindings_serial*2+1;bt_structure_serial=bt_structure_serial+1;
+}
+static let last_binding_id:string="";
+static let module_bindings:string="";
+static let module_bindings_len:long long=0;
+function set_module_bindings(table:string):void {
+    module_bindings=table;module_bindings_len=(long long)len(table);
+    module_bindings_serial=module_bindings_serial+1;
+}
+// Module bindings use a reversed chunked builder during
+// indexing (one growing table would be quadratic in globals);
+// mod_bucket holds names for duplicate checks.
+static let mod_big:string="";
+static let mod_chunks:string="";
+static let mod_tail:string="";
+static let indexing_globals:bool=false;
+static let binding_serial:long long=0;
+static let scope_serial:long long=0;
+static let current_scope:long long=0;
+// Scope ancestry stack (0.101 goto), read by label/goto
+// checks in frontend_cinterop.
+static let scope_stack:string="";
+function scope_stack_push(scope:long long):void {
+    scope_stack=join(scope_stack,"|",number(scope));
+}
+function scope_stack_pop():void {
+    let n=(long long)len(scope_stack);let at=n;
+    while at>0 && text_byte(scope_stack,at-1,n)!='|' {at=at-1;}
+    if at>0 {scope_stack=substr(scope_stack,0,at-1);}
+    else {scope_stack="";}
+}
+static let cfg_blocks:string="";
+static let cfg_edges:string="";
+static let cfg_serial:long long=0;
+static let cfg_current:long long=0;
+static let cfg_loop_header:long long=0;
+static let cfg_loop_exit:long long=0;
+static let cfg_exit:long long=0;
+static let cfg_back:long long=0;
+static let cfg_name:string="";
+static let cfg_dump:string="";
+static let cfg_bindings:string="";
+static let join_checks:long long=0;
+static let nesting: long long = 0;
+static let inside: bool = false;
+
+function reject(msg: string): void {
+    if !bad { error(msg,start); }
+    bad=true;
+}
+static let indexing:bool=false;
+// Resource guard (0.47): budgets below turn dense input
+// into a located diagnostic, not an OOM kill.
+static let indexing_tokens:long long=0;
+static let scanned_tokens:long long=0;
+static let body_bindings:long long=0;
+static let in_body:bool=false;
+static let window_text:string="";
+static let window_lo:long long=0;
+static let window_hi:long long=0;
+static let source_size:long long=0;
+function scan_token_raw():void {
+    if bad {token="";return;}
+    if !importing && source_size>4096 {
+        if cursor<window_lo || cursor>=window_hi-4 {
+            window_lo=cursor;
+            if cursor>256 {window_lo=cursor-256;}
+            window_hi=window_lo+4096;
+            if window_hi>source_size {window_hi=source_size;}
+            window_text=text_part(source,window_lo,window_hi,source_size);
+        }
+        let first=scan_space_n(window_text,cursor-window_lo,window_hi-window_lo);
+        let last=scan_end_n(window_text,first,window_hi-window_lo);
+        if last>=0 && (window_hi==source_size || window_lo+last<window_hi-3) {
+            start=window_lo+first;cursor=window_lo+last;
+            token=text_part(window_text,first,last,window_hi-window_lo);return;
+        }
+    }
+    start=scan_space_n(source,cursor,source_size);cursor=scan_end_n(source,start,source_size);
+    if cursor<0 {
+        if cursor==-1 {reject("unterminated literal");}
+        if cursor==-2 {reject("invalid escape");}
+        if cursor==-3 {reject("character must contain one byte");}
+        if cursor==-4 {reject("invalid exponent");}
+        if cursor==-5 {reject("invalid source byte");}
+        if cursor==-6 {reject("single } in f-string; use }} for a literal brace");}
+        cursor=start;token="";return;
+    }
+    token=text_part(source,start,cursor,source_size);
+}
+function scan_token():void {
+    scan_token_raw();
+    if bad || token=="" {return;}
+    scanned_tokens=scanned_tokens+1;
+    if indexing {indexing_tokens=indexing_tokens+1;}
+    if indexing_tokens>2097152 {reject("indexing token budget exceeded (2097152 tokens); split the module into smaller modules");token="";return;}
+    if scanned_tokens>16777216 {reject("scanned token budget exceeded (16777216 tokens); split the module into smaller modules");token="";return;}
+}
+function char_value(raw:string):string {
+    if raw[1]=='\\' {return number((long long)scan_escape((int)raw[2]));}
+    return number((long long)raw[1]);
+}
+function take(key:string): bool {
+    if bad || token!=key { return false; }
+    advance(); return true;
+}
+function need(key:string): void {
+    if !take(key) { reject(concat("expected ",key)); }
+}
+function identifier(): string {
+    let k=token;
+    if k=="" || !alpha(k[0]) || k=="true" || k=="false" || k=="print" ||
+        k=="function" || k=="if" || k=="while" || k=="else" || k=="return" ||
+        k=="for" || k=="enum" || k=="defer" || k=="break" || k=="continue" || k=="switch" || k=="case" || k=="default" ||
+        k=="let" || k=="const" || k=="len" || k=="struct" || k=="import" || k=="closure" ||
+        k=="panic" || k=="assert" || k=="unreachable" ||
+        starts_with(k,"__nx_") { reject("expected name");return "_"; }
+    advance();return k;
+}
+
+// Debug info (P2 item 3), opt-in via -g, gated on
+// debug_info (default emission byte-identical):
+// DISubprogram per function, DILocation per (function,line),
+// DILocalVariable per slot, DICompositeType for records.
+// Runtime helpers, borrow views, globals: no entry yet.
+static let debug_info:bool=false;
+static let dbg_current:long long=-1;
+static let dbg_funcs:string="";
+static let dbg_files:string="";
+static let dbg_locs:string="";
+static let dbg_next_loc:long long=1000;
+static let dbg_file_out:string="";
+static let dbg_cache_base:long long=-1;
+static let dbg_cache_off:long long=0;
+static let dbg_cache_row:long long=1;
+static let dbg_vars:string="";
+static let dbg_types:string="";
+static let dbg_next_var:long long=100000;
+static let dbg_next_type:long long=200000;
+static let dbg_args_total:long long=0;
+static let dbg_args_left:long long=0;
+function dbg_part(text:string):string {return concat(join(number((long long)len(text))," ",""),text);}
+function dbg_read_part(text:string,at:long long):string {
+    let n=(long long)len(text);let i=at;let size=0;
+    while i<n && digit(text_byte(text,i,n)) {size=size*10+((long long)text_byte(text,i,n)-'0');i=i+1;}
+    return text_part(text,i+1,i+1+size,n);
+}
+function dbg_part_end(text:string,at:long long):long long {
+    let n=(long long)len(text);let i=at;let size=0;
+    while i<n && digit(text_byte(text,i,n)) {size=size*10+((long long)text_byte(text,i,n)-'0');i=i+1;}
+    return i+1+size;
+}
+// Register a debug type body, deduplicated by text; core
+// owns id allocation and final emission.
+function dbg_type_id(body:string):long long {
+    let i=0;let n=(long long)len(dbg_types);
+    while i<n {
+        let id_text=dbg_read_part(dbg_types,i);i=dbg_part_end(dbg_types,i);
+        let existing=dbg_read_part(dbg_types,i);i=dbg_part_end(dbg_types,i);
+        if existing==body {return dbg_parse(id_text);}
+    }
+    let id=dbg_next_type;dbg_next_type=dbg_next_type+1;
+    dbg_types=concat(dbg_types,concat(dbg_part(number(id)),dbg_part(body)));
+    return id;
+}
+function dbg_set_args(count:long long):void {
+    if debug_info {dbg_args_total=count;dbg_args_left=count;}
+}
+// Emit llvm.dbg.declare for one slot (writing pass only).
+function dbg_declare_var(name:string,slot:string,type_id:long long):void {
+    if !debug_info || !writing || dbg_current<0 {return;}
+    let arg_no=0;
+    if dbg_args_left>0 {arg_no=dbg_args_total-dbg_args_left+1;dbg_args_left=dbg_args_left-1;}
+    let row=dbg_locate(statement_at);
+    let file_idx=dbg_file_index(dbg_file_out);
+    let id=dbg_next_var;dbg_next_var=dbg_next_var+1;
+    dbg_vars=concat(dbg_vars,dbg_part(number(id)));
+    dbg_vars=concat(dbg_vars,dbg_part(number(dbg_current)));
+    dbg_vars=concat(dbg_vars,dbg_part(name));
+    dbg_vars=concat(dbg_vars,dbg_part(number(arg_no)));
+    dbg_vars=concat(dbg_vars,dbg_part(number(file_idx)));
+    dbg_vars=concat(dbg_vars,dbg_part(number(row)));
+    dbg_vars=concat(dbg_vars,dbg_part(number(type_id)));
+    line(join(join("call void @llvm.dbg.declare(metadata ptr ",slot,
+        ", metadata !"),number(id),", metadata !DIExpression())"));
+}
+function dbg_escape(text:string):string {
+    let out="";let n=(long long)len(text);
+    for i in range(0,n) {
+        let c=text_byte(text,i,n);
+        if c=='"' || c=='\\' {out=concat(out,"\\");}
+        out=join(out,substr(text,i,i+1),"");
+    }
+    return out;
+}
+function dbg_locate(offset:long long):long long {
+    let file=origin;let base=0;mark=0;
+    let spans_len=(long long)len(spans);
+    while mark<spans_len {
+        let at=read_number_n(spans,spans_len);if at>offset {break;}
+        base=at;let _r=read_number_n(spans,spans_len);let c=read_number_n(spans,spans_len);
+        let n=read_number_n(spans,spans_len);file=text_part(spans,mark,mark+n,spans_len);mark=mark+n;
+    }
+    dbg_file_out=file;
+    let row=1;let from=base;
+    if base==dbg_cache_base && offset>=dbg_cache_off {row=dbg_cache_row;from=dbg_cache_off;}
+    for i in range(from,offset) {
+        if text_byte(source,i,source_size)=='\n' {row=row+1;}
+    }
+    dbg_cache_base=base;dbg_cache_off=offset;dbg_cache_row=row;
+    return row;
+}
+function dbg_file_index(file:string):long long {
+    let idx=0;let i=0;let n=(long long)len(dbg_files);
+    while i<n {
+        let j=i;while j<n && text_byte(dbg_files,j,n)!='|' {j=j+1;}
+        if matches_n(dbg_files,i,j,file,n) {return idx;}
+        idx=idx+1;i=j+1;
+    }
+    dbg_files=join(dbg_files,file,"|");
+    return idx;
+}
+function dbg_begin(symbol:string,display:string,offset:long long):string {
+    if !debug_info || ir_off() {return "";}
+    let idx=0;let i=0;let n=(long long)len(dbg_funcs);
+    while i<n {
+        let j=i;while j<n && text_byte(dbg_funcs,j,n)!='|' {j=j+1;}
+        if matches_n(dbg_funcs,i,j,symbol,n) {
+            dbg_current=idx;return join(" !dbg !",number(100+idx),"");
+        }
+        while j<n && text_byte(dbg_funcs,j,n)!=';' {j=j+1;}
+        idx=idx+1;i=j+1;
+    }
+    let row=dbg_locate(offset);
+    let file_idx=dbg_file_index(dbg_file_out);
+    dbg_funcs=join(dbg_funcs,symbol,join("|",display,join("|",number(file_idx),join("|",number(row),";"))));
+    dbg_current=idx;
+    return join(" !dbg !",number(100+idx),"");
+}
+function dbg_loc_id():long long {
+    let row=dbg_locate(statement_at);
+    let key=join(number(dbg_current),":",number(row));
+    let i=0;let n=(long long)len(dbg_locs);
+    while i<n {
+        let j=i;while j<n && text_byte(dbg_locs,j,n)!='=' {j=j+1;}
+        if matches_n(dbg_locs,i,j,key,n) {
+            let k=j+1;let id=0;
+            while k<n && digit(text_byte(dbg_locs,k,n)) {id=id*10+((long long)text_byte(dbg_locs,k,n)-'0');k=k+1;}
+            return id;
+        }
+        while j<n && text_byte(dbg_locs,j,n)!=';' {j=j+1;}
+        i=j+1;
+    }
+    let id=dbg_next_loc;dbg_next_loc=dbg_next_loc+1;
+    dbg_locs=join(dbg_locs,key,join("=",number(id),";"));
+    return id;
+}
+function dbg_instruction(text:string):bool {
+    if text=="" || contains_byte(text,'\n') {return false;}
+    if starts_with(text,"define ") || starts_with(text,"declare ") {return false;}
+    if text=="}" {return false;}
+    let n=(long long)len(text);
+    if text_byte(text,n-1,n)==':' {return false;}
+    return true;
+}
+function dbg_field(text:string,at:long long,sep:unsigned char):string {
+    let n=(long long)len(text);let end=at;
+    while end<n && text_byte(text,end,n)!=sep {end=end+1;}
+    return text_part(text,at,end,n);
+}
+function dbg_parse(text:string):long long {
+    let v=0;let n=(long long)len(text);
+    for i in range(0,n) {v=v*10+((long long)text_byte(text,i,n)-'0');}
+    return v;
+}
+// Check-mode IR skip (0.122): hot helpers gate join/concat
+// on ir_off(). Names, state and reject()s match the writing
+// pass (rejecting builders still run, result discarded).
+function ir_off():bool {return check_only && !writing;}
+static let capture_on:bool=false;static let capture_ir:string="";
+function line(s:string):void {
+    if writing && !bad {
+        if capture_on {capture_ir=concat(capture_ir,concat(s,"\n"));return;}
+        if debug_info && dbg_current>=0 && dbg_instruction(s) {
+            emit_ir(join(s,", !dbg !",number(dbg_loc_id())));return;
+        }
+        emit_ir(s);
+    }
+}
+function fresh(prefix:string):string { serial=serial+1;return concat(prefix,number(serial)); }
+function jump(to:string):void { if show_tir {trace_ir(concat("jump ",to));} if !ir_off() {line(concat("br label %",to));} }
+function label(to:string):void { if show_tir {trace_ir(concat(to,":"));} if !ir_off() {line(concat(to,":"));} }
+struct BranchIR { condition:string; yes_label:string; no_label:string; }
+function branch(v:string,yes:string,no:string):void {lower_branch(BranchIR(v,yes,no));}
+function lower_branch(node:BranchIR):void {
+    let v=node.condition;let yes=node.yes_label;let no=node.no_label;
+    if show_tir {trace_ir(join("branch bool ",v,join(" then ",yes,concat(" else ",no))));}
+    if !ir_off() {line(join(join("br i1 ",v,", label %"),yes,concat(", label %",no)));}
+}
+// Panic UX (0.80): guards branch to a cold block calling
+// @nix.panic with a deduplicated {reason,file,line,col,
+// function} site; runtime exits 101 hosted, hook/trap
+// freestanding. Locations statement-granular.
+static let panic_used:bool=false;
+static let panic_hook_defined:bool=false;
+static let panic_function:string="main";
+static let panic_site_count:long long=0;
+static let panic_string_count:long long=0;
+static let panic_symbol_count:long long=0;
+// Site/string/symbol/block records use segmented sb_*
+// builders (tables_b: 0 sites, 1 strings, 2 symbols, 3
+// blocks); panic intern/label cache use pb_* buckets
+// (tables: 0-31 intern, 32-39 cache). Whole-string prepends
+// were quadratic retained arena. Sites intern reason/file/
+// func first (4-entry memo), key on numeric indices; hex
+// only for misses, bounded chunks. Indices unchanged, IR
+// byte-identical (0.122 tranche D).
+function panic_hex(text:string):string {
+    let digits="0123456789abcdef";let big="";let tail="";
+    let n=(long long)len(text);
+    for i in range(0,n) {
+        let c=(long long)text_byte(text,i,n);
+        tail=concat(tail,concat(substr(digits,c/16,c/16+1),
+            substr(digits,c%16,c%16+1)));
+        if len(tail)>=64 {big=concat(big,tail);tail="";}
+    }
+    return concat(big,tail);
+}
+function panic_lookup(key:string):long long {
+    let bucket=table_hash(key,32);
+    for seg in range(0,3) {
+        let table=pb_get(bucket*3+seg);
+        let at=find(table,key,false);
+        if at>=0 {mark=0;return read_number(payload(table,at));}
+    }
+    return -1;
+}
+function panic_remember(key:string,index:long long):void {
+    pb_prepend(table_hash(key,32),
+        join(join("x",key,":"),number(index),"."));
+}
+static let panic_memo_text0:string="";static let panic_memo_text1:string="";
+static let panic_memo_text2:string="";static let panic_memo_text3:string="";
+static let panic_memo_idx0:long long=-1;static let panic_memo_idx1:long long=-1;
+static let panic_memo_idx2:long long=-1;static let panic_memo_idx3:long long=-1;
+static let panic_memo_next:long long=0;
+function panic_intern(text:string):long long {
+    if panic_memo_idx0>=0 && text==panic_memo_text0 {return panic_memo_idx0;}
+    if panic_memo_idx1>=0 && text==panic_memo_text1 {return panic_memo_idx1;}
+    if panic_memo_idx2>=0 && text==panic_memo_text2 {return panic_memo_idx2;}
+    if panic_memo_idx3>=0 && text==panic_memo_text3 {return panic_memo_idx3;}
+    let key=panic_hex(join("s",text,""));
+    let at=panic_lookup(key);
+    let index=at;
+    if index<0 {
+        index=panic_string_count;panic_string_count=index+1;
+        panic_remember(key,index);
+        sb_append(1,join(field((long long)len(text)),text,""));
+    }
+    if panic_memo_next==0 {panic_memo_text0=text;panic_memo_idx0=index;}
+    else {if panic_memo_next==1 {panic_memo_text1=text;panic_memo_idx1=index;}
+    else {if panic_memo_next==2 {panic_memo_text2=text;panic_memo_idx2=index;}
+    else {panic_memo_text3=text;panic_memo_idx3=index;}}}
+    panic_memo_next=(panic_memo_next+1)%4;
+    return index;
+}
+function panic_display(name:string):string {
+    if starts_with(name,"__nx_env_") {return "closure";}
+    if starts_with(name,"cleanup$") {
+        return join(substr(name,8,len(name)),".destructor","");
+    }
+    let n=(long long)len(name);if n<2 {return name;}
+    let plain=true;
+    for i in range(0,n-1) {
+        if name[i]=='$' && name[i+1]=='$' {plain=false;}
+    }
+    if plain {return name;}
+    let out="";let i=0;
+    while i<n {
+        if i+1<n && name[i]=='$' && name[i+1]=='$' {
+            out=concat(out,".");i=i+2;
+        }else {
+            out=concat(out,substr(name,i,i+1));i=i+1;
+        }
+    }
+    return out;
+}
+struct PanicLoc { file:string; row:long long; col:long long; }
+// Monotonic locate cache: sites are created in source order
+// within a pass, so rescanning from the module base per site
+// was quadratic in source size. A backward offset (generic
+// instantiation) rescans without evicting the forward cache.
+static let panic_loc_base:long long=-1;
+static let panic_loc_off:long long=0;
+static let panic_loc_row:long long=1;
+static let panic_loc_col:long long=1;
+function panic_locate(offset:long long):PanicLoc {
+    let file=origin;let row=1;let col=1;let base=0;mark=0;
+    let spans_len=(long long)len(spans);
+    while mark<spans_len {
+        let at=read_number_n(spans,spans_len);if at>offset {break;}
+        base=at;row=read_number_n(spans,spans_len);
+        col=read_number_n(spans,spans_len);
+        let n=read_number_n(spans,spans_len);
+        file=text_part(spans,mark,mark+n,spans_len);mark=mark+n;
+    }
+    let from=base;
+    if base==panic_loc_base && offset>=panic_loc_off {
+        from=panic_loc_off;row=panic_loc_row;col=panic_loc_col;
+    }
+    for i in range(from,offset) {
+        if text_byte(source,i,source_size)=='\n' {row=row+1;col=1;}
+        else {col=col+1;}
+    }
+    if base!=panic_loc_base || offset>=panic_loc_off {
+        panic_loc_base=base;panic_loc_off=offset;
+        panic_loc_row=row;panic_loc_col=col;
+    }
+    return PanicLoc(file,row,col);
+}
+function panic_site(reason:string,file:string,row:long long,
+        col:long long,func:string):long long {
+    panic_used=true;
+    let reason_idx=panic_intern(reason);
+    let file_idx=panic_intern(file);
+    let func_idx=panic_intern(func);
+    let key=join("t",number(reason_idx),
+        join(",",number(file_idx),join(",",number(row),
+        join(",",number(col),join(",",number(func_idx),"")))));
+    let at=panic_lookup(key);
+    if at>=0 {return at;}
+    let index=panic_site_count;panic_site_count=index+1;
+    panic_remember(key,index);
+    let record=join(join(number(reason_idx),",",number(file_idx)),
+        join(",",number(row),join(",",number(col),
+        join(",",number(func_idx),";"))),"");
+    sb_append(0,record);
+    return index;
+}
+function panic_current_site(reason:string):long long {
+    let loc=panic_locate(statement_at);
+    return panic_site(reason,loc.file,loc.row,loc.col,
+        panic_display(panic_function));
+}
+function panic_register_symbol(symbol:string,display:string):void {
+    if !writing || bad {return;}
+    let key=panic_hex(join("y",symbol,""));
+    if panic_lookup(key)>=0 {return;}
+    panic_remember(key,panic_symbol_count);
+    panic_symbol_count=panic_symbol_count+1;
+    sb_append(2,join(symbol,"|",
+        join(number(panic_intern(display)),";","")));
+}
+function panic_label_for(reason:string):string {
+    let key=join(reason,"@",join(number(statement_at),"=",""));
+    let bucket=32+table_hash(key,8);
+    for seg in range(0,3) {
+        let cache=pb_get(bucket*3+seg);
+        let i=0;let n=pb_len(bucket*3+seg);
+        while i<n {
+            let j=i;
+            while j<n && text_byte(cache,j,n)!=';' {j=j+1;}
+            let entry=text_part(cache,i,j,n);
+            if starts_with(entry,key) {
+                return substr(entry,len(key),len(entry));
+            }
+            i=j+1;
+        }
+    }
+    let site=panic_current_site(reason);
+    let name=fresh("panic");
+    pb_prepend(bucket,join(key,name,";"));
+    let block=join(name,
+        join(":\ncall void @nix.panic(ptr @nix.panic.site",
+        join(number(site),", ptr null)\nunreachable\n",""),""),"");
+    sb_append(3,block);
+    return name;
+}
+// Cold guards (0.122 tranche A): panic blocks defer to function end; branch_weights keep fallthrough hot.
+function guard_reason(v:string,reason:string):void {
+    if ir_off() {return;} let target="overflow";if writing && !bad {target=panic_label_for(reason);}
+    let next=fresh("ok");if show_tir {trace_ir(join("branch bool ",v,join(" then ",target,concat(" else ",next))));}
+    if !ir_off() {line(join(join("br i1 ",v,", label %"),target,join(", label %",next,", !prof !{!\"branch_weights\", i32 1, i32 1000}")));}label(next);
+}
+// Range-proven elision (0.122 tranche A): identity and both-constant in-width results cannot overflow: plain op, no intrinsic/guard; others keep checked + cold guard.
+static let const_value:long long=0;
+function const_small(v:string):bool {let n=(long long)len(v);let i=0;let neg=false;let out=0;
+    if n==0 {return false;} if v[0]=='-' {neg=true;i=1;if n==1 {return false;}}
+    for j in range(i,n) {if !digit(v[j]) {return false;} out=out*10+((long long)v[j]-'0');if out>2147483648 {return false;}}
+    if neg {out=0-out;}const_value=out;return true;}
+function arith_proven(op:string,a:string,b:string,width:long long,unsigned:bool):bool {
+    let a_const=const_small(a);let av=const_value;let b_const=const_small(b);let bv=const_value;
+    if op=="+" && ((a_const && av==0) || (b_const && bv==0)) {return true;}
+    if op=="-" && b_const && bv==0 {return true;}
+    if op=="*" && ((a_const && (av==0 || av==1)) || (b_const && (bv==0 || bv==1))) {return true;}
+    if !a_const || !b_const {return false;} let r=0;
+    if op=="+" {r=av+bv;}else {if op=="-" {r=av-bv;}else {if op=="*" {r=av*bv;}else {return false;}}}
+    if width>=64 {return !unsigned || r>=0;} let hi=1;for i in range(1,width) {hi=hi*2;}
+    if unsigned {return r>=0 && r<hi*2;} return r>=0-hi && r<hi;}
+function guard(v:string):void {
+    guard_reason(v,"checked operation failed");
+}
+// Inline panic call at the current statement (explicit panic,
+// assert failure, exhaustive-switch/match violation).
+function panic_call(reason:string,msg:string):void {
+    if !writing || bad {return;}
+    let site=panic_current_site(reason);
+    line(join("call void @nix.panic(ptr @nix.panic.site",
+        join(number(site),", ptr ",join(msg,")","")),""));
+    line("unreachable");
+}
+// Panic from a compiler runtime helper, which has no source
+// statement: file is <runtime>, line/col 0, function names the
+// helper so the message still identifies the failing subsystem.
+function panic_call_runtime(reason:string,func:string):void {
+    let site=panic_site(reason,"<runtime>",0,0,func);
+    emit_ir(join("  call void @nix.panic(ptr @nix.panic.site",
+        join(number(site),", ptr null)",""),""));
+    emit_ir("  unreachable");
+}
+function panic_take_blocks():string {
+    let blocks=sb_flatten(3);sb_clear(3);
+    for bucket in range(32,40) {pb_clear(bucket);}
+    return blocks;
+}
+function panic_escape(text:string):string {
+    let hex="0123456789ABCDEF";let out="";let n=(long long)len(text);
+    for i in range(0,n) {
+        let c=(long long)text_byte(text,i,n);
+        if c>=32 && c<127 && c!=34 && c!=92 {
+            out=join(out,substr(text,i,i+1),"");
+        }else {
+            out=join(out,"\\",join(substr(hex,c/16,c/16+1),
+                substr(hex,c%16,c%16+1),""));
+        }
+    }
+    return out;
+}
+function panic_emit_tables():void {
+    if !panic_used {return;}
+    let strings=sb_flatten(1);
+    let total=(long long)len(strings);mark=0;
+    for i in range(0,panic_string_count) {
+        let n=read_number_n(strings,total);
+        let text=text_part(strings,mark,mark+n,total);mark=mark+n;
+        emit_ir(join(join("@nix.panic.str",number(i),
+            " = private constant ["),
+            join(number(n+1)," x i8] c\"",
+            join(panic_escape(text),"\\00\"","")),""));
+    }
+    let sites=sb_flatten(0);
+    total=(long long)len(sites);mark=0;
+    for i in range(0,panic_site_count) {
+        let reason=read_number_n(sites,total);
+        let file=read_number_n(sites,total);
+        let row=read_number_n(sites,total);
+        let col=read_number_n(sites,total);
+        let func=read_number_n(sites,total);
+        emit_ir(join(join("@nix.panic.site",number(i),
+            " = private constant {ptr,ptr,i64,i64,ptr} {ptr @nix.panic.str"),
+            join(number(reason),", ptr @nix.panic.str",
+            join(number(file),", i64 ",
+            join(number(row),", i64 ",
+            join(number(col),", ptr @nix.panic.str",
+            join(number(func),"}",""))))),""));
+    }
+    if panic_symbol_count==0 {return;}
+    let symbols=sb_flatten(2);sb_clear(3);
+    let i=0;let n=(long long)len(symbols);
+    let first=true;
+    while i<n {
+        let j=i;
+        while text_byte(symbols,j,n)!='|' {j=j+1;}
+        let symbol=text_part(symbols,i,j,n);
+        mark=j+1;let display=read_number_n(symbols,n);i=mark;
+        let entry=join("{ptr,ptr} {ptr @",symbol,
+            join(", ptr @nix.panic.str",number(display),"}"));
+        if !first {entry=concat(", ",entry);}
+        first=false;sb_append(3,entry);
+    }
+    emit_ir(join(join("@nix.panic.symbols = private constant [",
+        number(panic_symbol_count)," x {ptr,ptr}] ["),
+        join(sb_flatten(3),"]",""),""));
+}
+function tag_end_n(text:string,at:long long,n:long long):long long {
+    let i=at+1;
+    if text_byte(text,at,n)=='_' {
+        if text_byte(text,i,n)=='e' || text_byte(text,i,n)=='k' {i=i+1;}
+        while digit(text_byte(text,i,n)) {i=i+1;}
+        i=i+1;
+    }
+    return i;
+}
+function tag_end(text:string,at:long long):long long {
+    return tag_end_n(text,at,(long long)len(text));
+}
+function tag_at(text:string,at:long long):string {
+    let n=(long long)len(text);
+    return text_part(text,at,tag_end_n(text,at,n),n);
+}
+function tag_count(text:string):long long {
+    let i=0;let count=0;let end=(long long)len(text);
+    while i<end {i=tag_end(text,i);count=count+1;}
+    return count;
+}
+function nth_tag(text:string,n:long long):string {
+    let i=0;
+    for j in range(0,n) {i=tag_end(text,i);}
+    return tag_at(text,i);
+}
+// Explicit i<end bounds are load-bearing: without them LLVM
+// O2 emission was nondeterministic, breaking self-host
+// byte identity in 0.48 testing.
+function find(table:string,key:string,local:bool):long long {
+    let i=0;let end=(long long)len(table);
+    while i<end {
+        let c=text_byte(table,i,end);
+        if c=='|' { if local { break; } i=i+1;continue; }
+        let at=i;i=i+1;
+        if c=='_' {i=tag_end_n(table,at,end);}
+        let begin=i;
+        while i<end && text_byte(table,i,end)!=':' { i=i+1; }
+        if matches_n(table,begin,i,key,end) { return at; }
+        while i<end && text_byte(table,i,end)!='.' { i=i+1; }
+        i=i+1;
+    }
+    return -1;
+}
+function payload(table:string,idx:long long):string {
+    let n=(long long)len(table);let i=idx;
+    while text_byte(table,i,n)!=':' { i=i+1; }
+    let a=i+1;
+    while text_byte(table,i,n)!='.' { i=i+1; }
+    return text_part(table,a,i,n);
+}
+function entry_end(table:string,i:long long):long long {
+    let n=(long long)len(table);
+    while text_byte(table,i,n)!='.' {i=i+1;}
+    return i+1;
+}
+function binding_id(entry:string):string {
+    return substr(entry,1,split_at(entry,':'));
+}
+function binding_field(entry:string,n:long long):string {
+    let limit=(long long)len(entry);
+    mark=split_at(entry,':')+1;
+    for i in range(0,n) {read_part_n(entry,limit);}
+    return read_part_n(entry,limit);
+}
+function binding_entry_end_n(table:string,i:long long,limit:long long):long long {
+    let pos=i;
+    while text_byte(table,pos,limit)!=':' {pos=pos+1;}
+    pos=pos+1;
+    for f in range(0,7) {
+        let n=0;
+        while digit(text_byte(table,pos,limit)) {n=n*10+((long long)text_byte(table,pos,limit)-'0');pos=pos+1;}
+        pos=pos+1+n;
+    }
+    return pos+1;
+}
+function binding_entry_end(table:string,i:long long):long long {
+    return binding_entry_end_n(table,i,(long long)len(table));
+}
+function skip_fields_n(table:string,pos:long long,count:long long,limit:long long):long long {
+    for f in range(0,count) {
+        let n=0;
+        while digit(text_byte(table,pos,limit)) {n=n*10+((long long)text_byte(table,pos,limit)-'0');pos=pos+1;}
+        pos=pos+1+n;
+    }
+    return pos;
+}
+// Segment accessors. Invariant: entries/bars are never split
+// across segments, so per-segment scans are exact.
+function bt_seg(i:long long):string {
+    if i==0 {return bt_tail;} if i==1 {return bt_chunks;}
+    if i==2 {return bt_big;} return binding_table;
+}
+function bt_seg_len(i:long long):long long {
+    if i==0 {return bt_tail_len;} if i==1 {return bt_chunks_len;}
+    if i==2 {return bt_big_len;} return bt_base_len;
+}
+function bt_seg_off(i:long long):long long {
+    if i==0 {return 0;} if i==1 {return bt_tail_len;}
+    if i==2 {return bt_tail_len+bt_chunks_len;}
+    return bt_tail_len+bt_chunks_len+bt_big_len;
+}
+function bt_seg_start(i:long long):long long {
+    if i==0 {return bt_tail_off;} if i==1 {return bt_chunks_off;}
+    if i==2 {return bt_big_off;} return bt_base_off;
+}
+static let bt_loc_seg:long long=0;static let bt_loc_pos:long long=0;
+static let bt_loc_off:long long=0;
+function bt_locate(at:long long):void {
+    let off=0;
+    for s in range(0,4) {
+        let n=bt_seg_len(s);
+        if at<off+n || s==3 {bt_loc_seg=s;bt_loc_pos=at-off;bt_loc_off=off;return;}
+        off=off+n;
+    }
+}
+function bt_byte_at(at:long long):unsigned char {
+    bt_locate(at);let start=bt_seg_start(bt_loc_seg);
+    return text_byte(bt_seg(bt_loc_seg),start+bt_loc_pos,start+bt_seg_len(bt_loc_seg));
+}
+function bt_raw_entry(at:long long):string {
+    bt_locate(at);let seg=bt_seg(bt_loc_seg);
+    let start=bt_seg_start(bt_loc_seg);let n=start+bt_seg_len(bt_loc_seg);
+    return text_part(seg,start+bt_loc_pos,binding_entry_end_n(seg,start+bt_loc_pos,n)-1,n);
+}
+function bt_entry_end(at:long long):long long {
+    bt_locate(at);let start=bt_seg_start(bt_loc_seg);
+    return bt_loc_off+binding_entry_end_n(bt_seg(bt_loc_seg),start+bt_loc_pos,start+bt_seg_len(bt_loc_seg))-start;
+}
+// Newest overlay entry for an id wins; "" means no override
+// (callers never set an empty state).
+function bt_overlay_state(id:string):string {
+    let i=0;
+    while i<bt_overlay_len {
+        let colon=i;
+        while text_byte(bt_overlay,colon,bt_overlay_len)!=':' {colon=colon+1;}
+        let pos=colon+1;let n=0;
+        while digit(text_byte(bt_overlay,pos,bt_overlay_len)) {
+            n=n*10+((long long)text_byte(bt_overlay,pos,bt_overlay_len)-'0');pos=pos+1;
+        }
+        if matches_n(bt_overlay,i,colon,id,bt_overlay_len) {
+            return text_part(bt_overlay,pos+1,pos+1+n,bt_overlay_len);
+        }
+        i=pos+1+n+1;
+    }
+    return "";
+}
+function bt_entry_with_state(entry:string,state:string):string {
+    let colon=split_at(entry,':');
+    let at=skip_fields_n(entry,colon+1,6,(long long)len(entry));
+    return concat(substr(entry,0,at),record_part(state));
+}
+static let bt_out_big:string="";static let bt_out_chunks:string="";
+static let bt_out_tail:string="";
+function bt_out_append(text:string):void {
+    if len(bt_out_tail)>2048 {
+        if len(bt_out_chunks)>65536 {bt_out_big=concat(bt_out_big,bt_out_chunks);bt_out_chunks="";}
+        bt_out_chunks=concat(bt_out_chunks,bt_out_tail);bt_out_tail="";
+    }
+    bt_out_tail=concat(bt_out_tail,text);
+}
+// Logical table slice [lo,hi) at entry/bar boundaries, with
+// overlay states applied. Copies only the slice, never more.
+function bt_slice_table(lo:long long,hi:long long):string {
+    bt_out_big="";bt_out_chunks="";bt_out_tail="";
+    if bt_overlay_len==0 {
+        for s in range(0,4) {
+            let off=bt_seg_off(s);let n=bt_seg_len(s);
+            let a=lo;if a<off {a=off;}
+            let b=hi;if b>off+n {b=off+n;}
+            if a<b {let st=bt_seg_start(s);bt_out_append(text_part(bt_seg(s),st+a-off,st+b-off,st+n));}
+        }
+    }else {
+        let at=lo;
+        while at<hi {
+            if bt_byte_at(at)=='|' {bt_out_append("|");at=at+1;}
+            else {bt_out_append(binding_entry(at));bt_out_append(".");at=bt_entry_end(at);}
+        }
+    }
+    let out=join(bt_out_big,bt_out_chunks,bt_out_tail);
+    bt_out_big="";bt_out_chunks="";bt_out_tail="";return out;
+}
+function binding_materialize():void {
+    if bt_tail_len+bt_chunks_len+bt_big_len==0 && bt_overlay_len==0 &&
+        bt_base_off==0 {return;}
+    let table=bt_slice_table(0,binding_table_len);
+    binding_table=table;bt_base_len=(long long)len(table);bt_base_off=0;
+    bt_clear_pending();binding_table_len=bt_base_len;
+    binding_table_version=binding_table_version+1;
+    bt_mat_serial=bt_mat_serial+1;
+}
+function binding_snapshot():string {binding_materialize();return binding_table;}
+function binding_first_bar():long long {
+    let at=0;
+    while at<binding_table_len {
+        if bt_byte_at(at)=='|' {return at;}
+        at=bt_entry_end(at);
+    }
+    return binding_table_len;
+}
+function binding_local_table():string {return bt_slice_table(0,binding_local_hi());}
+function binding_is_bar(at:long long):bool {return bt_byte_at(at)=='|';}
+function binding_entry_next(at:long long):long long {return bt_entry_end(at);}
+function binding_cleanup_tag(at:long long):unsigned char {
+    let tag=bt_tag_byte(at);if contains_byte("~?&^xXzm",tag) {return tag;}return 0;
+}
+function binding_depth_before(at:long long):long long {
+    let depth=0;let i=0;
+    while i<at {
+        if bt_byte_at(i)=='|' {depth=depth+1;i=i+1;}
+        else {i=bt_entry_end(i);}
+    }
+    return depth;
+}
+function binding_find_id(id:string):long long {
+    let at=0;
+    while at<binding_table_len {
+        if bt_byte_at(at)=='|' {at=at+1;continue;}
+        bt_locate(at);let seg=bt_seg(bt_loc_seg);
+        let start=bt_seg_start(bt_loc_seg);let n=start+bt_seg_len(bt_loc_seg);
+        let colon=start+bt_loc_pos;
+        while text_byte(seg,colon,n)!=':' {colon=colon+1;}
+        if matches_n(seg,start+bt_loc_pos,colon,id,n) {return at;}
+        at=bt_entry_end(at);
+    }
+    return -1;
+}
+function bt_tag_byte(at:long long):unsigned char {
+    bt_locate(at);let seg=bt_seg(bt_loc_seg);
+    let start=bt_seg_start(bt_loc_seg);let n=start+bt_seg_len(bt_loc_seg);
+    let pos=start+bt_loc_pos;
+    while text_byte(seg,pos,n)!=':' {pos=pos+1;}
+    let field_at=skip_fields_n(seg,pos+1,4,n);let tag_len=0;let q=field_at;
+    while digit(text_byte(seg,q,n)) {tag_len=tag_len*10+((long long)text_byte(seg,q,n)-'0');q=q+1;}
+    if tag_len!=1 {return 0;}
+    return text_byte(seg,q+1,n);
+}
+function binding_has_tag(want:unsigned char):bool {
+    let at=0;
+    while at<binding_table_len {
+        if bt_byte_at(at)=='|' {at=at+1;continue;}
+        if bt_tag_byte(at)==want {return true;}
+        at=bt_entry_end(at);
+    }
+    return false;
+}
+function binding_cleanup_pending():bool {
+    let at=0;
+    while at<binding_table_len {
+        if bt_byte_at(at)=='|' {at=at+1;continue;}
+        if contains_byte("~?&^xXzm",bt_tag_byte(at)) && binding_state(at)=="" {return true;}
+        at=bt_entry_end(at);
+    }
+    return false;
+}
+function binding_group_alias_tag(root:string,owner:string,data:string):string {
+    let at=0;
+    while at<binding_table_len {
+        if bt_byte_at(at)=='|' {at=at+1;continue;}
+        if binding_root(at)==root && binding_name(at)!=owner &&
+            binding_payload(at)==data &&
+            contains_byte("rR&^aA",binding_tag_byte(at)) {
+            return binding_tag(at);
+        }
+        at=bt_entry_end(at);
+    }
+    return "";
+}
+function bt_prepend(text:string,text_len:long long):void {
+    if bt_tail_off>0 {bt_tail=substr(bt_tail,bt_tail_off,bt_tail_off+bt_tail_len);bt_tail_off=0;}
+    bt_tail=text_join(text,text_len,bt_tail,bt_tail_len);
+    bt_tail_len=bt_tail_len+text_len;
+    binding_table_len=binding_table_len+text_len;
+    binding_table_version=binding_table_version+1;bt_structure_serial=bt_structure_serial+1;
+    if bt_tail_len>1024 {
+        if bt_chunks_off>0 {bt_chunks=substr(bt_chunks,bt_chunks_off,bt_chunks_off+bt_chunks_len);bt_chunks_off=0;}
+        bt_chunks=text_join(bt_tail,bt_tail_len,bt_chunks,bt_chunks_len);
+        bt_chunks_len=bt_chunks_len+bt_tail_len;bt_tail="";bt_tail_len=0;
+    }
+    if bt_chunks_len>16384 {
+        if bt_big_off>0 {bt_big=substr(bt_big,bt_big_off,bt_big_off+bt_big_len);bt_big_off=0;}
+        bt_big=text_join(bt_chunks,bt_chunks_len,bt_big,bt_big_len);
+        bt_big_len=bt_big_len+bt_chunks_len;bt_chunks="";bt_chunks_len=0;
+    }
+    let pending=bt_tail_len+bt_chunks_len+bt_big_len;
+    let limit=bt_base_len/2;
+    if limit<16384 {limit=16384;}
+    if limit>262144 {limit=262144;}
+    if pending>limit {binding_materialize();}
+}
+function binding_push_bar():void {bt_prepend("|",1);}
+// Build the mb_* index over module_bindings once per serial.
+// A name with ':' '.' or '|' cannot be an index key: then
+// mb_index_ok stays false and lookups use the linear scan.
+function mb_build():void {
+    mb_clear();mb_index_serial=module_bindings_serial;mb_index_ok=true;
+    let at=0;
+    while at<module_bindings_len {
+        if text_byte(module_bindings,at,module_bindings_len)=='|' {at=at+1;continue;}
+        let colon=at;
+        while text_byte(module_bindings,colon,module_bindings_len)!=':' {colon=colon+1;}
+        let pos=colon+1;let n=0;
+        while digit(text_byte(module_bindings,pos,module_bindings_len)) {
+            n=n*10+((long long)text_byte(module_bindings,pos,module_bindings_len)-'0');pos=pos+1;
+        }
+        let name=text_part(module_bindings,pos+1,pos+1+n,module_bindings_len);
+        if contains_byte(name,':') || contains_byte(name,'.') || contains_byte(name,'|') {
+            mb_index_ok=false;return;
+        }
+        mb_put(name,join(join("x",name,":"),number(at),"."));
+        at=binding_entry_end_n(module_bindings,at,module_bindings_len);
+    }
+}
+static let fb_cache_key:string="";
+static let fb_cache_version:long long=-1;
+static let fb_cache_at:long long=-1;
+static let fb_cache_local:bool=false;
+function find_binding(key:string,local:bool):long long {
+    // One-entry cache keyed on bt_structure_serial: name->offset
+    // changes only on prepend/restore/set/reset, so overlay state
+    // changes and materialize (offsets preserved) keep it valid.
+    let at=-1;
+    if key==fb_cache_key && local==fb_cache_local && bt_structure_serial==fb_cache_version {at=fb_cache_at;}
+    else {
+        at=find_binding_scan(key,local);
+        fb_cache_key=key;fb_cache_local=local;fb_cache_version=bt_structure_serial;fb_cache_at=at;
+    }
+    if at>=0 && !local && mu_tracked!="" {must_use_mark(binding_id_at(at));}
+    return at;
+}
+function bt_find_seg(seg:string,start:long long,end:long long,
+        off:long long,key:string,local:bool):long long {
+    let i=start;
+    while i<end {
+        if text_byte(seg,i,end)=='|' {if local {return -2;}i=i+1;continue;}
+        let at=i-start;let pos=i;
+        while text_byte(seg,pos,end)!=':' {pos=pos+1;}
+        pos=pos+1;
+        let n=0;let digits=pos;
+        while digit(text_byte(seg,pos,end)) {n=n*10+((long long)text_byte(seg,pos,end)-'0');pos=pos+1;}
+        pos=pos+1;
+        if matches_n(seg,pos,pos+n,key,end) {return off+at;}
+        i=skip_fields_n(seg,digits,7,end)+1;
+    }
+    return -1;
+}
+function find_binding_scan(key:string,local:bool):long long {
+    if !local && bt_suffix_code!=0 && bt_suffix_code/2==module_bindings_serial &&
+            module_bindings_len>1024 {
+        if mb_index_serial!=module_bindings_serial {mb_build();}
+        if mb_index_ok {
+            let pad=bt_suffix_code%2;
+            let prefix=binding_table_len-module_bindings_len-pad;
+            for s in range(0,4) {
+                let off=bt_seg_off(s);if off>=prefix {break;}
+                let take=bt_seg_len(s);if off+take>prefix {take=prefix-off;}
+                let start=bt_seg_start(s);
+                let at=bt_find_seg(bt_seg(s),start,start+take,off,key,false);
+                if at>=0 {return at;}
+            }
+            let rel=mb_get(key);
+            if rel>=0 {return prefix+pad+rel;}
+            return -1;
+        }
+    }
+    for s in range(0,4) {
+        let start=bt_seg_start(s);
+        let at=bt_find_seg(bt_seg(s),start,start+bt_seg_len(s),
+            bt_seg_off(s),key,local);
+        if at>=0 {return at;}
+        if at==-2 {return -1;}
+    }
+    return -1;
+}
+// One-entry cache: resolution reads name/root/tag/payload
+// back to back; version bumps on every table mutation, so
+// (at,version) identifies the entry exactly.
+static let be_cache_at:long long=-1;
+static let be_cache_version:long long=-1;
+static let be_cache_entry:string="";
+function binding_entry(at:long long):string {
+    if at==be_cache_at && binding_table_version==be_cache_version {
+        return be_cache_entry;
+    }
+    let entry=bt_raw_entry(at);
+    if bt_overlay_len>0 {
+        let state=bt_overlay_state(concat("b",binding_id(entry)));
+        if state!="" {entry=bt_entry_with_state(entry,state);}
+    }
+    be_cache_at=at;be_cache_version=binding_table_version;
+    be_cache_entry=entry;return entry;
+}
+function binding_id_at(at:long long):string {return concat("b",binding_id(binding_entry(at)));}
+function binding_name(at:long long):string {return binding_field(binding_entry(at),0);}
+function binding_root(at:long long):string {return binding_field(binding_entry(at),2);}
+function binding_tag(at:long long):string {return binding_field(binding_entry(at),4);}
+function binding_tag_byte(at:long long):unsigned char {let tag=binding_tag(at);return tag[0];}
+function binding_payload(at:long long):string {return binding_field(binding_entry(at),5);}
+function binding_state(at:long long):string {
+    let entry=bt_raw_entry(at);
+    if bt_overlay_len>0 {
+        let state=bt_overlay_state(concat("b",binding_id(entry)));
+        if state!="" {return state;}
+    }
+    return binding_field(entry,6);
+}
+function first_bar(table:string):long long {
+    let i=0;let n=(long long)len(table);
+    while i<n {
+        if text_byte(table,i,n)=='|' {return i;}
+        i=binding_entry_end_n(table,i,n);
+    }
+    return n;
+}
+function set_binding_state(at:long long,state:string):void {
+    // Overlay only: no whole-table copy. Materializing (on
+    // snapshot or past 4 KiB overlay) bakes newest state per id.
+    let id=concat("b",binding_id(bt_raw_entry(at)));
+    let entry=join(join(id,":",record_part(state)),".","");
+    let entry_len=(long long)len(entry);
+    bt_overlay=text_join(entry,entry_len,bt_overlay,bt_overlay_len);
+    bt_overlay_len=bt_overlay_len+entry_len;
+    binding_table_version=binding_table_version+1;
+    bt_state_serial=bt_state_serial+1;
+    if bt_overlay_len>4096 {binding_materialize();}
+}
+function register_binding(key:string,tag:string,ptr:string,root:string):void {
+    if in_body && !indexing {
+        body_bindings=body_bindings+1;
+        if body_bindings>8192 {reject("per-function binding budget exceeded (8192 bindings); split the function or extract helpers");return;}
+    }
+    binding_serial=binding_serial+1;
+    last_binding_id=join("b",number(binding_serial),"");
+    if root=="" {root=root_slot(ptr);}
+    if root=="" {root=last_binding_id;}
+    let span=statement_at;if span==0 && !in_statement {span=start;}
+    let head=join(join("b",number(binding_serial),":"),record_part(key),
+        join(record_part(number(current_scope)),record_part(root),
+            concat(record_part(number(span)),record_part(tag))));
+    let entry=join(head,record_part(ptr),record_part(""));
+    if indexing_globals {
+        if len(mod_tail)>2048 {if len(mod_chunks)>65536 {mod_big=concat(mod_chunks,mod_big);mod_chunks="";}mod_chunks=concat(mod_tail,mod_chunks);mod_tail="";}
+        mod_tail=join(entry,".",mod_tail);
+        mod_bucket(key,join(join("m",key,":"),".",""));
+    }else {
+        let entry_len=(long long)len(entry);
+        bt_prepend(text_join(entry,entry_len,".",1),entry_len+1);
+    }
+    if show_cfg && !indexing && !writing {cfg_bindings=join(cfg_bindings,head,"|");}
+}
+function declare_pseudo(tag:string,ptr:string):void {
+    register_binding(tag,tag,ptr,"");
+}
+function cfg_block(kind:string):long long {
+    cfg_serial=cfg_serial+1;
+    // Record block/edge text only for the cfg dump; appending it on
+    // every block made retained arena copies quadratic in body size.
+    if show_cfg {cfg_blocks=join(cfg_blocks,join(number(cfg_serial),":",join(kind,"@",field(statement_at))),"|");}
+    return cfg_serial;
+}
+function cfg_edge(from:long long,to:long long,kind:string):void {
+    if show_cfg && from>0 && to>0 {
+        cfg_edges=join(cfg_edges,join(number(from),">",join(number(to),":",kind)),"|");
+    }
+}
+function cfg_enter(kind:string,edge:string):long long {
+    let block=cfg_block(kind);
+    cfg_edge(cfg_current,block,edge);
+    cfg_current=block;
+    return block;
+}
+function cfg_begin(name:string):void {
+    body_bindings=0;in_body=true;bounds_facts="";bounds_pending="";
+    cfg_blocks="";cfg_edges="";cfg_bindings="";cfg_serial=0;join_checks=0;cfg_name=name;
+    panic_function=name;
+    cfg_current=cfg_block("entry");
+    cfg_exit=cfg_block("exit");
+    cfg_loop_header=0;cfg_loop_exit=0;cfg_back=0;
+    scope_serial=scope_serial+1;current_scope=scope_serial;scope_stack_push(current_scope);
+}

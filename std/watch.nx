@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: MIT
+import "string.nx";
+import "outcome.nx";
+
+// Watcher: filesystem change notification (item 13,
+// Blood watch row; clean-room Nox design, Blood not
+// executed or copied). There was no watcher in the
+// tree before this module. On Linux this is a real
+// inotify backend, not polling: the fd is created
+// IN_NONBLOCK|IN_CLOEXEC and poll_events waits with a
+// caller timeout in bounded 5 ms slices (the seam has
+// no poll-on-arbitrary-fd entry that reports readiness
+// for a raw fd without registering it globally, and a
+// slice loop keeps the timeout exact and the fd
+// private to this Watcher; the CPU cost is one
+// nonblocking read per slice). Events are drained
+// until EAGAIN once any arrive, so one poll_events
+// call returns everything already queued.
+//
+// API shape:
+//   let opened=watch_open();          // Result<Watcher>
+//   let watcher=opened.take();
+//   let added=watcher.add(dir,0);     // Result<wd>
+//   let events=watcher.poll_events(5000);
+//   let closed=watcher.close();       // idempotent
+// Mask 0 selects watch_mask_default() (create, delete,
+// modify, close-write, attrib, moved-from/to,
+// delete-self, move-self). Callers may pass an explicit
+// inotify mask built from the watch_mask_*() values.
+// WatchEvent carries the raw mask plus kind helpers;
+// cookie pairs MOVED_FROM/MOVED_TO of one rename.
+// name is the entry name inside the watched directory
+// (empty for events on the watched object itself);
+// path joins the watched directory and name.
+//
+// Errors are must-use Result err = positive errno
+// (2 ENOENT for a missing watch target, 9 EBADF for
+// use after close, 22 EINVAL for a negative timeout or
+// unknown wd in remove, 28 ENOSPC when the kernel
+// watch limit is hit, ...), matching std/fs.nx and
+// std/stream.nx. A timeout is NOT an error: it returns
+// ok with an empty vector. Queue overflow is surfaced
+// as an event with the overflow mask bit
+// (is_overflow()), never silently dropped. The
+// destructor closes the fd exactly once; close() to
+// observe the error. Not thread-safe; share via
+// std/sync.nx.
+//
+// Remainder, labelled: Linux/inotify only -- on a
+// platform without inotify the open call fails with
+// the libc errno and there is no polling fallback with
+// the same API yet (kqueue / ReadDirectoryChangesW are
+// future backends behind this shape). Watching is
+// NOT recursive: each directory needs its own add()
+// (std/walk.nx can enumerate them); a subdirectory
+// created after add() is reported as a create event
+// but is not auto-watched. Event records are parsed
+// as little-endian (x86_64/aarch64 Linux); a
+// big-endian port must byte-swap wd/mask/cookie.
+// Names are raw bytes as the kernel reports them.
+// There is no debounce/coalescing policy: MODIFY and
+// CLOSE_WRITE both arrive, exactly as inotify sends
+// them, and pairing rename cookies is the caller's.
+// Unsafe/FFI, narrow and counted: 7 externs
+// (inotify_init1, inotify_add_watch, inotify_rm_watch
+// from libc; nx2_fd_read, nx2_fd_close from the host
+// seam; nx_py_errno, nx_py_sleep_ns) and 8 unsafe
+// blocks, each wrapping exactly one extern call. The
+// read buffer is an owned String reserved before the
+// seam read, the same contract std/stream.nx uses.
+extern function inotify_init1(flags:int):int;
+extern function inotify_add_watch(fd:int,path:string,
+    mask:unsigned int):int;
+extern function inotify_rm_watch(fd:int,wd:int):int;
+extern function nx2_fd_read(fd:int,addr:long long,
+    max:long long):long long;
+extern function nx2_fd_close(fd:int):int;
+extern function nx_py_errno():int;
+extern function nx_py_sleep_ns(ns:long long):int;
+
+// inotify mask bits (linux/inotify.h values).
+function watch_mask_access():long long {return 1;}
+function watch_mask_modify():long long {return 2;}
+function watch_mask_attrib():long long {return 4;}
+function watch_mask_close_write():long long {return 8;}
+function watch_mask_close_nowrite():long long {
+    return 16;
+}
+function watch_mask_open():long long {return 32;}
+function watch_mask_moved_from():long long {return 64;}
+function watch_mask_moved_to():long long {return 128;}
+function watch_mask_create():long long {return 256;}
+function watch_mask_delete():long long {return 512;}
+function watch_mask_delete_self():long long {
+    return 1024;
+}
+function watch_mask_move_self():long long {
+    return 2048;
+}
+function watch_mask_isdir():long long {
+    return 1073741824;
+}
+function watch_mask_overflow():long long {return 16384;}
+function watch_mask_ignored():long long {return 32768;}
+function watch_mask_default():long long {
+    return 2+4+8+64+128+256+512+1024+2048;
+}
+
+function watchi_errno():int {
+    let e:int=0;
+    unsafe {e=nx_py_errno();}
+    if e==0 {e=5;}
+    return e;
+}
+// Little-endian u32 at byte offset `at` (see header).
+function watchi_u32(buf:String,at:long long):long long {
+    return (long long)buf.byte_at(at)
+        +(long long)buf.byte_at(at+1)*256
+        +(long long)buf.byte_at(at+2)*65536
+        +(long long)buf.byte_at(at+3)*16777216;
+}
+
+class WatchEvent {
+    public let wd:long long;
+    public let mask:long long;
+    public let cookie:long long;
+    public let name:String;
+    // Watched directory joined with name (just the
+    // watched path when name is empty).
+    public let path:String;
+    public constructor(wd:long long,mask:long long,
+            cookie:long long,name:String,path:String) {
+        self.wd=wd;
+        self.mask=mask;
+        self.cookie=cookie;
+        self.name=move name;
+        self.path=move path;
+    }
+    public const function clone():WatchEvent {
+        return WatchEvent(self.wd,self.mask,self.cookie,
+            self.name.clone(),self.path.clone());
+    }
+    private const function has(bit:long long):bool {
+        return (self.mask/bit)%2==1;
+    }
+    public const function is_create():bool {
+        return self.has(256);
+    }
+    public const function is_delete():bool {
+        return self.has(512) || self.has(1024);
+    }
+    public const function is_modify():bool {
+        return self.has(2) || self.has(8);
+    }
+    public const function is_attrib():bool {
+        return self.has(4);
+    }
+    public const function is_moved_from():bool {
+        return self.has(64);
+    }
+    public const function is_moved_to():bool {
+        return self.has(128);
+    }
+    public const function is_move_self():bool {
+        return self.has(2048);
+    }
+    public const function is_dir():bool {
+        return self.has(1073741824);
+    }
+    public const function is_overflow():bool {
+        return self.has(16384);
+    }
+    public const function is_ignored():bool {
+        return self.has(32768);
+    }
+}
+
+class WatchEntry {
+    public let wd:long long;
+    public let path:String;
+    public constructor(wd:long long,path:String) {
+        self.wd=wd;
+        self.path=move path;
+    }
+    public const function clone():WatchEntry {
+        return WatchEntry(self.wd,self.path.clone());
+    }
+}
+
+class Watcher {
+    private let fd:int;
+    private let closed:bool;
+    private let watches:Vector<WatchEntry>;
+    // Private (item 26): Watcher(1).close() from safe
+    // code closed the process's stdout. Only open()
+    // mints a Watcher, around a real inotify fd.
+    private constructor(fd:int) {
+        self.fd=fd;
+        self.closed=false;
+        self.watches=Vector<WatchEntry>();
+    }
+    public const function is_closed():bool {
+        return self.closed;
+    }
+    public const function watch_count():long long {
+        return self.watches.length();
+    }
+    // Watch a file or directory. mask 0 means
+    // watch_mask_default(). Returns the watch
+    // descriptor. Adding the same path twice replaces
+    // the kernel mask and returns the same wd; the
+    // stored path is refreshed, not duplicated.
+    public function add(path:string,mask:long long)
+            :Result<long long,int> {
+        if self.closed {
+            return Result<long long,int>.err(9);
+        }
+        if len(path)==0 || mask<0 || mask>4294967295 {
+            return Result<long long,int>.err(22);
+        }
+        let use_mask=mask;
+        if use_mask==0 {use_mask=watch_mask_default();}
+        let wd:int=0;
+        unsafe {
+            wd=inotify_add_watch(self.fd,path,
+                (unsigned int)use_mask);
+        }
+        if wd<0 {
+            return Result<long long,int>.err(
+                watchi_errno());
+        }
+        // Refresh-or-insert by rotating the move-only
+        // vector (there is no peek for move-only T).
+        let found=false;
+        let count=self.watches.length();
+        for i in range(0,count) {
+            let entry=self.watches.remove(0);
+            if entry.wd==(long long)wd {
+                found=true;
+                let dropped=move entry;
+                self.watches.push(WatchEntry(
+                    (long long)wd,String.from(path)));
+            }else {
+                self.watches.push(move entry);
+            }
+        }
+        if !found {
+            self.watches.push(WatchEntry(
+                (long long)wd,String.from(path)));
+        }
+        return Result<long long,int>.ok((long long)wd);
+    }
+    // Stop watching wd. Unknown wd is err 22. The
+    // kernel queues an IN_IGNORED event for the
+    // removed watch; it arrives in a later poll and
+    // is_ignored() identifies it.
+    public function remove(wd:long long)
+            :Result<long long,int> {
+        if self.closed {
+            return Result<long long,int>.err(9);
+        }
+        let known=false;
+        let count=self.watches.length();
+        for i in range(0,count) {
+            let entry=self.watches.remove(0);
+            if entry.wd==wd {known=true;}
+            self.watches.push(move entry);
+        }
+        if !known {
+            return Result<long long,int>.err(22);
+        }
+        let rc:int=0;
+        unsafe {rc=inotify_rm_watch(self.fd,(int)wd);}
+        if rc<0 {
+            return Result<long long,int>.err(
+                watchi_errno());
+        }
+        let kept=Vector<WatchEntry>();
+        while self.watches.length()>0 {
+            let entry=self.watches.remove(0);
+            if entry.wd!=wd {kept.push(move entry);}
+            else {let dropped=move entry;}
+        }
+        while kept.length()>0 {
+            self.watches.push(kept.remove(0));
+        }
+        return Result<long long,int>.ok(0);
+    }
+    // Watched path for wd, or empty when unknown.
+    // Rotates the move-only vector, hence non-const.
+    private function path_for(wd:long long):String {
+        let found=String();
+        let count=self.watches.length();
+        for i in range(0,count) {
+            let entry=self.watches.remove(0);
+            if entry.wd==wd {
+                found.clear();
+                found.append_owned(entry.path.clone());
+            }
+            self.watches.push(move entry);
+        }
+        return move found;
+    }
+    // Wait up to timeout_ms for events (0 = one
+    // nonblocking try). Ok(empty) on timeout; err is
+    // errno. Once events arrive, everything already
+    // queued is drained into the same result.
+    public function poll_events(timeout_ms:long long)
+            :Result<Vector<WatchEvent>,int> {
+        if self.closed {
+            return Result<Vector<WatchEvent>,int>.err(9);
+        }
+        if timeout_ms<0 {
+            return Result<Vector<WatchEvent>,int>.err(22);
+        }
+        let waited:long long=0;
+        while true {
+            let buf=String();
+            buf.reserve(65536);
+            let n:long long=0;
+            unsafe {
+                n=nx2_fd_read(self.fd,
+                    (long long)addr_of(buf),65536);
+            }
+            if n>0 {
+                let events=self.parse_events(move buf,n,
+                    Vector<WatchEvent>());
+                return self.drain_rest(move events);
+            }
+            if n<0 && n!=-11 {
+                return Result<Vector<WatchEvent>,int>.err(
+                    (int)(0-n));
+            }
+            if waited>=timeout_ms {
+                return Result<Vector<WatchEvent>,int>.ok(
+                    Vector<WatchEvent>());
+            }
+            let slice=timeout_ms-waited;
+            if slice>5 {slice=5;}
+            let slept:int=0;
+            unsafe {
+                slept=nx_py_sleep_ns(slice*1000000);
+            }
+            waited=waited+slice;
+        }
+        return Result<Vector<WatchEvent>,int>.ok(
+            Vector<WatchEvent>());
+    }
+    // After the first batch, keep reading until EAGAIN
+    // so one poll_events returns everything queued.
+    private function drain_rest(events:Vector<WatchEvent>)
+            :Result<Vector<WatchEvent>,int> {
+        let buf=String();
+        buf.reserve(65536);
+        let n:long long=0;
+        unsafe {
+            n=nx2_fd_read(self.fd,
+                (long long)addr_of(buf),65536);
+        }
+        if n>0 {
+            let grown=self.parse_events(move buf,n,
+                move events);
+            return self.drain_rest(move grown);
+        }
+        if n<0 && n!=-11 {
+            return Result<Vector<WatchEvent>,int>.err(
+                (int)(0-n));
+        }
+        return Result<Vector<WatchEvent>,int>.ok(
+            move events);
+    }
+    // Parse one read buffer of whole inotify records
+    // (the kernel never splits a record across reads
+    // when the buffer fits it; 64 KiB always does for
+    // a 255-byte name) and append to `events`.
+    private function parse_events(buf:String,
+            n:long long,events:Vector<WatchEvent>)
+            :Vector<WatchEvent> {
+        let at:long long=0;
+        while at+16<=n {
+            let wd=watchi_u32(buf.clone(),at);
+            // wd is signed; -1 marks queue overflow.
+            if wd>=2147483648 {wd=wd-4294967296;}
+            let mask=watchi_u32(buf.clone(),at+4);
+            let cookie=watchi_u32(buf.clone(),at+8);
+            let name_len=watchi_u32(buf.clone(),at+12);
+            let name=String();
+            if name_len>0 {
+                let end=at+16;
+                while end<at+16+name_len && end<n
+                    && buf.byte_at(end)!=0 {
+                    end=end+1;
+                }
+                name.append_owned(buf.substring(
+                    at+16,end));
+            }
+            let base=self.path_for(wd);
+            let full=base.clone();
+            if name.length()>0 {
+                if full.length()>0
+                    && full.byte_at(
+                        full.length()-1)!=47 {
+                    full.append("/");
+                }
+                full.append_owned(name.clone());
+            }
+            events.push(WatchEvent(wd,mask,cookie,
+                move name,move full));
+            at=at+16+name_len;
+        }
+        return move events;
+    }
+    // Idempotent; ok(0) when already closed. The
+    // kernel removes all watches with the fd.
+    public function close():Result<long long,int> {
+        if self.closed {
+            return Result<long long,int>.ok(0);
+        }
+        self.closed=true;
+        let rc:int=0;
+        unsafe {rc=nx2_fd_close(self.fd);}
+        self.watches.clear();
+        if rc<0 {
+            return Result<long long,int>.err(0-rc);
+        }
+        return Result<long long,int>.ok(0);
+    }
+    // Open an inotify instance (IN_NONBLOCK|IN_CLOEXEC).
+    public static function open():Result<Watcher,int> {
+        let fd:int=0;
+        unsafe {fd=inotify_init1(526336);}
+        if fd<0 {
+            return Result<Watcher,int>.err(
+                watchi_errno());
+        }
+        return Result<Watcher,int>.ok(Watcher(fd));
+    }
+    destructor() {
+        let _ignored=self.close();
+    }
+}
+
+// Open an inotify instance (IN_NONBLOCK|IN_CLOEXEC).
+// Signature unchanged (item 26); see Watcher.open.
+function watch_open():Result<Watcher,int> {
+    return Watcher.open();
+}

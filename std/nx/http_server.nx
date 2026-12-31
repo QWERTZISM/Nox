@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: MIT
+// Python http.server module (0.67 tier 2) subset. Nox has no
+// closures, so instead of BaseHTTPRequestHandler subclassing the
+// accept loop is explicit (documented divergence):
+//   let server=http_server_bind("127.0.0.1",0).take();
+//   let conn=server.accept_connection().take();
+//   let request=conn.read_request().take();
+//   conn.send_response(200,"text/plain",String.from("hi"));
+// Keep-alive: loop read_request on one connection while
+// conn.keep_alive() after each response. Single-threaded accept;
+// TLS via accept_tls_connection(context). Errors as http_client.
+import "http_common.nx";
+import "io.nx";
+import "os.nx";
+
+class PyHttpServerConnection {
+    private let conn:PyHttpConnection;
+    private let keep_alive_value:bool;
+    private let request_version:String;
+    public constructor(conn:PyHttpConnection) {
+        self.conn=move conn;
+        self.keep_alive_value=false;
+        self.request_version=String.from("HTTP/1.1");
+    }
+    public const function keep_alive():bool {return self.keep_alive_value;}
+    public const function is_tls():bool {return self.conn.is_tls();}
+    public function close():void {self.conn.close();}
+    destructor() {self.close();}
+    public function read_request():Result<PyHttpRequest,int> {
+        let head_r=self.conn.read_head();
+        if head_r.is_err() {
+            return Result<PyHttpRequest,int>.err(head_r.unwrap_err());
+        }
+        let head=head_r.take();
+        let parts=pyi2_split(head.start_line.to_string(),32);
+        if parts.length()!=3
+            || !pyi_starts_with(parts.at(2),"HTTP/") {
+            return Result<PyHttpRequest,int>.err(1003);
+        }
+        self.request_version.clear();
+        self.request_version.append(parts.at(2));
+        self.keep_alive_value=pyi2_http_keep_alive(
+            parts.at(2),head.headers.clone());
+        let body_r=self.conn.read_body(head.headers.clone(),false);
+        if body_r.is_err() {
+            return Result<PyHttpRequest,int>.err(body_r.unwrap_err());
+        }
+        return Result<PyHttpRequest,int>.ok(PyHttpRequest(
+            String.from(parts.at(0)),String.from(parts.at(1)),
+            String.from(parts.at(2)),head.headers.clone(),
+            body_r.take()));
+    }
+    public function send_response_full(status:long long,headers:PyHeaders,
+                                       body:String):Result<long long,int> {
+        let head=String.from("HTTP/1.1 ");
+        head.append_owned(pyi_i64_text(status));
+        head.append(" ");
+        head.append(pyi2_http_reason(status));
+        head.append("\r\n");
+        if !headers.contains("Content-Length")
+            && !headers.contains("Transfer-Encoding") {
+            let length_text=pyi_i64_text(body.length());
+            headers.add("Content-Length",length_text.to_string());
+        }
+        if !headers.contains("Date") {
+            let date=pyi2_http_date((long long)time_time());
+            headers.add("Date",date.to_string());
+        }
+        if !headers.contains("Server") {
+            headers.add("Server","Nox-http/0.67");
+        }
+        if !self.keep_alive_value
+            && !headers.contains("Connection") {
+            headers.add("Connection","close");
+        }
+        head.append_owned(headers.to_text());
+        head.append("\r\n");
+        let sent=self.conn.sendall(move head);
+        if sent.is_err() {return move sent;}
+        if body.length()>0 {
+            return self.conn.sendall(move body);
+        }
+        return Result<long long,int>.ok(0);
+    }
+    public function send_response(status:long long,content_type:string,
+                                  body:String):Result<long long,int> {
+        let headers=PyHeaders();
+        if len(content_type)>0 {
+            headers.add("Content-Type",content_type);
+        }
+        return self.send_response_full(status,move headers,move body);
+    }
+    public function send_error(status:long long):Result<long long,int> {
+        let body=String();
+        body.append_owned(pyi_i64_text(status));
+        body.append(" ");
+        body.append(pyi2_http_reason(status));
+        body.append("\n");
+        return self.send_response(status,"text/plain; charset=utf-8",
+                                  move body);
+    }
+    // Chunked response: headers first, then chunks, then finish.
+    public function send_chunked_head(status:long long,
+                                      headers:PyHeaders):Result<long long,int> {
+        headers.set("Transfer-Encoding","chunked");
+        headers.remove("Content-Length");
+        let head=String.from("HTTP/1.1 ");
+        head.append_owned(pyi_i64_text(status));
+        head.append(" ");
+        head.append(pyi2_http_reason(status));
+        head.append("\r\n");
+        head.append_owned(headers.to_text());
+        head.append("\r\n");
+        return self.conn.sendall(move head);
+    }
+    public function send_chunk(data:String):Result<long long,int> {
+        if data.length()==0 {return Result<long long,int>.ok(0);}
+        let framed=String();
+        framed.append_owned(pyi_hex_text(
+            (unsigned long long)data.length(),1));
+        framed.append("\r\n");
+        framed.append_owned(move data);
+        framed.append("\r\n");
+        return self.conn.sendall(move framed);
+    }
+    public function finish_chunks():Result<long long,int> {
+        return self.conn.sendall(String.from("0\r\n\r\n"));
+    }
+}
+class PyHttpServer {
+    private let listener:PySocket;
+    private let timeout_ms:long long;
+    public constructor(listener:PySocket,timeout_ms:long long) {
+        self.listener=move listener;
+        self.timeout_ms=timeout_ms;
+    }
+    public function port():Result<long long,int> {
+        let addr_r=self.listener.getsockname();
+        if addr_r.is_err() {
+            return Result<long long,int>.err(addr_r.unwrap_err());
+        }
+        let addr=addr_r.take();
+        return Result<long long,int>.ok(addr.port);
+    }
+    public function settimeout_ms(ms:long long):Result<long long,int> {
+        self.timeout_ms=ms;
+        return self.listener.settimeout_ms(ms);
+    }
+    public function close():void {self.listener.close();}
+    destructor() {self.close();}
+    public function accept_connection():Result<PyHttpServerConnection,int> {
+        let peer_r=self.listener.accept();
+        if peer_r.is_err() {
+            return Result<PyHttpServerConnection,int>.err(
+                peer_r.unwrap_err());
+        }
+        let peer=peer_r.take();
+        if self.timeout_ms>=0 {
+            let _ignored=peer.settimeout_ms(self.timeout_ms);
+        }
+        return Result<PyHttpServerConnection,int>.ok(
+            PyHttpServerConnection(
+                PyHttpConnection.from_socket(move peer)));
+    }
+    public function accept_tls_connection(context:PySslContext):Result<PyHttpServerConnection,int> {
+        let peer_r=self.listener.accept();
+        if peer_r.is_err() {
+            return Result<PyHttpServerConnection,int>.err(
+                peer_r.unwrap_err());
+        }
+        let peer=peer_r.take();
+        if self.timeout_ms>=0 {
+            let _ignored=peer.settimeout_ms(self.timeout_ms);
+        }
+        let tls_r=context.wrap_socket(move peer,"");
+        if tls_r.is_err() {
+            return Result<PyHttpServerConnection,int>.err(
+                tls_r.unwrap_err());
+        }
+        return Result<PyHttpServerConnection,int>.ok(
+            PyHttpServerConnection(
+                PyHttpConnection.from_tls(tls_r.take())));
+    }
+}
+function http_server_bind(host:string,port:long long):Result<PyHttpServer,int> {
+    return http_server_bind_timeout(host,port,30000);
+}
+function http_server_bind_timeout(host:string,port:long long,
+                                  timeout_ms:long long):Result<PyHttpServer,int> {
+    let sock_r=socket_socket(socket_AF_INET(),socket_SOCK_STREAM());
+    if sock_r.is_err() {
+        return Result<PyHttpServer,int>.err(sock_r.unwrap_err());
+    }
+    let sock=sock_r.take();
+    let _reuse=sock.setsockopt(socket_SOL_SOCKET(),
+                              socket_SO_REUSEADDR(),1);
+    let bound=sock.bind(host,port);
+    if bound.is_err() {
+        return Result<PyHttpServer,int>.err(bound.unwrap_err());
+    }
+    let listening=sock.listen(128);
+    if listening.is_err() {
+        return Result<PyHttpServer,int>.err(listening.unwrap_err());
+    }
+    return Result<PyHttpServer,int>.ok(
+        PyHttpServer(move sock,timeout_ms));
+}
+function pyi2_content_type(path:string):string {
+    let lower=pyi_ascii_lower(path);
+    if pyi_ends_with(lower,".html") {return "text/html; charset=utf-8";}
+    if pyi_ends_with(lower,".css") {return "text/css";}
+    if pyi_ends_with(lower,".js") {return "text/javascript";}
+    if pyi_ends_with(lower,".json") {return "application/json";}
+    if pyi_ends_with(lower,".txt") {return "text/plain; charset=utf-8";}
+    if pyi_ends_with(lower,".png") {return "image/png";}
+    if pyi_ends_with(lower,".jpg") || pyi_ends_with(lower,".jpeg") {
+        return "image/jpeg";
+    }
+    if pyi_ends_with(lower,".gif") {return "image/gif";}
+    if pyi_ends_with(lower,".svg") {return "image/svg+xml";}
+    if pyi_ends_with(lower,".pdf") {return "application/pdf";}
+    return "application/octet-stream";
+}
+// SimpleHTTPRequestHandler subset: serve one request from a root
+// directory with path-traversal rejection. Returns the status sent.
+function http_server_serve_file(conn:PyHttpServerConnection,
+                                request:PyHttpRequest,
+                                root:string):Result<long long,int> {
+    if !request.method.equals_text("GET")
+        && !request.method.equals_text("HEAD") {
+        let sent=conn.send_error(405);
+        if sent.is_err() {return move sent;}
+        return Result<long long,int>.ok(405);
+    }
+    let raw_path=request.path();
+    let decoded=urllib_parse_unquote(raw_path.to_string());
+    let normalized=os_path_normpath(decoded.to_string());
+    let rel=normalized.to_string();
+    if pyi_starts_with(rel,"../") || rel==".." {
+        let sent=conn.send_error(403);
+        if sent.is_err() {return move sent;}
+        return Result<long long,int>.ok(403);
+    }
+    let joined=os_path_join(root,rel);
+    let full=os_path_normpath(joined.to_string());
+    let root_norm=os_path_normpath(root);
+    if !pyi_starts_with(full.to_string(),root_norm.to_string()) {
+        let sent=conn.send_error(403);
+        if sent.is_err() {return move sent;}
+        return Result<long long,int>.ok(403);
+    }
+    if os_path_isdir(full.to_string()) {
+        let index=os_path_join(full.to_string(),"index.html");
+        full.clear();
+        full.append_owned(move index);
+    }
+    let stat_r=os_stat(full.to_string());
+    if stat_r.is_err() {
+        let sent=conn.send_error(404);
+        if sent.is_err() {return move sent;}
+        return Result<long long,int>.ok(404);
+    }
+    let file_stat=stat_r.unwrap();
+    if file_stat.size>67108864 {
+        let sent=conn.send_error(404);
+        if sent.is_err() {return move sent;}
+        return Result<long long,int>.ok(404);
+    }
+    let data_r=io_open_read_bytes(full.to_string(),file_stat.size);
+    if data_r.is_err() {
+        let sent=conn.send_error(404);
+        if sent.is_err() {return move sent;}
+        return Result<long long,int>.ok(404);
+    }
+    let data=data_r.take();
+    if request.method.equals_text("HEAD") {
+        let headers=PyHeaders();
+        headers.add("Content-Type",pyi2_content_type(full.to_string()));
+        let length_text=pyi_i64_text(data.length());
+        headers.add("Content-Length",length_text.to_string());
+        let sent=conn.send_response_full(200,move headers,String());
+        if sent.is_err() {return move sent;}
+        return Result<long long,int>.ok(200);
+    }
+    let sent=conn.send_response(200,pyi2_content_type(full.to_string()),
+                                move data);
+    if sent.is_err() {return move sent;}
+    return Result<long long,int>.ok(200);
+}

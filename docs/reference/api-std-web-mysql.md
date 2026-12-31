@@ -1,0 +1,97 @@
+# `std/web/mysql.nx`
+
+Import: `import "std/web/mysql.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 51 top-level, 37 methods.
+
+- `function my_u16le` — `function my_u16le(data:String,at:long long):long long {`
+- `function my_u32le` — `function my_u32le(data:String,at:long long):long long {`
+- `function my_u64le` — `function my_u64le(data:String,at:long long):unsigned long long {`
+- `function my_put_u16le` — `function my_put_u16le(value:long long):String { let out=String();`
+- `function my_put_u32le` — `function my_put_u32le(value:long long):String { let out=String();`
+- `function my_put_u64le` — `function my_put_u64le(value:unsigned long long):String { let out=String();`
+- `function mysql_lenenc_int` — `function mysql_lenenc_int(value:unsigned long long):String { let out=String();`
+- `class MyLenenc` — `class MyLenenc { public let value:unsigned long long; public let next:long long;`
+- `function my_read_lenenc` — `function my_read_lenenc(data:String,at:long long):MyLenenc {`
+- `function my_lenenc_str` — `function my_lenenc_str(data:String):String {`
+- `function my_read_lenenc_str` — `function my_read_lenenc_str(data:String, at:long long):MyLenenc {`
+- `function mysql_xor` — `function mysql_xor(a:String,b:String):String { let out=String(); let n=a.length();`
+- `function my_u64_text` — `function my_u64_text(value:unsigned long long):String {`
+- `function my_pad` — `function my_pad(value:long long,width:long long):String {`
+- `function my_drop_string` — `function my_drop_string(value:String):void {`
+- `function my_strip_nul` — `function my_strip_nul(data:String):String { let end=data.length();`
+- `function mysql_native_token` — `function mysql_native_token(password:string, salt:String):String {`
+- `function mysql_caching_sha2_token` — `function mysql_caching_sha2_token(password:string, salt:String):String {`
+- `function mysql_auth_token` — `function mysql_auth_token(plugin:String,password:string, salt:String):Result<String,int> {`
+- `class MySqlHandshake` — `class MySqlHandshake { public let protocol:long long;`
+- `function mysql_parse_handshake` — `function mysql_parse_handshake( payload:String):Result<MySqlHandshake,int> {`
+- `function mysql_client_caps` — `function mysql_client_caps(has_db:bool,use_tls:bool):long long {`
+- `function mysql_handshake_response` — `function mysql_handshake_response(caps:long long,user:string, token:String,database:string, plugin:String):String {`
+- `function mysql_packet` — `function mysql_packet(payload:String,seq:long long):String {`
+- `class MySqlRows` — `class MySqlRows { public let columns:Vector<string>;`
+- `function mysql_type_name` — `function mysql_type_name(code:long long):String {`
+- `class MySqlColumn` — `class MySqlColumn { public let name:String; public let type_code:long long;`
+- `function mysql_parse_column` — `function mysql_parse_column(payload:String):MySqlColumn { let col=MySqlColumn();`
+- `class MySqlParam` — `class MySqlParam { public let kind:long long; public let integer:long long;`
+- `function mysql_param_null` — `function mysql_param_null():MySqlParam { return MySqlParam(0,0,0.0,String());`
+- `function mysql_param_int` — `function mysql_param_int(value:long long):MySqlParam {`
+- `function mysql_param_uint` — `function mysql_param_uint( value:unsigned long long):MySqlParam {`
+- `function mysql_param_double` — `function mysql_param_double(value:double):MySqlParam {`
+- `function mysql_param_string` — `function mysql_param_string(value:string):MySqlParam {`
+- `function mysql_param_blob` — `function mysql_param_blob(value:String):MySqlParam {`
+- `function mysql_param_bool` — `function mysql_param_bool(value:bool):MySqlParam { let number:long long=0;`
+- `function my_param_type_code` — `function my_param_type_code(kind:long long):long long {`
+- `function mysql_stmt_execute_payload` — `function mysql_stmt_execute_payload(stmt_id:long long, params:Vector<MySqlParam>):String {`
+- `function my_pow2` — `function my_pow2(bit:long long):long long { let out:long long=1;`
+- `class MySqlStmt` — `class MySqlStmt { public let id:long long; public let num_params:long long;`
+- `function my_read_uint` — `function my_read_uint(data:String,at:long long, width:long long):unsigned long long {`
+- `function my_i64_text_from_bits` — `function my_i64_text_from_bits( value:unsigned long long):String {`
+- `function my_int_text` — `function my_int_text(value:unsigned long long,width:long long, flags:long long):String {`
+- `function my_datetime_text` — `function my_datetime_text(data:String,at:long long, length:long long, with_time:bool):String {`
+- `function my_time_text` — `function my_time_text(data:String,at:long long, length:long long):String {`
+- `class MySqlClient` — `class MySqlClient { public let conn:DbConn; public let seq:long long;`
+- `function my_consume_client` — `function my_consume_client(client:MySqlClient):void {`
+- `function my_connect_impl` — `function my_connect_impl(host:string,port:long long, user:string,password:string,database:string, timeout_ms:long long, use_tls:bool):Result<MySqlClient,int> {`
+- `function mysql_connect` — `function mysql_connect(host:string,port:long long, user:string,password:string,database:string, timeout_ms:long long):Result<MySqlClient,int> {`
+- `function mysql_connect_tls` — `function mysql_connect_tls(host:string,port:long long, user:string,password:string,database:string, timeout_ms:long long):Result<MySqlClient,int> {`
+- `class MySqlPool` — `class MySqlPool { public let idle:Vector<MySqlClient>; public let host:String;`
+
+## Methods
+
+- `append_cell(value:String):void`
+- `append_null():void`
+- `row_count():long long`
+- `cell(row:long long, col:long long):Option<String>`
+- `is_null(row:long long, col:long long):bool`
+- `cell_int(row:long long, col:long long):Result<long long,int>`
+- `cell_double(row:long long, col:long long):Result<double,int>`
+- `decode_binary_value(payload:String, at:long long,type_code:long long, flags:long long):long long`
+- `decode_binary_row(payload:String):bool`
+- `decode_text_row(payload:String):bool`
+- `write_packet( payload:String):Result<long long,int>`
+- `read_packet():Result<String,int>`
+- `command( payload:String):Result<long long,int>`
+- `note_error(payload:String):long long`
+- `parse_ok( payload:String):Result<MySqlRows,int>`
+- `read_result( binary:bool):Result<MySqlRows,int>`
+- `query(sql:string):Result<MySqlRows,int>`
+- `execute(sql:string):Result<long long,int>`
+- `simple_command( code:unsigned char, argument:string):Result<long long,int>`
+- `ping():Result<long long,int>`
+- `use_db(database:string):Result<long long,int>`
+- `begin():Result<long long,int>`
+- `commit():Result<long long,int>`
+- `rollback():Result<long long,int>`
+- `prepare( sql:string):Result<MySqlStmt,int>`
+- `drain_definitions( count:long long):Result<long long,int>`
+- `execute_stmt(stmt:MySqlStmt, params:Vector<MySqlParam>):Result<MySqlRows,int>`
+- `query_params(sql:string, params:Vector<MySqlParam>):Result<MySqlRows,int>`
+- `close_stmt(stmt:MySqlStmt):void`
+- `reset_stmt( stmt:MySqlStmt):Result<long long,int>`
+- `read_eof():Result<long long,int>`
+- `auth_switch(reply:String, password:string):Result<long long,int>`
+- `auth_loop( password:string):Result<long long,int>`
+- `upgrade_tls(host:string, response:String):Result<long long,int>`
+- `close():void`
+- `checkout():Result<MySqlClient,int>`
+- `checkin(client:MySqlClient):void`

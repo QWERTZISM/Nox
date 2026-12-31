@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MIT
+// Remaining-C interop (0.101): C varargs both directions,
+// checkpoint (setjmp/longjmp equivalent) and POSIX signal
+// depth. Hosted only; links std/nx_host.o via the nx2_*
+// seam. Full contract and deliberate exclusions:
+// CINTEROP.md / SEMANTICS S7.5.
+//
+// Safety labels, honestly: c_format/c_printf validate
+// the format string against the staged argument kinds in
+// the seam (item 5 unsafe audit): a mismatch returns
+// err -22 instead of printf UB. Only %lld-family, %f/%e/
+// %g-family, %s and %% conversions are accepted. checkpoint_jump
+// skips defer/destructor cleanup inside the body (the
+// setjmp contract); prefer Result/goto. Signal capture is
+// async-signal-safe by construction (counter + self-pipe);
+// no Nox code runs in handler context.
+import "nx/seam.nx";
+
+callback CVarCallback(count:int):int;
+callback CheckpointBody(code:int):int;
+
+extern function nx2_va_clear():int;
+extern function nx2_va_push_int(value:long long):int;
+extern function nx2_va_push_double(value:double):int;
+extern function nx2_va_push_string(value:string):int;
+extern function nx2_cformat(fmt:string):int;
+extern function nx2_cprintf(fmt:string):int;
+extern function nx2_va_register(cb:CVarCallback):int;
+extern function nx2_va_get_int(at:int):long long;
+extern function nx2_va_get_double(at:int):double;
+extern function nx2_va_get_string(at:int):int;
+extern function nx2_va_kind(at:int):int;
+extern function nx2_va_selftest():int;
+extern function nx2_checkpoint(body:CheckpointBody):int;
+extern function nx2_checkpoint_jump(code:int):int;
+extern function nx2_checkpoint_depth():int;
+extern function nx2_sig_install(sig:int,mode:int):int;
+extern function nx2_sig_count(sig:int):int;
+extern function nx2_sig_take(sig:int):int;
+extern function nx2_sig_wait(timeout_ms:long long):int;
+extern function nx2_sig_raise(sig:int):int;
+extern function nx2_sig_block(sig:int,block:int):int;
+extern function nx2_sig_masked(sig:int):int;
+
+// ---- varargs Nox -> C ----
+// Stage up to 4 arguments (i/d/s), then format or print.
+// Returns the formatted text; on error (too many args,
+// output over 8191 bytes) returns "" and cinterop_error()
+// holds the negative errno. Kind letters: %lld for int,
+// %f/%g for double, %s for string (C promotion rules).
+private static let cinterop_last_error:int=0;
+function cinterop_error():int {return cinterop_last_error;}
+function c_varargs_clear():void {
+    unsafe {nx2_va_clear();}
+}
+function c_varargs_int(value:long long):int {
+    unsafe {return nx2_va_push_int(value);}
+}
+function c_varargs_double(value:double):int {
+    unsafe {return nx2_va_push_double(value);}
+}
+function c_varargs_string(value:string):int {
+    unsafe {return nx2_va_push_string(value);}
+}
+function c_format(fmt:string):String {
+    let n:int=0;
+    unsafe {n=nx2_cformat(fmt);}
+    if n<0 {
+        cinterop_last_error=n;
+        let empty=String();
+        return move empty;
+    }
+    cinterop_last_error=0;
+    return pyi2_out_string();
+}
+function c_printf(fmt:string):int {
+    let n:int=0;
+    unsafe {n=nx2_cprintf(fmt);}
+    if n<0 {cinterop_last_error=n;}
+    return n;
+}
+
+// ---- varargs C -> Nox ----
+// Register the callback C variadic callers reach through
+// nx2_c_variadic (std/nx_host/cinterop.inc). Inside the
+// callback, c_va_kind(at) is 'i'/'d'/'s' (105/100/115) and
+// the getters read the extracted values; outside the
+// callback they return 0/"".
+function c_va_register(cb:CVarCallback):int {
+    unsafe {return nx2_va_register(cb);}
+}
+function c_va_kind(at:int):int {
+    unsafe {return nx2_va_kind(at);}
+}
+function c_va_int(at:int):long long {
+    unsafe {return nx2_va_get_int(at);}
+}
+function c_va_double(at:int):double {
+    unsafe {return nx2_va_get_double(at);}
+}
+function c_va_string(at:int):String {
+    let n:int=0;
+    unsafe {n=nx2_va_get_string(at);}
+    if n<0 {
+        let empty=String();
+        return move empty;
+    }
+    return pyi2_out_string();
+}
+// Genuine C variadic call into the registered callback:
+// nx2_c_variadic("%lld %.1f %s %d", 42LL, 1.5, "Nox", 7).
+function c_va_selftest():int {
+    unsafe {return nx2_va_selftest();}
+}
+
+// ---- checkpoint (setjmp/longjmp equivalent) ----
+// checkpoint(body) runs body(0) and returns its result, or
+// the non-zero code passed to checkpoint_jump from inside
+// the body (nested checkpoints unwind innermost-first).
+// Jumping with no active checkpoint, code 0, from another
+// fiber/thread, or after the fiber migrated to another
+// worker thread returns -22 (EINVAL) instead of C's UB
+// (item 28-F owner containment; post-migration rejection
+// runtime-tested item 29, tests/item29_security_closure
+// .py: migrated tasks get -22, same-thread tasks jump,
+// never a crash). At most 128 owners may hold checkpoints
+// concurrently and nesting depth is 8; past that
+// checkpoint() returns -7 (E2BIG) without running the
+// body. Cleanup inside the body does not run on a jump;
+// jumping over same-stack frames holding locks/resources
+// remains the caller's setjmp contract (the named
+// class-c remainder; prefer Result/goto). Item-29 checker
+// gate: a direct checkpoint_jump, or a call to a may-jump
+// function (direct-call propagation), while cleanup is
+// live in the calling frame is a compile-time reject
+// unless inside an explicit unsafe block or after
+// dropping the resources; literal code 0 and deferring a
+// jumping call are rejected. Indirect paths (callbacks,
+// methods, generics, closures, extern C) are not
+// propagated and stay caller contract.
+function checkpoint(body:CheckpointBody):int {
+    unsafe {return nx2_checkpoint(body);}
+}
+function checkpoint_jump(code:int):int {
+    unsafe {return nx2_checkpoint_jump(code);}
+}
+function checkpoint_depth():int {
+    unsafe {return nx2_checkpoint_depth();}
+}
+
+// ---- POSIX signals ----
+// Linux signal numbers (the seam maps/validates; Windows
+// returns -38 ENOSYS, labelled). Modes for signal_install:
+// 0 capture (counter + self-pipe), 1 ignore, 2 default.
+// SIGKILL(9)/SIGSTOP(19) capture/ignore/block: -22.
+function sig_hup():int {return 1;}
+function sig_int():int {return 2;}
+function sig_quit():int {return 3;}
+function sig_usr1():int {return 10;}
+function sig_usr2():int {return 12;}
+function sig_pipe():int {return 13;}
+function sig_term():int {return 15;}
+function sig_chld():int {return 17;}
+function signal_install(sig:int,mode:int):int {
+    unsafe {return nx2_sig_install(sig,mode);}
+}
+function signal_count(sig:int):int {
+    unsafe {return nx2_sig_count(sig);}
+}
+function signal_take(sig:int):int {
+    unsafe {return nx2_sig_take(sig);}
+}
+// Wait up to timeout_ms for a captured signal; returns the
+// signal number, 0 on timeout, negative errno on error.
+function signal_wait(timeout_ms:long long):int {
+    unsafe {return nx2_sig_wait(timeout_ms);}
+}
+function signal_raise(sig:int):int {
+    unsafe {return nx2_sig_raise(sig);}
+}
+function signal_block(sig:int):int {
+    unsafe {return nx2_sig_block(sig,1);}
+}
+function signal_unblock(sig:int):int {
+    unsafe {return nx2_sig_block(sig,0);}
+}
+function signal_masked(sig:int):int {
+    unsafe {return nx2_sig_masked(sig);}
+}

@@ -1,0 +1,1040 @@
+// SPDX-License-Identifier: MIT
+// Unified driver connection (0.93): PostgreSQL
+// (std/web/data.nx), MySQL/MariaDB (std/web/mysql.nx) and
+// SQLite (std/nx/sqlite3.nx) behind one SqlConn surface —
+// the Go database/sql/driver.Conn contract in Nox shape.
+// A tagged union, not dynamic dispatch: exactly one of
+// pg/my/lite is present. Placeholders are unified "?";
+// PostgreSQL translation rewrites "?" outside single
+// quotes to $1..$n (native $n also passes through).
+// Arguments are always bound by the wire layer, never
+// interpolated. Context forms: pre-cancelled fails before
+// the wire (1004/1005); PG/MySQL socket timeout becomes
+// the context remaining time and the connection is marked
+// broken on a context error (a late reply may arrive);
+// SQLite checks before/after only (no interrupt seam —
+// labelled in DATABASE.md).
+import "sql_types.nx";
+import "context.nx";
+import "web/data.nx";
+import "web/mysql.nx";
+import "nx/sqlite3.nx";
+import "nx/hashlib.nx";
+
+function sqli_count_placeholders(sql:string):long long {
+    let text=String.from(sql);
+    let count:long long=0;
+    let in_quote=false;
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if b==39 {in_quote=!in_quote;}
+        if b==63 && !in_quote {count=count+1;}
+    }
+    return count;
+}
+function sqli_translate_pg(sql:string):String {
+    let text=String.from(sql);
+    let out=String();
+    let in_quote=false;
+    let next:long long=0;
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        if b==39 {in_quote=!in_quote;}
+        if b==63 && !in_quote {
+            next=next+1;
+            out.append("$");
+            out.append_owned(pyi_i64_text(next));
+        }else {
+            out.append_byte(b);
+        }
+    }
+    return move out;
+}
+function sqli_hex_encode(data:String):String {
+    let digits="0123456789abcdef";
+    let out=String();
+    for i in range(0,data.length()) {
+        let b=(long long)data.byte_at(i);
+        out.append_byte(digits[b/16]);
+        out.append_byte(digits[b%16]);
+    }
+    return move out;
+}
+function sqli_hex_decode(data:String):String {
+    let out=String();
+    let i:long long=0;
+    while i+1<data.length() {
+        let hi=sqli_hex(data.byte_at(i));
+        let lo=sqli_hex(data.byte_at(i+1));
+        if hi<0 || lo<0 {return data.clone();}
+        out.append_byte((unsigned char)(hi*16+lo));
+        i=i+2;
+    }
+    return move out;
+}
+function sqli_pg_type_name(oid:long long):String {
+    if oid==16 {return String.from("bool");}
+    if oid==20 {return String.from("int8");}
+    if oid==21 {return String.from("int2");}
+    if oid==23 {return String.from("int4");}
+    if oid==700 {return String.from("float4");}
+    if oid==701 {return String.from("float8");}
+    if oid==17 {return String.from("bytea");}
+    if oid==25 {return String.from("text");}
+    if oid==1043 {return String.from("varchar");}
+    if oid==1042 {return String.from("bpchar");}
+    if oid==1700 {return String.from("numeric");}
+    if oid==1082 {return String.from("date");}
+    if oid==1114 {return String.from("timestamp");}
+    if oid==1184 {return String.from("timestamptz");}
+    if oid==2950 {return String.from("uuid");}
+    if oid==114 {return String.from("json");}
+    if oid==3802 {return String.from("jsonb");}
+    return String.from("text");
+}
+function sqli_text_to_value(text:String,oid:long long)
+        :SqlValue {
+    if oid==16 {
+        if text.equals_text("t")
+            || text.equals_text("true") {
+            return sql_bool(true);
+        }
+        return sql_bool(false);
+    }
+    if oid==20 || oid==21 || oid==23 || oid==26 {
+        let parsed=pyi_parse_i64(text.to_string());
+        if parsed.is_ok() {return sql_int(parsed.unwrap());}
+        return sql_blob(move text);
+    }
+    if oid==700 || oid==701 {
+        let parsed=pyi_parse_double(text.to_string());
+        if parsed.is_ok() {
+            return sql_double(parsed.unwrap());
+        }
+        return sql_blob(move text);
+    }
+    if oid==17 {
+        if text.starts_with_text("\\x") {
+            let hex=text.substring(2,text.length());
+            return sql_blob(sqli_hex_decode(move hex));
+        }
+        return sql_blob(move text);
+    }
+    // numeric stays text: exact decimal, no double loss.
+    return SqlValue(4,0,0.0,false,move text);
+}
+function sqli_pg_type_name_str(oid:long long):string {
+    let name=sqli_pg_type_name(oid);
+    return name.to_string();
+}
+function sqli_my_type_name_str(code:long long):string {
+    let name=mysql_type_name(code);
+    return name.to_string();
+}
+function sqli_my_to_value(text:String,type_code:long long)
+        :SqlValue {
+    if type_code==1 || type_code==2 || type_code==3
+        || type_code==8 || type_code==9 || type_code==13 {
+        let parsed=pyi_parse_i64(text.to_string());
+        if parsed.is_ok() {return sql_int(parsed.unwrap());}
+        return sql_blob(move text);
+    }
+    if type_code==4 || type_code==5 {
+        let parsed=pyi_parse_double(text.to_string());
+        if parsed.is_ok() {
+            return sql_double(parsed.unwrap());
+        }
+        return sql_blob(move text);
+    }
+    if type_code==249 || type_code==250 || type_code==251
+        || type_code==252 {
+        return sql_blob(move text);
+    }
+    return SqlValue(4,0,0.0,false,move text);
+}
+
+function sqli_convert_pg(rows:PgRows):SqlRows {
+    let out=SqlRows();
+    out.affected=rows.affected;
+    for c in range(0,rows.columns.length()) {
+        let oid:long long=25;
+        if c<rows.col_types.length() {
+            oid=rows.col_types.at(c);
+        }
+        out.add_column(rows.columns.at(c),
+            sqli_pg_type_name_str(oid));
+    }
+    for r in range(0,rows.row_count()) {
+        for c in range(0,rows.columns.length()) {
+            let cell=rows.cell(r,c);
+            if cell.is_none() {
+                out.append_value(sql_null());
+            }else {
+                let oid:long long=25;
+                if c<rows.col_types.length() {
+                    oid=rows.col_types.at(c);
+                }
+                out.append_value(sqli_text_to_value(
+                    cell.take(),oid));
+            }
+        }
+    }
+    return move out;
+}
+function sqli_convert_my(rows:MySqlRows):SqlRows {
+    let out=SqlRows();
+    out.affected=rows.affected;
+    out.insert_id=rows.insert_id;
+    for c in range(0,rows.columns.length()) {
+        out.add_column(rows.columns.at(c),
+            sqli_my_type_name_str(rows.col_types.at(c)));
+    }
+    for r in range(0,rows.row_count()) {
+        for c in range(0,rows.columns.length()) {
+            let cell=rows.cell(r,c);
+            if cell.is_none() {
+                out.append_value(sql_null());
+            }else {
+                out.append_value(sqli_my_to_value(
+                    cell.take(),rows.col_types.at(c)));
+            }
+        }
+    }
+    return move out;
+}
+class SqlNativeStmt {
+    public let sql:String;
+    public let pg_name:String;
+    public let my_stmt:Option<MySqlStmt>;
+    public let lite_cursor:Option<PySqliteCursor>;
+    public let closed:bool;
+    public constructor(sql:string) {
+        self.sql=String.from(sql);
+        self.pg_name=String();
+        self.my_stmt=none<MySqlStmt>();
+        self.lite_cursor=none<PySqliteCursor>();
+        self.closed=false;
+    }
+    // Handle clone for reuse: query_prepared consumes its
+    // argument, so pass stmt.clone() and keep the original
+    // for close_prepared. The SQLite cursor is not cloned
+    // (execution re-prepares on the connection).
+    public function clone():SqlNativeStmt {
+        let out=SqlNativeStmt(self.sql.to_string());
+        out.pg_name.clear();
+        out.pg_name.append_owned(self.pg_name.clone());
+        out.closed=self.closed;
+        if self.my_stmt.is_some() {
+            let native=self.my_stmt.take();
+            out.my_stmt.replace(MySqlStmt(native.id,
+                native.num_params,native.num_columns,
+                native.warnings));
+            self.my_stmt.replace(move native);
+        }
+        return move out;
+    }
+}
+
+class SqlConn {
+    public let config:SqlConfig;
+    public let pg:Option<PgClient>;
+    public let my:Option<MySqlClient>;
+    public let lite:Option<PySqliteConnection>;
+    public let created_ms:long long;
+    public let last_used_ms:long long;
+    public let broken:bool;
+    public let closed:bool;
+    public let in_tx:bool;
+    public let stmt_seq:long long;
+    public let last_error:String;
+    public let last_error_code:long long;
+    public constructor(config:SqlConfig) {
+        self.config=move config;
+        self.pg=none<PgClient>();
+        self.my=none<MySqlClient>();
+        self.lite=none<PySqliteConnection>();
+        self.created_ms=sqli_now_ms();
+        self.last_used_ms=sqli_now_ms();
+        self.broken=false;
+        self.closed=false;
+        self.in_tx=false;
+        self.stmt_seq=0;
+        self.last_error=String();
+        self.last_error_code=0;
+    }
+    public const function driver():String {
+        return self.config.normalized_driver();
+    }
+    public function note_error(code:int,
+                               text:String):void {
+        self.last_error_code=(long long)code;
+        self.last_error.clear();
+        self.last_error.append_owned(move text);
+    }
+    public function set_timeout_ms(ms:long long):void {
+        if self.pg.is_some() {
+            let client=self.pg.take();
+            let _set=client.conn.set_timeout_ms(ms);
+            self.pg.replace(move client);
+        }
+        if self.my.is_some() {
+            let client=self.my.take();
+            let _set=client.conn.set_timeout_ms(ms);
+            self.my.replace(move client);
+        }
+    }
+    public function ping():Result<long long,int> {
+        if self.closed || self.broken {
+            return Result<long long,int>.err(2003);
+        }
+        self.last_used_ms=sqli_now_ms();
+        if self.pg.is_some() {
+            let rows=self.query("SELECT 1",sql_args());
+            if rows.is_err() {
+                return Result<long long,int>.err(
+                    rows.unwrap_err());
+            }
+            return Result<long long,int>.ok(0);
+        }
+        if self.my.is_some() {
+            let client=self.my.take();
+            let pong=client.ping();
+            if pong.is_err() || client.broken {
+                self.broken=true;
+                self.note_error(
+                    (int)client.last_error_code,
+                    client.last_error.clone());
+            }
+            self.my.replace(move client);
+            return move pong;
+        }
+        let rows=self.query("SELECT 1",sql_args());
+        if rows.is_err() {
+            return Result<long long,int>.err(
+                rows.unwrap_err());
+        }
+        return Result<long long,int>.ok(0);
+    }
+    // Core query. args are consumed.
+    public function query(sql:string,args:Vector<SqlValue>)
+            :Result<SqlRows,int> {
+        if self.closed {
+            return Result<SqlRows,int>.err(2003);
+        }
+        let placeholders=sqli_count_placeholders(sql);
+        if placeholders>0
+            && placeholders!=args.length() {
+            return Result<SqlRows,int>.err(2010);
+        }
+        self.last_used_ms=sqli_now_ms();
+        let name=self.driver();
+        if name.equals_text("postgres") {
+            return self.query_pg(sql,move args);
+        }
+        if name.equals_text("mysql") {
+            return self.query_my(sql,move args);
+        }
+        return self.query_lite(sql,move args);
+    }
+    public function query_pg(sql:string,
+            args:Vector<SqlValue>):Result<SqlRows,int> {
+        if self.pg.is_none() {
+            return Result<SqlRows,int>.err(2003);
+        }
+        let translated=sqli_translate_pg(sql);
+        let params=Vector<string>();
+        let nulls=Vector<long long>();
+        while args.length()>0 {
+            let value=args.remove(0);
+            if value.kind==0 {
+                params.push("");
+                nulls.push(1);
+            }else {
+                nulls.push(0);
+                if value.kind==5 {
+                    let hex=String.from("\\x");
+                    hex.append_owned(sqli_hex_encode(
+                        value.text_value.clone()));
+                    params.push(hex.to_string());
+                }else {
+                    let text=value.as_text();
+                    if text.is_err() {
+                        params.push("");
+                    }else {
+                        let taken=text.take();
+                        params.push(taken.to_string());
+                    }
+                }
+            }
+        }
+        let client=self.pg.take();
+        let rows_r=client.query_params(
+            translated.to_string(),move params,move nulls);
+        if rows_r.is_err() {
+            self.note_error(rows_r.unwrap_err(),
+                client.last_error.clone());
+            self.pg.replace(move client);
+            return Result<SqlRows,int>.err(
+                rows_r.unwrap_err());
+        }
+        self.pg.replace(move client);
+        let rows=rows_r.take();
+        return Result<SqlRows,int>.ok(sqli_convert_pg(move rows));
+    }
+    public function query_my(sql:string,
+            args:Vector<SqlValue>):Result<SqlRows,int> {
+        if self.my.is_none() {
+            return Result<SqlRows,int>.err(2003);
+        }
+        let params=Vector<MySqlParam>();
+        while args.length()>0 {
+            let value=args.remove(0);
+            if value.kind==0 {
+                params.push(mysql_param_null());
+            }
+            if value.kind==1 {
+                params.push(mysql_param_int(
+                    value.int_value));
+            }
+            if value.kind==2 {
+                params.push(mysql_param_double(
+                    value.double_value));
+            }
+            if value.kind==3 {
+                params.push(mysql_param_bool(
+                    value.bool_value));
+            }
+            if value.kind==4 {
+                params.push(mysql_param_string(
+                    value.text_value.to_string()));
+            }
+            if value.kind==5 {
+                params.push(mysql_param_blob(
+                    value.text_value.clone()));
+            }
+        }
+        let client=self.my.take();
+        if params.length()>0 {
+            let rows_r=client.query_params(sql,
+                                           move params);
+            if rows_r.is_err() {
+                self.note_error(rows_r.unwrap_err(),
+                    client.last_error.clone());
+                if client.broken {self.broken=true;}
+                self.my.replace(move client);
+                return Result<SqlRows,int>.err(
+                    rows_r.unwrap_err());
+            }
+            self.my.replace(move client);
+            let rows=rows_r.take();
+            return Result<SqlRows,int>.ok(
+                sqli_convert_my(move rows));
+        }
+        let rows_r=client.query(sql);
+        if rows_r.is_err() {
+            self.note_error(rows_r.unwrap_err(),
+                client.last_error.clone());
+            if client.broken {self.broken=true;}
+            self.my.replace(move client);
+            return Result<SqlRows,int>.err(
+                rows_r.unwrap_err());
+        }
+        self.my.replace(move client);
+        let rows=rows_r.take();
+        return Result<SqlRows,int>.ok(sqli_convert_my(move rows));
+    }
+    public function query_lite(sql:string,
+            args:Vector<SqlValue>):Result<SqlRows,int> {
+        if self.lite.is_none() {
+            return Result<SqlRows,int>.err(2003);
+        }
+        let params=Vector<PySqlValue>();
+        while args.length()>0 {
+            let value=args.remove(0);
+            if value.kind==0 {
+                params.push(sqlite_null());
+            }
+            if value.kind==1 {
+                params.push(sqlite_int(value.int_value));
+            }
+            if value.kind==2 {
+                params.push(sqlite_double(
+                    value.double_value));
+            }
+            if value.kind==3 {
+                if value.bool_value {
+                    params.push(sqlite_int(1));
+                }else {
+                    params.push(sqlite_int(0));
+                }
+            }
+            if value.kind==4 {
+                params.push(PySqlValue(3,0,0.0,
+                    value.text_value.clone()));
+            }
+            if value.kind==5 {
+                params.push(sqlite_blob(
+                    value.text_value.clone()));
+            }
+        }
+        let conn=self.lite.take();
+        let cursor_r=conn.execute(sql,move params);
+        if cursor_r.is_err() {
+            self.note_error(cursor_r.unwrap_err(),
+                conn.last_error());
+            self.lite.replace(move conn);
+            return Result<SqlRows,int>.err(
+                cursor_r.unwrap_err());
+        }
+        let cursor=cursor_r.take();
+        let description=cursor.description();
+        let rows_r=cursor.fetchall();
+        if rows_r.is_err() {
+            self.note_error(rows_r.unwrap_err(),
+                conn.last_error());
+            cursor.close();
+            self.lite.replace(move conn);
+            return Result<SqlRows,int>.err(
+                rows_r.unwrap_err());
+        }
+        let all=rows_r.take();
+        let out=SqlRows();
+        out.affected=cursor.rowcount();
+        out.insert_id=cursor.lastrowid();
+        cursor.close();
+        self.lite.replace(move conn);
+        let names=move description;
+        while names.length()>0 {
+            let name=names.remove(0);
+            out.add_column(name.to_string(),"any");
+        }
+        let pending=move all;
+        while pending.length()>0 {
+            let row=pending.remove(0);
+            while row.length()>0 {
+                let cell=row.remove(0);
+                if cell.kind==0 {
+                    out.append_value(sql_null());
+                }
+                if cell.kind==1 {
+                    out.append_value(
+                        sql_int(cell.int_value));
+                }
+                if cell.kind==2 {
+                    out.append_value(
+                        sql_double(cell.double_value));
+                }
+                if cell.kind==3 {
+                    out.append_value(SqlValue(4,0,0.0,
+                        false,cell.text_value.clone()));
+                }
+                if cell.kind==4 {
+                    out.append_value(sql_blob(
+                        cell.text_value.clone()));
+                }
+            }
+        }
+        return Result<SqlRows,int>.ok(move out);
+    }
+    public function exec(sql:string,args:Vector<SqlValue>)
+            :Result<SqlResult,int> {
+        let rows_r=self.query(sql,move args);
+        if rows_r.is_err() {
+            return Result<SqlResult,int>.err(
+                rows_r.unwrap_err());
+        }
+        let rows=rows_r.take();
+        return Result<SqlResult,int>.ok(
+            SqlResult(rows.affected,rows.insert_id));
+    }
+    public function query_ctx(ctx:Context,sql:string,
+            args:Vector<SqlValue>):Result<SqlRows,int> {
+        if ctx.is_done() {
+            return Result<SqlRows,int>.err(
+                context_client_err(ctx.clone()));
+        }
+        let remaining=ctx.remaining_ms();
+        if remaining>=0 {
+            self.set_timeout_ms(remaining);
+        }
+        let result=self.query(sql,move args);
+        self.set_timeout_ms(
+            self.config.connect_timeout_ms);
+        if result.is_err() && ctx.is_done() {
+            self.broken=true;
+            return Result<SqlRows,int>.err(
+                context_client_err(ctx.clone()));
+        }
+        return move result;
+    }
+    public function exec_ctx(ctx:Context,sql:string,
+            args:Vector<SqlValue>):Result<SqlResult,int> {
+        let rows_r=self.query_ctx(ctx.clone(),sql,
+                                  move args);
+        if rows_r.is_err() {
+            return Result<SqlResult,int>.err(
+                rows_r.unwrap_err());
+        }
+        let rows=rows_r.take();
+        return Result<SqlResult,int>.ok(
+            SqlResult(rows.affected,rows.insert_id));
+    }
+    public function ping_ctx(ctx:Context)
+            :Result<long long,int> {
+        if ctx.is_done() {
+            return Result<long long,int>.err(
+                context_client_err(ctx.clone()));
+        }
+        let remaining=ctx.remaining_ms();
+        if remaining>=0 {
+            self.set_timeout_ms(remaining);
+        }
+        let result=self.ping();
+        self.set_timeout_ms(
+            self.config.connect_timeout_ms);
+        if result.is_err() && ctx.is_done() {
+            self.broken=true;
+            return Result<long long,int>.err(
+                context_client_err(ctx.clone()));
+        }
+        return move result;
+    }
+    // Native prepared statement on this connection.
+    public function prepare(sql:string)
+            :Result<SqlNativeStmt,int> {
+        if self.closed {
+            return Result<SqlNativeStmt,int>.err(2003);
+        }
+        let stmt=SqlNativeStmt(sql);
+        let name=self.driver();
+        if name.equals_text("postgres") {
+            self.stmt_seq=self.stmt_seq+1;
+            let stmt_name=String.from("nix_stmt_");
+            stmt_name.append_owned(
+                pyi_i64_text(self.stmt_seq));
+            let translated=sqli_translate_pg(sql);
+            let client=self.pg.take();
+            let made=client.prepare_named(
+                stmt_name.to_string(),
+                translated.to_string());
+            if made.is_err() {
+                self.note_error(made.unwrap_err(),
+                    client.last_error.clone());
+                self.pg.replace(move client);
+                return Result<SqlNativeStmt,int>.err(
+                    made.unwrap_err());
+            }
+            self.pg.replace(move client);
+            stmt.pg_name.clear();
+            stmt.pg_name.append_owned(move stmt_name);
+            return Result<SqlNativeStmt,int>.ok(move stmt);
+        }
+        if name.equals_text("mysql") {
+            let client=self.my.take();
+            let made=client.prepare(sql);
+            if made.is_err() {
+                self.note_error(made.unwrap_err(),
+                    client.last_error.clone());
+                if client.broken {self.broken=true;}
+                self.my.replace(move client);
+                return Result<SqlNativeStmt,int>.err(
+                    made.unwrap_err());
+            }
+            self.my.replace(move client);
+            stmt.my_stmt.replace(made.take());
+            return Result<SqlNativeStmt,int>.ok(move stmt);
+        }
+        // SQLite: validate by preparing on a cursor; each
+        // execution re-prepares on that cursor (the seam
+        // cursor owns one statement at a time).
+        // No validation execution: preparing must never
+        // run the statement (DDL/DML would take effect).
+        // Syntax is checked at first execution, labelled.
+        let conn=self.lite.take();
+        let cursor=conn.cursor();
+        self.lite.replace(move conn);
+        stmt.lite_cursor.replace(move cursor);
+        return Result<SqlNativeStmt,int>.ok(move stmt);
+    }
+    public function query_prepared(stmt:SqlNativeStmt,
+            args:Vector<SqlValue>):Result<SqlRows,int> {
+        if stmt.closed {
+            return Result<SqlRows,int>.err(2009);
+        }
+        let name=self.driver();
+        if name.equals_text("mysql")
+            && stmt.my_stmt.is_some() {
+            let placeholders=
+                sqli_count_placeholders(
+                    stmt.sql.to_string());
+            if placeholders>0
+                && placeholders!=args.length() {
+                return Result<SqlRows,int>.err(2010);
+            }
+            let params=Vector<MySqlParam>();
+                while args.length()>0 {
+                let value=args.remove(0);
+                if value.kind==0 {
+                    params.push(mysql_param_null());
+                }
+                if value.kind==1 {
+                    params.push(mysql_param_int(
+                        value.int_value));
+                }
+                if value.kind==2 {
+                    params.push(mysql_param_double(
+                        value.double_value));
+                }
+                if value.kind==3 {
+                    params.push(mysql_param_bool(
+                        value.bool_value));
+                }
+                if value.kind==4 {
+                    params.push(mysql_param_string(
+                        value.text_value.to_string()));
+                }
+                if value.kind==5 {
+                    params.push(mysql_param_blob(
+                        value.text_value.clone()));
+                }
+            }
+            let native=stmt.my_stmt.take();
+            let client=self.my.take();
+            let rows_r=client.execute_stmt(native,
+                                           move params);
+            // execute_stmt consumes its copy of the stmt
+            // value; rebuild the handle for reuse.
+            stmt.my_stmt.replace(MySqlStmt(native.id,
+                native.num_params,native.num_columns,
+                native.warnings));
+            if rows_r.is_err() {
+                self.note_error(rows_r.unwrap_err(),
+                    client.last_error.clone());
+                if client.broken {self.broken=true;}
+                self.my.replace(move client);
+                return Result<SqlRows,int>.err(
+                    rows_r.unwrap_err());
+            }
+            self.my.replace(move client);
+            let rows=rows_r.take();
+            return Result<SqlRows,int>.ok(sqli_convert_my(move rows));
+        }
+        if name.equals_text("postgres")
+            && stmt.pg_name.length()>0 {
+            let placeholders=
+                sqli_count_placeholders(
+                    stmt.sql.to_string());
+            if placeholders>0
+                && placeholders!=args.length() {
+                return Result<SqlRows,int>.err(2010);
+            }
+            let params=Vector<string>();
+            let nulls=Vector<long long>();
+                while args.length()>0 {
+                let value=args.remove(0);
+                if value.kind==0 {
+                    params.push("");
+                    nulls.push(1);
+                }else {
+                    nulls.push(0);
+                    if value.kind==5 {
+                        let hex=String.from("\\x");
+                        hex.append_owned(sqli_hex_encode(
+                            value.text_value.clone()));
+                        params.push(hex.to_string());
+                    }else {
+                        let text=value.as_text();
+                        if text.is_err() {
+                            params.push("");
+                        }else {
+                            let taken=text.take();
+                            params.push(taken.to_string());
+                        }
+                    }
+                }
+            }
+            let client=self.pg.take();
+            let rows_r=client.query_named(
+                stmt.pg_name.to_string(),
+                move params,move nulls);
+            if rows_r.is_err() {
+                self.note_error(rows_r.unwrap_err(),
+                    client.last_error.clone());
+                self.pg.replace(move client);
+                return Result<SqlRows,int>.err(
+                    rows_r.unwrap_err());
+            }
+            self.pg.replace(move client);
+            let rows=rows_r.take();
+            return Result<SqlRows,int>.ok(sqli_convert_pg(move rows));
+        }
+        // SQLite (and fallback): bound re-execution.
+        return self.query(stmt.sql.to_string(),move args);
+    }
+    public function exec_prepared(stmt:SqlNativeStmt,
+            args:Vector<SqlValue>):Result<SqlResult,int> {
+        let rows_r=self.query_prepared(move stmt,
+                                       move args);
+        if rows_r.is_err() {
+            return Result<SqlResult,int>.err(
+                rows_r.unwrap_err());
+        }
+        let rows=rows_r.take();
+        return Result<SqlResult,int>.ok(
+            SqlResult(rows.affected,rows.insert_id));
+    }
+    public function close_prepared(stmt:SqlNativeStmt)
+            :void {
+        if stmt.closed {return;}
+        stmt.closed=true;
+        let name=self.driver();
+        if name.equals_text("postgres")
+            && stmt.pg_name.length()>0
+            && self.pg.is_some() && !self.broken {
+            let client=self.pg.take();
+            client.close_named(stmt.pg_name.to_string());
+            self.pg.replace(move client);
+        }
+        if name.equals_text("mysql")
+            && stmt.my_stmt.is_some()
+            && self.my.is_some() && !self.broken {
+            let native=stmt.my_stmt.take();
+            let client=self.my.take();
+            client.close_stmt(native);
+            self.my.replace(move client);
+        }
+        if stmt.lite_cursor.is_some() {
+            let cursor=stmt.lite_cursor.take();
+            cursor.close();
+        }
+    }
+    public function begin():Result<long long,int> {
+        return self.begin_isolation("");
+    }
+    public function begin_isolation(level:string)
+            :Result<long long,int> {
+        if self.in_tx {
+            return Result<long long,int>.err(2008);
+        }
+        let name=self.driver();
+        let sql=String.from("BEGIN");
+        if len(level)>0 {
+            let allowed=false;
+            if level=="read committed"
+                || level=="read uncommitted"
+                || level=="repeatable read"
+                || level=="serializable" {
+                allowed=true;
+            }
+            if !allowed {
+                return Result<long long,int>.err(2005);
+            }
+            if name.equals_text("postgres") {
+                sql.append(" ISOLATION LEVEL ");
+                sql.append(level);
+            }
+            if name.equals_text("mysql") {
+                let set_sql=String.from(
+                    "SET TRANSACTION ISOLATION LEVEL ");
+                set_sql.append(level);
+                let set=self.exec(
+                    set_sql.to_string(),sql_args());
+                if set.is_err() {
+                    return Result<long long,int>.err(
+                        set.unwrap_err());
+                }
+            }
+            if name.equals_text("sqlite")
+                && level=="serializable" {
+                sql.append(" IMMEDIATE");
+            }
+        }
+        let result=self.exec(sql.to_string(),sql_args());
+        if result.is_err() {
+            return Result<long long,int>.err(
+                result.unwrap_err());
+        }
+        self.in_tx=true;
+        return Result<long long,int>.ok(0);
+    }
+    public function commit():Result<long long,int> {
+        let result=self.exec("COMMIT",sql_args());
+        if result.is_ok() {self.in_tx=false;}
+        if result.is_err() {
+            return Result<long long,int>.err(
+                result.unwrap_err());
+        }
+        return Result<long long,int>.ok(0);
+    }
+    public function rollback():Result<long long,int> {
+        let result=self.exec("ROLLBACK",sql_args());
+        if result.is_ok() {self.in_tx=false;}
+        if result.is_err() {
+            return Result<long long,int>.err(
+                result.unwrap_err());
+        }
+        return Result<long long,int>.ok(0);
+    }
+    public function savepoint(name:string)
+            :Result<long long,int> {
+        if !sqli_valid_ident(name) {
+            return Result<long long,int>.err(2005);
+        }
+        let sql=String.from("SAVEPOINT ");
+        sql.append(name);
+        let result=self.exec(sql.to_string(),sql_args());
+        if result.is_err() {
+            return Result<long long,int>.err(
+                result.unwrap_err());
+        }
+        return Result<long long,int>.ok(0);
+    }
+    public function rollback_to(name:string)
+            :Result<long long,int> {
+        if !sqli_valid_ident(name) {
+            return Result<long long,int>.err(2005);
+        }
+        let sql=String.from("ROLLBACK TO SAVEPOINT ");
+        sql.append(name);
+        let result=self.exec(sql.to_string(),sql_args());
+        if result.is_err() {
+            return Result<long long,int>.err(
+                result.unwrap_err());
+        }
+        return Result<long long,int>.ok(0);
+    }
+    public function release_savepoint(name:string)
+            :Result<long long,int> {
+        if !sqli_valid_ident(name) {
+            return Result<long long,int>.err(2005);
+        }
+        let sql=String.from("RELEASE SAVEPOINT ");
+        sql.append(name);
+        let result=self.exec(sql.to_string(),sql_args());
+        if result.is_err() {
+            return Result<long long,int>.err(
+                result.unwrap_err());
+        }
+        return Result<long long,int>.ok(0);
+    }
+    public function close():void {
+        if self.closed {return;}
+        self.closed=true;
+        if self.pg.is_some() {
+            let client=self.pg.take();
+            client.close();
+        }
+        if self.my.is_some() {
+            let client=self.my.take();
+            client.close();
+        }
+        if self.lite.is_some() {
+            let conn=self.lite.take();
+            conn.close();
+        }
+    }
+    destructor() {self.close();}
+}
+function sqli_valid_ident(name:string):bool {
+    let text=String.from(name);
+    if text.length()==0 || text.length()>64 {
+        return false;
+    }
+    for i in range(0,text.length()) {
+        let b=text.byte_at(i);
+        let ok=false;
+        if b>=65 && b<=90 {ok=true;}
+        if b>=97 && b<=122 {ok=true;}
+        if b>=48 && b<=57 && i>0 {ok=true;}
+        if b==95 {ok=true;}
+        if !ok {return false;}
+    }
+    return true;
+}
+function sql_connect(config:SqlConfig)
+        :Result<SqlConn,int> {
+    let name=config.normalized_driver();
+    if name.length()==0 {
+        return Result<SqlConn,int>.err(2000);
+    }
+    let conn=SqlConn(config.clone());
+    if name.equals_text("postgres") {
+        if config.use_tls {
+            let client_r=pg_connect_tls(
+                config.host.to_string(),
+                config.default_port(),
+                config.user.to_string(),
+                config.database.to_string(),
+                config.password.to_string(),
+                config.connect_timeout_ms);
+            if client_r.is_err() {
+                return Result<SqlConn,int>.err(
+                    client_r.unwrap_err());
+            }
+            conn.pg.replace(client_r.take());
+            return Result<SqlConn,int>.ok(move conn);
+        }
+        let client_r=pg_connect(
+                config.host.to_string(),
+                config.default_port(),
+                config.user.to_string(),
+                config.database.to_string(),
+                config.password.to_string(),
+                config.connect_timeout_ms);
+        if client_r.is_err() {
+            return Result<SqlConn,int>.err(
+                client_r.unwrap_err());
+        }
+        conn.pg.replace(client_r.take());
+        return Result<SqlConn,int>.ok(move conn);
+    }
+    if name.equals_text("mysql") {
+        if config.use_tls {
+            let client_r=mysql_connect_tls(
+                config.host.to_string(),
+                config.default_port(),
+                config.user.to_string(),
+                config.password.to_string(),
+                config.database.to_string(),
+                config.connect_timeout_ms);
+            if client_r.is_err() {
+                return Result<SqlConn,int>.err(
+                    client_r.unwrap_err());
+            }
+            conn.my.replace(client_r.take());
+            return Result<SqlConn,int>.ok(move conn);
+        }
+        let client_r=mysql_connect(
+                config.host.to_string(),
+                config.default_port(),
+                config.user.to_string(),
+                config.password.to_string(),
+                config.database.to_string(),
+                config.connect_timeout_ms);
+        if client_r.is_err() {
+            return Result<SqlConn,int>.err(
+                client_r.unwrap_err());
+        }
+        conn.my.replace(client_r.take());
+        return Result<SqlConn,int>.ok(move conn);
+    }
+    let lite_r=sqlite_connect(config.path.to_string());
+    if lite_r.is_err() {
+        return Result<SqlConn,int>.err(
+            lite_r.unwrap_err());
+    }
+    conn.lite.replace(lite_r.take());
+    // Busy timeout so pooled file DBs wait instead of
+    // failing instantly under a writer (Go sqlite drivers
+    // expose the same via DSN _busy_timeout).
+    let busy=conn.exec("PRAGMA busy_timeout=5000",
+                       sql_args());
+    if busy.is_err() {
+        return Result<SqlConn,int>.err(busy.unwrap_err());
+    }
+    return Result<SqlConn,int>.ok(move conn);
+}
+function sql_consume_conn(conn:SqlConn):void {
+}
+function sql_consume_stmt(stmt:SqlNativeStmt):void {
+}

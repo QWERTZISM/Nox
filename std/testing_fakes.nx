@@ -1,0 +1,596 @@
+// SPDX-License-Identifier: MIT
+// Testing fakes (item 11): deterministic substitution
+// doubles for the three dependencies tests most often
+// need to replace — the filesystem, the clock, and the
+// network transport. Import "std/testing_fakes.nx";
+// this module is deliberately not pulled in by the
+// std/testing.nx facade, so production and non-fake
+// test binaries do not carry it.
+//
+//   MemFs        in-memory files keyed by exact path
+//   FakeClock    manually advanced monotonic clock
+//   FakeNetwork  canned/queued/handler responses with
+//                every request recorded, no sockets
+//
+// Shape notes, matching the surfaces they substitute:
+// fallible operations return Result<T,int> with a
+// positive errno-like code, like std/fs.nx read_text /
+// write_text and std/nx/os.nx / std/nx/socket.nx
+// (2 ENOENT, 22 EINVAL, 28 ENOSPC, 111 ECONNREFUSED),
+// and must-use Result applies to every one of them.
+// Contents and responses are owned String, so embedded
+// NUL bytes round-trip; the *_text helpers take the
+// legacy string form for literals. These are plain
+// single-threaded classes: they are not internally
+// synchronised, so a parallel subtest that shares one
+// must wrap it (e.g. in a Mutex) itself. Nothing here
+// touches the real filesystem, clock, or network, and
+// no operation sleeps, blocks, or reads ambient state,
+// so a test using only these fakes is deterministic.
+//
+// Storage: strings live in one owned blob String plus
+// offset/length vectors (Vector<String> has no borrowed
+// element access). Overwrite/remove leaves old bytes
+// dead in the blob until clear()/reset(); the live view
+// is always exact. Test-scale data is the intended use.
+import "outcome.nx";
+import "string.nx";
+import "vector.nx";
+
+// Handler for FakeNetwork.set_handler: receives the
+// exact request bytes, returns the response bytes.
+closure FakeNetworkHandler(request:String):String;
+
+function fake_ENOENT():int {return 2;}
+function fake_EINVAL():int {return 22;}
+function fake_ENOSPC():int {return 28;}
+function fake_ECONNREFUSED():int {return 111;}
+
+// MemFs: in-memory filesystem.
+// Paths are exact keys: there is no normalisation, so
+// "a/b.txt", "./a/b.txt", and "a//b.txt" are three
+// different files, and there are no directories — a
+// parent path need not exist before writing "a/b.txt".
+// list_prefix("a/") is the directory-listing
+// substitute. A path is invalid (EINVAL) when it is
+// empty or ends in '/'. Listing order is insertion
+// order; overwriting keeps the original position,
+// removing and re-creating moves a path to the end.
+class MemFs {
+    private let path_blob:String;
+    private let path_off:Vector<long long>;
+    private let path_len:Vector<long long>;
+    private let data_blob:String;
+    private let data_off:Vector<long long>;
+    private let data_len:Vector<long long>;
+    private let max_files:long long;
+    public constructor() {
+        self.path_blob=String();
+        self.path_off=Vector<long long>();
+        self.path_len=Vector<long long>();
+        self.data_blob=String();
+        self.data_off=Vector<long long>();
+        self.data_len=Vector<long long>();
+        self.max_files=0;
+    }
+    private const function valid_path(path:string):bool {
+        let n=(long long)len(path);
+        if n==0 {return false;}
+        if path[n-1]==47 {return false;}
+        return true;
+    }
+    private const function index_of(path:string):long long {
+        for i in range(0,self.path_off.length()) {
+            let view=self.path_blob.view(
+                self.path_off.at(i),
+                self.path_off.at(i)+self.path_len.at(i));
+            if self.path_blob.view_equals_text(view,path) {
+                return i;
+            }
+        }
+        return -1;
+    }
+    public const function count():long long {
+        return self.path_off.length();
+    }
+    public const function is_empty():bool {
+        return self.path_off.length()==0;
+    }
+    public const function total_bytes():long long {
+        let total:long long=0;
+        for i in range(0,self.data_len.length()) {
+            total=total+self.data_len.at(i);
+        }
+        return total;
+    }
+    // Cap on distinct files (0 = unlimited, default);
+    // lowering it deletes nothing, new writes get ENOSPC.
+    public function set_max_files(limit:long long)
+            :Result<long long,int> {
+        if limit<0 {
+            return Result<long long,int>.err(fake_EINVAL());
+        }
+        self.max_files=limit;
+        return Result<long long,int>.ok(limit);
+    }
+    public const function exists(path:string):bool {
+        if !self.valid_path(path) {return false;}
+        return self.index_of(path)>=0;
+    }
+    // Create or replace a file. Ok is the number of
+    // bytes written, like std/fs.nx write_text.
+    public function write(path:string,contents:String)
+            :Result<long long,int> {
+        if !self.valid_path(path) {
+            return Result<long long,int>.err(fake_EINVAL());
+        }
+        let size=contents.length();
+        let at=self.index_of(path);
+        if at<0 {
+            if self.max_files>0
+                    && self.count()>=self.max_files {
+                return Result<long long,int>.err(
+                    fake_ENOSPC());
+            }
+            self.path_off.push(self.path_blob.length());
+            self.path_len.push((long long)len(path));
+            self.path_blob.append(path);
+            self.data_off.push(self.data_blob.length());
+            self.data_len.push(size);
+            self.data_blob.append_owned(move contents);
+            return Result<long long,int>.ok(size);
+        }
+        self.data_off.set(at,self.data_blob.length());
+        self.data_len.set(at,size);
+        self.data_blob.append_owned(move contents);
+        return Result<long long,int>.ok(size);
+    }
+    public function write_text(path:string,text:string)
+            :Result<long long,int> {
+        return self.write(path,String.from(text));
+    }
+    // Append to a file, creating it when missing (the
+    // O_APPEND shape). Ok is the bytes appended.
+    public function append(path:string,contents:String)
+            :Result<long long,int> {
+        if !self.valid_path(path) {
+            return Result<long long,int>.err(fake_EINVAL());
+        }
+        let at=self.index_of(path);
+        if at<0 {return self.write(path,move contents);}
+        let joined=self.data_blob.substring(
+            self.data_off.at(at),
+            self.data_off.at(at)+self.data_len.at(at));
+        let added=contents.length();
+        joined.append_owned(move contents);
+        let stored=self.write(path,move joined);
+        if stored.is_err() {return move stored;}
+        return Result<long long,int>.ok(added);
+    }
+    public function append_text(path:string,text:string)
+            :Result<long long,int> {
+        return self.append(path,String.from(text));
+    }
+    // Owned copy of the contents; later writes to the
+    // file do not change a copy already handed out.
+    public const function read(path:string)
+            :Result<String,int> {
+        if !self.valid_path(path) {
+            return Result<String,int>.err(fake_EINVAL());
+        }
+        let at=self.index_of(path);
+        if at<0 {
+            return Result<String,int>.err(fake_ENOENT());
+        }
+        return Result<String,int>.ok(
+            self.data_blob.substring(
+                self.data_off.at(at),
+                self.data_off.at(at)+self.data_len.at(at)));
+    }
+    public const function size(path:string)
+            :Result<long long,int> {
+        if !self.valid_path(path) {
+            return Result<long long,int>.err(fake_EINVAL());
+        }
+        let at=self.index_of(path);
+        if at<0 {
+            return Result<long long,int>.err(fake_ENOENT());
+        }
+        return Result<long long,int>.ok(self.data_len.at(at));
+    }
+    public function remove(path:string)
+            :Result<long long,int> {
+        if !self.valid_path(path) {
+            return Result<long long,int>.err(fake_EINVAL());
+        }
+        let at=self.index_of(path);
+        if at<0 {
+            return Result<long long,int>.err(fake_ENOENT());
+        }
+        let _a=self.path_off.remove(at);
+        let _b=self.path_len.remove(at);
+        let _c=self.data_off.remove(at);
+        let _d=self.data_len.remove(at);
+        return Result<long long,int>.ok(0);
+    }
+    // POSIX rename shape: the destination is replaced
+    // when it already exists, and renaming a file onto
+    // itself is a successful no-op. The renamed file
+    // keeps its insertion position.
+    public function rename(src:string,dst:string)
+            :Result<long long,int> {
+        if !self.valid_path(src) || !self.valid_path(dst) {
+            return Result<long long,int>.err(fake_EINVAL());
+        }
+        let at=self.index_of(src);
+        if at<0 {
+            return Result<long long,int>.err(fake_ENOENT());
+        }
+        if src==dst {
+            return Result<long long,int>.ok(0);
+        }
+        let clash=self.index_of(dst);
+        if clash>=0 {
+            let removed=self.remove(dst);
+            if removed.is_err() {return move removed;}
+            at=self.index_of(src);
+        }
+        self.path_off.set(at,self.path_blob.length());
+        self.path_len.set(at,(long long)len(dst));
+        self.path_blob.append(dst);
+        return Result<long long,int>.ok(0);
+    }
+    public const function list():Vector<String> {
+        return self.list_prefix("");
+    }
+    // Paths starting with prefix, insertion order;
+    // drain with remove(0) (Vector<String> idiom).
+    public const function list_prefix(prefix:string)
+            :Vector<String> {
+        let out=Vector<String>();
+        for i in range(0,self.path_off.length()) {
+            let path=self.path_blob.substring(
+                self.path_off.at(i),
+                self.path_off.at(i)+self.path_len.at(i));
+            if path.starts_with_text(prefix) {
+                out.push(move path);
+            }else {
+                drop(path);
+            }
+        }
+        return move out;
+    }
+    // Deep copy: the clone shares no storage, so
+    // writing to one never changes the other.
+    public const function clone():MemFs {
+        let copy=MemFs();
+        copy.path_blob.append_owned(self.path_blob.clone());
+        copy.data_blob.append_owned(self.data_blob.clone());
+        for i in range(0,self.path_off.length()) {
+            copy.path_off.push(self.path_off.at(i));
+            copy.path_len.push(self.path_len.at(i));
+            copy.data_off.push(self.data_off.at(i));
+            copy.data_len.push(self.data_len.at(i));
+        }
+        copy.max_files=self.max_files;
+        return move copy;
+    }
+    public function clear():void {
+        self.path_blob.clear();
+        self.data_blob.clear();
+        self.path_off.clear();
+        self.path_len.clear();
+        self.data_off.clear();
+        self.data_len.clear();
+    }
+}
+
+// FakeClock: manually advanced monotonic clock, the
+// substitute for std/nx/time.nx time_monotonic_ns /
+// time_time_ns. Time only moves when the test moves
+// it: now_ns() is stable across calls, advance_* and
+// sleep_* move it forward instantly, and set_* may
+// only move it forward (setting backwards is EINVAL
+// and leaves the clock unchanged), so the monotonic
+// guarantee code under test relies on always holds.
+// A fresh clock starts at 0; starting_at picks an
+// epoch-like origin. There is deliberately no reset:
+// make a new clock instead of moving one backwards.
+class FakeClock {
+    private let now_value:long long;
+    public constructor() {self.now_value=0;}
+    public static function starting_at(ns:long long)
+            :FakeClock {
+        let clock=FakeClock();
+        clock.now_value=ns;
+        return move clock;
+    }
+    public const function now_ns():long long {
+        return self.now_value;
+    }
+    // Same reading under the monotonic name, for code
+    // shaped like time_monotonic_ns().
+    public const function monotonic_ns():long long {
+        return self.now_value;
+    }
+    public const function now_ms():long long {
+        return self.now_value/1000000;
+    }
+    public const function now_seconds():double {
+        return (double)self.now_value/1000000000.0;
+    }
+    // Ok is the new reading. A negative delta, or one
+    // that would overflow the reading, is EINVAL and
+    // leaves the clock unchanged (never a trap).
+    public function advance_ns(delta:long long)
+            :Result<long long,int> {
+        if delta<0 {
+            return Result<long long,int>.err(fake_EINVAL());
+        }
+        if delta>9223372036854775807-self.now_value {
+            return Result<long long,int>.err(fake_EINVAL());
+        }
+        self.now_value=self.now_value+delta;
+        return Result<long long,int>.ok(self.now_value);
+    }
+    public function advance_ms(delta:long long)
+            :Result<long long,int> {
+        if delta<0 || delta>9223372036854775807/1000000 {
+            return Result<long long,int>.err(fake_EINVAL());
+        }
+        return self.advance_ns(delta*1000000);
+    }
+    public function advance_seconds(seconds:double)
+            :Result<long long,int> {
+        if seconds<0.0 || seconds!=seconds {
+            return Result<long long,int>.err(fake_EINVAL());
+        }
+        return self.advance_ns(
+            (long long)(seconds*1000000000.0));
+    }
+    // Move to an absolute reading; backwards is EINVAL
+    // and leaves the clock unchanged, equal is Ok.
+    public function set_ns(value:long long)
+            :Result<long long,int> {
+        if value<self.now_value {
+            return Result<long long,int>.err(fake_EINVAL());
+        }
+        self.now_value=value;
+        return Result<long long,int>.ok(self.now_value);
+    }
+    public function set_ms(value:long long)
+            :Result<long long,int> {
+        if value<0 || value>9223372036854775807/1000000 {
+            return Result<long long,int>.err(fake_EINVAL());
+        }
+        return self.set_ns(value*1000000);
+    }
+    // Instant sleep substitute: advances the clock by
+    // the requested amount without waiting, so retry /
+    // backoff / TTL code runs at full speed and the
+    // total slept time is exactly assertable.
+    public function sleep_ns(delta:long long)
+            :Result<long long,int> {
+        return self.advance_ns(delta);
+    }
+    public function sleep_seconds(seconds:double)
+            :Result<long long,int> {
+        return self.advance_seconds(seconds);
+    }
+    // Nanoseconds since an earlier reading of this
+    // clock (negative when since is in its future).
+    public const function elapsed_ns(since:long long)
+            :long long {
+        return self.now_value-since;
+    }
+}
+
+// FakeNetwork: loopback-free transport fake. send()
+// never opens a socket; it records the request and
+// answers from, in priority order:
+//
+//   1. a one-shot failure armed with fail_next(code)
+//   2. the oldest queued response (queue_response)
+//   3. the handler closure (set_handler)
+//   4. the longest registered prefix route that the
+//      request starts with (register_response)
+//   5. otherwise Err(ECONNREFUSED)
+//
+// Every send attempt is recorded, including failed
+// and refused ones, in order, so a test can assert
+// exactly what code under test transmitted. An empty
+// request is EINVAL (and still recorded). Registering
+// an already-registered prefix replaces its response.
+class FakeNetwork {
+    private let route_blob:String;
+    private let route_off:Vector<long long>;
+    private let route_len:Vector<long long>;
+    private let reply_off:Vector<long long>;
+    private let reply_len:Vector<long long>;
+    private let queue_blob:String;
+    private let queue_off:Vector<long long>;
+    private let queue_len:Vector<long long>;
+    private let queue_head:long long;
+    private let sent_blob:String;
+    private let sent_off:Vector<long long>;
+    private let sent_len:Vector<long long>;
+    private let handler:FakeNetworkHandler;
+    private let has_handler:bool;
+    private let fail_code:int;
+    public constructor() {
+        self.route_blob=String();
+        self.route_off=Vector<long long>();
+        self.route_len=Vector<long long>();
+        self.reply_off=Vector<long long>();
+        self.reply_len=Vector<long long>();
+        self.queue_blob=String();
+        self.queue_off=Vector<long long>();
+        self.queue_len=Vector<long long>();
+        self.queue_head=0;
+        self.sent_blob=String();
+        self.sent_off=Vector<long long>();
+        self.sent_len=Vector<long long>();
+        self.handler=closure (request:String):String {
+            return String();
+        };
+        self.has_handler=false;
+        self.fail_code=0;
+    }
+    public const function route_count():long long {
+        return self.route_off.length();
+    }
+    // Queued responses not yet consumed.
+    public const function pending():long long {
+        return self.queue_off.length()-self.queue_head;
+    }
+    public const function request_count():long long {
+        return self.sent_off.length();
+    }
+    public function register_response(prefix:string,
+            response:String):void {
+        for i in range(0,self.route_off.length()) {
+            let view=self.route_blob.view(
+                self.route_off.at(i),
+                self.route_off.at(i)+self.route_len.at(i));
+            if self.route_blob.view_equals_text(view,prefix) {
+                self.reply_off.set(i,
+                    self.route_blob.length());
+                self.reply_len.set(i,response.length());
+                self.route_blob.append_owned(move response);
+                return;
+            }
+        }
+        self.route_off.push(self.route_blob.length());
+        self.route_len.push((long long)len(prefix));
+        self.route_blob.append(prefix);
+        self.reply_off.push(self.route_blob.length());
+        self.reply_len.push(response.length());
+        self.route_blob.append_owned(move response);
+    }
+    public function register_text(prefix:string,
+            response:string):void {
+        self.register_response(prefix,String.from(response));
+    }
+    public function queue_response(response:String):void {
+        self.queue_off.push(self.queue_blob.length());
+        self.queue_len.push(response.length());
+        self.queue_blob.append_owned(move response);
+    }
+    public function queue_text(response:string):void {
+        self.queue_response(String.from(response));
+    }
+    public function set_handler(
+            handler:FakeNetworkHandler):void {
+        self.handler=move handler;
+        self.has_handler=true;
+    }
+    public function clear_handler():void {
+        self.has_handler=false;
+    }
+    // Arm a one-shot failure: next send is Err(code);
+    // a non-positive code arms ECONNREFUSED instead.
+    public function fail_next(code:int):void {
+        if code<=0 {code=fake_ECONNREFUSED();}
+        self.fail_code=code;
+    }
+    public function send(request:String)
+            :Result<String,int> {
+        self.sent_off.push(self.sent_blob.length());
+        self.sent_len.push(request.length());
+        self.sent_blob.append_owned(request.clone());
+        if request.length()==0 {
+            return Result<String,int>.err(fake_EINVAL());
+        }
+        if self.fail_code!=0 {
+            let code=self.fail_code;
+            self.fail_code=0;
+            return Result<String,int>.err(code);
+        }
+        if self.queue_head<self.queue_off.length() {
+            let at=self.queue_head;
+            self.queue_head=self.queue_head+1;
+            return Result<String,int>.ok(
+                self.queue_blob.substring(
+                    self.queue_off.at(at),
+                    self.queue_off.at(at)
+                        +self.queue_len.at(at)));
+        }
+        if self.has_handler {
+            let reply=self.handler(move request);
+            return Result<String,int>.ok(move reply);
+        }
+        let best:long long=-1;
+        let best_len:long long=-1;
+        for i in range(0,self.route_off.length()) {
+            let matched=self.route_len.at(i)
+                <=request.length();
+            if matched {
+                for j in range(0,self.route_len.at(i)) {
+                    if self.route_blob.byte_at(
+                            self.route_off.at(i)+j)
+                            !=request.byte_at(j) {
+                        matched=false;
+                    }
+                }
+            }
+            if matched && self.route_len.at(i)>best_len {
+                best=i;
+                best_len=self.route_len.at(i);
+            }
+        }
+        if best<0 {
+            return Result<String,int>.err(
+                fake_ECONNREFUSED());
+        }
+        return Result<String,int>.ok(
+            self.route_blob.substring(
+                self.reply_off.at(best),
+                self.reply_off.at(best)
+                    +self.reply_len.at(best)));
+    }
+    public function send_text(request:string)
+            :Result<String,int> {
+        return self.send(String.from(request));
+    }
+    // The i-th recorded request (0-based). Out of
+    // range is EINVAL, not a trap.
+    public const function request_at(index:long long)
+            :Result<String,int> {
+        if index<0 || index>=self.sent_off.length() {
+            return Result<String,int>.err(fake_EINVAL());
+        }
+        return Result<String,int>.ok(
+            self.sent_blob.substring(
+                self.sent_off.at(index),
+                self.sent_off.at(index)
+                    +self.sent_len.at(index)));
+    }
+    public const function last_request()
+            :Result<String,int> {
+        if self.sent_off.length()==0 {
+            return Result<String,int>.err(fake_ENOENT());
+        }
+        return self.request_at(self.sent_off.length()-1);
+    }
+    public function clear_requests():void {
+        self.sent_blob.clear();
+        self.sent_off.clear();
+        self.sent_len.clear();
+    }
+    // Back to a fresh fake: routes, queue, recorded
+    // requests, handler, and any armed failure go.
+    public function reset():void {
+        self.route_blob.clear();
+        self.route_off.clear();
+        self.route_len.clear();
+        self.reply_off.clear();
+        self.reply_len.clear();
+        self.queue_blob.clear();
+        self.queue_off.clear();
+        self.queue_len.clear();
+        self.queue_head=0;
+        self.clear_requests();
+        self.has_handler=false;
+        self.fail_code=0;
+    }
+}

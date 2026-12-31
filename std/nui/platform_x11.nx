@@ -1,0 +1,760 @@
+// SPDX-License-Identifier: MIT
+// X11 platform seam for the pure-Nox Nui port (0.63).
+//
+// This module contains NO UI logic. It is the operating-system
+// boundary only: window creation, event translation into NuiInput,
+// and framebuffer presentation, all through extern calls into
+// libX11/libc (the same category as linking libc). Every layout,
+// component, animation and drawing decision lives in nui.nx /
+// render.nx in pure Nox. Exact extern list (audit in NUI.md):
+//   clock, sched_yield (pacing),
+//   XOpenDisplay, XDefaultRootWindow, XCreateSimpleWindow,
+//   XSelectInput, XMapWindow, XStoreName, XCreateGC,
+//   XCreatePixmap, XFreePixmap, XSetForeground, XFillRectangle,
+//   XCopyArea, XFlush, XPending, XNextEvent, XLookupString,
+//   XCloseDisplay.
+// Presentation is run-length XFillRectangle into an off-screen
+// pixmap plus XCopyArea (double buffered), because the Nox FFI
+// boundary passes scalars/strings only, so an XImage data pointer
+// cannot cross it. UI scenes are mostly solid runs, so this is
+// fast in practice; photographic content would be run-bound.
+// Link with -lX11 (see NUI.md). Windows/macOS are remainder.
+import "nui.nx";
+import "osdepth.nx";
+
+extern function clock():long long;
+extern function sched_yield():int;
+extern function XOpenDisplay(name:string):long long;
+extern function XDefaultRootWindow(dpy:long long):long long;
+extern function XCreateSimpleWindow(dpy:long long,parent:long long,x:int,y:int,w:unsigned int,h:unsigned int,border_w:unsigned int,border:long long,background:long long):long long;
+extern function XSelectInput(dpy:long long,win:long long,mask:long long):int;
+extern function XMapWindow(dpy:long long,win:long long):int;
+extern function XStoreName(dpy:long long,win:long long,name:string):int;
+extern function XCreateGC(dpy:long long,drawable:long long,mask:long long,values:long long):long long;
+extern function XCreatePixmap(dpy:long long,drawable:long long,w:unsigned int,h:unsigned int,depth:unsigned int):long long;
+extern function XFreePixmap(dpy:long long,pixmap:long long):int;
+extern function XSetForeground(dpy:long long,gc:long long,color:long long):int;
+extern function XFillRectangle(dpy:long long,drawable:long long,gc:long long,x:int,y:int,w:unsigned int,h:unsigned int):int;
+extern function XCopyArea(dpy:long long,src:long long,dst:long long,gc:long long,src_x:int,src_y:int,w:unsigned int,h:unsigned int,dst_x:int,dst_y:int):int;
+extern function XFlush(dpy:long long):int;
+extern function XPending(dpy:long long):int;
+extern function XNextEvent(dpy:long long,event:string):int;
+extern function XLookupString(event:string,buffer:string,size:int,keysym:string,compose:long long):int;
+extern function XCloseDisplay(dpy:long long):int;
+
+static let nui_x11_dpy:long long=0;
+static let nui_x11_win:long long=0;
+static let nui_x11_gc:long long=0;
+static let nui_x11_pixmap:long long=0;
+static let nui_x11_w:int=0;
+static let nui_x11_h:int=0;
+static let nui_x11_scale:double=1.0;
+static let nui_x11_open:bool=false;
+static let nui_x11_resized:bool=false;
+static let nui_x11_mouse_x:double=-1000.0;
+static let nui_x11_mouse_y:double=-1000.0;
+static let nui_x11_mouse_down:bool=false;
+static let nui_x11_event:string="";
+static let nui_x11_textbuf:string="";
+static let nui_x11_keysym:string="";
+
+function nui_x11_make_buffer(n:long long):string {
+    if n<0 {panic("nui_x11_make_buffer: negative size");}
+    let bytes:unsigned char[]=alloc(n+1);
+    for i in range(0,n) {bytes[i]=1;}
+    bytes[n]=0;
+    let part=slice(bytes,0,n);
+    return bytes_text(part);
+}
+function nui_x11_read_int(buf:string,offset:int):int {
+    // text_byte with trusted length: event bytes contain NULs, so
+    // strlen-based indexing would trap.
+    let b0=(int)text_byte(buf,(long long)offset,192);
+    let b1=(int)text_byte(buf,(long long)(offset+1),192);
+    let b2=(int)text_byte(buf,(long long)(offset+2),192);
+    let b3=(int)text_byte(buf,(long long)(offset+3),192);
+    return b0|(b1<<8)|(b2<<16)|(b3<<24);
+}
+
+// Open a window of logical size w x h at the given scale.
+// Returns false when no X display is available.
+// Note: getenv cannot cross the FFI boundary (string results are
+// rejected, SEMANTICS S7.1a), so the display name is explicit;
+// nui_window_open tries the conventional :0 then :1.
+function nui_window_open(title:string,w:int,h:int,scale:double):bool {
+    if nui_window_open_display(title,w,h,scale,":0") {return true;}
+    return nui_window_open_display(title,w,h,scale,":1");
+}
+function nui_window_open_display(title:string,w:int,h:int,scale:double,display_name:string):bool {
+    let dpy:long long=0;
+    unsafe {dpy=XOpenDisplay(display_name);}
+    if dpy==0 {return false;}
+    nui_x11_dpy=dpy;
+    nui_x11_scale=scale;
+    nui_x11_w=(int)((double)w*scale);
+    nui_x11_h=(int)((double)h*scale);
+    let root:long long=0;
+    unsafe {root=XDefaultRootWindow(dpy);}
+    unsafe {
+        nui_x11_win=XCreateSimpleWindow(dpy,root,0,0,
+            (unsigned int)nui_x11_w,(unsigned int)nui_x11_h,0,0,16777215);
+        // KeyPress|ButtonPress|ButtonRelease|PointerMotion|
+        // Exposure|StructureNotify
+        XSelectInput(dpy,nui_x11_win,1+4+8+64+32768+131072);
+        XStoreName(dpy,nui_x11_win,title);
+        nui_x11_gc=XCreateGC(dpy,nui_x11_win,0,0);
+        nui_x11_pixmap=XCreatePixmap(dpy,nui_x11_win,
+            (unsigned int)nui_x11_w,(unsigned int)nui_x11_h,24);
+        XMapWindow(dpy,nui_x11_win);
+        XFlush(dpy);
+    }
+    nui_x11_event=nui_x11_make_buffer(192);
+    nui_x11_textbuf=nui_x11_make_buffer(32);
+    nui_x11_keysym=nui_x11_make_buffer(8);
+    // WM_DELETE_WINDOW protocol is remainder: the atom array
+    // contains NUL bytes, which cannot cross the string FFI
+    // boundary; closing the window ends the X connection.
+    nui_x11_open=true;
+    return true;
+}
+function nui_window_is_open():bool {return nui_x11_open;}
+function nui_window_resized():bool {
+    let r=nui_x11_resized;
+    nui_x11_resized=false;
+    return r;
+}
+function nui_window_width():int {
+    return (int)((double)nui_x11_w/nui_x11_scale);
+}
+function nui_window_height():int {
+    return (int)((double)nui_x11_h/nui_x11_scale);
+}
+function nui_window_close():void {
+    if nui_x11_dpy!=0 {
+        unsafe {XCloseDisplay(nui_x11_dpy);}
+        nui_x11_dpy=0;
+    }
+    nui_x11_open=false;
+}
+// Frame pacing: timespec buffers contain NUL bytes and cannot
+// cross the string FFI boundary, and usleep/poll extern names are
+// rejected by the frontend, so pace by clock()+sched_yield.
+// Remainder: a real blocking sleep needs an FFI buffer type.
+function nui_sleep_ms(ms:int):void {
+    let start:long long=0;
+    unsafe {start=clock();}
+    let target=start+(long long)ms*1000;
+    let now=start;
+    while now<target {
+        unsafe {
+            sched_yield();
+            now=clock();
+        }
+    }
+}
+
+// Drain pending X events into one NuiInput for this frame.
+function nui_window_poll():NuiInput {
+    let input=nui_input_idle();
+    input.mouse_x=nui_x11_mouse_x;
+    input.mouse_y=nui_x11_mouse_y;
+    input.mouse_down=nui_x11_mouse_down;
+    if nui_x11_dpy==0 {return input;}
+    let pending:int=0;
+    unsafe {pending=XPending(nui_x11_dpy);}
+    while pending>0 {
+        unsafe {XNextEvent(nui_x11_dpy,nui_x11_event);}
+        let kind=nui_x11_read_int(nui_x11_event,0);
+        if kind==6 {
+            // MotionNotify
+            nui_x11_mouse_x=(double)nui_x11_read_int(nui_x11_event,64)/nui_x11_scale;
+            nui_x11_mouse_y=(double)nui_x11_read_int(nui_x11_event,68)/nui_x11_scale;
+        } else { if kind==4 {
+            // ButtonPress
+            nui_x11_mouse_x=(double)nui_x11_read_int(nui_x11_event,64)/nui_x11_scale;
+            nui_x11_mouse_y=(double)nui_x11_read_int(nui_x11_event,68)/nui_x11_scale;
+            let button=nui_x11_read_int(nui_x11_event,84);
+            if button==1 {
+                nui_x11_mouse_down=true;
+                input.mouse_pressed=true;
+            }
+            if button==3 {input.mouse_right_pressed=true;}
+            if button==4 {input.scroll=input.scroll+1.0;}
+            if button==5 {input.scroll=input.scroll-1.0;}
+        } else { if kind==5 {
+            // ButtonRelease
+            nui_x11_mouse_x=(double)nui_x11_read_int(nui_x11_event,64)/nui_x11_scale;
+            nui_x11_mouse_y=(double)nui_x11_read_int(nui_x11_event,68)/nui_x11_scale;
+            let button=nui_x11_read_int(nui_x11_event,84);
+            if button==1 {
+                nui_x11_mouse_down=false;
+                input.mouse_released=true;
+            }
+        } else { if kind==2 {
+            // KeyPress
+            let state=nui_x11_read_int(nui_x11_event,80);
+            input.shift=(state&1)!=0;
+            let count:int=0;
+            let null_handle:long long=0;
+            unsafe {
+                count=XLookupString(nui_x11_event,nui_x11_textbuf,32,
+                    nui_x11_keysym,null_handle);
+            }
+            nui_x11_ime_key(count);
+            let keysym=nui_x11_read_int(nui_x11_keysym,0);
+            if keysym==65289 {input.key=nui_key_tab;}
+            if keysym==65293 || keysym==65421 {input.key=nui_key_enter;}
+            if keysym==65307 {input.key=nui_key_escape;}
+            if keysym==65288 {input.key=nui_key_backspace;}
+            if keysym==65535 {input.key=nui_key_delete;}
+            if keysym==65361 {input.key=nui_key_left;}
+            if keysym==65363 {input.key=nui_key_right;}
+            if keysym==65360 {input.key=nui_key_home;}
+            if keysym==65367 {input.key=nui_key_end;}
+            if keysym==65362 {input.key=nui_key_up;}
+            if keysym==65364 {input.key=nui_key_down;}
+            if (state&4)!=0 && (keysym==97 || keysym==65) {
+                input.key=nui_key_select_all;
+            }
+            if input.key==0 && count>0 {
+                let code=(int)text_byte(nui_x11_textbuf,0,32);
+                if code>=32 && code<127 {input.text_code=code;}
+            }
+        } else { if kind==22 {
+            // ConfigureNotify
+            let w=nui_x11_read_int(nui_x11_event,56);
+            let h=nui_x11_read_int(nui_x11_event,60);
+            if w>0 && h>0 && (w!=nui_x11_w || h!=nui_x11_h) {
+                nui_x11_w=w;
+                nui_x11_h=h;
+                nui_x11_resized=true;
+                unsafe {
+                    XFreePixmap(nui_x11_dpy,nui_x11_pixmap);
+                    nui_x11_pixmap=XCreatePixmap(nui_x11_dpy,nui_x11_win,
+                        (unsigned int)w,(unsigned int)h,24);
+                }
+            }
+        } else { if kind==30 {
+            // SelectionRequest: serve clipboard / XDND (0.105)
+            nui_x11_serve_selection();
+        } else { if kind==31 {
+            // SelectionNotify: clipboard / XDND payload arrived
+            nui_x11_take_selection();
+        } else { if kind==33 {
+            // ClientMessage: XDND handled, else close button
+            if !nui_x11_handle_client_message() {
+                nui_x11_open=false;
+            }
+        } } } } } } } }
+        unsafe {pending=XPending(nui_x11_dpy);}
+    }
+    input.mouse_x=nui_x11_mouse_x;
+    input.mouse_y=nui_x11_mouse_y;
+    input.mouse_down=nui_x11_mouse_down;
+    return input;
+}
+
+// Present a framebuffer (ARGB ints, w x h device pixels) through
+// run-length fills into the off-screen pixmap, then copy to window.
+// Consumes the pixel vector.
+function nui_window_present(pixels:Vector<int>,w:int,h:int):void {
+    if nui_x11_dpy==0 {return;}
+    let draw_w=nui_min_i(w,nui_x11_w);
+    let draw_h=nui_min_i(h,nui_x11_h);
+    let last_color:int=-1;
+    for yy_ in range(0,draw_h) { let yy=(int)yy_;
+        let xx:int=0;
+        while xx<draw_w {
+            let color=pixels.at(nui_i64(yy*w+xx))&16777215;
+            let run:int=1;
+            while xx+run<draw_w
+                && (pixels.at(nui_i64(yy*w+xx+run))&16777215)==color {
+                run=run+1;
+            }
+            unsafe {
+                if color!=last_color {
+                    XSetForeground(nui_x11_dpy,nui_x11_gc,(long long)color);
+                    last_color=color;
+                }
+                XFillRectangle(nui_x11_dpy,nui_x11_pixmap,nui_x11_gc,
+                    xx,yy,(unsigned int)run,1);
+            }
+            xx=xx+run;
+        }
+    }
+    unsafe {
+        XCopyArea(nui_x11_dpy,nui_x11_pixmap,nui_x11_win,nui_x11_gc,
+            0,0,(unsigned int)draw_w,(unsigned int)draw_h,0,0);
+        XFlush(nui_x11_dpy);
+    }
+}
+
+// ---- OS depth (0.105): clipboard / XDND / IME / a11y ----
+// Executed against a real X server (Xvfb in tests). Clipboard
+// and XDND use the ICCCM selection protocol; IME uses XIM
+// when an input method is present and falls back to the
+// pure-Nox dead-key composition machine in osdepth.nx; the
+// a11y tree is published as a window property dump (labelled:
+// not AT-SPI/DBus). Windows/macOS seams declare the same
+// surface; native execution there is not claimed.
+extern function XInternAtom(dpy:long long,name:string,only_if_exists:int):long long;
+extern function XSetSelectionOwner(dpy:long long,selection:long long,owner:long long,time:long long):int;
+extern function XGetSelectionOwner(dpy:long long,selection:long long):long long;
+extern function XConvertSelection(dpy:long long,selection:long long,target:long long,property:long long,requestor:long long,time:long long):int;
+extern function XChangeProperty(dpy:long long,win:long long,property:long long,type:long long,format:int,mode:int,data:string,nelements:int):int;
+extern function XGetWindowProperty(dpy:long long,win:long long,property:long long,offset:long long,length:long long,delete:int,req_type:long long,actual_type:string,actual_format:string,nitems:string,bytes_after:string,prop:string):int;
+extern function XSendEvent(dpy:long long,win:long long,propagate:int,mask:long long,event:string):int;
+extern function XFree(ptr:long long):int;
+extern function XSetLocaleModifiers(modifiers:string):long long;
+extern function XOpenIM(dpy:long long,db:long long,res_name:long long,res_class:long long):long long;
+// Fixed-arity host-seam shim for variadic XCreateIC
+// (item 26; weak symbol in the seam, returns 0 when
+// -lX11 is not linked). The variadic call itself is
+// made from C with a correct prototype.
+extern function nx2_xcreate_ic(im:long long,name1:string,value1:long long,name2:string,value2:long long):long long;
+extern function XSetICFocus(ic:long long):void;
+extern function Xutf8LookupString(ic:long long,event:string,buffer:string,size:int,keysym:string,status:string):int;
+
+static let nui_os_clip_text:string="";
+static let nui_os_clip_inbox:string="";
+static let nui_os_clip_ready:bool=false;
+static let nui_os_dnd_payload:string="";
+static let nui_os_dnd_uris:string="";
+static let nui_os_dnd_ready:bool=false;
+static let nui_os_dnd_source:long long=0;
+static let nui_os_dnd_active:bool=false;
+static let nui_os_ime_preedit:string="";
+static let nui_os_ime_committed:string="";
+static let nui_os_xim:long long=0;
+static let nui_os_xic:long long=0;
+static let nui_os_wait_kind:int=0;
+
+function nui_x11_atom(name:string):long long {
+    let a:long long=0;
+    unsafe {a=XInternAtom(nui_x11_dpy,name,0);}
+    return a;
+}
+function nui_x11_read_long(buf:string,offset:int):long long {
+    let v:long long=0;
+    for i in range(0,8) {
+        let b=(long long)text_byte(buf,(long long)(offset+(int)i),192);
+        v=v|(b<<((long long)i*8));
+    }
+    return v;
+}
+// Event/property buffer builder (class so mutation is a
+// method; Vector parameters are move-only).
+// Zero-filled FFI buffer: bytes_text rejects embedded NUL,
+// but string storage is writable through a raw pointer
+// (XNextEvent precedent).
+function nui_x11_make_zero_buffer(size:long long):string {
+    let buf=nui_x11_make_buffer(size);
+    for i in range(0,size) {
+        unsafe {
+            let addr=string_addr(buf);
+            let ptr:unsigned char*=int_to_ptr(
+                (uintptr_t)((long long)addr+i));
+            *ptr=0;
+        }
+    }
+    return buf;
+}
+class NuiX11Buffer {
+    private let buf:string;
+    private let size:long long;
+    public constructor(size:long long) {
+        self.buf=nui_x11_make_zero_buffer(size);
+        self.size=size;
+    }
+    public function put_byte(offset:long long,value:int):void {
+        // Bounds-checked (item 5 unsafe audit): this raw
+        // write must not be reachable out of range from
+        // safe code.
+        if offset<0 || offset>=self.size {
+            panic("NuiX11Buffer.put_byte: out of range");
+        }
+        unsafe {
+            let addr=string_addr(self.buf);
+            let ptr:unsigned char*=int_to_ptr(
+                (uintptr_t)((long long)addr+offset));
+            *ptr=(unsigned char)value;
+        }
+    }
+    public function put(offset:long long,value:long long):void {
+        for i in range(0,8) {
+            self.put_byte(offset+i,
+                (int)((value>>((long long)i*8))&255));
+        }
+    }
+    public function put_int32(offset:long long,value:int):void {
+        for i in range(0,4) {
+            self.put_byte(offset+i,(value>>((int)i*8))&255);
+        }
+    }
+    public function text():string {return self.buf;}
+}
+// Read a window property as text (UTF8_STRING / STRING).
+function nui_x11_read_property(win:long long,
+        property:long long):String {
+    let out=String();
+    let atype=nui_x11_make_buffer(8);
+    let aformat=nui_x11_make_buffer(8);
+    let nitems_buf=nui_x11_make_buffer(8);
+    let after_buf=nui_x11_make_buffer(8);
+    let prop_buf=nui_x11_make_buffer(8);
+    let rc:int=1;
+    unsafe {
+        rc=XGetWindowProperty(nui_x11_dpy,win,property,0,65536,
+            1,0,atype,aformat,nitems_buf,after_buf,prop_buf);
+    }
+    if rc!=0 {return move out;}
+    let nitems=nui_x11_read_long(nitems_buf,0);
+    let prop=nui_x11_read_long(prop_buf,0);
+    if prop!=0 && nitems>0 {
+        // Foreign buffer read via checked raw pointer (0.101);
+        // memcpy/strncpy are reserved extern names.
+        for i in range(0,nitems) {
+            let b:int=0;
+            unsafe {
+                let ptr:unsigned char*=int_to_ptr((uintptr_t)(prop+i));
+                b=(int)*ptr;
+            }
+            out.append_byte((unsigned char)b);
+        }
+    }
+    if prop!=0 {unsafe {XFree(prop);}}
+    return move out;
+}
+// Serve a SelectionRequest for CLIPBOARD or XdndSelection.
+function nui_x11_serve_selection():void {
+    let requestor=nui_x11_read_long(nui_x11_event,40);
+    let selection=nui_x11_read_long(nui_x11_event,48);
+    let target=nui_x11_read_long(nui_x11_event,56);
+    let property=nui_x11_read_long(nui_x11_event,64);
+    if property==0 {property=target;}
+    let payload="";
+    let is_dnd=selection==nui_x11_atom("XdndSelection");
+    if is_dnd {payload=nui_os_dnd_payload;}
+    else {payload=nui_os_clip_text;}
+    let utf8=nui_x11_atom("UTF8_STRING");
+    let targets_atom=nui_x11_atom("TARGETS");
+    let ok=false;
+    if target==targets_atom {
+        let bytes=NuiX11Buffer(16);
+        bytes.put(0,utf8);
+        bytes.put(8,targets_atom);
+        let data=bytes.text();
+        unsafe {
+            XChangeProperty(nui_x11_dpy,requestor,property,4,32,
+                0,data,2);
+        }
+        ok=true;
+    } else {
+        if target==utf8 || target==31
+                || target==nui_x11_atom("text/uri-list")
+                || target==nui_x11_atom("text/plain") {
+            unsafe {
+                XChangeProperty(nui_x11_dpy,requestor,property,
+                    target,8,0,payload,(int)len(payload));
+            }
+            ok=true;
+        }
+    }
+    let ev=NuiX11Buffer(96);
+    ev.put(0,31);
+    ev.put(32,requestor);
+    ev.put(40,selection);
+    ev.put(48,target);
+    if ok {ev.put(56,property);}
+    else {ev.put(56,0);}
+    ev.put(64,0);
+    let ev_text=ev.text();
+    unsafe {
+        XSendEvent(nui_x11_dpy,requestor,0,0,ev_text);
+        XFlush(nui_x11_dpy);
+    }
+}
+// SelectionNotify: read the converted property into the inbox.
+function nui_x11_take_selection():void {
+    let selection=nui_x11_read_long(nui_x11_event,40);
+    let property=nui_x11_read_long(nui_x11_event,56);
+    if property==0 {
+        if nui_os_wait_kind==1 {nui_os_clip_ready=true;}
+        if nui_os_wait_kind==2 {nui_os_dnd_ready=true;}
+        return;
+    }
+    let text=nui_x11_read_property(nui_x11_win,property);
+    if selection==nui_x11_atom("XdndSelection") {
+        let parsed=nui_uri_list_parse(text.to_string());
+        nui_os_dnd_uris=parsed.to_string();
+        nui_os_dnd_ready=true;
+        // XdndFinished to the source.
+        if nui_os_dnd_source!=0 {
+            let ev=NuiX11Buffer(96);
+            ev.put(0,33);
+            ev.put(32,nui_os_dnd_source);
+            ev.put(40,nui_x11_atom("XdndFinished"));
+            ev.put(48,32);
+            ev.put(56,nui_x11_win);
+            ev.put(64,1);
+            ev.put(72,1);
+            let ev_text=ev.text();
+            unsafe {
+                XSendEvent(nui_x11_dpy,nui_os_dnd_source,0,0,
+                    ev_text);
+                XFlush(nui_x11_dpy);
+            }
+        }
+    } else {
+        nui_os_clip_inbox=text.to_string();
+        nui_os_clip_ready=true;
+    }
+}
+// ClientMessage: XDND target side. True when handled.
+function nui_x11_handle_client_message():bool {
+    let mtype=nui_x11_read_long(nui_x11_event,40);
+    if mtype==nui_x11_atom("XdndEnter") {
+        nui_os_dnd_source=nui_x11_read_long(nui_x11_event,56);
+        nui_os_dnd_active=true;
+        return true;
+    }
+    if mtype==nui_x11_atom("XdndPosition") {
+        nui_os_dnd_source=nui_x11_read_long(nui_x11_event,56);
+        nui_os_dnd_active=true;
+        let ev=NuiX11Buffer(96);
+        ev.put(0,33);
+        ev.put(32,nui_os_dnd_source);
+        ev.put(40,nui_x11_atom("XdndStatus"));
+        ev.put(48,32);
+        ev.put(56,nui_x11_win);
+        ev.put(64,1);
+        ev.put(88,nui_x11_atom("XdndActionCopy"));
+        let ev_text=ev.text();
+        unsafe {
+            XSendEvent(nui_x11_dpy,nui_os_dnd_source,0,0,ev_text);
+            XFlush(nui_x11_dpy);
+        }
+        return true;
+    }
+    if mtype==nui_x11_atom("XdndLeave") {
+        nui_os_dnd_active=false;
+        return true;
+    }
+    if mtype==nui_x11_atom("XdndDrop") {
+        nui_os_dnd_source=nui_x11_read_long(nui_x11_event,56);
+        nui_os_dnd_active=false;
+        nui_os_wait_kind=2;
+        unsafe {
+            XConvertSelection(nui_x11_dpy,
+                nui_x11_atom("XdndSelection"),
+                nui_x11_atom("text/uri-list"),
+                nui_x11_atom("NUI_DND"),nui_x11_win,0);
+            XFlush(nui_x11_dpy);
+        }
+        return true;
+    }
+    if mtype==nui_x11_atom("XdndStatus")
+            || mtype==nui_x11_atom("XdndFinished") {
+        return true;
+    }
+    return false;
+}
+// Announce XDND awareness (version 5) + a11y/clipboard atoms.
+function nui_os_announce():void {
+    if nui_x11_dpy==0 {return;}
+    let bytes=NuiX11Buffer(4);
+    bytes.put_byte(0,5);
+    let data=bytes.text();
+    unsafe {
+        XChangeProperty(nui_x11_dpy,nui_x11_win,
+            nui_x11_atom("XdndAware"),4,32,0,data,1);
+        XFlush(nui_x11_dpy);
+    }
+}
+function nui_window_id():long long {return nui_x11_win;}
+// Own the OS clipboard (CLIPBOARD selection, UTF8_STRING).
+function nui_clipboard_set_os(text:string):bool {
+    if nui_x11_dpy==0 {return false;}
+    nui_os_clip_text=text;
+    let clip=nui_x11_atom("CLIPBOARD");
+    unsafe {
+        XSetSelectionOwner(nui_x11_dpy,clip,nui_x11_win,0);
+        XFlush(nui_x11_dpy);
+    }
+    let owner:long long=0;
+    unsafe {owner=XGetSelectionOwner(nui_x11_dpy,clip);}
+    return owner==nui_x11_win;
+}
+function nui_clipboard_owned_os():bool {
+    if nui_x11_dpy==0 {return false;}
+    let owner:long long=0;
+    unsafe {
+        owner=XGetSelectionOwner(nui_x11_dpy,
+            nui_x11_atom("CLIPBOARD"));
+    }
+    return owner==nui_x11_win;
+}
+// Read the OS clipboard, pumping events (serving our own
+// selection requests too) until the owner replies or timeout.
+function nui_clipboard_get_os():String {
+    let out=String();
+    if nui_x11_dpy==0 {return move out;}
+    nui_os_clip_ready=false;
+    nui_os_clip_inbox="";
+    nui_os_wait_kind=1;
+    unsafe {
+        XConvertSelection(nui_x11_dpy,nui_x11_atom("CLIPBOARD"),
+            nui_x11_atom("UTF8_STRING"),
+            nui_x11_atom("NUI_CLIPBOARD"),nui_x11_win,0);
+        XFlush(nui_x11_dpy);
+    }
+    for i in range(0,400) {
+        if nui_os_clip_ready {break;}
+        nui_window_poll();
+        if !nui_os_clip_ready {nui_sleep_ms(5);}
+    }
+    nui_os_wait_kind=0;
+    out.append(nui_os_clip_inbox);
+    return move out;
+}
+// XDND source side: offer uri-list and send Enter/Position/
+// Drop to a target window (used by apps and the executed test).
+function nui_dnd_send_drop(target:long long,uris:string):bool {
+    if nui_x11_dpy==0 {return false;}
+    let payload=nui_uri_list_format(uris);
+    nui_os_dnd_payload=payload.to_string();
+    unsafe {
+        XSetSelectionOwner(nui_x11_dpy,
+            nui_x11_atom("XdndSelection"),nui_x11_win,0);
+    }
+    let kinds="XdndEnter\nXdndPosition\nXdndDrop";
+    let items=nui_split_options(kinds);
+    for i in range(0,items.length()) {
+        let ev=NuiX11Buffer(96);
+        ev.put(0,33);
+        ev.put(32,target);
+        ev.put(40,nui_x11_atom(items.at(i)));
+        ev.put(48,32);
+        ev.put(56,nui_x11_win);
+        if i==0 {
+            ev.put(64,5);
+            ev.put(72,
+                nui_x11_atom("text/uri-list"));
+        }
+        if i==1 {
+            ev.put(72,(100<<16)|100);
+            ev.put(88,
+                nui_x11_atom("XdndActionCopy"));
+        }
+        let ev_text=ev.text();
+        unsafe {XSendEvent(nui_x11_dpy,target,0,0,ev_text);}
+    }
+    unsafe {XFlush(nui_x11_dpy);}
+    return true;
+}
+function nui_dnd_take_uris():String {
+    // Pump briefly so a pending Drop conversion completes.
+    for i in range(0,400) {
+        if nui_os_dnd_ready {break;}
+        nui_window_poll();
+        if !nui_os_dnd_ready {nui_sleep_ms(5);}
+    }
+    let out=String.from(nui_os_dnd_uris);
+    nui_os_dnd_ready=false;
+    nui_os_dnd_uris="";
+    nui_os_wait_kind=0;
+    return move out;
+}
+function nui_dnd_is_active():bool {return nui_os_dnd_active;}
+// IME: try XIM; false means labelled fallback composition.
+function nui_ime_open_os():bool {
+    if nui_x11_dpy==0 {return false;}
+    let mods:long long=0;
+    unsafe {mods=XSetLocaleModifiers("");}
+    if mods==0 {return false;}
+    unsafe {nui_os_xim=XOpenIM(nui_x11_dpy,0,0,0);}
+    if nui_os_xim==0 {return false;}
+    unsafe {
+        nui_os_xic=nx2_xcreate_ic(nui_os_xim,"inputStyle",1032,
+            "clientWindow",nui_x11_win);
+    }
+    if nui_os_xic==0 {return false;}
+    unsafe {XSetICFocus(nui_os_xic);}
+    return true;
+}
+function nui_ime_is_xim():bool {return nui_os_xic!=0;}
+// KeyPress hook: XIM committed text, else dead-key machine.
+function nui_x11_ime_key(count:int):void {
+    if nui_os_xic!=0 {
+        let status=nui_x11_make_buffer(8);
+        let buf=nui_x11_make_buffer(64);
+        let n:int=0;
+        unsafe {
+            n=Xutf8LookupString(nui_os_xic,nui_x11_event,buf,64,
+                nui_x11_keysym,status);
+        }
+        if n>0 {
+            let s=String.from(nui_os_ime_committed);
+            for i in range(0,(long long)n) {
+                s.append_byte((unsigned char)
+                    text_byte(buf,i,64));
+            }
+            nui_os_ime_committed=s.to_string();
+        }
+        return;
+    }
+    if count==1 {
+        let code=(int)text_byte(nui_x11_textbuf,0,32);
+        if code>=32 && code<127 {
+            let r=nui_ime_feed(nui_os_ime_preedit,code);
+            let committed=nui_ime_committed(r.to_string());
+            nui_os_ime_preedit=nui_ime_preedit(r.to_string());
+            if len(committed)>0 {
+                let s=String.from(nui_os_ime_committed);
+                s.append(committed);
+                nui_os_ime_committed=s.to_string();
+            }
+        }
+    }
+}
+// Feed composition directly (fallback path, also testable).
+function nui_ime_feed_os(code:int):void {
+    let r=nui_ime_feed(nui_os_ime_preedit,code);
+    let committed=nui_ime_committed(r.to_string());
+    nui_os_ime_preedit=nui_ime_preedit(r.to_string());
+    if len(committed)>0 {
+        let s=String.from(nui_os_ime_committed);
+        s.append(committed);
+        nui_os_ime_committed=s.to_string();
+    }
+}
+function nui_ime_preedit_os():string {return nui_os_ime_preedit;}
+function nui_ime_take_committed():String {
+    let out=String.from(nui_os_ime_committed);
+    nui_os_ime_committed="";
+    return move out;
+}
+// A11y: publish tree as window property; readback executed.
+function nui_a11y_publish_os(tree:string):bool {
+    if nui_x11_dpy==0 {return false;}
+    unsafe {
+        XChangeProperty(nui_x11_dpy,nui_x11_win,
+            nui_x11_atom("_NUI_A11Y_TREE"),
+            nui_x11_atom("UTF8_STRING"),8,0,tree,
+            (int)len(tree));
+        XFlush(nui_x11_dpy);
+    }
+    return true;
+}
+function nui_a11y_readback_os():String {
+    if nui_x11_dpy==0 {return String();}
+    return nui_x11_read_property(nui_x11_win,
+        nui_x11_atom("_NUI_A11Y_TREE"));
+}
+// Accessors for the GPU seam (0.106, gpu.nx).
+function nui_x11_display():long long {return nui_x11_dpy;}
+function nui_clock_us():long long {
+    let now:long long=0;
+    unsafe {now=clock();}
+    return now;
+}

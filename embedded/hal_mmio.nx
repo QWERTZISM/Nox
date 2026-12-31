@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT
+// Target HAL: volatile MMIO for a tiny-MCU profile.
+//
+// The register map below is an invented, labelled profile for
+// demonstrating the subset and the HAL pattern. It is NOT a
+// real board datasheet, and nothing here has run on physical
+// hardware. Porting to a real MCU means replacing these
+// addresses/bits with the datasheet values, plus startup
+// code, a vector table, clock/GPIO-mode configuration and a
+// linker script, none of which this demo provides.
+//
+//   GPIO_OUT   0x40020014  output data register, pin = bit
+//   UART_SR    0x40011000  status, bit 7 (0x80) = TX ready
+//   UART_DR    0x40011004  transmit data register
+//   TIM_CR1    0x40010000  control, bit 0 = counter enable
+//   TIM_SR     0x40010010  status, write 0 to acknowledge
+//   TIM_ARR    0x4001002C  auto-reload (timer period)
+//
+// MMIO pattern follows projects/nix-kernel/kernel.nx and
+// examples/mini_mmio.nx: mmio_read32/mmio_write32/
+// mmio_read8 inside `unsafe`, volatile (never elided or
+// merged), null/alignment checked, frontend-only
+// (SEMANTICS S5.4). Volatile is not a memory fence; barrier
+// instructions are the asm whitelist / startup glue's job.
+//
+// This file is the only place `unsafe` appears in the demo.
+// demo_logic.nx stays in safe code.
+
+static let mmio_ticks:uint32_t=0;
+
+function hal_gpio_write(pin:uint32_t,value:uint32_t):void {
+    unsafe {
+        let addr:uintptr_t=(uintptr_t)0x40020014;
+        let bit:uint32_t=(uint32_t)1 << pin;
+        let current:uint32_t=mmio_read32(addr);
+        if value != (uint32_t)0 {
+            mmio_write32(addr,current | bit);
+        } else {
+            mmio_write32(addr,current & ~bit);
+        }
+    }
+}
+
+function hal_uart_putc(byte:uint32_t):void {
+    unsafe {
+        // Poll TX-ready. Blocking: main-loop context only,
+        // never call this from the ISR (subset rule).
+        while (mmio_read32((uintptr_t)0x40011000) & (uint32_t)128)
+                == (uint32_t)0 {
+        }
+        mmio_write32((uintptr_t)0x40011004,byte);
+    }
+}
+
+function hal_uart_text(text:string):void {
+    // Kernel printz pattern: string_addr + mmio_read8 walks
+    // the NUL-terminated literal in place. No len(), no
+    // string indexing (hosted-only), no copy, no allocation.
+    unsafe {
+        let base:uintptr_t=string_addr(text);
+        let i:uintptr_t=(uintptr_t)0;
+        while mmio_read8(base + i) != (uint32_t)0 {
+            hal_uart_putc(mmio_read8(base + i));
+            i=i + (uintptr_t)1;
+        }
+    }
+}
+
+function hal_timer_start(period:uint32_t):void {
+    unsafe {
+        mmio_write32((uintptr_t)0x4001002C,period);
+        mmio_write32((uintptr_t)0x40010000,(uint32_t)1);
+    }
+}
+
+function hal_timer_ack():void {
+    unsafe {
+        mmio_write32((uintptr_t)0x40010010,(uint32_t)0);
+    }
+}
+
+function hal_tick_increment():void {
+    // ISR side. Atomic read-modify-write on the tick counter
+    // (examples/mini_interrupt.nx pattern). The fetch-add
+    // wraps at 2^32; a checked `+ 1` would panic in interrupt
+    // context at 2^32-1, which the subset forbids.
+    unsafe {
+        let p=&mmio_ticks;
+        let previous=atomic_fetch_add(p,(uint32_t)1,relaxed);
+    }
+}
+
+function hal_tick_read():uint32_t {
+    // Main-loop side. Acquire load pairs with the ISR
+    // increment so the observed tick is never a torn or
+    // stale-cached value.
+    unsafe {
+        let p=&mmio_ticks;
+        return atomic_load(p,acquire);
+    }
+}

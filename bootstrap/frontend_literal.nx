@@ -1,0 +1,768 @@
+// SPDX-License-Identifier: MIT
+// bootstrap/frontend_literal.nx -- frontend layer: Python-style
+// list/dict literals (0.89) and Vector/HashMap indexing.
+// [a, b] is Vector<T> and {k: v} is HashMap<K,V>, desugared to
+// exactly the old form: constructor into a slot, then push/put
+// per element in source order, so the canonical let-bound form
+// emits byte-identical IR to let + push/put statements (bind
+// reuses the literal slot through the literal_pending_* globals
+// in frontend_types.nx). Element/key/value types are inferred
+// from the first element unless the expected type (annotation,
+// parameter, return, field, outer element) supplies them; empty
+// literals require that expected type. Literals are homogeneous:
+// a later element of another type is a compile error naming both
+// types. Ownership is the collections' own: elements transfer in
+// (move x for move-only elements), the literal value is a
+// move-only resource needing a binding/return/argument like
+// Vector<T>() itself, and a temporary literal used through a
+// method or index is destroyed exactly once after the use.
+// Frontend-only: the C seed rejects literals (SEMANTICS S9).
+// Interface: literal_list/literal_dict (primary), literal_index
+// and literal_binding_receiver (indexing), literal_skip_operand
+// (parse_tree), literal_skip_balanced (syntax_block).
+// Imports: none directly; frontend.nx imports layers in order
+// after runtime/text/result/diag/tables. Combined-source globals
+// are shared across layers (same model as diag.nx). Acyclic:
+// a layer may use earlier layers only (checked in tests/modules.py).
+static let literal_statement:bool=false;
+static let literal_recv_slot:string="";
+static let literal_recv_ty:string="";
+static let literal_recv_tag:string="";
+static let literal_recv_fixed:bool=false;
+static let literal_recv_name:string="";
+static let literal_index_kind:string="";
+// Must-use Result (0.122, S6.24): a literal statement destroys
+// its temporary, so [fallible()];, [fallible()].pop(); and
+// [fallible()].length(); would silently drop the Result that
+// the bare call form rejects. literal_result_dropped is set
+// when a Result (or a Vector/Option/HashMap holding one) is
+// destroyed in a literal statement without a checking method
+// (is_ok/is_err/unwrap*/take*) or a transfer into the next
+// receiver; literal_discard_statement then rejects. A checked
+// chain ([fallible()].pop().is_err();) stays legal.
+static let literal_result_dropped:bool=false;
+function literal_contains_result(k:string):bool {
+    if must_use_result(k) {return true;}
+    if !is_record(k) {return false;}
+    let ty=type_name(k);
+    if starts_with(ty,"Vector$g$") || starts_with(ty,"Option$g$") {
+        let elem=lookup_text(st_bucket(ty,""),ty);
+        return elem!="" && literal_contains_result(elem);
+    }
+    if starts_with(ty,"HashMap$g$") {
+        return literal_contains_result(nth_tag(literal_hashmap_kinds(ty),1));
+    }
+    return false;
+}
+function literal_note_drop(tag:string,kept:bool):void {
+    if literal_statement && !kept && literal_contains_result(tag) {
+        literal_result_dropped=true;
+    }
+}
+struct LiteralElem { kind:string; value:string; }
+function literal_pretty(k:string):string {
+    if is_record(k) {
+        let ty=type_name(k);
+        if starts_with(ty,"Vector$g$") {
+            return join("Vector<",literal_pretty(lookup_text(st_bucket(ty,""),ty)),">");
+        }
+        if starts_with(ty,"HashMap$g$") {
+            let kinds=literal_hashmap_kinds(ty);
+            return join(join("HashMap<",literal_pretty(nth_tag(kinds,0)),","),
+                literal_pretty(nth_tag(kinds,1)),">");
+        }
+        if starts_with(ty,"Option$g$") {
+            return join("Option<",literal_pretty(lookup_text(st_bucket(ty,""),ty)),">");
+        }
+        return ty;
+    }
+    if k=="v" {return "long long";}
+    if k=="c" {return "int";}
+    if k=="u" {return "unsigned int";}
+    if k=="q" {return "unsigned long long";}
+    if k=="h" {return "signed char";}
+    if k=="j" {return "unsigned char";}
+    if k=="l" {return "short";}
+    if k=="w" {return "unsigned short";}
+    if k=="f" {return "float";}
+    if k=="d" {return "double";}
+    if k=="s" {return "string";}
+    if k=="b" {return "bool";}
+    if k=="n" {return "integer literal";}
+    return type_name(k);
+}
+function literal_is_vector(ty:string):bool {return starts_with(ty,"Vector$g$");}
+function literal_is_hashmap(ty:string):bool {return starts_with(ty,"HashMap$g$");}
+function literal_hashmap_kinds(ty:string):string {
+    let fields=record_fields(ty);
+    let first=tag_at(fields,0);
+    let i=0;while i<(long long)len(fields) && fields[i]!=',' {i=i+1;}
+    let second=tag_at(fields,i+1);
+    let k=lookup_text(st_bucket(type_name(first),""),type_name(first));
+    let v=lookup_text(st_bucket(type_name(second),""),type_name(second));
+    return concat(k,v);
+}
+// Expected element kinds from the hint type, or "" when the hint
+// does not name this collection. A non-empty hint of any other
+// type is a mismatch the caller reports.
+function literal_hint_kinds(hint:string,dict:bool):string {
+    if hint=="" || !is_record(hint) {return "";}
+    let ty=type_name(hint);
+    if dict {
+        if literal_is_hashmap(ty) {return literal_hashmap_kinds(ty);}
+        return "";
+    }
+    if literal_is_vector(ty) {return lookup_text(st_bucket(ty,""),ty);}
+    return "";
+}
+// Programmatic record_use: specialize Vector/HashMap/Option for
+// inferred kinds without a source type list. Mirrors record_args
+// (bounds, separate-units nominal encoding, one specialization
+// per kind set, indexed once).
+function literal_specialize(name:string,kinds:string):string {
+    let idx=find(rec_bucket(name,""),name,false);
+    if idx<0 {
+        if name=="Vector" {reject("list literal requires import \"std/vector.nx\"");}
+        else {if name=="HashMap" {reject("dict literal requires import \"std/hashmap.nx\"");}
+        else {reject(concat(name," is not imported"));}}
+        return "";
+    }
+    let meta=payload(rec_bucket(name,""),idx);mark=0;
+    let body=read_number(meta);let count=read_number(meta);
+    let params=substr(meta,mark,len(meta));
+    if tag_count(kinds)!=count {reject("wrong literal type argument count");return "";}
+    let encoded="";let env="";
+    for i in range(0,count) {
+        let k=nth_tag(kinds,i);
+        if digit(k[0]) || k=="?" {
+            reject("literal element type must be concrete here; annotate the binding with a concrete Vector or HashMap type");
+            return "";
+        }
+        let sep=split_at(params,',');let end=split_at(params,';');
+        let param=substr(params,0,sep);let rule=substr(params,sep+1,end);
+        if rule!="" {verify_bounds(rule,k);if bad {return "";}}
+        env=join(join("t",param,":"),k,concat(".",env));
+        if separate_units && (is_record(k) || is_enum(k)) {
+            let nominal=type_name(k);
+            encoded=join(encoded,join("$",number((long long)len(nominal)),"$"),nominal);
+        }else {encoded=concat(encoded,k);}
+        params=substr(params,end+1,len(params));
+    }
+    let key=join(name,"$g$",encoded);
+    if record_id(key)=="" {
+        if find(ac_bucket(name,""),name,false)>=0 {ac_bucket(key,join("x",key,":."));}
+        index_specialization(key,body,env,entry_marker(rec_bucket(name,""),idx)=='c');
+    }
+    return key;
+}
+function literal_call(ty:string,ptr:string,name:string,args:string,result:string):string {
+    let id=member_id(ty,name);
+    let call=join(join("call ",llvm(result),function_prefix),id,"(");
+    if ptr!="" {
+        call=join(call,"ptr ",ptr);
+        if args!="" {call=concat(call,", ");}
+    }
+    call=join(call,args,")");
+    if result=="o" {line(call);return "0";}
+    let out=fresh(concat("%",result));
+    line(join(out," = ",call));
+    return out;
+}
+// Discarded non-void result (HashMap.put): emit the call with its
+// real type but no result register, exactly as a discarded put
+// statement does.
+function literal_call_discard(ty:string,ptr:string,name:string,args:string,result:string):void {
+    let id=member_id(ty,name);
+    let call=join(join("call ",llvm(result),function_prefix),id,"(ptr ");
+    line(join(join(call,ptr,", "),args,")"));
+}
+function literal_construct(ty:string,tag:string):string {
+    let slot=allocate(llvm(tag));
+    let value=literal_call(ty,"","constructor","",tag);
+    store_value(slot,Operand(tag,value));
+    return slot;
+}
+// One literal element/key/value. expected is the homogeneous kind
+// (from the hint or the first element) or "" to infer from this
+// element. what/index name the position for diagnostics. Move
+// elements transfer ownership exactly like push(move x).
+function literal_element(expected:string,what:string,index:long long):LiteralElem {
+    let at=start;
+    if token=="move" {
+        let saved_cursor=cursor;let saved_start=start;
+        advance();let name=token;
+        let peeked="";
+        let binding=find_binding(name,false);
+        if binding>=0 && contains_byte("rR&^",binding_tag_byte(binding)) {
+            let data=binding_payload(binding);
+            peeked=substr(data,split_at(data,',')+1,len(data));
+        }
+        cursor=saved_cursor;start=saved_start;token="move";
+        if expected!="" && peeked!="" && peeked!=expected {
+            reject(join(what," type mismatch in literal: expected ",
+                join(literal_pretty(expected),", got ",literal_pretty(peeked))));
+            return LiteralElem(expected,"0");
+        }
+        if expected=="" {expected=peeked;}
+        if expected=="" {
+            reject("move element requires a named owner");
+            return LiteralElem("v","0");
+        }
+        let moved=transfer_expression(expected);
+        return LiteralElem(expected,moved.value);
+    }
+    let saved_escape=closure_escape;
+    if token=="closure" || (token!="" && alpha(token[0])) {closure_escape=true;}
+    let saved_owner=owner_site;owner_site=at;
+    let value=expression(expected);
+    owner_site=saved_owner;
+    if bad {closure_escape=saved_escape;return LiteralElem("v","0");}
+    let kind=kind_of(value);
+    if expected=="" {
+        if kind=="n" {
+            let item=typed(value,"v");
+            closure_escape=saved_escape;return LiteralElem("v",item.value);
+        }
+        if kind=="o" {
+            start=at;reject(join(what," cannot be void",""));
+            return LiteralElem("v","0");
+        }
+        let item=typed(value,kind);
+        closure_escape=saved_escape;return LiteralElem(kind,item.value);
+    }
+    if kind=="n" {
+        let item=typed(value,expected);
+        closure_escape=saved_escape;return LiteralElem(expected,item.value);
+    }
+    if kind!=expected {
+        if closure_meta_of(kind)!="" || closure_meta_of(expected)!="" {
+            let item=typed(value,expected);
+            closure_escape=saved_escape;return LiteralElem(expected,item.value);
+        }
+        start=at;
+        let msg=join(what," type mismatch in literal: expected ",literal_pretty(expected));
+        msg=join(msg,", got ",literal_pretty(kind));
+        reject(concat(msg,"; literals are homogeneous, annotate or cast"));
+        return LiteralElem(expected,"0");
+    }
+    let item=typed(value,expected);
+    closure_escape=saved_escape;return LiteralElem(expected,item.value);
+}
+function literal_finish(slot:string,ty:string,tag:string):string {
+    // Pending placeholder, not a load: bind reuses the slot with
+    // no extra IR (exact old-form parity), and typed() materializes
+    // the load at any other consumption point (return, argument,
+    // assignment, element). The placeholder encodes the kind tag
+    // so kind_of works; it must never reach emitted IR.
+    let value=join("%",tag,concat("pending",substr(slot,1,len(slot))));
+    literal_pending_slot=slot;
+    literal_pending_tag=tag;
+    literal_pending_value=value;
+    return value;
+}
+// Postfix method/index on a temporary literal (or on a resource
+// result of one, e.g. [[1]].pop().at(0), {"a":1}.get("a").unwrap()).
+// The receiver temporary is destroyed exactly once after the use;
+// a record result becomes the new receiver, a scalar result ends
+// the chain. A final record result is left in its slot as the
+// pending literal value for bind/discard handling.
+function literal_postfix(slot:string,ty:string,tag:string):string {
+    while !bad && (token=="." || token=="[") {
+        if token=="[" {
+            let mode=0;if literal_statement {mode=2;}
+            literal_recv_name="";
+            let result=literal_index(slot,ty,false,mode);
+            let kind=literal_index_kind;
+            literal_note_drop(tag,false);
+            destroy_object(join(slot,",",tag));
+            literal_pending_value="";
+            if kind=="o" {return "0";}
+            return result;
+        }
+        advance();let name=identifier();
+        if bad {return "0";}
+        let owner=method_owner(ty,name);
+        let base_id=member_id(owner,name);let concrete="";
+        if find(tpl_bucket(base_id,""),base_id,false)>=0 {concrete=generic_call(base_id);}
+        need("(");if bad {return "0";}
+        let id=choose_method(base_id);
+        let idx=find(mm_bucket(id,""),id,false);
+        if idx<0 && literal_is_vector(ty) &&
+            listed("index|count|remove_value|sort|sort_descending|extend_bytes|extend_from|",name) {
+            let result=vector_builtin(ty,slot,name,false);
+            literal_note_drop(tag,false);
+            destroy_object(join(slot,",",tag));
+            literal_pending_value="";
+            if name=="sort" || name=="sort_descending" || name=="extend_bytes" || name=="extend_from" {
+                if !literal_statement || token!=";" {
+                    reject("void method used as a value");
+                }
+                return "0";
+            }
+            return result;
+        }
+        if idx<0 || entry_marker(mm_bucket(id,""),idx)=='k' ||
+            entry_marker(mm_bucket(id,""),idx)=='d' {
+            reject("unknown method");return "0";
+        }
+        if !can_access(owner,id,name) {return "0";}
+        if entry_marker(mm_bucket(id,""),idx)=='s' {
+            reject("static calls require a type and instance calls require a value");
+            return "0";
+        }
+        if copy_out_resource(owner,name) {
+            reject(concat(name," copies a move-only element; transfer it out with pop, remove or take"));
+            return "0";
+        }
+        let signature=payload(fn_bucket(id,""),find(fn_bucket(id,""),id,false));
+        let result_kind=tag_at(signature,0);
+        if concrete!="" {id=concrete;}
+        let target=virtual_target(owner,id,slot);
+        let result="";
+        if result_kind=="o" {
+            if !literal_statement {
+                reject("void method used as a value");return "0";
+            }
+            invoke_with_receiver(id,owner_site,"discard",slot,target);
+            if token!=";" {reject("void method used as a value");}
+            literal_note_drop(tag,false);
+            destroy_object(join(slot,",",tag));
+            literal_pending_value="";
+            return "0";
+        }
+        result=invoke_with_receiver(id,owner_site,"value",slot,target);
+        if bad {return "0";}
+        if is_record(result_kind) {
+            let next_slot=allocate(llvm(result_kind));
+            store_value(next_slot,Operand(result_kind,result));
+            literal_note_drop(tag,literal_contains_result(result_kind));
+            destroy_object(join(slot,",",tag));
+            slot=next_slot;ty=type_name(result_kind);tag=result_kind;
+            continue;
+        }
+        literal_note_drop(tag,must_use_result(tag) &&
+            (name=="is_ok" || name=="is_err" || name=="unwrap" ||
+             name=="unwrap_err" || name=="unwrap_or" ||
+             name=="take" || name=="take_err"));
+        destroy_object(join(slot,",",tag));
+        literal_pending_value="";
+        return result;
+    }
+    return literal_finish(slot,ty,tag);
+}
+function literal_list(hint:string):string {
+    let at=start;need("[");
+    let hint_kinds=literal_hint_kinds(hint,false);
+    if take("]") {
+        if hint_kinds=="" {
+            start=at;
+            reject("empty list literal requires a type annotation, e.g. let xs:Vector<int> = [];");
+            return "0";
+        }
+        let ty=literal_specialize("Vector",hint_kinds);
+        if bad {return "0";}
+        let tag=record_id(ty);
+        return literal_postfix(literal_construct(ty,tag),ty,tag);
+    }
+    let ty="";let tag="";let slot="";
+    if hint_kinds!="" {
+        // Annotated: construct before evaluating elements, the
+        // old-form order exactly.
+        ty=type_name(hint);tag=record_id(ty);
+        slot=literal_construct(ty,tag);
+    }
+    let first=literal_element(hint_kinds,"list element",0);
+    if bad {return "0";}
+    let elem=first.kind;
+    if hint_kinds=="" {
+        ty=literal_specialize("Vector",elem);
+        if bad {return "0";}
+        tag=record_id(ty);
+        slot=literal_construct(ty,tag);
+    }
+    // Push through the same inline fast path as a push
+    // statement (0.122 vector tranche), preserving the
+    // byte-identical IR parity with the old form. The
+    // cont_id sentinel never matches a binding id, so
+    // loop push-chunking never applies to a literal.
+    vector_push_fast(ty,"push",slot,elem,Operand(elem,first.value),"literal");
+    let index=1;
+    while !bad && take(",") {
+        if token=="]" {break;}
+        let item=literal_element(elem,"list element",index);
+        if bad {return "0";}
+        vector_push_fast(ty,"push",slot,elem,Operand(elem,item.value),"literal");
+        index=index+1;
+    }
+    need("]");
+    if bad {return "0";}
+    return literal_postfix(slot,ty,tag);
+}
+function literal_dict(hint:string):string {
+    let at=start;need("{");
+    let hint_kinds=literal_hint_kinds(hint,true);
+    if take("}") {
+        if hint_kinds=="" {
+            start=at;
+            reject("empty dict literal requires a type annotation, e.g. let m:HashMap<string,int> = {};");
+            return "0";
+        }
+        let ty=literal_specialize("HashMap",hint_kinds);
+        if bad {return "0";}
+        let tag=record_id(ty);
+        return literal_postfix(literal_construct(ty,tag),ty,tag);
+    }
+    let want_key="";let want_value="";
+    let ty="";let tag="";let slot="";
+    if hint_kinds!="" {
+        want_key=nth_tag(hint_kinds,0);want_value=nth_tag(hint_kinds,1);
+        ty=type_name(hint);tag=record_id(ty);
+        slot=literal_construct(ty,tag);
+    }
+    let first_key=literal_element(want_key,"dict key",0);
+    if bad {return "0";}
+    let key_kind=first_key.kind;
+    if !contains_byte("hjlwcuvqs",key_kind[0]) || len(key_kind)!=1 {
+        start=at;
+        reject(join("dict literal key must be an integer or string, got ",
+            literal_pretty(key_kind),""));
+        return "0";
+    }
+    need(":");
+    let first_value=literal_element(want_value,"dict value",0);
+    if bad {return "0";}
+    let value_kind=first_value.kind;
+    if hint_kinds=="" {
+        ty=literal_specialize("HashMap",concat(key_kind,value_kind));
+        if bad {return "0";}
+        tag=record_id(ty);
+        slot=literal_construct(ty,tag);
+    }
+    let args=join(join(llvm(key_kind)," ",first_key.value),", ",
+        join(llvm(value_kind)," ",first_value.value));
+    literal_call_discard(ty,slot,"put",args,"b");
+    let index=1;
+    while !bad && take(",") {
+        if token=="}" {break;}
+        let key=literal_element(key_kind,"dict key",index);
+        if bad {return "0";}
+        need(":");
+        let value=literal_element(value_kind,"dict value",index);
+        if bad {return "0";}
+        let pair=join(join(llvm(key_kind)," ",key.value),", ",
+            join(llvm(value_kind)," ",value.value));
+        literal_call_discard(ty,slot,"put",pair,"b");
+        index=index+1;
+    }
+    need("}");
+    if bad {return "0";}
+    return literal_postfix(slot,ty,tag);
+}
+// Resolve an identifier receiver for indexing: a Vector/HashMap
+// binding or a closure capture of one. Sets literal_recv_*.
+function literal_binding_receiver(key:string):bool {
+    let capture=closure_capture_receiver(key);
+    if capture.found && record_id(key)=="" {
+        if !literal_is_vector(capture.ty) && !literal_is_hashmap(capture.ty) {
+            return false;
+        }
+        literal_recv_name="";
+        literal_recv_slot=capture.ptr;literal_recv_ty=capture.ty;
+        literal_recv_tag=record_id(capture.ty);
+        literal_recv_fixed=capture.fixed;
+        return true;
+    }
+    let at=find_binding(key,false);
+    if at<0 || !contains_byte("rR&^",binding_tag_byte(at)) {return false;}
+    let data=binding_payload(at);let sep=split_at(data,',');
+    let tag=substr(data,sep+1,len(data));
+    if !is_record(tag) {return false;}
+    let ty=type_name(tag);
+    if !literal_is_vector(ty) && !literal_is_hashmap(ty) {return false;}
+    if consumed(at,key) {return true;}
+    literal_recv_name=key;
+    literal_recv_slot=substr(data,0,sep);literal_recv_ty=ty;
+    literal_recv_tag=tag;
+    literal_recv_fixed=binding_tag(at)=="R" || binding_tag(at)=="^";
+    return true;
+}
+// Python-style indexing. Vector: xs[i] reads (negative wraps from
+// the end, out of range panics like at), xs[i] = v writes through
+// set. HashMap: m[k] reads the value (missing key panics "key not
+// found"; get(k) stays the Option form), m[k] = v writes through
+// put. Copy-out of a move-only element/value is rejected like
+// at/get. mode: 0 read, 1 write statement, 2 write if "=" follows
+// (temporary literal statement).
+function literal_index(slot:string,ty:string,fixed:bool,mode:long long):string {
+    literal_index_kind="v";
+    if literal_is_vector(ty) {
+        let elem=lookup_text(st_bucket(ty,""),ty);
+        need("[");
+        // Proven index (0.122): no length/wrap/guard/at
+        // call; direct inbounds element access below.
+        let proven=literal_recv_name!="" &&
+            bounds_index_proven(literal_recv_name,"]");
+        let raw=widen(expression(""));
+        need("]");
+        if bad {return "0";}
+        if proven && (mode==1 || (mode==2 && token=="=")) {
+            if fixed {reject("mutable method requires mutable receiver");return "0";}
+            need("=");
+            let item=transfer_expression(elem);
+            if bad {return "0";}
+            if adaptive_kind(elem) {
+                adaptive_set(slot,elem,raw,item.value);
+                literal_index_kind="o";return "0";
+            }
+            let wbase=vector_base(slot);let waddr=fresh("%p");
+            line(join(waddr," = getelementptr inbounds ",
+                join(llvm(elem),", ptr ",join(wbase,", i64 ",raw))));
+            if resource_kind(elem) {
+                line(join(join("call void @cleanup$",
+                    type_name(elem),"(ptr "),waddr,")"));
+            }
+            store_value(waddr,item);
+            literal_index_kind="o";return "0";
+        }
+        if proven {
+            if resource_kind(elem) {
+                reject("indexing copies a move-only element; transfer it out with pop, remove or take");
+                return "0";
+            }
+            literal_index_kind=elem;
+            if adaptive_kind(elem) {
+                return adaptive_load(slot,elem,raw);
+            }
+            let rbase=vector_base(slot);let raddr=fresh("%p");
+            line(join(raddr," = getelementptr inbounds ",
+                join(llvm(elem),", ptr ",join(rbase,", i64 ",raw))));
+            return load_slot(elem,raddr);
+        }
+        let length=literal_call(ty,slot,"length","","v");
+        let negative=fresh("%t");
+        line(join(negative," = icmp slt i64 ",join(raw,", 0","")));
+        let wrapped=fresh("%v");
+        line(join(wrapped," = add i64 ",join(raw,", ",length)));
+        let index=fresh("%v");
+        line(join(index," = select i1 ",join(negative,", i64 ",
+            join(wrapped,", i64 ",raw))));
+        if mode==1 || (mode==2 && token=="=") {
+            if fixed {reject("mutable method requires mutable receiver");return "0";}
+            need("=");
+            let item=transfer_expression(elem);
+            if bad {return "0";}
+            let args=join(concat("i64 ",index),", ",join(llvm(elem)," ",item.value));
+            literal_call(ty,slot,"set",args,"o");
+            literal_index_kind="o";
+            return "0";
+        }
+        if resource_kind(elem) {
+            reject("indexing copies a move-only element; transfer it out with pop, remove or take");
+            return "0";
+        }
+        let outside=fresh("%t");
+        line(join(outside," = icmp uge i64 ",join(index,", ",length)));
+        guard_reason(outside,"index out of bounds");
+        literal_index_kind=elem;
+        return literal_call(ty,slot,"at",join("i64 ",index,""),elem);
+    }
+    let kinds=literal_hashmap_kinds(ty);
+    let key_kind=nth_tag(kinds,0);let value_kind=nth_tag(kinds,1);
+    need("[");
+    let key=transfer_expression(key_kind);
+    need("]");
+    if bad {return "0";}
+    if mode==1 || (mode==2 && token=="=") {
+        if fixed {reject("mutable method requires mutable receiver");return "0";}
+        need("=");
+        let item=transfer_expression(value_kind);
+        if bad {return "0";}
+        let args=join(join(llvm(key_kind)," ",key.value),", ",
+            join(llvm(value_kind)," ",item.value));
+        literal_call_discard(ty,slot,"put",args,"b");
+        literal_index_kind="o";
+        return "0";
+    }
+    if resource_kind(value_kind) {
+        reject("indexing copies a move-only value; transfer it out with take");
+        return "0";
+    }
+    let option_ty=literal_specialize("Option",value_kind);
+    if bad {return "0";}
+    let option_tag=record_id(option_ty);
+    let got=literal_call(ty,slot,"get",join(llvm(key_kind)," ",key.value),option_tag);
+    let option_slot=allocate(llvm(option_tag));
+    store_value(option_slot,Operand(option_tag,got));
+    let missing=literal_call(option_ty,option_slot,"is_none","","b");
+    guard_reason(missing,"key not found");
+    let result=literal_call(option_ty,option_slot,"unwrap","",value_kind);
+    destroy_object(join(option_slot,",",option_tag));
+    literal_index_kind=value_kind;
+    return result;
+}
+// Token skipping for parse_tree/syntax_block: a literal operand is
+// one leaf, however many commas/braces it contains. Delimiters
+// balance across nested literals, closures and match arms; string
+// and char tokens are single tokens.
+function literal_skip_balanced():void {
+    let depth=0;
+    while !bad && token!="" {
+        if token=="(" || token=="[" || token=="{" {depth=depth+1;}
+        if token==")" || token=="]" || token=="}" {depth=depth-1;}
+        advance();
+        if depth==0 {break;}
+    }
+    if depth!=0 {reject("unclosed literal");}
+}
+function literal_skip_operand():void {
+    literal_skip_balanced();
+    while !bad {
+        if token=="." {
+            advance();identifier();
+            if token=="<" {skip_type_list();}
+            if token=="(" {literal_skip_balanced();}
+            continue;
+        }
+        if token=="[" {literal_skip_balanced();continue;}
+        break;
+    }
+}
+// Field-held collection indexing: bag.items[2], self.scores["a"].
+// The peek distinguishes it from a method call on a field, which
+// keeps the existing call_member path.
+function literal_field_index_follows():bool {
+    if token!="." {return false;}
+    let saved_cursor=cursor;let saved_start=start;
+    let result=false;
+    while token=="." {
+        advance();
+        if token=="" || !alpha(token[0]) {break;}
+        advance();
+        if token=="[" {result=true;break;}
+    }
+    cursor=saved_cursor;start=saved_start;token=".";
+    return result;
+}
+function literal_field_index(key:string,mode:long long):string {
+    let ty="";let ptr="";let fixed=false;
+    let capture=closure_capture_receiver(key);
+    if capture.found && record_id(key)=="" {
+        ty=capture.ty;ptr=capture.ptr;fixed=capture.fixed;
+    }else {
+        let at=find_binding(key,false);
+        if at<0 || !contains_byte("rR&^",binding_tag_byte(at)) {
+            reject("indexing requires a live record receiver");return "0";
+        }
+        if consumed(at,key) {return "0";}
+        if closure_borrow_access(binding_root(at),key,mode==1,true) {return "0";}
+        fixed=binding_tag(at)=="R" || binding_tag(at)=="^";
+        let data=binding_payload(at);let sep=split_at(data,',');
+        ty=type_name(substr(data,sep+1,len(data)));ptr=substr(data,0,sep);
+    }
+    while !bad && take(".") {
+        let name=identifier();
+        if bad {return "0";}
+        ty=field_owner(ty,name);
+        if !visible_member(ty,name) {return "0";}
+        if find(pk_bucket(ty,""),ty,false)>=0 || find(un_bucket(ty,""),ty,false)>=0 {
+            reject("field indexing needs an aligned receiver");return "0";
+        }
+        if ty!=enclosing_type && find(pr_bucket(member_id(ty,name),""),member_id(ty,name),false)>=0 {
+            fixed=true;
+        }
+        let fields=record_fields(ty);
+        let i=0;let j=0;let kind="";
+        while i<(long long)len(fields) {
+            let first=i;while fields[i]!=',' {i=i+1;}
+            if matches(fields,tag_end(fields,first),i,name) {
+                kind=tag_at(fields,first);break;
+            }
+            i=i+1;j=j+1;
+        }
+        if !is_record(kind) {
+            reject("indexing requires a Vector or HashMap field");return "0";
+        }
+        ptr=field_pointer(ty,ptr,j);ty=type_name(kind);
+    }
+    if !literal_is_vector(ty) && !literal_is_hashmap(ty) {
+        reject("indexing requires a Vector or HashMap field");return "0";
+    }
+    literal_recv_name="";
+    return literal_index(ptr,ty,fixed,mode);
+}
+// Pending literal slot: a literal constructs into its own slot
+// and returns a placeholder naming it. bind reuses the slot
+// with no extra store (exact old-form IR); typed() materializes
+// the aggregate load at any other consumption point.
+static let literal_pending_slot:string="";
+static let literal_pending_tag:string="";
+static let literal_pending_value:string="";
+function literal_pending_slot_for(item:Operand):string {
+    if literal_pending_value=="" || item.value!=literal_pending_value ||
+        item.kind!=literal_pending_tag {return "";}
+    let ptr=literal_pending_slot;
+    literal_pending_value="";literal_pending_slot="";literal_pending_tag="";
+    return ptr;
+}
+function literal_materialize(v:string):string {
+    if literal_pending_value!="" && v==literal_pending_value &&
+        starts_with(v,join("%",literal_pending_tag,"pending")) {
+        v=load_slot(literal_pending_tag,literal_pending_slot);
+        literal_pending_value=v;
+    }
+    return v;
+}
+function literal_type_label(k:string):string {
+    if is_record(k) {return literal_pretty(k);}
+    return type_name(k);
+}
+function literal_index_statement(key:string):bool {
+    if token=="[" && literal_binding_receiver(key) {
+        let at=find_binding(key,false);
+        if at>=0 && closure_borrow_access(binding_root(at),key,true,true) {return true;}
+        literal_index(literal_recv_slot,literal_recv_ty,literal_recv_fixed,1);
+        need(";");return true;
+    }
+    if token=="." && literal_field_index_follows() {
+        literal_field_index(key,1);
+        need(";");return true;
+    }
+    return false;
+}
+function literal_discard_statement():bool {
+    let saved_statement=literal_statement;
+    let saved_dropped=literal_result_dropped;
+    literal_statement=true;literal_result_dropped=false;
+    let saved_cursor=cursor;let saved_start=start;
+    literal_skip_operand();
+    let index_write=token=="=";
+    cursor=saved_cursor;start=saved_start;token="[";
+    let value="0";
+    if index_write {value=literal_list("");}
+    else {value=expression("");}
+    literal_statement=saved_statement;
+    need(";");
+    let dropped=literal_result_dropped;
+    literal_result_dropped=saved_dropped;
+    if literal_pending_value!="" && value==literal_pending_value {
+        if literal_contains_result(literal_pending_tag) {dropped=true;}
+        destroy_object(join(literal_pending_slot,",",literal_pending_tag));
+        literal_pending_value="";
+    }
+    if dropped && !bad {start=saved_start;must_use_reject();}
+    return false;
+}
+static let literal_handled:bool=false;
+function literal_index_primary(key:string):string {
+    literal_handled=true;
+    if token=="." && literal_field_index_follows() {
+        return literal_field_index(key,0);
+    }
+    if token=="[" && literal_binding_receiver(key) {
+        let at=find_binding(key,false);
+        if at>=0 && closure_borrow_access(binding_root(at),key,false,true) {return "0";}
+        return literal_index(literal_recv_slot,literal_recv_ty,literal_recv_fixed,0);
+    }
+    literal_handled=false;
+    return "0";
+}

@@ -1,0 +1,494 @@
+// SPDX-License-Identifier: MIT
+// UTF-16 encode/decode (item 13 tranche D, Blood utf16
+// row; clean-room Nox design, Blood not executed).
+//
+// Byte strings are owned String values (arbitrary bytes,
+// NUL included); text is UTF-8 in a String. The strict
+// codec converts UTF-8 <-> UTF-16LE/BE: surrogate pairs
+// are formed and required exactly, lone high/low
+// surrogates are errors (never replaced), overlong or
+// surrogate UTF-8 input is an error on encode, and an
+// odd byte count is an error on decode. The *_auto pair
+// mirrors Python's "utf-16" codec: encode emits a
+// little-endian BOM, decode takes the byte order from a
+// BOM when present (and strips it) and defaults to
+// little-endian without one; a BOM in the plain LE/BE
+// decode is the character U+FEFF, exactly like Python
+// "utf-16-le"/"utf-16-be". Explicit bom=true on encode
+// prepends U+FEFF in the chosen byte order.
+//
+// WTF-8 (the lossless detail the matrix flagged): the
+// *_wtf8 pair accepts and produces the three-byte
+// encoding of surrogate code points, so any UTF-16 unit
+// sequence -- lone surrogates included -- round-trips
+// losslessly through WTF-8 bytes. WTF-8 input is still
+// validated: overlong forms, code points above U+10FFFF
+// and truncated sequences are errors; only the
+// surrogate range is relaxed versus strict UTF-8. This
+// matches Python utf-8 with errors="surrogatepass" on
+// the surrogate range. Code-point vector forms expose
+// the same strictness without a text encoding in
+// between (surrogates and values above U+10FFFF are
+// errors there; use units/WTF-8 for lossless data).
+//
+// Errors are must-use Result with Utf16Error: code 1
+// odd/truncated byte count, 2 lone high surrogate,
+// 3 lone low surrogate, 4 invalid UTF-8/WTF-8 input,
+// 5 invalid code point or unit value, 6 input over the
+// cap. pos is the byte offset of the offending unit or
+// sequence in the input (for code-point/unit vectors,
+// the element index). Inputs are capped at
+// utf16_max_input() bytes (16 MiB) per call; larger
+// data must be chunked by the caller on code-point
+// boundaries. String parameters are consumed (the tree
+// idiom); clone() first to keep them. Remainder,
+// labelled: no streaming/incremental decoder state, no
+// UTF-32, no normalization or case mapping (that is
+// std/unicode.nx), and no legacy `string` wrappers
+// (they cannot hold NUL bytes, which UTF-16LE ASCII
+// is full of).
+import "string.nx";
+import "outcome.nx";
+import "vector.nx";
+
+function utf16_max_input():long long {return 16777216;}
+
+class Utf16Error {
+    public let code:long long;
+    public let pos:long long;
+    public let message:String;
+    public constructor(code:long long,pos:long long,
+            message:String) {
+        self.code=code;self.pos=pos;
+        self.message=move message;
+    }
+}
+
+function utf16i_err<T>(code:long long,pos:long long,
+        message:string):Result<T,Utf16Error> {
+    return Result<T,Utf16Error>.err(
+        Utf16Error(code,pos,String.from(message)));
+}
+
+// Strict (wtf8=false) or WTF-8 (wtf8=true) decode of
+// data into code points; surrogate code points appear
+// only in WTF-8 mode. Error pos is the byte offset of
+// the first invalid sequence.
+function utf16i_decode_text(data:String,wtf8:bool)
+        :Result<Vector<long long>,Utf16Error> {
+    if data.length()>utf16_max_input() {
+        return utf16i_err<Vector<long long>>(6,0,
+            "input over cap");
+    }
+    let out=Vector<long long>();
+    let n=data.length();
+    let i:long long=0;
+    while i<n {
+        let b=(long long)data.byte_at(i);
+        if b<128 {out.push(b);i=i+1;continue;}
+        let need:long long=0;
+        let cp:long long=0;
+        let min_cp:long long=0;
+        if b>=194 && b<=223 {need=1;cp=b-192;min_cp=128;}
+        if b>=224 && b<=239 {need=2;cp=b-224;min_cp=2048;}
+        if b>=240 && b<=244 {
+            need=3;cp=b-240;min_cp=65536;
+        }
+        if need==0 {
+            return utf16i_err<Vector<long long>>(4,i,
+                "invalid UTF-8 lead byte");
+        }
+        if i+need>=n {
+            return utf16i_err<Vector<long long>>(4,i,
+                "truncated UTF-8 sequence");
+        }
+        for j in range(1,need+1) {
+            let c=(long long)data.byte_at(i+j);
+            if c<128 || c>191 {
+                return utf16i_err<Vector<long long>>(4,i,
+                    "invalid UTF-8 continuation");
+            }
+            cp=cp*64+(c-128);
+        }
+        if cp<min_cp || cp>1114111 {
+            return utf16i_err<Vector<long long>>(4,i,
+                "overlong or out-of-range UTF-8");
+        }
+        if !wtf8 && cp>=55296 && cp<=57343 {
+            return utf16i_err<Vector<long long>>(4,i,
+                "surrogate in strict UTF-8");
+        }
+        out.push(cp);
+        i=i+need+1;
+    }
+    return Result<Vector<long long>,Utf16Error>.ok(
+        move out);
+}
+
+// Append cp as UTF-8; in WTF-8 mode surrogate code
+// points encode as their three-byte form.
+function utf16i_append_utf8(out:String,cp:long long):String {
+    if cp<128 {
+        out.append_byte((unsigned char)cp);
+        return move out;
+    }
+    if cp<2048 {
+        out.append_byte((unsigned char)(192+cp/64));
+        out.append_byte((unsigned char)(128+cp%64));
+        return move out;
+    }
+    if cp<65536 {
+        out.append_byte((unsigned char)(224+cp/4096));
+        out.append_byte(
+            (unsigned char)(128+(cp/64)%64));
+        out.append_byte((unsigned char)(128+cp%64));
+        return move out;
+    }
+    out.append_byte((unsigned char)(240+cp/262144));
+    out.append_byte(
+        (unsigned char)(128+(cp/4096)%64));
+    out.append_byte((unsigned char)(128+(cp/64)%64));
+    out.append_byte((unsigned char)(128+cp%64));
+    return move out;
+}
+
+function utf16i_append_unit(out:String,unit:long long,
+        big_endian:bool):String {
+    if big_endian {
+        out.append_byte((unsigned char)(unit/256));
+        out.append_byte((unsigned char)(unit%256));
+    } else {
+        out.append_byte((unsigned char)(unit%256));
+        out.append_byte((unsigned char)(unit/256));
+    }
+    return move out;
+}
+
+// Code points to UTF-16 bytes. In strict mode
+// surrogates are err 5; in WTF-8 mode a surrogate code
+// point becomes its own unit (lossless).
+function utf16i_encode_cps(cps:Vector<long long>,
+        big_endian:bool,bom:bool,wtf8:bool)
+        :Result<String,Utf16Error> {
+    let out=String();
+    if bom {out.append_owned(utf16i_append_unit(String(),65279,big_endian));}
+    for i in range(0,cps.length()) {
+        let cp=cps.at(i);
+        if cp<0 || cp>1114111 {
+            return utf16i_err<String>(5,i,
+                "code point out of range");
+        }
+        if cp>=55296 && cp<=57343 {
+            if !wtf8 {
+                return utf16i_err<String>(5,i,
+                    "surrogate code point");
+            }
+            out.append_owned(utf16i_append_unit(String(),cp,big_endian));
+            continue;
+        }
+        if cp<65536 {
+            out.append_owned(utf16i_append_unit(String(),cp,big_endian));
+            continue;
+        }
+        let v=cp-65536;
+        out.append_owned(utf16i_append_unit(String(),55296+v/1024,big_endian));
+        out.append_owned(utf16i_append_unit(String(),56320+v%1024,big_endian));
+    }
+    return Result<String,Utf16Error>.ok(move out);
+}
+
+
+// Holder so unit reads do not consume the byte string
+// (String parameters are move-only in this tree).
+class Utf16iReader {
+    private let data:String;
+    private let big_endian:bool;
+    public constructor(data:String,big_endian:bool) {
+        self.data=move data;
+        self.big_endian=big_endian;
+    }
+    public const function length():long long {
+        return self.data.length();
+    }
+    public const function unit_at(i:long long)
+            :long long {
+        let a=(long long)self.data.byte_at(i);
+        let b=(long long)self.data.byte_at(i+1);
+        if self.big_endian {return a*256+b;}
+        return b*256+a;
+    }
+}
+
+// UTF-16 bytes to code points. Strict mode requires
+// exact surrogate pairing; WTF-8 mode passes lone
+// surrogates through as surrogate code points.
+function utf16i_decode_units(data:String,
+        big_endian:bool,wtf8:bool)
+        :Result<Vector<long long>,Utf16Error> {
+    if data.length()>utf16_max_input() {
+        return utf16i_err<Vector<long long>>(6,0,
+            "input over cap");
+    }
+    if data.length()%2!=0 {
+        return utf16i_err<Vector<long long>>(1,
+            data.length()-1,"odd byte count");
+    }
+    let n=data.length();
+    let reader=Utf16iReader(move data,big_endian);
+    let out=Vector<long long>();
+    let i:long long=0;
+    while i<n {
+        let unit=reader.unit_at(i);
+        if unit>=55296 && unit<=56319 {
+            // High surrogate: needs a low partner.
+            if i+2>=n {
+                if !wtf8 {
+                    return utf16i_err<
+                        Vector<long long>>(2,i,
+                        "lone high surrogate at end");
+                }
+                out.push(unit);
+                i=i+2;
+                continue;
+            }
+            let next=reader.unit_at(i+2);
+            if next>=56320 && next<=57343 {
+                out.push(65536+(unit-55296)*1024
+                    +(next-56320));
+                i=i+4;
+                continue;
+            }
+            if !wtf8 {
+                return utf16i_err<Vector<long long>>(2,i,
+                    "lone high surrogate");
+            }
+            out.push(unit);
+            i=i+2;
+            continue;
+        }
+        if unit>=56320 && unit<=57343 && !wtf8 {
+            return utf16i_err<Vector<long long>>(3,i,
+                "lone low surrogate");
+        }
+        out.push(unit);
+        i=i+2;
+    }
+    return Result<Vector<long long>,Utf16Error>.ok(
+        move out);
+}
+
+// ---- strict UTF-8 <-> UTF-16 ----
+
+function utf16_encode(data:String,big_endian:bool,
+        bom:bool):Result<String,Utf16Error> {
+    let cps_r=utf16i_decode_text(move data,false);
+    if cps_r.is_err() {
+        return Result<String,Utf16Error>.err(
+            cps_r.take_err());
+    }
+    return utf16i_encode_cps(cps_r.take(),big_endian,
+        bom,false);
+}
+function utf16_encode_le(data:String)
+        :Result<String,Utf16Error> {
+    return utf16_encode(move data,false,false);
+}
+function utf16_encode_be(data:String)
+        :Result<String,Utf16Error> {
+    return utf16_encode(move data,true,false);
+}
+function utf16_decode(data:String,big_endian:bool)
+        :Result<String,Utf16Error> {
+    let cps_r=utf16i_decode_units(move data,big_endian,
+        false);
+    if cps_r.is_err() {
+        return Result<String,Utf16Error>.err(
+            cps_r.take_err());
+    }
+    let cps=cps_r.take();
+    let out=String();
+    for i in range(0,cps.length()) {
+        out.append_owned(utf16i_append_utf8(String(),cps.at(i)));
+    }
+    return Result<String,Utf16Error>.ok(move out);
+}
+function utf16_decode_le(data:String)
+        :Result<String,Utf16Error> {
+    return utf16_decode(move data,false);
+}
+function utf16_decode_be(data:String)
+        :Result<String,Utf16Error> {
+    return utf16_decode(move data,true);
+}
+
+// Python "utf-16" shape: LE with BOM out; BOM decides
+// (and is stripped) in, LE default without one.
+function utf16_encode_auto(data:String)
+        :Result<String,Utf16Error> {
+    return utf16_encode(move data,false,true);
+}
+function utf16_decode_auto(data:String)
+        :Result<String,Utf16Error> {
+    if data.length()>=2 {
+        let a=(long long)data.byte_at(0);
+        let b=(long long)data.byte_at(1);
+        if a==255 && b==254 {
+            return utf16_decode(
+                data.substring(2,data.length()),false);
+        }
+        if a==254 && b==255 {
+            return utf16_decode(
+                data.substring(2,data.length()),true);
+        }
+    }
+    return utf16_decode(move data,false);
+}
+
+// ---- WTF-8 lossless pair ----
+
+function utf16_encode_wtf8(data:String,big_endian:bool,
+        bom:bool):Result<String,Utf16Error> {
+    let cps_r=utf16i_decode_text(move data,true);
+    if cps_r.is_err() {
+        return Result<String,Utf16Error>.err(
+            cps_r.take_err());
+    }
+    return utf16i_encode_cps(cps_r.take(),big_endian,
+        bom,true);
+}
+function utf16_decode_to_wtf8(data:String,
+        big_endian:bool):Result<String,Utf16Error> {
+    let cps_r=utf16i_decode_units(move data,big_endian,
+        true);
+    if cps_r.is_err() {
+        return Result<String,Utf16Error>.err(
+            cps_r.take_err());
+    }
+    let cps=cps_r.take();
+    let out=String();
+    for i in range(0,cps.length()) {
+        out.append_owned(utf16i_append_utf8(String(),cps.at(i)));
+    }
+    return Result<String,Utf16Error>.ok(move out);
+}
+function utf16_validate_wtf8(data:String):bool {
+    let r=utf16i_decode_text(move data,true);
+    return r.is_ok();
+}
+
+// ---- code-point and unit vector forms ----
+
+function utf16_encode_codepoints(
+        cps:Vector<long long>,big_endian:bool,bom:bool)
+        :Result<String,Utf16Error> {
+    if cps.length()*2>utf16_max_input() {
+        return utf16i_err<String>(6,0,"input over cap");
+    }
+    return utf16i_encode_cps(move cps,big_endian,bom,
+        false);
+}
+function utf16_decode_codepoints(data:String,
+        big_endian:bool)
+        :Result<Vector<long long>,Utf16Error> {
+    return utf16i_decode_units(move data,big_endian,
+        false);
+}
+// Raw units of a strict UTF-8 text, no BOM.
+function utf16_units(data:String,big_endian:bool)
+        :Result<Vector<long long>,Utf16Error> {
+    let bytes_r=utf16_encode(move data,big_endian,false);
+    if bytes_r.is_err() {
+        return Result<Vector<long long>,Utf16Error>.err(
+            bytes_r.take_err());
+    }
+    let bytes=bytes_r.take();
+    let out=Vector<long long>();
+    let i:long long=0;
+    let reader=Utf16iReader(move bytes,big_endian);
+    let total=reader.length();
+    while i<total {
+        out.push(reader.unit_at(i));
+        i=i+2;
+    }
+    return Result<Vector<long long>,Utf16Error>.ok(
+        move out);
+}
+// Bytes from raw units; pairing is validated strictly,
+// unit values must lie in 0..65535 (err 5, pos=index).
+function utf16_from_units(units:Vector<long long>,
+        big_endian:bool,bom:bool)
+        :Result<String,Utf16Error> {
+    let bytes=String();
+    if bom {bytes.append_owned(utf16i_append_unit(String(),65279,big_endian));}
+    for i in range(0,units.length()) {
+        let unit=units.at(i);
+        if unit<0 || unit>65535 {
+            return utf16i_err<String>(5,i,
+                "unit out of range");
+        }
+        bytes.append_owned(utf16i_append_unit(String(),unit,big_endian));
+    }
+    // Re-decode strictly to validate pairing; the BOM
+    // is U+FEFF, a valid unit, so it passes through.
+    let check=utf16i_decode_units(bytes.clone(),
+        big_endian,false);
+    if check.is_err() {
+        let e=check.take_err();
+        // Convert byte pos back to a unit index.
+        let idx=e.pos/2;
+        if bom && idx>0 {idx=idx-1;}
+        return utf16i_err<String>(e.code,idx,
+            "unpaired surrogate unit");
+    }
+    return Result<String,Utf16Error>.ok(move bytes);
+}
+
+// ---- queries ----
+
+function utf16_validate(data:String,big_endian:bool)
+        :bool {
+    let r=utf16i_decode_units(move data,big_endian,
+        false);
+    return r.is_ok();
+}
+// Byte offset of the first strict-decode error, or -1.
+function utf16_first_invalid(data:String,
+        big_endian:bool):long long {
+    let r=utf16i_decode_units(move data,big_endian,
+        false);
+    if r.is_ok() {return 0-1;}
+    let e=r.take_err();
+    return e.pos;
+}
+function utf16_count_codepoints(data:String,
+        big_endian:bool):Result<long long,Utf16Error> {
+    let r=utf16i_decode_units(move data,big_endian,
+        false);
+    if r.is_err() {
+        return Result<long long,Utf16Error>.err(
+            r.take_err());
+    }
+    let cps=r.take();
+    return Result<long long,Utf16Error>.ok(cps.length());
+}
+// Units needed for a strict UTF-8 text (no BOM).
+function utf16_unit_count(data:String)
+        :Result<long long,Utf16Error> {
+    let r=utf16_units(move data,false);
+    if r.is_err() {
+        return Result<long long,Utf16Error>.err(
+            r.take_err());
+    }
+    let units=r.take();
+    return Result<long long,Utf16Error>.ok(
+        units.length());
+}
+function utf16_is_high_surrogate(unit:long long):bool {
+    return unit>=55296 && unit<=56319;
+}
+function utf16_is_low_surrogate(unit:long long):bool {
+    return unit>=56320 && unit<=57343;
+}
+function utf16_is_surrogate(unit:long long):bool {
+    return unit>=55296 && unit<=57343;
+}

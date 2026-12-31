@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: MIT
+// Three-state field patches (item 13 tranche D,
+// Blood patch row; clean-room Nox design, Blood not
+// executed). The matrix row is explicit: the gap is
+// a three-state FieldPatch (omit / clear / value)
+// for partial updates, not RFC 6902 JSON Patch --
+// this module is named for what it implements, and
+// no JSON Patch operation list is claimed. (The
+// json row's separate "no patch/framer" note is a
+// different gap; see evidence notes.)
+//
+// The problem FieldPatch solves: in a partial-update
+// API, "field not mentioned", "field set to null"
+// and "field set to a value" are three different
+// instructions that Option<T> collapses into two.
+// FieldPatch<T> keeps them distinct: omit() leaves
+// the current value alone, clear() removes it,
+// of(v) replaces it. apply(current) is the whole
+// semantics in one place. merge(other) composes two
+// patches for the same field: the first non-omit
+// state wins, so layering defaults under a request
+// patch is defaults.merge(request) read as "request
+// wins where it speaks". map() transforms a value
+// patch and passes omit/clear through untouched.
+// Move-only T works: of() transfers in, apply() and
+// take_value() transfer out. There is deliberately
+// no clone(): a generic copy-out through Option
+// peek is not guarded for a method of that name in
+// this tree and would double-free move-only T
+// (verified), so the method does not exist.
+//
+// RecordPatch is the named-field version for flat
+// records: entries carry a name, a state, and a
+// typed value (int / double / bool / text). Setting
+// a field replaces its previous entry in place
+// (insertion order of first mention is kept).
+// apply_to(record) returns the updated PatchRecord;
+// apply_strict additionally rejects clearing a
+// field the record does not have (err 1) and
+// changing a field's type (err 2), for APIs that
+// want that discipline -- plain apply_to creates
+// fields on value, ignores clear of absent fields,
+// and lets a value change the type. merge(other)
+// layers patches field-wise with the same
+// first-non-omit-wins rule per field.
+//
+// JSON form is the flat-object encoding partial
+// updates already use on the wire: omitted fields
+// are absent, clear is null, value is the value.
+// to_json()/from_json() go through std/nx/json.nx,
+// so escaping, \u surrogate pairs and number
+// formatting match the rest of the tree. That makes
+// the wire form JSON Merge Patch (RFC 7396) shaped
+// for flat records -- labelled as such, with the
+// RFC 7396 caveat that null cannot be stored as a
+// value; nested objects/arrays in from_json are
+// err 4, not merged recursively. PatchRecord JSON
+// rejects null fields (err 3): a record field is
+// present with a value or absent, never null.
+// Field names and text values are legacy `string`
+// (no NUL); errors are must-use Result codes:
+// 1 strict clear of absent field, 2 strict type
+// change or accessor type mismatch, 3 null in a
+// record, 4 nested JSON value, 5 JSON parse error
+// or non-object top level. Remainder, labelled: no
+// nested/record-of-record patches, no RFC 6902
+// operations, no diff generation between records
+// (that is the difflib row), and no schema
+// validation of field names or types beyond the
+// strict-apply rules above. Not thread-safe.
+import "string.nx";
+import "outcome.nx";
+import "vector.nx";
+import "nx/json.nx";
+
+function field_patch_omit_state():long long {return 0;}
+function field_patch_clear_state():long long {return 1;}
+function field_patch_value_state():long long {return 2;}
+function patch_kind_int():long long {return 0;}
+function patch_kind_double():long long {return 1;}
+function patch_kind_bool():long long {return 2;}
+function patch_kind_text():long long {return 3;}
+
+class FieldPatch<T> {
+    private let state:long long;
+    private let boxed:Option<T>;
+    private constructor(state:long long) {
+        self.state=state;
+        self.boxed=Option<T>();
+    }
+    public static function omit():FieldPatch<T> {
+        return FieldPatch<T>(0);
+    }
+    public static function clear():FieldPatch<T> {
+        return FieldPatch<T>(1);
+    }
+    public static function of(value:T):FieldPatch<T> {
+        let out=FieldPatch<T>(2);
+        out.boxed.replace(move value);
+        return move out;
+    }
+    // From an Option plus an explicit "mentioned"
+    // flag: unmentioned is omit, mentioned-none is
+    // clear, mentioned-some is value.
+    public static function from_option(
+            mentioned:bool,value:Option<T>)
+            :FieldPatch<T> {
+        if !mentioned {return FieldPatch<T>.omit();}
+        if value.is_none() {
+            return FieldPatch<T>.clear();
+        }
+        return FieldPatch<T>.of(value.take());
+    }
+    public const function state_code():long long {
+        return self.state;
+    }
+    public const function is_omit():bool {
+        return self.state==0;
+    }
+    public const function is_clear():bool {
+        return self.state==1;
+    }
+    public const function is_value():bool {
+        return self.state==2;
+    }
+    // The whole semantics: omit keeps current, clear
+    // removes it, value replaces it. Consumes the
+    // patch's value (the patch becomes omit).
+    public function apply(current:Option<T>)
+            :Option<T> {
+        if self.state==0 {return move current;}
+        if self.state==1 {return none<T>();}
+        self.state=0;
+        return some<T>(self.boxed.take());
+    }
+    // Value out, leaving omit; none for omit/clear.
+    public function take_value():Option<T> {
+        if self.state!=2 {return none<T>();}
+        self.state=0;
+        return some<T>(self.boxed.take());
+    }
+    public function value_or(fallback:T):T {
+        if self.state==2 {
+            self.state=0;
+            return self.boxed.take();
+        }
+        return move fallback;
+    }
+    // First non-omit wins (see header). Both patches
+    // are consumed in effect: self becomes omit.
+    public function merge(other:FieldPatch<T>)
+            :FieldPatch<T> {
+        if self.state==0 {return move other;}
+        if self.state==1 {
+            self.state=0;
+            return FieldPatch<T>.clear();
+        }
+        self.state=0;
+        return FieldPatch<T>.of(self.boxed.take());
+    }
+    public function map<U,F>(f:F):FieldPatch<U> {
+        if self.state==0 {
+            return FieldPatch<U>.omit();
+        }
+        if self.state==1 {
+            return FieldPatch<U>.clear();
+        }
+        self.state=0;
+        return FieldPatch<U>.of(f(self.boxed.take()));
+    }
+}
+
+// Shared flat-entry storage for RecordPatch and
+// PatchRecord: parallel vectors, names/texts are
+// legacy string (see header).
+class PatchEntries {
+    public let names:Vector<string>;
+    public let states:Vector<long long>;
+    public let kinds:Vector<long long>;
+    public let ints:Vector<long long>;
+    public let doubles:Vector<double>;
+    public let bools:Vector<bool>;
+    public let texts:Vector<string>;
+    public constructor() {
+        self.names=Vector<string>();
+        self.states=Vector<long long>();
+        self.kinds=Vector<long long>();
+        self.ints=Vector<long long>();
+        self.doubles=Vector<double>();
+        self.bools=Vector<bool>();
+        self.texts=Vector<string>();
+    }
+    public const function length():long long {
+        return self.names.length();
+    }
+    public const function index_of(name:string)
+            :long long {
+        for i in range(0,self.names.length()) {
+            if self.names.at(i)==name {return i;}
+        }
+        return 0-1;
+    }
+    // Insert or replace in place; true when new.
+    public function set_entry(name:string,
+            state:long long,kind:long long,
+            int_value:long long,double_value:double,
+            bool_value:bool,text_value:string):bool {
+        let idx=self.index_of(name);
+        if idx>=0 {
+            self.states.set(idx,state);
+            self.kinds.set(idx,kind);
+            self.ints.set(idx,int_value);
+            self.doubles.set(idx,double_value);
+            self.bools.set(idx,bool_value);
+            self.texts.set(idx,text_value);
+            return false;
+        }
+        self.names.push(name);
+        self.states.push(state);
+        self.kinds.push(kind);
+        self.ints.push(int_value);
+        self.doubles.push(double_value);
+        self.bools.push(bool_value);
+        self.texts.push(text_value);
+        return true;
+    }
+    public function remove(name:string):bool {
+        let idx=self.index_of(name);
+        if idx<0 {return false;}
+        let a=self.names.remove(idx);
+        let b=self.states.remove(idx);
+        let c=self.kinds.remove(idx);
+        let d=self.ints.remove(idx);
+        let e=self.doubles.remove(idx);
+        let f=self.bools.remove(idx);
+        let g=self.texts.remove(idx);
+        return true;
+    }
+    public const function clone_entries()
+            :PatchEntries {
+        let out=PatchEntries();
+        for i in range(0,self.names.length()) {
+            out.names.push(self.names.at(i));
+            out.states.push(self.states.at(i));
+            out.kinds.push(self.kinds.at(i));
+            out.ints.push(self.ints.at(i));
+            out.doubles.push(self.doubles.at(i));
+            out.bools.push(self.bools.at(i));
+            out.texts.push(self.texts.at(i));
+        }
+        return move out;
+    }
+    // Replace contents with a copy of other's.
+    public function replace_with(
+            other:PatchEntries):void {
+        self.names.clear();self.states.clear();
+        self.kinds.clear();self.ints.clear();
+        self.doubles.clear();self.bools.clear();
+        self.texts.clear();
+        for i in range(0,other.names.length()) {
+            self.names.push(other.names.at(i));
+            self.states.push(other.states.at(i));
+            self.kinds.push(other.kinds.at(i));
+            self.ints.push(other.ints.at(i));
+            self.doubles.push(other.doubles.at(i));
+            self.bools.push(other.bools.at(i));
+            self.texts.push(other.texts.at(i));
+        }
+    }
+    // JSON object for entries whose state is value
+    // (2), plus null for clear (1) when with_nulls.
+    public function to_json(with_nulls:bool):String {
+        let obj=PyJsonValue.object_value();
+        for i in range(0,self.names.length()) {
+            let state=self.states.at(i);
+            if state==0 {continue;}
+            if state==1 {
+                if with_nulls {
+                    obj.put(String.from(
+                        self.names.at(i)),
+                        PyJsonValue.null_value());
+                }
+                continue;
+            }
+            let kind=self.kinds.at(i);
+            if kind==0 {
+                obj.put(String.from(self.names.at(i)),
+                    PyJsonValue.from_int(
+                        self.ints.at(i)));
+            }
+            if kind==1 {
+                obj.put(String.from(self.names.at(i)),
+                    PyJsonValue.from_double(
+                        self.doubles.at(i)));
+            }
+            if kind==2 {
+                obj.put(String.from(self.names.at(i)),
+                    PyJsonValue.from_bool(
+                        self.bools.at(i)));
+            }
+            if kind==3 {
+                obj.put(String.from(self.names.at(i)),
+                    PyJsonValue.from_string(
+                        String.from(
+                            self.texts.at(i))));
+            }
+        }
+        return json_dumps_utf8(move obj);
+    }
+}
+
+// Parse a flat JSON object into entries; null is
+// state clear, values are state value. Nested
+// values are err 4, parse failure / non-object
+// err 5.
+function patchi_entries_from_json(data:String)
+        :Result<PatchEntries,int> {
+    let parsed_r=json_loads_owned(move data);
+    if parsed_r.is_err() {
+        return Result<PatchEntries,int>.err(5);
+    }
+    let parsed=parsed_r.take();
+    if parsed.kind!=6 {
+        return Result<PatchEntries,int>.err(5);
+    }
+    let out=PatchEntries();
+    for i in range(0,parsed.length()) {
+        let key_opt=parsed.key_at(i);
+        let key=key_opt.take();
+        let value_opt=parsed.value_at(i);
+        let value=value_opt.take();
+        let name=key.to_string();
+        if value.kind==0 {
+            let added=out.set_entry(name,1,0,0,0.0,
+                false,"");
+        }
+        if value.kind==1 {
+            let r=value.as_bool();
+            let added=out.set_entry(name,2,2,0,0.0,
+                r.unwrap(),"");
+        }
+        if value.kind==2 {
+            let r=value.as_int();
+            let added=out.set_entry(name,2,0,
+                r.unwrap(),0.0,false,"");
+        }
+        if value.kind==3 {
+            let r=value.as_double();
+            let added=out.set_entry(name,2,1,0,
+                r.unwrap(),false,"");
+        }
+        if value.kind==4 {
+            let r=value.as_string();
+            let text=r.take();
+            let added=out.set_entry(name,2,3,0,0.0,
+                false,text.to_string());
+        }
+        if value.kind==5 || value.kind==6 {
+            return Result<PatchEntries,int>.err(4);
+        }
+    }
+    return Result<PatchEntries,int>.ok(move out);
+}
+
+class PatchRecord {
+    private let entries:PatchEntries;
+    public constructor() {
+        self.entries=PatchEntries();
+    }
+    public static function from_entries(
+            entries:PatchEntries):PatchRecord {
+        let out=PatchRecord();
+        out.entries.replace_with(move entries);
+        return move out;
+    }
+    public const function length():long long {
+        return self.entries.length();
+    }
+    public const function is_empty():bool {
+        return self.entries.length()==0;
+    }
+    public const function has(name:string):bool {
+        return self.entries.index_of(name)>=0;
+    }
+    public const function names():Vector<string> {
+        return self.entries.names.clone();
+    }
+    // Kind of a field, or -1 when absent.
+    public const function kind_of(name:string)
+            :long long {
+        let idx=self.entries.index_of(name);
+        if idx<0 {return 0-1;}
+        return self.entries.kinds.at(idx);
+    }
+    public function set_int(name:string,
+            value:long long):bool {
+        return self.entries.set_entry(name,2,0,value,
+            0.0,false,"");
+    }
+    public function set_double(name:string,
+            value:double):bool {
+        return self.entries.set_entry(name,2,1,0,
+            value,false,"");
+    }
+    public function set_bool(name:string,
+            value:bool):bool {
+        return self.entries.set_entry(name,2,2,0,0.0,
+            value,"");
+    }
+    public function set_text(name:string,
+            value:string):bool {
+        return self.entries.set_entry(name,2,3,0,0.0,
+            false,value);
+    }
+    public function remove(name:string):bool {
+        return self.entries.remove(name);
+    }
+    // Ok(none) when absent, err 2 on type mismatch.
+    public const function get_int(name:string)
+            :Result<Option<long long>,int> {
+        let idx=self.entries.index_of(name);
+        if idx<0 {
+            return Result<Option<long long>,int>.ok(
+                none<long long>());
+        }
+        if self.entries.kinds.at(idx)!=0 {
+            return Result<Option<long long>,int>
+                .err(2);
+        }
+        return Result<Option<long long>,int>.ok(
+            some<long long>(
+                self.entries.ints.at(idx)));
+    }
+    public const function get_double(name:string)
+            :Result<Option<double>,int> {
+        let idx=self.entries.index_of(name);
+        if idx<0 {
+            return Result<Option<double>,int>.ok(
+                none<double>());
+        }
+        if self.entries.kinds.at(idx)!=1 {
+            return Result<Option<double>,int>.err(2);
+        }
+        return Result<Option<double>,int>.ok(
+            some<double>(
+                self.entries.doubles.at(idx)));
+    }
+    public const function get_bool(name:string)
+            :Result<Option<bool>,int> {
+        let idx=self.entries.index_of(name);
+        if idx<0 {
+            return Result<Option<bool>,int>.ok(
+                none<bool>());
+        }
+        if self.entries.kinds.at(idx)!=2 {
+            return Result<Option<bool>,int>.err(2);
+        }
+        return Result<Option<bool>,int>.ok(
+            some<bool>(self.entries.bools.at(idx)));
+    }
+    public const function get_text(name:string)
+            :Result<Option<string>,int> {
+        let idx=self.entries.index_of(name);
+        if idx<0 {
+            return Result<Option<string>,int>.ok(
+                none<string>());
+        }
+        if self.entries.kinds.at(idx)!=3 {
+            return Result<Option<string>,int>.err(2);
+        }
+        return Result<Option<string>,int>.ok(
+            some<string>(
+                self.entries.texts.at(idx)));
+    }
+    public function clone():PatchRecord {
+        return PatchRecord.from_entries(
+            self.entries.clone_entries());
+    }
+    public function to_json():String {
+        return self.entries.to_json(false);
+    }
+    public static function from_json(data:String)
+            :Result<PatchRecord,int> {
+        let entries_r=patchi_entries_from_json(
+            move data);
+        if entries_r.is_err() {
+            return Result<PatchRecord,int>.err(
+                entries_r.unwrap_err());
+        }
+        let entries=entries_r.take();
+        for i in range(0,entries.length()) {
+            if entries.states.at(i)==1 {
+                return Result<PatchRecord,int>.err(3);
+            }
+        }
+        return Result<PatchRecord,int>.ok(
+            PatchRecord.from_entries(move entries));
+    }
+    // Internal access for RecordPatch.apply.
+    public function entries_ref():PatchEntries {
+        return self.entries.clone_entries();
+    }
+}
+
+class RecordPatch {
+    private let entries:PatchEntries;
+    public constructor() {
+        self.entries=PatchEntries();
+    }
+    private static function from_entries(
+            entries:PatchEntries):RecordPatch {
+        let out=RecordPatch();
+        out.entries.replace_with(move entries);
+        return move out;
+    }
+    public const function length():long long {
+        return self.entries.length();
+    }
+    public const function is_empty():bool {
+        return self.entries.length()==0;
+    }
+    public const function names():Vector<string> {
+        return self.entries.names.clone();
+    }
+    // State of a field, or -1 when not mentioned.
+    public const function state_of(name:string)
+            :long long {
+        let idx=self.entries.index_of(name);
+        if idx<0 {return 0-1;}
+        return self.entries.states.at(idx);
+    }
+    public const function kind_of(name:string)
+            :long long {
+        let idx=self.entries.index_of(name);
+        if idx<0 {return 0-1;}
+        if self.entries.states.at(idx)!=2 {
+            return 0-1;
+        }
+        return self.entries.kinds.at(idx);
+    }
+    public function set_omit(name:string):bool {
+        return self.entries.set_entry(name,0,0,0,0.0,
+            false,"");
+    }
+    public function set_clear(name:string):bool {
+        return self.entries.set_entry(name,1,0,0,0.0,
+            false,"");
+    }
+    public function set_int(name:string,
+            value:long long):bool {
+        return self.entries.set_entry(name,2,0,value,
+            0.0,false,"");
+    }
+    public function set_double(name:string,
+            value:double):bool {
+        return self.entries.set_entry(name,2,1,0,
+            value,false,"");
+    }
+    public function set_bool(name:string,
+            value:bool):bool {
+        return self.entries.set_entry(name,2,2,0,0.0,
+            value,"");
+    }
+    public function set_text(name:string,
+            value:string):bool {
+        return self.entries.set_entry(name,2,3,0,0.0,
+            false,value);
+    }
+    public function remove(name:string):bool {
+        return self.entries.remove(name);
+    }
+    // Typed value accessors: Ok(none) when the field
+    // is absent/omit/clear, err 2 on type mismatch.
+    public const function get_int(name:string)
+            :Result<Option<long long>,int> {
+        let idx=self.entries.index_of(name);
+        if idx<0 || self.entries.states.at(idx)!=2 {
+            return Result<Option<long long>,int>.ok(
+                none<long long>());
+        }
+        if self.entries.kinds.at(idx)!=0 {
+            return Result<Option<long long>,int>
+                .err(2);
+        }
+        return Result<Option<long long>,int>.ok(
+            some<long long>(
+                self.entries.ints.at(idx)));
+    }
+    public const function get_text(name:string)
+            :Result<Option<string>,int> {
+        let idx=self.entries.index_of(name);
+        if idx<0 || self.entries.states.at(idx)!=2 {
+            return Result<Option<string>,int>.ok(
+                none<string>());
+        }
+        if self.entries.kinds.at(idx)!=3 {
+            return Result<Option<string>,int>.err(2);
+        }
+        return Result<Option<string>,int>.ok(
+            some<string>(
+                self.entries.texts.at(idx)));
+    }
+    public function clone():RecordPatch {
+        return RecordPatch.from_entries(
+            self.entries.clone_entries());
+    }
+    // Layer other over self: per field, other's
+    // non-omit entry wins; fields only in self (omit
+    // included) survive. Consumes other.
+    public function merge(other:RecordPatch)
+            :RecordPatch {
+        let out=RecordPatch.from_entries(
+            self.entries.clone_entries());
+        for i in range(0,other.entries.length()) {
+            if other.entries.states.at(i)==0 {
+                continue;
+            }
+            let added=out.entries.set_entry(
+                other.entries.names.at(i),
+                other.entries.states.at(i),
+                other.entries.kinds.at(i),
+                other.entries.ints.at(i),
+                other.entries.doubles.at(i),
+                other.entries.bools.at(i),
+                other.entries.texts.at(i));
+        }
+        return move out;
+    }
+    // Apply to a record (consumed), returning the
+    // updated record. See header for the rules.
+    public function apply_to(record:PatchRecord)
+            :PatchRecord {
+        let out_entries=record.entries_ref();
+        for i in range(0,self.entries.length()) {
+            let state=self.entries.states.at(i);
+            let name=self.entries.names.at(i);
+            if state==1 {
+                let removed=out_entries.remove(name);
+            }
+            if state==2 {
+                let added=out_entries.set_entry(name,
+                    2,self.entries.kinds.at(i),
+                    self.entries.ints.at(i),
+                    self.entries.doubles.at(i),
+                    self.entries.bools.at(i),
+                    self.entries.texts.at(i));
+            }
+        }
+        return PatchRecord.from_entries(
+            move out_entries);
+    }
+    // Strict apply: err 1 clear of absent field,
+    // err 2 value changing a field's type. On error
+    // the record is consumed and dropped; clone it
+    // first to keep it.
+    public function apply_strict(record:PatchRecord)
+            :Result<PatchRecord,int> {
+        for i in range(0,self.entries.length()) {
+            let state=self.entries.states.at(i);
+            let name=self.entries.names.at(i);
+            if state==1 && !record.has(name) {
+                return Result<PatchRecord,int>.err(1);
+            }
+            if state==2 && record.has(name)
+                    && record.kind_of(name)
+                        !=self.entries.kinds.at(i) {
+                return Result<PatchRecord,int>.err(2);
+            }
+        }
+        return Result<PatchRecord,int>.ok(
+            self.apply_to(move record));
+    }
+    public function to_json():String {
+        return self.entries.to_json(true);
+    }
+    public static function from_json(data:String)
+            :Result<RecordPatch,int> {
+        let entries_r=patchi_entries_from_json(
+            move data);
+        if entries_r.is_err() {
+            return Result<RecordPatch,int>.err(
+                entries_r.unwrap_err());
+        }
+        return Result<RecordPatch,int>.ok(
+            RecordPatch.from_entries(entries_r.take()));
+    }
+}

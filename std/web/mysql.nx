@@ -1,0 +1,1186 @@
+// SPDX-License-Identifier: MIT
+// MySQL client (0.81 completeness): pure-Nox wire protocol over
+// the socket/ssl seam in data.nx. HandshakeV10,
+// mysql_native_password + caching_sha2_password auth (fast
+// path; full auth over TLS sends the clear password, the
+// non-TLS RSA public-key path is NOT implemented, err 1007),
+// COM_QUERY text rows, prepared statements
+// (COM_STMT_PREPARE/EXECUTE/CLOSE/RESET) with binary rows,
+// COM_PING/COM_INIT_DB/COM_QUIT, TLS via the SSL request
+// packet, ping/reconnect pool. Import as "std:web/mysql";
+// not folded into web.nx/data.nx.
+//
+// Values decode to canonical text cells (MySqlRows): integers
+// decimal (unsigned 64-bit exact), float/double shortest
+// round-trip text, DECIMAL/NEWDECIMAL as the server string
+// (never a double: no precision loss), DATE/DATETIME/
+// TIMESTAMP/TIME as ISO text, BIT as a decimal integer,
+// BLOB/JSON/string bytes verbatim (embedded NUL preserved;
+// cells live in one flat buffer with offset/length vectors).
+//
+// Not claimed: RSA full auth (above), sha256_password/other
+// plugins (err 1005), CLIENT_DEPRECATE_EOF (not requested;
+// classic EOF packets parsed), multi-result/multi-statement
+// (not requested; err 1008), LOAD DATA LOCAL INFILE (1008),
+// compression, binlog/replication, MariaDB extensions.
+//
+// Errors follow data.nx: 1003 protocol, 1004 server ERR
+// (last_error/last_error_code/last_sqlstate), 1005 auth
+// plugin, 1006 TLS not offered, 1007 RSA full auth, 1008
+// unsupported feature, 22 param count, 11 pool exhausted;
+// transport failures are the socket errno. Transport or
+// protocol errors mark the client broken (pool discards on
+// checkin); a server ERR packet does not.
+import "data.nx";import "../nx/struct.nx";
+
+// ---- little-endian + length-encoded primitives ----
+function my_u16le(data:String,at:long long):long long {
+    return (long long)data.byte_at(at) +(long long)data.byte_at(at+1)*256;
+}
+function my_u32le(data:String,at:long long):long long {
+    return (long long)data.byte_at(at) +(long long)data.byte_at(at+1)*256
+        +(long long)data.byte_at(at+2)*65536
+        +(long long)data.byte_at(at+3)*16777216;
+}
+function my_u64le(data:String,at:long long):unsigned long long {
+    let out:unsigned long long=0;
+    for i in range(0,8) { let byte=(unsigned long long)data.byte_at(at+7-i);
+        out=out*256+byte;
+    }
+    return out;
+}
+function my_put_u16le(value:long long):String { let out=String();
+    out.append_byte((unsigned char)(value%256));
+    out.append_byte((unsigned char)(value/256%256));return move out;
+}
+function my_put_u32le(value:long long):String { let out=String();
+    out.append_byte((unsigned char)(value%256));
+    out.append_byte((unsigned char)(value/256%256));
+    out.append_byte((unsigned char)(value/65536%256));
+    out.append_byte((unsigned char)(value/16777216%256));return move out;
+}
+function my_put_u64le(value:unsigned long long):String { let out=String();
+    let rest=value;
+    for i in range(0,8) { out.append_byte((unsigned char)(rest%256)); rest=rest/256;
+    }
+    return move out;
+}
+function mysql_lenenc_int(value:unsigned long long):String { let out=String();
+    if value<251 { out.append_byte((unsigned char)value); return move out;
+    }
+    if value<65536 { out.append_byte(252);
+        out.append_owned(my_put_u16le((long long)value));return move out;
+    }
+    if value<16777216 { out.append_byte(253);
+        out.append_byte((unsigned char)(value%256));
+        out.append_byte((unsigned char)(value/256%256));
+        out.append_byte((unsigned char)(value/65536%256));return move out;
+    }
+    out.append_byte(254);out.append_owned(my_put_u64le(value));return move out;
+}
+class MyLenenc { public let value:unsigned long long; public let next:long long;
+    public let is_null:bool;public let ok:bool;
+    public constructor(value:unsigned long long,next:long long,
+                       is_null:bool,ok:bool) {
+        self.value=value;self.next=next;self.is_null=is_null;self.ok=ok;
+    }
+}
+function my_read_lenenc(data:String,at:long long):MyLenenc {
+    if at<0 || at>=data.length() { return MyLenenc(0,at,false,false);
+    }
+    let first=data.byte_at(at);
+    if first<251 { return MyLenenc((unsigned long long)first,at+1, false,true);
+    }
+    if first==251 {return MyLenenc(0,at+1,true,true);}
+    if first==252 { if at+3>data.length() { return MyLenenc(0,at,false,false); }
+        return MyLenenc((unsigned long long)my_u16le(data.clone(), at+1),
+                        at+3,false,true);
+    }
+    if first==253 { if at+4>data.length() { return MyLenenc(0,at,false,false); }
+        let value=(unsigned long long)data.byte_at(at+1)
+            +(unsigned long long)data.byte_at(at+2)*256
+            +(unsigned long long)data.byte_at(at+3)*65536;
+        return MyLenenc(value,at+4,false,true);
+    }
+    if at+9>data.length() { return MyLenenc(0,at,false,false);
+    }
+    return MyLenenc(my_u64le(data.clone(),at+1),at+9, false,true);
+}
+function my_lenenc_str(data:String):String {
+    let out=mysql_lenenc_int((unsigned long long)data.length());
+    out.append_owned(move data);return move out;
+}
+function my_read_lenenc_str(data:String, at:long long):MyLenenc {
+    // value = byte length, next = offset of the bytes.
+    let head=my_read_lenenc(data.clone(),at);
+    if !head.ok || head.is_null {return move head;}
+    if head.value>268435456 { return MyLenenc(0,at,false,false);
+    }
+    if head.next+(long long)head.value>data.length() {return MyLenenc(0,at,false,false);}
+    return move head;
+}
+function mysql_xor(a:String,b:String):String { let out=String(); let n=a.length();
+    if b.length()<n {n=b.length();}
+    for i in range(0,n) { out.append_byte((unsigned char)(
+            (long long)a.byte_at(i) ^ (long long)b.byte_at(i)));
+    }
+    return move out;
+}
+function my_u64_text(value:unsigned long long):String {
+    if value==0 {return String.from("0");}
+    let reversed=String();
+    let rest=value;
+    while rest>0 { reversed.append_byte( (unsigned char)(48+rest%10)); rest=rest/10;
+    }
+    let out=String();
+    let i=reversed.length()-1;
+    while i>=0 { out.append_byte(reversed.byte_at(i)); i=i-1;
+    }
+    return move out;
+}
+function my_pad(value:long long,width:long long):String {
+    let text=pyi_i64_text(value);
+    let out=String();
+    let missing=width-text.length();
+    for i in range(0,missing) {out.append("0");}
+    out.append_owned(move text);return move out;
+}
+function my_drop_string(value:String):void {
+}
+function my_strip_nul(data:String):String { let end=data.length();
+    while end>0 && data.byte_at(end-1)==0 {end=end-1;}
+    return data.substring(0,end);
+}
+
+// ---- auth tokens (pure; golden-vector tested) ----
+function mysql_native_token(password:string, salt:String):String {
+    if len(password)==0 {return String();}
+    let stage1=hashlib_sha1(String.from(password));
+    let stage2=hashlib_sha1(stage1.clone());
+    let seed=salt.clone();
+    seed.append_owned(move stage2);let scramble=hashlib_sha1(move seed);
+    return mysql_xor(stage1.clone(),scramble.clone());
+}
+function mysql_caching_sha2_token(password:string, salt:String):String {
+    if len(password)==0 {return String();}
+    let stage1=hashlib_sha256(String.from(password));
+    let stage2=hashlib_sha256(stage1.clone());
+    let stage3=hashlib_sha256(stage2.clone());
+    stage3.append_owned(salt.clone());let scramble=hashlib_sha256(move stage3);
+    return mysql_xor(stage1.clone(),scramble.clone());
+}
+function mysql_auth_token(plugin:String,password:string,
+                          salt:String):Result<String,int> {
+    if plugin.equals_text("mysql_native_password") { return Result<String,int>.ok(
+            mysql_native_token(password,salt.clone()));
+    }
+    if plugin.equals_text("caching_sha2_password") { return Result<String,int>.ok(
+            mysql_caching_sha2_token(password,salt.clone()));
+    }
+    return Result<String,int>.err(1005);
+}
+
+// ---- handshake ----
+class MySqlHandshake { public let protocol:long long;
+    public let server_version:String;public let connection_id:long long;
+    public let salt:String;public let caps:long long;public let charset:long long;
+    public let status:long long;public let auth_plugin:String;
+    public constructor() { self.protocol=0; self.server_version=String();
+        self.connection_id=0;self.salt=String();self.caps=0;self.charset=0;
+        self.status=0;self.auth_plugin=String.from("mysql_native_password");
+    }
+}
+function mysql_parse_handshake( payload:String):Result<MySqlHandshake,int> {
+    let hs=MySqlHandshake();
+    if payload.length()<1 { return Result<MySqlHandshake,int>.err(1003);
+    }
+    hs.protocol=(long long)payload.byte_at(0);
+    if hs.protocol!=10 { return Result<MySqlHandshake,int>.err(1003);
+    }
+    let version=db_cstring(payload.clone(),1);
+    let at=1+version.length()+1;
+    // conn id 4 + salt part1 8 + filler 1 + caps low 2
+    if at+15>payload.length() { return Result<MySqlHandshake,int>.err(1003);
+    }
+    hs.server_version.clear();hs.server_version.append_owned(version.clone());
+    hs.connection_id=my_u32le(payload.clone(),at);at=at+4;
+    let salt=payload.substring(at,at+8);
+    at=at+8+1;let caps_low=my_u16le(payload.clone(),at);at=at+2;
+    hs.caps=caps_low;
+    if at>=payload.length() { hs.salt.clear(); hs.salt.append_owned(move salt);
+        return Result<MySqlHandshake,int>.ok(move hs);
+    }
+    // charset 1 + status 2 + caps high 2 + auth data len 1
+    // + reserved 10
+    if at+16>payload.length() { return Result<MySqlHandshake,int>.err(1003);
+    }
+    hs.charset=(long long)payload.byte_at(at);
+    hs.status=my_u16le(payload.clone(),at+1);
+    let caps_high=my_u16le(payload.clone(),at+3);
+    hs.caps=caps_low+caps_high*65536;
+    let auth_len=(long long)payload.byte_at(at+5);
+    at=at+16;let part2_len:long long=13;
+    if auth_len-8>part2_len {part2_len=auth_len-8;}
+    if at+part2_len>payload.length() { part2_len=payload.length()-at;
+    }
+    if part2_len<0 {part2_len=0;}
+    let part2=payload.substring(at,at+part2_len);
+    at=at+part2_len;salt.append_owned(my_strip_nul(part2.clone()));
+    hs.salt.clear();hs.salt.append_owned(move salt);
+    if at<payload.length() { let plugin=db_cstring(payload.clone(),at);
+        if plugin.length()>0 { hs.auth_plugin.clear();
+            hs.auth_plugin.append_owned(plugin.clone());
+        }
+        my_drop_string(move plugin);
+    }
+    return Result<MySqlHandshake,int>.ok(move hs);
+}
+// Capability bits we request (intersected with the server's).
+function mysql_client_caps(has_db:bool,use_tls:bool):long long {
+    let caps:long long=1;          // CLIENT_LONG_PASSWORD
+    caps=caps+4;                   // CLIENT_LONG_FLAG
+    if has_db {caps=caps+8;}       // CLIENT_CONNECT_WITH_DB
+    if use_tls {caps=caps+2048;}   // CLIENT_SSL
+    caps=caps+512;                 // CLIENT_PROTOCOL_41
+    caps=caps+8192;                // CLIENT_TRANSACTIONS
+    caps=caps+32768;               // CLIENT_SECURE_CONNECTION
+    caps=caps+524288;              // CLIENT_PLUGIN_AUTH
+    caps=caps+1048576;             // CLIENT_CONNECT_ATTRS
+    caps=caps+2097152;             // PLUGIN_AUTH_LENENC_DATA
+    return caps;
+}
+function mysql_handshake_response(caps:long long,user:string,
+                                  token:String,database:string,
+                                  plugin:String):String {
+    let out=String();
+    out.append_owned(my_put_u32le(caps));out.append_owned(my_put_u32le(67108864));
+    out.append_byte(45);           // utf8mb4_general_ci
+    for i in range(0,23) {out.append_byte(0);}
+    out.append(user);out.append_byte(0);
+    if caps/2097152%2==1 { out.append_owned(my_lenenc_str(token.clone()));
+    }else { out.append_byte((unsigned char)token.length());
+        out.append_owned(token.clone());
+    }
+    if caps/8%2==1 { out.append(database); out.append_byte(0);
+    }
+    if caps/524288%2==1 { out.append_owned(plugin.clone()); out.append_byte(0);
+    }
+    if caps/1048576%2==1 { let attrs=String();
+        attrs.append_owned(my_lenenc_str( String.from("_client_name")));
+        attrs.append_owned(my_lenenc_str( String.from("nix-mysql")));
+        out.append_owned(my_lenenc_str(attrs.clone()));
+    }
+    return move out;
+}
+function mysql_packet(payload:String,seq:long long):String {
+    // One physical packet; payload must be < 16MiB. The
+    // client writer splits larger payloads itself.
+    let out=String();
+    let n=payload.length();
+    out.append_byte((unsigned char)(n%256));
+    out.append_byte((unsigned char)(n/256%256));
+    out.append_byte((unsigned char)(n/65536%256));
+    out.append_byte((unsigned char)(seq%256));out.append_owned(move payload);
+    return move out;
+}
+
+// ---- rows ----
+class MySqlRows { public let columns:Vector<string>;
+    public let col_types:Vector<long long>;public let col_flags:Vector<long long>;
+    public let cell_data:String;public let cell_offsets:Vector<long long>;
+    public let cell_lengths:Vector<long long>;public let nulls:Vector<long long>;
+    public let affected:long long;public let insert_id:long long;
+    public let warnings:long long;public let status:long long;
+    public let error:String;public let error_code:long long;
+    public let sqlstate:String;
+    public constructor() { self.columns=Vector<string>();
+        self.col_types=Vector<long long>();self.col_flags=Vector<long long>();
+        self.cell_data=String();self.cell_offsets=Vector<long long>();
+        self.cell_lengths=Vector<long long>();self.nulls=Vector<long long>();
+        self.affected=0;self.insert_id=0;self.warnings=0;self.status=0;
+        self.error=String();self.error_code=0;self.sqlstate=String();
+    }
+    public function append_cell(value:String):void {
+        self.cell_offsets.push(self.cell_data.length());
+        self.cell_lengths.push(value.length());
+        self.cell_data.append_owned(move value);self.nulls.push(0);
+    }
+    public function append_null():void {
+        self.cell_offsets.push(self.cell_data.length());self.cell_lengths.push(0);
+        self.nulls.push(1);
+    }
+    public const function row_count():long long {
+        if self.columns.length()==0 {return 0;}
+        return self.cell_offsets.length() /self.columns.length();
+    }
+    public const function cell(row:long long, col:long long):Option<String> {
+        let at=row*self.columns.length()+col;
+        if at<0 || at>=self.cell_offsets.length() { return none<String>();
+        }
+        if self.nulls.at(at)==1 {return none<String>();}
+        let start=self.cell_offsets.at(at);
+        return some<String>(self.cell_data.substring(
+            start,start+self.cell_lengths.at(at)));
+    }
+    public const function is_null(row:long long, col:long long):bool {
+        let at=row*self.columns.length()+col;
+        if at<0 || at>=self.nulls.length() {return true;}
+        return self.nulls.at(at)==1;
+    }
+    public const function cell_int(row:long long,
+            col:long long):Result<long long,int> {
+        let value=self.cell(row,col);
+        if value.is_none() { return Result<long long,int>.err(22);
+        }
+        let text=value.take();
+        return pyi_parse_i64(text.to_string());
+    }
+    public const function cell_double(row:long long,
+            col:long long):Result<double,int> {
+        let value=self.cell(row,col);
+        if value.is_none() { return Result<double,int>.err(22);
+        }
+        let text=value.take();
+        return pyi_parse_double(text.to_string());
+    }
+    // Decodes one non-null binary value, appends the cell,
+    // returns the next offset or -1 on a malformed packet.
+    public function decode_binary_value(payload:String,
+            at:long long,type_code:long long, flags:long long):long long {
+        if type_code==6 { self.append_null(); return at;
+        }
+        if type_code==1 || type_code==2 || type_code==3
+            || type_code==8 || type_code==9 || type_code==13 {
+            let width:long long=8;
+            if type_code==1 {width=1;}
+            if type_code==2 || type_code==13 {width=2;}
+            if type_code==3 || type_code==9 {width=4;}
+            if at+width>payload.length() {return -1;}
+            let value=my_read_uint(payload.clone(),at,width);
+            let use_flags=flags;
+            if type_code==13 {use_flags=flags+32;}
+            self.append_cell(my_int_text(value,width,use_flags));
+            return at+width;
+        }
+        if type_code==4 { if at+4>payload.length() {return -1;}
+            let raw=my_read_uint(payload.clone(),at,4);
+            self.append_cell(pyi_double_text( pyi_bits_float(raw)));return at+4;
+        }
+        if type_code==5 { if at+8>payload.length() {return -1;}
+            let raw=my_read_uint(payload.clone(),at,8);
+            self.append_cell(pyi_double_text( pyi_bits_double(raw)));
+            return at+8;
+        }
+        if type_code==10 || type_code==12 || type_code==7
+            || type_code==14 || type_code==11 {
+            if at+1>payload.length() {return -1;}
+            let length=(long long)payload.byte_at(at);
+            if at+1+length>payload.length() {return -1;}
+            if length!=0 && length!=4 && length!=7
+                && length!=8 && length!=11 && length!=12 {return -1;}
+            if type_code==11 { self.append_cell(my_time_text(
+                    payload.clone(),at+1,length));
+            }else { let with_time=type_code!=10 && type_code!=14;
+                self.append_cell(my_datetime_text(
+                    payload.clone(),at+1,length,with_time));
+            }
+            return at+1+length;
+        }
+        // DECIMAL/NEWDECIMAL, VARCHAR/VAR_STRING/STRING,
+        // BLOB family, JSON, ENUM, SET, GEOMETRY, BIT:
+        // length-encoded bytes, verbatim except BIT.
+        let head=my_read_lenenc_str(payload.clone(),at);
+        if !head.ok {return -1;}
+        let bytes=payload.substring( head.next,head.next+(long long)head.value);
+        if type_code==16 && head.value<=8 { let value:unsigned long long=0;
+            for i in range(0,bytes.length()) { value=value*256
+                    +(unsigned long long)bytes.byte_at(i);
+            }
+            self.append_cell(my_u64_text(value));
+        }else { self.append_cell(bytes.clone());
+        }
+        return head.next+(long long)head.value;
+    }
+    public function decode_binary_row(payload:String):bool {
+        if payload.length()<1 || payload.byte_at(0)!=0 { return false;
+        }
+        let count=self.columns.length();
+        let bitmap_bytes=(count+7+2)/8;
+        if 1+bitmap_bytes>payload.length() {return false;}
+        let at=1+bitmap_bytes;
+        for col in range(0,count) { let bit=col+2;
+            let byte=payload.byte_at(1+bit/8);
+            if (long long)byte/my_pow2(bit%8)%2==1 { self.append_null(); continue;
+            }
+            at=self.decode_binary_value(payload.clone(),at,
+                self.col_types.at(col), self.col_flags.at(col));
+            if at<0 {return false;}
+        }
+        return at==payload.length();
+    }
+    public function decode_text_row(payload:String):bool { let at:long long=0;
+        for col in range(0,self.columns.length()) {
+            let head=my_read_lenenc(payload.clone(),at);
+            if !head.ok {return false;}
+            if head.is_null { self.append_null(); at=head.next; continue;
+            }
+            if head.value>268435456 || head.next+(long long)head.value
+                    >payload.length() {return false;}
+            let bytes=payload.substring( head.next,head.next+(long long)head.value);
+            if self.col_types.at(col)==16 && bytes.length()<=8 {
+                // BIT arrives as bytes in text rows too;
+                // normalize to decimal like binary rows.
+                let value:unsigned long long=0;
+                for i in range(0,bytes.length()) {
+                    value=value*256+(unsigned long long)bytes.byte_at(i);
+                }
+                self.append_cell(my_u64_text(value));
+            }else {self.append_cell(bytes.clone());}
+            at=head.next+(long long)head.value;
+        }
+        return at==payload.length();
+    }
+}
+function mysql_type_name(code:long long):String {
+    if code==0 {return String.from("DECIMAL");} if code==1 {return String.from("TINY");}
+    if code==2 {return String.from("SHORT");} if code==3 {return String.from("LONG");}
+    if code==4 {return String.from("FLOAT");} if code==5 {return String.from("DOUBLE");}
+    if code==6 {return String.from("NULL");} if code==7 {return String.from("TIMESTAMP");}
+    if code==8 {return String.from("LONGLONG");} if code==9 {return String.from("INT24");}
+    if code==10 {return String.from("DATE");} if code==11 {return String.from("TIME");}
+    if code==12 {return String.from("DATETIME");} if code==13 {return String.from("YEAR");}
+    if code==14 {return String.from("NEWDATE");} if code==15 {return String.from("VARCHAR");}
+    if code==16 {return String.from("BIT");} if code==245 {return String.from("JSON");}
+    if code==246 {return String.from("NEWDECIMAL");} if code==247 {return String.from("ENUM");}
+    if code==248 {return String.from("SET");} if code==249 {return String.from("TINY_BLOB");}
+    if code==250 {return String.from("MEDIUM_BLOB");}
+    if code==251 {return String.from("LONG_BLOB");} if code==252 {return String.from("BLOB");}
+    if code==253 {return String.from("VAR_STRING");}
+    if code==254 {return String.from("STRING");} if code==255 {return String.from("GEOMETRY");}
+    return String.from("UNKNOWN");
+}
+class MySqlColumn { public let name:String; public let type_code:long long;
+    public let flags:long long;public let charset:long long;
+    public let column_length:long long;public let decimals:long long;
+    public let ok:bool;
+    public constructor() { self.name=String(); self.type_code=0; self.flags=0;
+        self.charset=0;self.column_length=0;self.decimals=0;self.ok=false;
+    }
+}
+function mysql_parse_column(payload:String):MySqlColumn { let col=MySqlColumn();
+    let at:long long=0;
+    // catalog, schema, table, org_table, name, org_name
+    for field in range(0,6) { let head=my_read_lenenc_str(payload.clone(),at);
+        if !head.ok {return move col;}
+        if field==4 { let name=payload.substring(
+                head.next,head.next+(long long)head.value);
+            col.name.clear();col.name.append_owned(move name);
+        }
+        at=head.next+(long long)head.value;
+    }
+    let fixed=my_read_lenenc(payload.clone(),at);
+    if !fixed.ok {return move col;}
+    at=fixed.next;
+    // charset 2, column length 4, type 1, flags 2,
+    // decimals 1, filler 2
+    if at+12>payload.length() {return move col;}
+    col.charset=my_u16le(payload.clone(),at);
+    col.column_length=my_u32le(payload.clone(),at+2);
+    col.type_code=(long long)payload.byte_at(at+6);
+    col.flags=my_u16le(payload.clone(),at+7);
+    col.decimals=(long long)payload.byte_at(at+9);col.ok=true;return move col;
+}
+
+// ---- prepared-statement parameters ----
+// kind: 0 null, 1 int (LONGLONG), 2 double, 3 string
+// (VAR_STRING), 4 blob (BLOB, NUL-safe), 5 bool (TINY),
+// 6 unsigned (LONGLONG + unsigned flag).
+class MySqlParam { public let kind:long long; public let integer:long long;
+    public let unsigned_value:unsigned long long;public let real:double;
+    public let text:String;
+    public constructor(kind:long long,integer:long long, real:double,text:String) {
+        self.kind=kind;self.integer=integer;self.unsigned_value=0;self.real=real;
+        self.text=move text;
+    }
+}
+function mysql_param_null():MySqlParam { return MySqlParam(0,0,0.0,String());
+}
+function mysql_param_int(value:long long):MySqlParam {
+    return MySqlParam(1,value,0.0,String());
+}
+function mysql_param_uint( value:unsigned long long):MySqlParam {
+    let param=MySqlParam(6,0,0.0,String());
+    param.unsigned_value=value;return move param;
+}
+function mysql_param_double(value:double):MySqlParam {
+    return MySqlParam(2,0,value,String());
+}
+function mysql_param_string(value:string):MySqlParam {
+    return MySqlParam(3,0,0.0,String.from(value));
+}
+function mysql_param_blob(value:String):MySqlParam {
+    return MySqlParam(4,0,0.0,move value);
+}
+function mysql_param_bool(value:bool):MySqlParam { let number:long long=0;
+    if value {number=1;}
+    return MySqlParam(5,number,0.0,String());
+}
+function my_param_type_code(kind:long long):long long {
+    if kind==1 || kind==6 {return 8;}
+    if kind==2 {return 5;}
+    if kind==3 {return 253;}
+    if kind==4 {return 252;}
+    if kind==5 {return 1;}
+    return 6;
+}
+// Pure COM_STMT_EXECUTE payload builder (golden-tested).
+// Drains params (move-only elements, one pass).
+function mysql_stmt_execute_payload(stmt_id:long long,
+        params:Vector<MySqlParam>):String {
+    let kinds=Vector<long long>();
+    let types=String();
+    let values=String();
+    while params.length()>0 { let param=params.remove(0); kinds.push(param.kind);
+        types.append_byte((unsigned char) my_param_type_code(param.kind));
+        if param.kind==6 { types.append_byte(128);
+        }else { types.append_byte(0);
+        }
+        if param.kind==1 { values.append_owned(my_put_u64le(
+                pyi_signed_to_u64(param.integer)));
+        }
+        if param.kind==6 { values.append_owned( my_put_u64le(param.unsigned_value));
+        }
+        if param.kind==2 { values.append_owned(my_put_u64le(
+                pyi_double_bits(param.real)));
+        }
+        if param.kind==3 || param.kind==4 { values.append_owned(
+                my_lenenc_str(param.text.clone()));
+        }
+        if param.kind==5 { values.append_byte( (unsigned char)param.integer);
+        }
+    }
+    let out=String();
+    out.append_byte(23);           // COM_STMT_EXECUTE
+    out.append_owned(my_put_u32le(stmt_id));
+    out.append_byte(0);            // flags: no cursor
+    out.append_owned(my_put_u32le(1));
+    if kinds.length()>0 { let bitmap_bytes=(kinds.length()+7)/8;
+        for byte_index in range(0,bitmap_bytes) { let byte:long long=0;
+            for bit in range(0,8) { let index=byte_index*8+bit;
+                if index<kinds.length() && kinds.at(index)==0 {
+                    byte=byte+my_pow2(bit);
+                }
+            }
+            out.append_byte((unsigned char)byte);
+        }
+        out.append_byte(1);        // new-params-bound-flag
+        out.append_owned(types.clone());out.append_owned(values.clone());
+    }
+    my_drop_string(move types);my_drop_string(move values);return move out;
+}
+function my_pow2(bit:long long):long long { let out:long long=1;
+    for i in range(0,bit) {out=out*2;}
+    return out;
+}
+class MySqlStmt { public let id:long long; public let num_params:long long;
+    public let num_columns:long long;public let warnings:long long;
+    public constructor(id:long long,num_params:long long,
+                       num_columns:long long, warnings:long long) {
+        self.id=id;self.num_params=num_params;self.num_columns=num_columns;
+        self.warnings=warnings;
+    }
+}
+
+// ---- row decoding ----
+function my_read_uint(data:String,at:long long,
+                      width:long long):unsigned long long {
+    let out:unsigned long long=0;
+    let i=width-1;
+    while i>=0 { out=out*256+(unsigned long long)data.byte_at(at+i); i=i-1;
+    }
+    return out;
+}
+function my_i64_text_from_bits( value:unsigned long long):String {
+    if value<9223372036854775808 { return pyi_i64_text((long long)value);
+    }
+    let hi=value/4294967296;
+    let lo=value%4294967296;
+    if hi==2147483648 && lo==0 { return String.from("-9223372036854775808");
+    }
+    let magnitude:unsigned long long=0;
+    if lo==0 { magnitude=(4294967296-hi)*4294967296;
+    }else { magnitude=(4294967295-hi)*4294967296 +(4294967296-lo);
+    }
+    let out=String.from("-");
+    out.append_owned(pyi_i64_text((long long)magnitude));return move out;
+}
+function my_int_text(value:unsigned long long,width:long long,
+                     flags:long long):String {
+    if flags/32%2==1 {return my_u64_text(value);}
+    if width>=8 {return my_i64_text_from_bits(value);}
+    let sign_bit:unsigned long long=1;
+    for i in range(0,width*8-1) {sign_bit=sign_bit*2;}
+    if value>=sign_bit { let modulus=sign_bit*2;
+        return pyi_i64_text((long long)value -(long long)modulus);
+    }
+    return pyi_i64_text((long long)value);
+}
+function my_datetime_text(data:String,at:long long, length:long long,
+                          with_time:bool):String {
+    if length==0 { if with_time { return String.from("0000-00-00 00:00:00"); }
+        return String.from("0000-00-00");
+    }
+    let out=my_pad(my_u16le(data.clone(),at),4);
+    out.append("-");out.append_owned(my_pad( (long long)data.byte_at(at+2),2));
+    out.append("-");out.append_owned(my_pad( (long long)data.byte_at(at+3),2));
+    if with_time { let hour:long long=0; let minute:long long=0;
+        let second:long long=0;
+        if length>=7 { hour=(long long)data.byte_at(at+4);
+            minute=(long long)data.byte_at(at+5);
+            second=(long long)data.byte_at(at+6);
+        }
+        out.append(" ");out.append_owned(my_pad(hour,2));out.append(":");
+        out.append_owned(my_pad(minute,2));out.append(":");
+        out.append_owned(my_pad(second,2));
+        if length>=11 { out.append("."); out.append_owned(my_pad(
+                my_u32le(data.clone(),at+7),6));
+        }
+    }
+    return move out;
+}
+function my_time_text(data:String,at:long long, length:long long):String {
+    if length==0 {return String.from("00:00:00");}
+    let out=String();
+    if data.byte_at(at)==1 {out.append("-");}
+    let days=my_u32le(data.clone(),at+1);
+    let hours=days*24+(long long)data.byte_at(at+5);
+    out.append_owned(my_pad(hours,2));out.append(":");
+    out.append_owned(my_pad( (long long)data.byte_at(at+6),2));out.append(":");
+    out.append_owned(my_pad( (long long)data.byte_at(at+7),2));
+    if length>=12 { out.append("."); out.append_owned(my_pad(
+            my_u32le(data.clone(),at+8),6));
+    }
+    return move out;
+}
+// ---- client ----
+class MySqlClient { public let conn:DbConn; public let seq:long long;
+    public let broken:bool;public let closed:bool;public let use_tls:bool;
+    public let server_version:String;public let connection_id:long long;
+    public let auth_plugin:String;public let caps:long long;
+    public let status:long long;public let last_error:String;
+    public let last_error_code:long long;public let last_sqlstate:String;
+    public constructor(conn:DbConn) { self.conn=move conn; self.seq=0;
+        self.broken=false;self.closed=false;self.use_tls=false;
+        self.server_version=String();self.connection_id=0;self.auth_plugin=String();
+        self.caps=0;self.status=0;self.last_error=String();self.last_error_code=0;
+        self.last_sqlstate=String();
+    }
+    public function write_packet( payload:String):Result<long long,int> {
+        let offset:long long=0;
+        while true { let remaining=payload.length()-offset; let chunk=remaining;
+            if chunk>16777215 {chunk=16777215;}
+            let wire=String();
+            wire.append_byte((unsigned char)(chunk%256));
+            wire.append_byte( (unsigned char)(chunk/256%256));
+            wire.append_byte( (unsigned char)(chunk/65536%256));
+            wire.append_byte((unsigned char)(self.seq%256));
+            wire.append_owned(payload.substring( offset,offset+chunk));
+            let sent=self.conn.sendall(move wire);
+            if sent.is_err() { self.broken=true; return move sent;
+            }
+            self.seq=(self.seq+1)%256;offset=offset+chunk;
+            if chunk<16777215 {break;}
+        }
+        return Result<long long,int>.ok(payload.length());
+    }
+    public function read_packet():Result<String,int> { let out=String();
+        while true { let head_r=self.conn.recv_exactly(4);
+            if head_r.is_err() { self.broken=true;
+                return Result<String,int>.err( head_r.unwrap_err());
+            }
+            let head=head_r.take();
+            let length=(long long)head.byte_at(0) +(long long)head.byte_at(1)*256
+                +(long long)head.byte_at(2)*65536;
+            if (long long)head.byte_at(3)!=self.seq { self.broken=true;
+                return Result<String,int>.err(1003);
+            }
+            self.seq=(self.seq+1)%256;
+            if out.length()+length>67108864 { self.broken=true;
+                return Result<String,int>.err(27);
+            }
+            if length>0 { let body_r=self.conn.recv_exactly(length);
+                if body_r.is_err() { self.broken=true;
+                    return Result<String,int>.err( body_r.unwrap_err());
+                }
+                out.append_owned(body_r.take());
+            }
+            if length<16777215 {break;}
+        }
+        return Result<String,int>.ok(move out);
+    }
+    public function command( payload:String):Result<long long,int> { self.seq=0;
+        return self.write_packet(move payload);
+    }
+    public function note_error(payload:String):long long { self.last_error.clear();
+        self.last_sqlstate.clear();self.last_error_code=0;
+        if payload.length()>=3 { self.last_error_code=my_u16le( payload.clone(),1);
+        }
+        let at:long long=3;
+        if payload.length()>=9 && payload.byte_at(3)==35 {
+            let state=payload.substring(4,9);
+            self.last_sqlstate.append_owned(move state);at=9;
+        }
+        if at<payload.length() { let message=payload.substring(
+                at,payload.length());
+            self.last_error.append_owned(move message);
+        }
+        if self.last_error.length()==0 { self.last_error.append("mysql error");
+        }
+        return self.last_error_code;
+    }
+    public function parse_ok( payload:String):Result<MySqlRows,int> {
+        let rows=MySqlRows();
+        let affected=my_read_lenenc(payload.clone(),1);
+        if !affected.ok { return Result<MySqlRows,int>.err(1003);
+        }
+        let insert=my_read_lenenc(payload.clone(), affected.next);
+        if !insert.ok { return Result<MySqlRows,int>.err(1003);
+        }
+        rows.affected=(long long)affected.value;
+        rows.insert_id=(long long)insert.value;let at=insert.next;
+        if at+4<=payload.length() { rows.status=my_u16le(payload.clone(),at);
+            rows.warnings=my_u16le(payload.clone(),at+2);
+            self.status=rows.status;
+        }
+        return Result<MySqlRows,int>.ok(move rows);
+    }
+    public function read_result( binary:bool):Result<MySqlRows,int> {
+        let rows=MySqlRows();
+        let first_r=self.read_packet();
+        if first_r.is_err() { return Result<MySqlRows,int>.err(
+                first_r.unwrap_err());
+        }
+        let first=first_r.take();
+        if first.length()==0 { self.broken=true;
+            return Result<MySqlRows,int>.err(1003);
+        }
+        let head=first.byte_at(0);
+        if head==255 { self.note_error(first.clone()); rows.error.clear();
+            rows.error.append_owned(self.last_error.clone());
+            rows.error_code=self.last_error_code;rows.sqlstate.clear();
+            rows.sqlstate.append_owned( self.last_sqlstate.clone());
+            return Result<MySqlRows,int>.err(1004);
+        }
+        if head==0 { let ok_rows=self.parse_ok(first.clone());
+            if ok_rows.is_err() {self.broken=true;}
+            return move ok_rows;
+        }
+        if head==251 { self.broken=true; self.last_error.clear();
+            self.last_error.append( "LOAD DATA LOCAL INFILE not supported");
+            return Result<MySqlRows,int>.err(1008);
+        }
+        let count_head=my_read_lenenc(first.clone(),0);
+        if !count_head.ok || count_head.is_null || count_head.value>4096 {
+            self.broken=true;return Result<MySqlRows,int>.err(1003);
+        }
+        let count=(long long)count_head.value;
+        for i in range(0,count) { let def_r=self.read_packet();
+            if def_r.is_err() { return Result<MySqlRows,int>.err(
+                    def_r.unwrap_err());
+            }
+            let def=def_r.take();
+            if def.length()>0 && def.byte_at(0)==255 { self.note_error(def.clone());
+                return Result<MySqlRows,int>.err(1004);
+            }
+            let column=mysql_parse_column(def.clone());
+            if !column.ok { self.broken=true;
+                return Result<MySqlRows,int>.err(1003);
+            }
+            rows.columns.push(column.name.to_string());
+            rows.col_types.push(column.type_code);rows.col_flags.push(column.flags);
+        }
+        let eof=self.read_eof();
+        if eof.is_err() {return Result<MySqlRows,int>.err(eof.unwrap_err());}
+        while true { let row_r=self.read_packet(); if row_r.is_err() {return Result<MySqlRows,int>.err( row_r.unwrap_err());}
+            let row=row_r.take();
+            if row.length()>0 && row.byte_at(0)==255 { self.note_error(row.clone());
+                return Result<MySqlRows,int>.err(1004);
+            }
+            if row.length()<9 && row.length()>0 && row.byte_at(0)==254 {
+                if row.length()>=5 { rows.warnings=my_u16le(row.clone(),1);
+                    rows.status=my_u16le(row.clone(),3);self.status=rows.status;
+                }
+                if rows.status/8%2==1 { self.broken=true; self.last_error.clear();
+                    self.last_error.append( "multi-result sets not supported");
+                    return Result<MySqlRows,int>.err(1008);
+                }
+                return Result<MySqlRows,int>.ok(move rows);
+            }
+            let decoded=false;
+            if binary { decoded=rows.decode_binary_row(row.clone());
+            }else { decoded=rows.decode_text_row(row.clone());
+            }
+            if !decoded { self.broken=true; return Result<MySqlRows,int>.err(1003);
+            }
+        }
+        return Result<MySqlRows,int>.err(5);
+    }
+    public function query(sql:string):Result<MySqlRows,int> { let payload=String();
+        payload.append_byte(3);    // COM_QUERY
+        payload.append(sql);let sent=self.command(move payload);
+        if sent.is_err() { return Result<MySqlRows,int>.err( sent.unwrap_err());
+        }
+        return self.read_result(false);
+    }
+    public function execute(sql:string):Result<long long,int> {
+        let rows_r=self.query(sql);
+        if rows_r.is_err() { return Result<long long,int>.err( rows_r.unwrap_err());
+        }
+        let rows=rows_r.take();
+        return Result<long long,int>.ok(rows.affected);
+    }
+    public function simple_command( code:unsigned char,
+            argument:string):Result<long long,int> {
+        let payload=String();
+        payload.append_byte(code);payload.append(argument);
+        let sent=self.command(move payload);
+        if sent.is_err() {return move sent;}
+        let reply_r=self.read_packet();
+        if reply_r.is_err() { return Result<long long,int>.err(
+                reply_r.unwrap_err());
+        }
+        let reply=reply_r.take();
+        if reply.length()>0 && reply.byte_at(0)==255 {
+            self.note_error(reply.clone());
+            return Result<long long,int>.err(1004);
+        }
+        if reply.length()==0 || reply.byte_at(0)!=0 { self.broken=true;
+            return Result<long long,int>.err(1003);
+        }
+        let ok_rows=self.parse_ok(reply.clone());
+        if ok_rows.is_err() { self.broken=true;
+            return Result<long long,int>.err(1003);
+        }
+        let rows=ok_rows.take();
+        return Result<long long,int>.ok(rows.affected);
+    }
+    public function ping():Result<long long,int> {
+        return self.simple_command(14,"");
+    }
+    public function use_db(database:string):Result<long long,int> {
+        return self.simple_command(2,database);
+    }
+    public function begin():Result<long long,int> { return self.execute("BEGIN");
+    }
+    public function commit():Result<long long,int> { return self.execute("COMMIT");
+    }
+    public function rollback():Result<long long,int> {
+        return self.execute("ROLLBACK");
+    }
+    public function prepare( sql:string):Result<MySqlStmt,int> {
+        let payload=String();
+        payload.append_byte(22);   // COM_STMT_PREPARE
+        payload.append(sql);let sent=self.command(move payload);
+        if sent.is_err() { return Result<MySqlStmt,int>.err( sent.unwrap_err());
+        }
+        let first_r=self.read_packet();
+        if first_r.is_err() { return Result<MySqlStmt,int>.err(
+                first_r.unwrap_err());
+        }
+        let first=first_r.take();
+        if first.length()>0 && first.byte_at(0)==255 {
+            self.note_error(first.clone());
+            return Result<MySqlStmt,int>.err(1004);
+        }
+        if first.length()<12 || first.byte_at(0)!=0 { self.broken=true;
+            return Result<MySqlStmt,int>.err(1003);
+        }
+        let stmt=MySqlStmt( my_u32le(first.clone(),1),
+            my_u16le(first.clone(),7), my_u16le(first.clone(),5),
+            my_u16le(first.clone(),10));
+        if stmt.num_params>0 { let drained=self.drain_definitions( stmt.num_params);
+            if drained.is_err() { return Result<MySqlStmt,int>.err(
+                    drained.unwrap_err());
+            }
+        }
+        if stmt.num_columns>0 { let drained=self.drain_definitions(
+                stmt.num_columns);
+            if drained.is_err() { return Result<MySqlStmt,int>.err(
+                    drained.unwrap_err());
+            }
+        }
+        return Result<MySqlStmt,int>.ok(move stmt);
+    }
+    public function drain_definitions( count:long long):Result<long long,int> {
+        for i in range(0,count) { let def_r=self.read_packet();
+            if def_r.is_err() {return Result<long long,int>.err(
+                def_r.unwrap_err());}
+            let def=def_r.take();
+            if def.length()>0 && def.byte_at(0)==255 { self.note_error(def.clone());
+                return Result<long long,int>.err(1004);
+            }
+            let column=mysql_parse_column(def.clone());
+            if !column.ok { self.broken=true;
+                return Result<long long,int>.err(1003);
+            }
+        }
+        return self.read_eof();
+    }
+    public function execute_stmt(stmt:MySqlStmt,
+            params:Vector<MySqlParam>):Result<MySqlRows,int> {
+        if params.length()!=stmt.num_params { return Result<MySqlRows,int>.err(22);
+        }
+        let payload=mysql_stmt_execute_payload(stmt.id, move params);
+        let sent=self.command(move payload);
+        if sent.is_err() { return Result<MySqlRows,int>.err( sent.unwrap_err());
+        }
+        return self.read_result(true);
+    }
+    public function query_params(sql:string,
+            params:Vector<MySqlParam>):Result<MySqlRows,int> {
+        let stmt_r=self.prepare(sql);
+        if stmt_r.is_err() { return Result<MySqlRows,int>.err( stmt_r.unwrap_err());
+        }
+        let stmt=stmt_r.take();
+        let rows=self.execute_stmt(stmt,move params);
+        self.close_stmt(stmt);return move rows;
+    }
+    public function close_stmt(stmt:MySqlStmt):void {
+        if self.broken || self.closed {return;}
+        let payload=String();
+        payload.append_byte(25);   // COM_STMT_CLOSE
+        payload.append_owned(my_put_u32le(stmt.id));
+        let _sent=self.command(move payload);
+    }
+    public function reset_stmt( stmt:MySqlStmt):Result<long long,int> {
+        let payload=String();
+        payload.append_byte(26);   // COM_STMT_RESET
+        payload.append_owned(my_put_u32le(stmt.id));
+        let sent=self.command(move payload);
+        if sent.is_err() {return move sent;}
+        let reply_r=self.read_packet();
+        if reply_r.is_err() { return Result<long long,int>.err(
+                reply_r.unwrap_err());
+        }
+        let reply=reply_r.take();
+        if reply.length()>0 && reply.byte_at(0)==255 {
+            self.note_error(reply.clone());
+            return Result<long long,int>.err(1004);
+        }
+        if reply.length()==0 || reply.byte_at(0)!=0 { self.broken=true;
+            return Result<long long,int>.err(1003);
+        }
+        return Result<long long,int>.ok(0);
+    }
+    // EOF packet terminating column definitions (classic
+    // EOF; CLIENT_DEPRECATE_EOF is not requested).
+    public function read_eof():Result<long long,int> {
+        let eof_r=self.read_packet();
+        if eof_r.is_err() {return Result<long long,int>.err(eof_r.unwrap_err());}
+        let eof=eof_r.take();
+        if eof.length()>0 && eof.byte_at(0)==255 { self.note_error(eof.clone());
+            return Result<long long,int>.err(1004);
+        }
+        if eof.length()>=9 || eof.length()==0 || eof.byte_at(0)!=254 {
+            self.broken=true;return Result<long long,int>.err(1003);
+        }
+        return Result<long long,int>.ok(0);
+    }
+    public function auth_switch(reply:String,
+            password:string):Result<long long,int> {
+        // AuthSwitchRequest: plugin NUL salt
+        let plugin=db_cstring(reply.clone(),1);
+        let salt_at=1+plugin.length()+1;
+        let raw_salt=reply.substring(salt_at,reply.length());
+        let salt=my_strip_nul(raw_salt.clone());
+        let token_r=mysql_auth_token(plugin.clone(),password,salt.clone());
+        if token_r.is_err() { self.broken=true;
+            return Result<long long,int>.err(token_r.unwrap_err());
+        }
+        self.auth_plugin.clear();self.auth_plugin.append_owned(plugin.clone());
+        return self.write_packet(token_r.take());
+    }
+    public function auth_loop( password:string):Result<long long,int> {
+        for round in range(0,8) { let reply_r=self.read_packet();
+            if reply_r.is_err() { return Result<long long,int>.err(
+                    reply_r.unwrap_err());
+            }
+            let reply=reply_r.take();
+            if reply.length()==0 { self.broken=true;
+                return Result<long long,int>.err(1003);
+            }
+            let head=reply.byte_at(0);
+            if head==0 { let ok_rows=self.parse_ok(reply.clone());
+                if ok_rows.is_err() { self.broken=true;
+                    return Result<long long,int>.err(1003);
+                }
+                return Result<long long,int>.ok(0);
+            }
+            if head==255 { self.note_error(reply.clone());
+                return Result<long long,int>.err(1004);
+            }
+            if head==254 { let sent=self.auth_switch(reply.clone(),password);
+                if sent.is_err() {return move sent;}
+                continue;
+            }
+            if head==1 && self.auth_plugin.equals_text( "caching_sha2_password") {
+                if reply.length()<2 { self.broken=true;
+                    return Result<long long,int>.err(1003);
+                }
+                let next=reply.byte_at(1);
+                if next==3 {continue;}
+                if next==4 { if self.use_tls { let clear=String.from(password);
+                        clear.append_byte(0);
+                        let sent=self.write_packet( move clear);
+                        if sent.is_err() {return move sent;}
+                        continue;
+                    }
+                    self.broken=true;self.last_error.clear();
+                    self.last_error.append("caching_sha2_password full auth needs RSA public-key encryption (not implemented) or TLS");
+                    return Result<long long,int>.err(1007);
+                }
+                self.broken=true;return Result<long long,int>.err(1003);
+            }
+            self.broken=true;self.last_error.clear();
+            self.last_error.append( "unsupported auth exchange");
+            return Result<long long,int>.err(1005);
+        }
+        self.broken=true;return Result<long long,int>.err(1003);
+    }
+    // SSL request packet (first 32 bytes of the handshake
+    // response), then wrap the socket; the full response
+    // follows over TLS with the next sequence number.
+    public function upgrade_tls(host:string,
+            response:String):Result<long long,int> {
+        let ssl_request=response.substring(0,32);
+        let sent=self.write_packet(ssl_request.clone());
+        if sent.is_err() {return move sent;}
+        let sock=self.conn.take_plain();
+        if sock.is_none() {return Result<long long,int>.err(5);}
+        let context_r=ssl_create_default_context();
+        if context_r.is_err() {
+            return Result<long long,int>.err(context_r.unwrap_err());
+        }
+        let context=context_r.take();
+        let wrapped_r=context.wrap_socket(sock.take(),host);
+        if wrapped_r.is_err() {
+            return Result<long long,int>.err(wrapped_r.unwrap_err());
+        }
+        self.conn.tls.replace(wrapped_r.take());
+        return Result<long long,int>.ok(0);
+    }
+    public function close():void { if self.closed {return;} self.closed=true;
+        if !self.broken { let payload=String(); payload.append_byte(1);  // COM_QUIT
+            let _sent=self.command(move payload);
+        }
+        self.conn.close();
+    }
+}
+function my_consume_client(client:MySqlClient):void {
+}
+
+// ---- connect + pool ----
+function my_connect_impl(host:string,port:long long,
+        user:string,password:string,database:string, timeout_ms:long long,
+        use_tls:bool):Result<MySqlClient,int> {
+    let conn_r=db_connect(host,port,timeout_ms);
+    if conn_r.is_err() { return Result<MySqlClient,int>.err( conn_r.unwrap_err());
+    }
+    let client=MySqlClient(conn_r.take());
+    client.use_tls=use_tls;let hs_packet_r=client.read_packet();
+    if hs_packet_r.is_err() { return Result<MySqlClient,int>.err(
+            hs_packet_r.unwrap_err());
+    }
+    let hs_packet=hs_packet_r.take();
+    if hs_packet.length()>0 && hs_packet.byte_at(0)==255 {
+        client.note_error(hs_packet.clone());
+        return Result<MySqlClient,int>.err(1004);
+    }
+    let hs_r=mysql_parse_handshake(hs_packet.clone());
+    if hs_r.is_err() { return Result<MySqlClient,int>.err(hs_r.unwrap_err());
+    }
+    let hs=hs_r.take();
+    client.server_version.clear();
+    client.server_version.append_owned( hs.server_version.clone());
+    client.connection_id=hs.connection_id;client.auth_plugin.clear();
+    client.auth_plugin.append_owned(hs.auth_plugin.clone());
+    client.status=hs.status;
+    // CLIENT_PROTOCOL_41 + CLIENT_SECURE_CONNECTION are
+    // required; everything else is intersected.
+    if hs.caps/512%2==0 || hs.caps/32768%2==0 {return Result<MySqlClient,int>.err(1003);}
+    let caps=mysql_client_caps(len(database)>0,use_tls);
+    caps=caps & hs.caps;
+    if use_tls && caps/2048%2==0 { client.last_error.clear();
+        client.last_error.append( "server does not offer CLIENT_SSL");
+        return Result<MySqlClient,int>.err(1006);
+    }
+    client.caps=caps;
+    let token_r=mysql_auth_token(hs.auth_plugin.clone(), password,hs.salt.clone());
+    if token_r.is_err() { return Result<MySqlClient,int>.err( token_r.unwrap_err());
+    }
+    let response=mysql_handshake_response(caps,user,
+        token_r.take(),database,hs.auth_plugin.clone());
+    if use_tls { let upgraded=client.upgrade_tls(host,response.clone());
+        if upgraded.is_err() {return Result<MySqlClient,int>.err(upgraded.unwrap_err());}
+    }
+    let sent=client.write_packet(response.clone());
+    if sent.is_err() { return Result<MySqlClient,int>.err( sent.unwrap_err());
+    }
+    let authed=client.auth_loop(password);
+    if authed.is_err() { return Result<MySqlClient,int>.err( authed.unwrap_err());
+    }
+    return Result<MySqlClient,int>.ok(move client);
+}
+function mysql_connect(host:string,port:long long,
+        user:string,password:string,database:string,
+        timeout_ms:long long):Result<MySqlClient,int> {
+    return my_connect_impl(host,port,user,password,database, timeout_ms,false);
+}
+function mysql_connect_tls(host:string,port:long long,
+        user:string,password:string,database:string,
+        timeout_ms:long long):Result<MySqlClient,int> {
+    return my_connect_impl(host,port,user,password,database, timeout_ms,true);
+}
+// Connection pool: checkout/checkin by move (PgPool shape).
+// Checkout pings an idle client and reconnects once if the
+// ping fails (server restart, wait_timeout kill); checkin
+// discards broken/closed clients. Queries are never retried
+// automatically: a failed query may already have applied.
+class MySqlPool { public let idle:Vector<MySqlClient>; public let host:String;
+    public let port:long long;public let user:String;public let password:String;
+    public let database:String;public let max_size:long long;
+    public let created:long long;public let use_tls:bool;
+    public let timeout_ms:long long;
+    public constructor(host:string,port:long long, user:string,password:string,
+                       database:string,max_size:long long) {
+        self.idle=Vector<MySqlClient>();self.host=String.from(host);self.port=port;
+        self.user=String.from(user);self.password=String.from(password);
+        self.database=String.from(database);self.max_size=max_size;self.created=0;
+        self.use_tls=false;self.timeout_ms=10000;
+    }
+    public function checkout():Result<MySqlClient,int> {
+        if self.idle.length()>0 { let client=self.idle.pop();
+            let pong=client.ping();
+            if pong.is_ok() { return Result<MySqlClient,int>.ok( move client);
+            }
+            client.close();self.created=self.created-1;
+            my_consume_client(move client);
+        }
+        if self.created>=self.max_size { return Result<MySqlClient,int>.err(11);
+        }
+        let client=my_connect_impl( self.host.to_string(),self.port,
+            self.user.to_string(),self.password.to_string(),
+            self.database.to_string(),self.timeout_ms, self.use_tls);
+        if client.is_ok() {self.created=self.created+1;}
+        return move client;
+    }
+    public function checkin(client:MySqlClient):void {
+        if client.broken || client.closed { client.close();
+            self.created=self.created-1;my_consume_client(move client);return;
+        }
+        if self.idle.length()<self.max_size { self.idle.push(move client);
+        }else { client.close(); self.created=self.created-1;
+            my_consume_client(move client);
+        }
+    }
+}

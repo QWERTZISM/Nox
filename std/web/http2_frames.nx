@@ -1,0 +1,624 @@
+// SPDX-License-Identifier: MIT
+// HTTP/2 frame processing (0.85 split): pump_once and the
+// per-frame handlers (SETTINGS/PING/GOAWAY/RST/WINDOW_UPDATE/
+// DATA/HEADERS/CONTINUATION), header-block completion.
+// Layer 2 of 3: extends H2ConnectionCore; flush_all/
+// flush_stream remain abstract for http2_client.nx.
+import "http2_connection.nx";
+
+abstract class H2ConnectionFrames extends H2ConnectionCore {
+    protected constructor(sock:PySocket,is_server:bool) {
+        super(move sock,is_server);
+    }
+    public override function pump_once():Result<long long,int> {
+        while self.recv_buf.length()<9 {
+            let filled=self.fill();
+            if filled.is_err() {return move filled;}
+            if filled.unwrap()==0 {
+                if self.recv_buf.length()==0 {
+                    return Result<long long,int>.ok(0);
+                }
+                return Result<long long,int>.err(2004);
+            }
+        }
+        let header=self.recv_buf.substring(0,9);
+        let payload_len=(long long)header.byte_at(0)*65536
+            +(long long)header.byte_at(1)*256
+            +(long long)header.byte_at(2);
+        let frame_type=(long long)header.byte_at(3);
+        let flags=(long long)header.byte_at(4);
+        let stream_id=h2_u32be(header.clone(),5)%2147483648;
+        if payload_len>self.local_max_frame_size {
+            let _ignored=self.send_goaway(6,"frame too large");
+            self.closed=true;
+            return Result<long long,int>.err(2006);
+        }
+        while self.recv_buf.length()<9+payload_len {
+            let filled=self.fill();
+            if filled.is_err() {return move filled;}
+            if filled.unwrap()==0 {
+                return Result<long long,int>.err(2004);
+            }
+        }
+        let frame=self.take_buffered(9+payload_len);
+        let payload=frame.substring(9,frame.length());
+        return self.process_frame(frame_type,flags,stream_id,
+                                  move payload);
+    }
+    protected function protocol_error(code:long long,
+                                    debug:string)
+            :Result<long long,int> {
+        let _ignored=self.send_goaway(code,debug);
+        self.closed=true;
+        if code==9 {
+            return Result<long long,int>.err(2002);
+        }
+        if code==3 {
+            return Result<long long,int>.err(2003);
+        }
+        return Result<long long,int>.err(2001);
+    }
+    protected function process_frame(frame_type:long long,
+                                   flags:long long,
+                                   stream_id:long long,
+                                   payload:String)
+            :Result<long long,int> {
+        if self.frag_stream>=0 && frame_type!=9 {
+            return self.protocol_error(1,
+                "expected CONTINUATION");
+        }
+        if !self.settings_received && frame_type!=4 {
+            return self.protocol_error(1,
+                "first frame must be SETTINGS");
+        }
+        if frame_type==4 {
+            return self.on_settings(flags,stream_id,
+                                    move payload);
+        }
+        if frame_type==6 {
+            return self.on_ping(flags,stream_id,move payload);
+        }
+        if frame_type==7 {
+            return self.on_goaway(stream_id,move payload);
+        }
+        if frame_type==8 {
+            return self.on_window_update(stream_id,
+                                         move payload);
+        }
+        if frame_type==3 {
+            return self.on_rst(stream_id,move payload);
+        }
+        if frame_type==2 {
+            if payload.length()!=5 {
+                return self.protocol_error(6,"PRIORITY size");
+            }
+            return Result<long long,int>.ok(1);
+        }
+        if frame_type==5 {
+            return self.protocol_error(1,
+                "server push disabled");
+        }
+        if frame_type==0 {
+            return self.on_data(flags,stream_id,move payload);
+        }
+        if frame_type==1 {
+            return self.on_headers(flags,stream_id,
+                                   move payload);
+        }
+        if frame_type==9 {
+            return self.on_continuation(flags,stream_id,
+                                        move payload);
+        }
+        // Unknown frame types are ignored (RFC 9113 4.1).
+        return Result<long long,int>.ok(1);
+    }
+    protected function on_settings(flags:long long,
+                                 stream_id:long long,
+                                 payload:String)
+            :Result<long long,int> {
+        if stream_id!=0 {
+            return self.protocol_error(1,"SETTINGS stream");
+        }
+        if flags%2==1 {
+            if payload.length()!=0 {
+                return self.protocol_error(6,"SETTINGS ACK");
+            }
+            self.settings_acked=true;
+            return Result<long long,int>.ok(1);
+        }
+        if payload.length()%6!=0 {
+            return self.protocol_error(6,"SETTINGS size");
+        }
+        let at:long long=0;
+        while at<payload.length() {
+            let ident=(long long)payload.byte_at(at)*256
+                +(long long)payload.byte_at(at+1);
+            let value=h2_u32be(payload.clone(),at+2);
+            at=at+6;
+            if ident==1 {
+                let capacity=value;
+                if capacity>1048576 {capacity=1048576;}
+                self.encoder.set_capacity(capacity);
+            }else {
+                if ident==2 {
+                    if value!=0 && value!=1 {
+                        return self.protocol_error(
+                            1,"ENABLE_PUSH value");
+                    }
+                }else {
+                    if ident==3 {
+                        self.peer_max_concurrent=value;
+                    }else {
+                        if ident==4 {
+                            if value>2147483647 {
+                                return self.protocol_error(
+                                    3,"initial window");
+                            }
+                            self.adjust_send_windows(value);
+                        }else {
+                            if ident==5 {
+                                if value<16384
+                                        || value>16777215 {
+                                    return self.protocol_error(
+                                        1,"max frame size");
+                                }
+                                self.peer_max_frame_size=value;
+                            }else {
+                                if ident==6 {
+                                    self.peer_max_header_list=
+                                        value;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.settings_received=true;
+        let ack=self.send_frame(4,1,0,String());
+        if ack.is_err() {return move ack;}
+        return Result<long long,int>.ok(1);
+    }
+    protected function adjust_send_windows(new_initial:long long)
+            :void {
+        let delta=new_initial-self.peer_initial_window;
+        self.peer_initial_window=new_initial;
+        if delta==0 {return;}
+        for i in range(0,self.streams.length()) {
+            let stream=self.streams.remove(i);
+            if stream.state==1 || stream.state==2 {
+                stream.send_window=stream.send_window+delta;
+            }
+            self.streams.insert(i,move stream);
+        }
+    }
+    protected function on_ping(flags:long long,
+                             stream_id:long long,
+                             payload:String)
+            :Result<long long,int> {
+        if stream_id!=0 {
+            return self.protocol_error(1,"PING stream");
+        }
+        if payload.length()!=8 {
+            return self.protocol_error(6,"PING size");
+        }
+        if flags%2==1 {
+            self.ping_acked=true;
+            self.ping_ack_data.clear();
+            self.ping_ack_data.append_owned(move payload);
+            return Result<long long,int>.ok(1);
+        }
+        let ack=self.send_frame(6,1,0,move payload);
+        if ack.is_err() {return move ack;}
+        return Result<long long,int>.ok(1);
+    }
+    protected function on_goaway(stream_id:long long,
+                               payload:String)
+            :Result<long long,int> {
+        if stream_id!=0 || payload.length()<8 {
+            return self.protocol_error(1,"GOAWAY shape");
+        }
+        self.goaway_received=true;
+        self.goaway_last_stream=
+            h2_u32be(payload.clone(),0)%2147483648;
+        self.goaway_code=h2_u32be(move payload,4);
+        return Result<long long,int>.ok(1);
+    }
+    protected function on_rst(stream_id:long long,
+                            payload:String)
+            :Result<long long,int> {
+        if stream_id==0 || payload.length()!=4 {
+            return self.protocol_error(1,"RST shape");
+        }
+        let code=h2_u32be(move payload,0);
+        let index=self.find_index(stream_id);
+        if index<0 {
+            let peer_parity=self.is_server
+                && stream_id%2==1
+                || !self.is_server && stream_id%2==0;
+            if peer_parity
+                    && stream_id>self.highest_peer_stream {
+                return self.protocol_error(1,"RST on idle");
+            }
+            return Result<long long,int>.ok(1);
+        }
+        let stream=self.streams.remove(index);
+        stream.state=4;
+        stream.pending.clear();
+        stream.pending_end=false;
+        stream.has_pending_trailers=false;
+        self.streams.insert(index,move stream);
+        self.rst_ids.push(stream_id);
+        self.rst_codes.push(code);
+        return Result<long long,int>.ok(1);
+    }
+    protected function on_window_update(stream_id:long long,
+                                      payload:String)
+            :Result<long long,int> {
+        if payload.length()!=4 {
+            return self.protocol_error(6,"WINDOW_UPDATE size");
+        }
+        let increment=h2_u32be(move payload,0)%2147483648;
+        if increment==0 {
+            if stream_id==0 {
+                return self.protocol_error(
+                    1,"WINDOW_UPDATE 0");
+            }
+            let _ignored=self.send_rst(stream_id,1);
+            return Result<long long,int>.ok(1);
+        }
+        if stream_id==0 {
+            if self.conn_send_window+increment>2147483647 {
+                return self.protocol_error(
+                    3,"connection window overflow");
+            }
+            self.conn_send_window=
+                self.conn_send_window+increment;
+            return self.flush_all();
+        }
+        let index=self.find_index(stream_id);
+        if index<0 {
+            return Result<long long,int>.ok(1);
+        }
+        let stream=self.streams.remove(index);
+        if stream.send_window+increment>2147483647 {
+            stream.state=4;
+            stream.pending.clear();
+            self.streams.insert(index,move stream);
+            let _ignored=self.send_rst(stream_id,3);
+            return Result<long long,int>.ok(1);
+        }
+        stream.send_window=stream.send_window+increment;
+        self.streams.insert(index,move stream);
+        return self.flush_stream(stream_id);
+    }
+    protected function peer_stream_id(stream_id:long long):bool {
+        if self.is_server {return stream_id%2==1;}
+        return stream_id%2==0;
+    }
+    protected function on_data(flags:long long,
+                             stream_id:long long,
+                             payload:String)
+            :Result<long long,int> {
+        if stream_id==0 {
+            return self.protocol_error(1,"DATA stream 0");
+        }
+        let index=self.find_index(stream_id);
+        if index<0 {
+            return self.protocol_error(1,"DATA on idle");
+        }
+        let stream=self.streams.remove(index);
+        if stream.state==4 || stream.state==2 {
+            self.streams.insert(index,move stream);
+            let _ignored=self.send_rst(stream_id,5);
+            return Result<long long,int>.ok(1);
+        }
+        if !stream.headers_received {
+            self.streams.insert(index,move stream);
+            return self.protocol_error(1,
+                "DATA before HEADERS");
+        }
+        // Flow control counts the whole payload incl. padding.
+        let flow_len=payload.length();
+        self.conn_recv_window=self.conn_recv_window-flow_len;
+        stream.recv_window=stream.recv_window-flow_len;
+        if self.conn_recv_window<0 || stream.recv_window<0 {
+            self.streams.insert(index,move stream);
+            return self.protocol_error(3,"flow window");
+        }
+        let data_start:long long=0;
+        let data_end=payload.length();
+        if flags%8>=4 {
+            // PADDED (0x8 is bit 3; flags%16>=8). Handled
+            // below with the exact bit test.
+            data_start=data_start;
+        }
+        if flags/8%2==1 {
+            if payload.length()<1 {
+                self.streams.insert(index,move stream);
+                return self.protocol_error(1,"DATA padding");
+            }
+            let pad=(long long)payload.byte_at(0);
+            data_start=1;
+            data_end=payload.length()-pad;
+            if data_end<data_start {
+                self.streams.insert(index,move stream);
+                return self.protocol_error(1,"DATA padding");
+            }
+        }
+        let chunk=payload.substring(data_start,data_end);
+        stream.body.append_owned(move chunk);
+        let end_stream=flags%2==1;
+        if stream.body.length()>self.max_body_bytes {
+            stream.state=4;
+            self.streams.insert(index,move stream);
+            let _ignored=self.send_rst(stream_id,11);
+            return Result<long long,int>.ok(1);
+        }
+        if stream.content_length>=0
+                && stream.body.length()>stream.content_length {
+            stream.state=4;
+            self.streams.insert(index,move stream);
+            let _ignored=self.send_rst(stream_id,1);
+            return Result<long long,int>.ok(1);
+        }
+        let recv_window=stream.recv_window;
+        self.streams.insert(index,move stream);
+        if end_stream {
+            return self.finish_stream(stream_id);
+        }
+        if self.auto_replenish {
+            return self.replenish(stream_id,recv_window);
+        }
+        return Result<long long,int>.ok(1);
+    }
+    protected function replenish(stream_id:long long,
+                               stream_window:long long)
+            :Result<long long,int> {
+        if stream_window<self.local_initial_window/2 {
+            let increment=self.local_initial_window
+                -stream_window;
+            if increment>0 {
+                let sent=self.send_window_update(
+                    stream_id,increment);
+                if sent.is_err() {return move sent;}
+            }
+        }
+        if self.conn_recv_window<32768 {
+            let increment=65535-self.conn_recv_window;
+            if increment>0 {
+                let sent=self.send_window_update(0,increment);
+                if sent.is_err() {return move sent;}
+            }
+        }
+        return Result<long long,int>.ok(1);
+    }
+    // Peer END_STREAM: validate content-length, queue the
+    // completed stream for the caller, transition state.
+    protected function finish_stream(stream_id:long long)
+            :Result<long long,int> {
+        let index=self.find_index(stream_id);
+        if index<0 {
+            return self.protocol_error(1,"finish unknown");
+        }
+        let stream=self.streams.remove(index);
+        stream.recv_end=true;
+        if stream.state==1 {stream.state=2;}
+        else {
+            if stream.state==3 {stream.state=4;}
+        }
+        let status=stream.status();
+        let length_ok=true;
+        if stream.content_length>=0
+                && status!=204 && status!=304
+                && !(status>=100 && status<200)
+                && stream.body.length()
+                    !=stream.content_length {
+            length_ok=false;
+        }
+        if !length_ok {
+            stream.state=4;
+            self.streams.insert(index,move stream);
+            let _ignored=self.send_rst(stream_id,1);
+            self.rst_ids.push(stream_id);
+            self.rst_codes.push(1);
+            return Result<long long,int>.ok(1);
+        }
+        let done=stream.clone();
+        self.streams.insert(index,move stream);
+        self.completed.push(move done);
+        self.prune_closed();
+        if self.auto_replenish && self.conn_recv_window<32768 {
+            let increment=65535-self.conn_recv_window;
+            if increment>0 {
+                let sent=self.send_window_update(0,increment);
+                if sent.is_err() {return move sent;}
+            }
+        }
+        return Result<long long,int>.ok(1);
+    }
+    protected function on_headers(flags:long long,
+                                stream_id:long long,
+                                payload:String)
+            :Result<long long,int> {
+        if stream_id==0 {
+            return self.protocol_error(1,"HEADERS stream 0");
+        }
+        let end_stream=flags%2==1;
+        let end_headers=flags/4%2==1;
+        let padded=flags/8%2==1;
+        let priority=flags/32%2==1;
+        let start:long long=0;
+        let end=payload.length();
+        if padded {
+            if payload.length()<1 {
+                return self.protocol_error(1,
+                    "HEADERS padding");
+            }
+            let pad=(long long)payload.byte_at(0);
+            start=1;
+            end=payload.length()-pad;
+            if end<start {
+                return self.protocol_error(1,
+                    "HEADERS padding");
+            }
+        }
+        if priority {
+            if end-start<5 {
+                return self.protocol_error(1,
+                    "HEADERS priority");
+            }
+            start=start+5;
+        }
+        let fragment=payload.substring(start,end);
+        if end_headers {
+            return self.complete_header_block(
+                stream_id,move fragment,end_stream);
+        }
+        self.frag_stream=stream_id;
+        self.frag_data.clear();
+        self.frag_data.append_owned(move fragment);
+        self.frag_end_stream=end_stream;
+        return Result<long long,int>.ok(1);
+    }
+    protected function on_continuation(flags:long long,
+                                     stream_id:long long,
+                                     payload:String)
+            :Result<long long,int> {
+        if self.frag_stream<0
+                || stream_id!=self.frag_stream {
+            return self.protocol_error(1,
+                "unexpected CONTINUATION");
+        }
+        self.frag_data.append_owned(move payload);
+        if self.frag_data.length()>1048576 {
+            return self.protocol_error(9,"header block size");
+        }
+        if flags/4%2==1 {
+            let block=self.frag_data.clone();
+            self.frag_data.clear();
+            let end_stream=self.frag_end_stream;
+            self.frag_stream=-1;
+            self.frag_end_stream=false;
+            return self.complete_header_block(
+                stream_id,move block,end_stream);
+        }
+        return Result<long long,int>.ok(1);
+    }
+    protected function complete_header_block(
+            stream_id:long long,block:String,
+            end_stream:bool):Result<long long,int> {
+        let decoded=self.decoder.decode(move block);
+        if decoded.is_err() {
+            return self.protocol_error(9,"HPACK decode");
+        }
+        let headers=decoded.take();
+        if headers.wire_size()>self.local_max_header_list {
+            let _ignored=self.send_rst(stream_id,11);
+            self.rst_ids.push(stream_id);
+            self.rst_codes.push(11);
+            return Result<long long,int>.ok(1);
+        }
+        let index=self.find_index(stream_id);
+        if index<0 {
+            // New peer-initiated stream (initial headers).
+            if !self.peer_stream_id(stream_id) {
+                return self.protocol_error(1,
+                    "stream id parity");
+            }
+            if stream_id<=self.highest_peer_stream {
+                let _ignored=self.send_rst(stream_id,5);
+                return Result<long long,int>.ok(1);
+            }
+            if self.goaway_sent {
+                let _ignored=self.send_rst(stream_id,7);
+                return Result<long long,int>.ok(1);
+            }
+            if self.local_max_concurrent>0
+                    && self.open_peer_streams()
+                        >=self.local_max_concurrent {
+                let _ignored=self.send_rst(stream_id,7);
+                self.rst_ids.push(stream_id);
+                self.rst_codes.push(7);
+                return Result<long long,int>.ok(1);
+            }
+            let kind:long long=1;
+            if self.is_server {kind=0;}
+            if h2_validate_headers(headers.clone(),kind)!=0 {
+                let _ignored=self.send_rst(stream_id,1);
+                self.rst_ids.push(stream_id);
+                self.rst_codes.push(1);
+                if stream_id>self.highest_peer_stream {
+                    self.highest_peer_stream=stream_id;
+                }
+                return Result<long long,int>.ok(1);
+            }
+            self.highest_peer_stream=stream_id;
+            let stream=H2Stream(stream_id,
+                                self.peer_initial_window,
+                                self.local_initial_window);
+            stream.headers.assign(headers.clone());
+            stream.headers_received=true;
+            let length_text=headers.get("content-length");
+            if length_text.length()>0 {
+                stream.content_length=
+                    h2_parse_uint(length_text.clone());
+            }
+            self.streams.push(move stream);
+            if end_stream {
+                return self.finish_stream(stream_id);
+            }
+            return Result<long long,int>.ok(1);
+        }
+        let stream=self.streams.remove(index);
+        if stream.state==4 || stream.state==2 {
+            self.streams.insert(index,move stream);
+            let _ignored=self.send_rst(stream_id,5);
+            return Result<long long,int>.ok(1);
+        }
+        if !stream.headers_received {
+            // We initiated this stream; these are the initial
+            // response headers.
+            let kind:long long=1;
+            if h2_validate_headers(headers.clone(),kind)!=0 {
+                stream.state=4;
+                self.streams.insert(index,move stream);
+                let _ignored=self.send_rst(stream_id,1);
+                self.rst_ids.push(stream_id);
+                self.rst_codes.push(1);
+                return Result<long long,int>.ok(1);
+            }
+            stream.headers.assign(headers.clone());
+            stream.headers_received=true;
+            let length_text=headers.get("content-length");
+            if length_text.length()>0 {
+                stream.content_length=
+                    h2_parse_uint(length_text.clone());
+            }
+            self.streams.insert(index,move stream);
+            if end_stream {
+                return self.finish_stream(stream_id);
+            }
+            return Result<long long,int>.ok(1);
+        }
+        // Trailers: must carry END_STREAM, no pseudo-headers.
+        if !end_stream {
+            self.streams.insert(index,move stream);
+            return self.protocol_error(1,
+                "trailers without END_STREAM");
+        }
+        if h2_validate_headers(headers.clone(),2)!=0 {
+            stream.state=4;
+            self.streams.insert(index,move stream);
+            let _ignored=self.send_rst(stream_id,1);
+            self.rst_ids.push(stream_id);
+            self.rst_codes.push(1);
+            return Result<long long,int>.ok(1);
+        }
+        stream.trailers.assign(headers.clone());
+        stream.trailers_received=true;
+        self.streams.insert(index,move stream);
+        return self.finish_stream(stream_id);
+    }
+    // ---- Sending ----
+}

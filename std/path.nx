@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: MIT
+import "string.nx";
+import "outcome.nx";
+
+// Path: the typed, lexical path-depth layer (item 13,
+// Blood path row; clean-room Nox design, Blood not
+// executed or copied). This is deliberately NOT a
+// second copy of the existing surface: std/fs.nx is
+// hosted file operations on legacy string, and
+// std/nx/pathlib.nx (PyPath) is the Python-named subset
+// mixing lexical helpers with filesystem calls. Path
+// here is pure lexical value semantics with no
+// filesystem access at all, following POSIX /
+// Python PurePosixPath component rules exactly where
+// they are sane, plus one labelled hardening:
+//
+//   * Components are split on '/', empty components and
+//     '.' components are dropped, '..' components are
+//     KEPT (parse does not resolve them), a trailing
+//     slash is dropped, '' and '.' parse to the empty
+//     relative path whose text is ".", '/' is the root,
+//     and exactly '//' keeps its POSIX
+//     implementation-defined double-slash root ('///'
+//     collapses to '/'), matching PurePosixPath.
+//   * normalize() resolves '.'/'..' lexically (no
+//     symlink or filesystem consultation, so it is not
+//     realpath). A relative path may keep leading '..'
+//     components ('a/../../b' -> '../b'); an ABSOLUTE
+//     path whose '..' would escape the root is an
+//     error (err 22), never a silent clamp to '/'
+//     the way posixpath.normpath does. That is the one
+//     deliberate divergence from the Python oracle,
+//     differential-tested as such.
+//   * file_name/stem/extension follow PurePosixPath
+//     name/stem/suffix: the extension is the text after
+//     the last '.' in the final component, but only
+//     when that dot is neither first nor last in the
+//     component ('.bashrc' and 'a.' have no extension,
+//     '..a' has stem '.' and extension 'a'). Unlike
+//     Python's empty-string convention, absence is
+//     Option none, so "no extension" cannot be confused
+//     with an empty one. extension() returns the text
+//     WITHOUT the dot.
+//   * with_extension accepts "md" or ".md" (and
+//     multi-dot "tar.gz", like with_suffix(".tar.gz"));
+//     "" removes the extension. It errors (22) when
+//     there is no file name (root, '.') or the new
+//     extension contains '/' or is just ".".
+//   * join: an absolute right side replaces the left
+//     (including its '//' root); otherwise components
+//     append. relative_to is component-wise and errors
+//     (22) when self is not under base, when one side
+//     is absolute and the other is not, or when the
+//     roots differ ('//' vs '/').
+//
+// Ownership: Path owns its canonical text (move-only
+// String); clone() copies. Parameters of Path type are
+// consumed (tree idiom): pass other.clone() to keep
+// the argument. The receiver of every query is only
+// read (const). Errors are must-use Result err 22
+// (EINVAL); this module performs no I/O, so no other
+// errno can occur.
+//
+// Remainder, labelled: POSIX only -- no Windows drive
+// letters, UNC roots or backslash separators (a
+// backslash is an ordinary component byte); no
+// expanduser/expandvars, no cwd/home resolution, no
+// canonicalize/realpath, no symlink resolution, no
+// filesystem metadata (exists/is_dir live in
+// std/nx/pathlib.nx and std/walk.nx); components are
+// raw bytes, so invalid UTF-8 in a name is preserved
+// but never validated or case-folded; no ordering
+// (compare components()/to_string() bytes if needed).
+// Unsafe/FFI: none (0 externs, 0 unsafe blocks).
+class Path {
+    private let text:String;
+    private let absolute:bool;
+    private let double_root:bool;
+    // Internal: use Path.parse / path_parse. `text` is
+    // the canonical component join ("" when there are
+    // no components); the root, if any, is carried by
+    // the two flags, never inside text.
+    public constructor(text:String,absolute:bool,
+            double_root:bool) {
+        self.text=move text;
+        self.absolute=absolute;
+        self.double_root=double_root;
+    }
+    public static function parse(text:string):Path {
+        let n=(long long)len(text);
+        let absolute=n>0 && text[0]==47;
+        // Exactly two leading slashes keep the POSIX
+        // double-slash root; three or more collapse.
+        let double_root=absolute && n>1 && text[1]==47
+            && (n==2 || text[2]!=47);
+        let joined=String();
+        let begin:long long=0;
+        for i in range(0,n+1) {
+            if i==n || text[i]==47 {
+                let part=substr(text,begin,i);
+                begin=i+1;
+                if len(part)==0 || part=="." {continue;}
+                if joined.length()>0 {joined.append("/");}
+                joined.append(part);
+            }
+        }
+        return Path(move joined,absolute,double_root);
+    }
+    public const function clone():Path {
+        return Path(self.text.clone(),self.absolute,
+            self.double_root);
+    }
+    // Canonical text: "." for the empty relative path,
+    // "/" or "//" for a bare root, otherwise the root
+    // prefix (if absolute) plus the component join.
+    public const function to_string():String {
+        if self.text.length()==0 {
+            if self.double_root {return String.from("//");}
+            if self.absolute {return String.from("/");}
+            return String.from(".");
+        }
+        let out=String();
+        if self.double_root {out.append("//");}
+        else {
+            if self.absolute {out.append("/");}
+        }
+        out.append_owned(self.text.clone());
+        return move out;
+    }
+    public const function is_absolute():bool {
+        return self.absolute;
+    }
+    public const function is_root():bool {
+        return self.absolute && self.text.length()==0;
+    }
+    // The empty relative path ("." / "").
+    public const function is_dot():bool {
+        return !self.absolute && self.text.length()==0;
+    }
+    public const function equals(other:Path):bool {
+        return self.absolute==other.absolute
+            && self.double_root==other.double_root
+            && self.text.equals_text(
+                other.text.to_string());
+    }
+    // Components in order, with the root ("/" or "//")
+    // as the first component of an absolute path,
+    // matching PurePosixPath.parts. The empty relative
+    // path has zero components.
+    public const function components():Vector<String> {
+        let out=Vector<String>();
+        if self.double_root {out.push(String.from("//"));}
+        else {
+            if self.absolute {out.push(String.from("/"));}
+        }
+        if self.text.length()>0 {
+            let parts=self.text.split_byte(47);
+            while parts.length()>0 {
+                out.push(parts.remove(0));
+            }
+        }
+        return move out;
+    }
+    // Component count excluding the root.
+    public const function depth():long long {
+        if self.text.length()==0 {return 0;}
+        let count:long long=1;
+        for i in range(0,self.text.length()) {
+            if self.text.byte_at(i)==47 {count=count+1;}
+        }
+        return count;
+    }
+    // Final component, or none for root / '.'.
+    // '..' is a real final component here.
+    public const function file_name():Option<String> {
+        if self.text.length()==0 {return none<String>();}
+        let slash:long long=-1;
+        for i in range(0,self.text.length()) {
+            if self.text.byte_at(i)==47 {slash=i;}
+        }
+        return some<String>(self.text.substring(
+            slash+1,self.text.length()));
+    }
+    // Index of the extension dot inside `name`, or -1
+    // when there is no extension (see header rules).
+    private const function extension_dot(
+            name:String):long long {
+        let dot:long long=-1;
+        for i in range(0,name.length()) {
+            if name.byte_at(i)==46 {dot=i;}
+        }
+        if dot<=0 || dot>=name.length()-1 {return -1;}
+        return dot;
+    }
+    // File name without its extension, or none when
+    // there is no file name. A name with no extension
+    // is its own stem ('.bashrc', '..', 'a.').
+    public const function stem():Option<String> {
+        let name_opt=self.file_name();
+        if name_opt.is_none() {return none<String>();}
+        let name=name_opt.take();
+        let dot=self.extension_dot(name.clone());
+        if dot<0 {return some<String>(move name);}
+        return some<String>(name.substring(0,dot));
+    }
+    // Extension without the dot, or none.
+    public const function extension():Option<String> {
+        let name_opt=self.file_name();
+        if name_opt.is_none() {return none<String>();}
+        let name=name_opt.take();
+        let dot=self.extension_dot(name.clone());
+        if dot<0 {return none<String>();}
+        return some<String>(name.substring(
+            dot+1,name.length()));
+    }
+    // Parent path: '/' -> '/', '.' -> '.', 'a' -> '.',
+    // 'a/b' -> 'a', '../a' -> '..', '..' -> '.'.
+    public const function parent():Path {
+        if self.text.length()==0 {return self.clone();}
+        let slash:long long=-1;
+        for i in range(0,self.text.length()) {
+            if self.text.byte_at(i)==47 {slash=i;}
+        }
+        if slash<0 {
+            return Path(String(),self.absolute,
+                self.double_root);
+        }
+        return Path(self.text.substring(0,slash),
+            self.absolute,self.double_root);
+    }
+    // Ancestors from the immediate parent up to the
+    // root (or '.'), PurePosixPath.parents order.
+    // '.' itself has no ancestors; '/' has none.
+    public const function ancestors():Vector<Path> {
+        let up=self.parent();
+        if up.equals(self.clone()) {
+            return Vector<Path>();
+        }
+        let rest=up.ancestors();
+        rest.insert(0,move up);
+        return move rest;
+    }
+    // Append `other` (consumed); an absolute other
+    // replaces self entirely.
+    public const function join(other:Path):Path {
+        if other.absolute {return move other;}
+        if other.text.length()==0 {return self.clone();}
+        if self.text.length()==0 {
+            return Path(other.text.clone(),self.absolute,
+                self.double_root);
+        }
+        let joined=self.text.clone();
+        joined.append("/");
+        joined.append_owned(other.text.clone());
+        return Path(move joined,self.absolute,
+            self.double_root);
+    }
+    public const function join_text(other:string):Path {
+        return self.join(Path.parse(other));
+    }
+    // Replace the final component. Errors when there
+    // is no file name, or name is empty, '.' or
+    // contains '/'. '..' is a legal name here.
+    public const function with_file_name(name:string)
+            :Result<Path,int> {
+        if self.text.length()==0 {
+            return Result<Path,int>.err(22);
+        }
+        if len(name)==0 || name=="." {
+            return Result<Path,int>.err(22);
+        }
+        for i in range(0,(long long)len(name)) {
+            if name[i]==47 {
+                return Result<Path,int>.err(22);
+            }
+        }
+        let up=self.parent();
+        return Result<Path,int>.ok(up.join_text(name));
+    }
+    // Replace (or, with "", remove) the extension.
+    // See the header for accepted spellings.
+    public const function with_extension(ext:string)
+            :Result<Path,int> {
+        let name_opt=self.file_name();
+        if name_opt.is_none() {
+            return Result<Path,int>.err(22);
+        }
+        let name=name_opt.take();
+        let clean=ext;
+        if len(clean)>0 && clean[0]==46 {
+            clean=substr(clean,1,(long long)len(clean));
+        }
+        if len(ext)>0 && len(clean)==0 {
+            return Result<Path,int>.err(22);
+        }
+        for i in range(0,(long long)len(clean)) {
+            if clean[i]==47 {
+                return Result<Path,int>.err(22);
+            }
+        }
+        let dot=self.extension_dot(name.clone());
+        let stem_text=name.clone();
+        if dot>=0 {stem_text.truncate(dot);}
+        if len(clean)>0 {
+            stem_text.append(".");
+            stem_text.append(clean);
+        }
+        let up=self.parent();
+        if up.text.length()==0 {
+            return Result<Path,int>.ok(Path(
+                move stem_text,self.absolute,
+                self.double_root));
+        }
+        let joined=up.text.clone();
+        joined.append("/");
+        joined.append_owned(move stem_text);
+        return Result<Path,int>.ok(Path(move joined,
+            self.absolute,self.double_root));
+    }
+    // Lexical normalization (see header): resolves
+    // '..' against preceding normal components, keeps
+    // leading '..' of a relative path, and errors
+    // instead of escaping an absolute root.
+    public const function normalize():Result<Path,int> {
+        let kept=Vector<string>();
+        if self.text.length()>0 {
+            let parts=self.text.split_byte(47);
+            while parts.length()>0 {
+                let part=parts.remove(0);
+                let part_text=part.to_string();
+                if part_text==".." {
+                    if kept.length()>0
+                        && kept.at(kept.length()-1)!=".." {
+                        let dropped=kept.pop();
+                        continue;
+                    }
+                    if self.absolute {
+                        return Result<Path,int>.err(22);
+                    }
+                    kept.push("..");
+                    continue;
+                }
+                kept.push(part_text);
+            }
+        }
+        let joined=String();
+        for i in range(0,kept.length()) {
+            if i>0 {joined.append("/");}
+            joined.append(kept.at(i));
+        }
+        return Result<Path,int>.ok(Path(move joined,
+            self.absolute,self.double_root));
+    }
+    // True when self is base itself or under base,
+    // component-wise (roots must match exactly).
+    public const function is_relative_to(base:Path):bool {
+        if self.absolute!=base.absolute {return false;}
+        if self.double_root!=base.double_root {
+            return false;
+        }
+        if base.text.length()==0 {return true;}
+        if self.text.equals_text(base.text.to_string()) {
+            return true;
+        }
+        let prefix=base.text.clone();
+        prefix.append("/");
+        return self.text.starts_with_text(
+            prefix.to_string());
+    }
+    // Self expressed relative to base ('.' when equal).
+    // Purely lexical: neither side is normalized first,
+    // so 'a/../b' is not relative to 'b' here.
+    public const function relative_to(base:Path)
+            :Result<Path,int> {
+        if !self.is_relative_to(base.clone()) {
+            return Result<Path,int>.err(22);
+        }
+        if base.text.length()==0 {
+            return Result<Path,int>.ok(Path(
+                self.text.clone(),false,false));
+        }
+        if self.text.equals_text(base.text.to_string()) {
+            return Result<Path,int>.ok(
+                Path(String(),false,false));
+        }
+        let rest=self.text.substring(
+            base.text.length()+1,self.text.length());
+        return Result<Path,int>.ok(
+            Path(move rest,false,false));
+    }
+}
+
+// Free-function spellings for callers that prefer them.
+function path_parse(text:string):Path {
+    return Path.parse(text);
+}
+function path_join_text(a:string,b:string):Path {
+    let base=Path.parse(a);
+    return base.join_text(b);
+}

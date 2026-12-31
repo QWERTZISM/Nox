@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MIT
+// Unicode regular expressions (item 13 tranche C,
+// clean-room; Blood not executed or copied): a Thompson
+// NFA simulated with a Pike VM over Unicode codepoints,
+// in the RE2 class. This is the Unicode sibling of
+// std/regex_linear.nx (byte semantics) and std/nx/re.nx
+// (backtracking bytes, step-limited): same leftmost-first
+// (Perl/Python) capture priority for the supported subset,
+// but the input is decoded as strict UTF-8 and every
+// consuming instruction matches exactly one codepoint
+// (not one byte, not one grapheme cluster).
+//
+// Linear-time guarantee: every program counter enters a
+// thread list at most once per input position
+// (generation-stamped visited set), so the number of live
+// threads is at most the program size and matching is
+// O(n * program) thread steps for n codepoints, plus
+// O(groups) slot copying per thread step and one binary
+// search per Unicode class test. There is no
+// backtracking: catastrophic patterns such as (a+)+$ on a
+// long non-matching input finish in that bound instead of
+// exponential time (measured in
+// tests/item13c_regex_unicode.py against Python re, which
+// does not finish those inputs).
+//
+// Unicode data is 15.0.0, matching std/unicode.nx; tables
+// live in std/regex_unicode_tables.nx and are generated
+// by tools/gen_regex_unicode_tables.py (perl Unicode::UCD
+// for Script/derived properties, Python unicodedata for
+// General_Category asserted identical to perl, Python re
+// itself for the \d\w\s sets). Importing this module
+// therefore carries roughly 190 KB of table text in the
+// binary; non-importers are unaffected.
+//
+// Supported:
+//   literals (any codepoint), . (any codepoint except
+//   U+000A unless DOTALL), classes [...] [^...] with
+//   codepoint ranges, nested \d\w\s\D\W\S and
+//   \p{...}/\P{...} items, POSIX [:alpha:] etc. (ASCII
+//   definitions, as in regex_linear), alternation |,
+//   greedy/lazy * + ? {m,n} {m,} {m}, groups (...),
+//   (?:...), named groups (?P<name>...), (?<name>...) and
+//   (?'name'...), anchors ^ $ \A \z \Z (both end-of-text),
+//   word boundaries \b \B (Unicode \w, see below),
+//   escapes \n\r\t\f\v\a\e, \xHH, \x{...}, \uHHHH,
+//   \u{...}, \UHHHHHHHH, octal \0.., and flags
+//   IGNORECASE/MULTILINE/DOTALL/ASCII passed to the
+//   compiler or inline as (?i) / (?i:...) / (?i-m: ...)
+//   scoped to the enclosing group (RE2 scoping; Python
+//   rejects a global flag group that is not at the start
+//   of the pattern -- labelled divergence).
+//   Unicode classes: \p{Lu} \p{Ll} \p{L} \p{Nd} ... every
+//   General_Category short and long name (\p{Letter},
+//   \p{Uppercase_Letter}), \pL single-letter form,
+//   \p{gc=Lu} / \p{General_Category=Letter}, scripts
+//   \p{Arabic} \p{sc=Arabic} \p{Script=Arabic} \p{Arab}
+//   (all 164 Unicode 15.0 scripts, 4-letter aliases,
+//   loose name matching: case, spaces, underscores and
+//   hyphens ignored), \p{IsGreek} form, derived
+//   \p{Alphabetic} \p{Alpha} \p{Uppercase} \p{Lowercase}
+//   \p{White_Space} \p{ID_Start} \p{ID_Continue}
+//   \p{XID_Start} \p{XID_Continue}, \p{ASCII}, \p{Any},
+//   \p{Assigned}, and \P{...} / \p{^...} negation, inside
+//   and outside bracket classes.
+//   \d is category Nd, \w is Python-re word (alphanumeric
+//   plus underscore: categories L*, Nd, Nl, No and '_';
+//   combining marks are NOT word characters, unlike
+//   Perl/RE2 \w -- labelled), \s is the Python-re space
+//   set (White_Space plus U+001C..U+001F). The ASCII flag
+//   (or inline (?a)) makes \d\w\s and \b ASCII-only;
+//   \p{...} stays Unicode. Case-insensitive matching uses
+//   Unicode simple case folding (CaseFolding C+S): a
+//   codepoint matches a literal or class when any member
+//   of its simple-fold equivalence set does, so (?i)k
+//   matches U+212A KELVIN SIGN and (?i)[a-z] matches
+//   U+017F, while (?i)ss never matches U+00DF (full
+//   folding is not simple folding). This is the same
+//   folding Python re IGNORECASE uses for the shared
+//   subset.
+//
+// Rejected at compile time, never silently mis-matched:
+// backreferences \1..\9 and (?P=name) (err 2), lookaround
+// (?= (?! (?<= (?<!, atomic groups (?>, possessive
+// quantifiers, conditionals (?(...), \G, \K, \N{name},
+// \p{scx=...} Script_Extensions, \p{In...} blocks, and
+// verbose mode (?x) are err 2 (unsupported); malformed
+// patterns, unknown property names/values and duplicate
+// group names are err 1; oversized patterns, programs,
+// repeat counts or group counts are err 3; invalid UTF-8
+// in pattern or text is err 4 (search returns no match
+// and last_error()==4; search_checked returns the err as
+// a must-use Result). Invalid UTF-8 is never replaced
+// with U+FFFD (labelled divergence from RE2). A
+// UnicodeRegex carries mutable Pike VM state during a
+// search, like LinearRegex: one search at a time per
+// instance. Capture divergence from Python, labelled:
+// when a repetition's final iteration matches empty
+// (for example (a*)* on "b" or (a*)+ on "aa"), Python
+// records that empty iteration in the group; the Pike
+// VM's per-position thread deduplication records the
+// previous iteration or leaves the group unset. Match
+// spans are unaffected. Python re IGNORECASE also
+// matches U+0130 against i (a Python special case);
+// simple folding does not, and neither do we.
+// Spans are reported both as byte offsets
+// (start/end, span(i)) and codepoint offsets
+// (cp_start/cp_end, span_cp(i)); Python re indexes
+// codepoints, so span_cp is the Python-comparable form.
+//
+// Split for the 1,200-line file cap (facade pattern
+// of std/http_depth2.nx): this file keeps the public
+// compile/search/escape entry points and re-exports
+// (by transitive import) std/regex_unicode_core.nx
+// (flags, table lookup, decoding, class builder),
+// std/regex_unicode_vm.nx (URegexMatch, UnicodeRegex
+// Pike VM) and std/regex_unicode_parse.nx
+// (UreCompiler). Import "std/regex_unicode.nx".
+import "regex_unicode_core.nx";
+import "regex_unicode_vm.nx";
+import "regex_unicode_parse.nx";
+
+function ure_compile(pattern:string)
+        :Result<UnicodeRegex,int> {
+    return ure_compile_flags(pattern,0);
+}
+function ure_compile_flags(pattern:string,flags:long long)
+        :Result<UnicodeRegex,int> {
+    let compiler=UreCompiler();
+    return compiler.compile(String.from(pattern),flags);
+}
+// Owned-String pattern form (pattern may contain NUL).
+function ure_compile_owned(pattern:String,flags:long long)
+        :Result<UnicodeRegex,int> {
+    let compiler=UreCompiler();
+    return compiler.compile(move pattern,flags);
+}
+function ure_search(pattern:string,text:string)
+        :Result<Option<URegexMatch>,int> {
+    let compiled=ure_compile(pattern);
+    if compiled.is_err() {
+        return Result<Option<URegexMatch>,int>.err(
+            compiled.unwrap_err());
+    }
+    let regex=compiled.take();
+    return Result<Option<URegexMatch>,int>.ok(
+        regex.search(String.from(text)));
+}
+function ure_is_match(pattern:string,text:string)
+        :Result<bool,int> {
+    let compiled=ure_compile(pattern);
+    if compiled.is_err() {
+        return Result<bool,int>.err(compiled.unwrap_err());
+    }
+    let regex=compiled.take();
+    return Result<bool,int>.ok(regex.is_match(
+        String.from(text)));
+}
+function ure_fullmatch(pattern:string,text:string)
+        :Result<Option<URegexMatch>,int> {
+    let compiled=ure_compile(pattern);
+    if compiled.is_err() {
+        return Result<Option<URegexMatch>,int>.err(
+            compiled.unwrap_err());
+    }
+    let regex=compiled.take();
+    return Result<Option<URegexMatch>,int>.ok(
+        regex.fullmatch(String.from(text)));
+}
+// Escape a literal string for use as a pattern: ASCII
+// punctuation is backslash-escaped, control codepoints
+// become \n-style or \xHH escapes, everything else
+// (including Unicode letters and space) passes through.
+// Invalid UTF-8 input is returned unchanged (labelled).
+function ure_escape(text:string):String {
+    let owned=String.from(text);
+    let decoded=ure_decode(owned.clone());
+    if !decoded.ok {
+        return move owned;
+    }
+    let cps=decoded.cps.clone();
+    let out=String();
+    let hex="0123456789abcdef";
+    for i in range(0,cps.length()) {
+        let cp=cps.at(i);
+        if cp==10 {out.append("\\n");continue;}
+        if cp==13 {out.append("\\r");continue;}
+        if cp==9 {out.append("\\t");continue;}
+        if cp==12 {out.append("\\f");continue;}
+        if cp==11 {out.append("\\v");continue;}
+        if cp==7 {out.append("\\a");continue;}
+        if cp<32 || cp==127 {
+            out.append("\\x");
+            out.append_byte(hex[cp/16]);
+            out.append_byte(hex[cp%16]);
+            continue;
+        }
+        let punct=cp>=33 && cp<=126
+            && !((cp>=65 && cp<=90) || (cp>=97 && cp<=122)
+                || (cp>=48 && cp<=57) || cp==95);
+        if punct {out.append_byte(92);}
+        out.append_owned(ure_append_cp(String(),cp));
+    }
+    return move out;
+}

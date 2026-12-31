@@ -1,0 +1,1947 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Local Nox projects. Python 3.11+ and a sibling nxc-self executable.
+
+`nx compile [--rebuild|--no-cache] [--cache-dir DIR]
+[--cache-max-bytes N] [--cache-max-entries N] build|obj|lib|asm
+source.nx -o output [driver options]` is a content-hash-cached
+direct driver build; see compile_cmd below."""
+# Heavy modules (argparse, tempfile, shutil) are imported lazily by
+# the commands that need them: `nx compile` hits must not pay for
+# them (dataclasses alone measured ~20ms under contention).
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading  # already loaded by subprocess; free here
+import time
+
+# Toolchain version recorded in lockfiles and checked against each
+# package's optional compiler constraint. Keep in step with the driver
+# version in bootstrap/commands.nx and tool_version in project_metadata.nx.
+VERSION = "0.122.0"
+def _sibling(name):
+    # Windows installs carry .exe siblings (item 23).
+    plain = Path(__file__).resolve().with_name(name)
+    if plain.is_file():
+        return plain
+    exe = plain.with_name(name + ".exe")
+    return exe if exe.is_file() else plain
+DRIVER = _sibling("nxc-self")
+PACKAGER = _sibling("nx-pkg")
+SCANNER = _sibling("nx-imports")
+STD = DRIVER.with_name("std")
+NAME = re.compile(r"[a-zA-Z_][a-zA-Z_0-9-]*")
+_IDENT = r"(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)"
+VERSION_RE = re.compile(
+    r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}"
+    r"(?:-" + _IDENT + r"(?:\." + _IDENT + r")*)?")
+TOKEN = re.compile(r"""//[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[A-Za-z_]\w*|[^\s]""", re.ASCII)
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def identifier(name):
+    require(isinstance(name, str) and NAME.fullmatch(name), f"invalid package name {name!r}")
+    return name
+
+
+def version(value):
+    require(isinstance(value, str) and VERSION_RE.fullmatch(value), f"expected semver X.Y.Z[-prerelease] version, got {value!r}")
+    return value
+
+
+# Version constraints (dependency versions and the compiler field):
+#   *              any release version (never a prerelease)
+#   X.Y.Z[-pre]    exact
+#   ^X.Y.Z         >=X.Y.Z and <(X+1).0.0, with 0.x narrowing:
+#                  ^0.Y.Z is <0.(Y+1).0 and ^0.0.Z is exact
+#   ~X.Y.Z         >=X.Y.Z and <X.(Y+1).0
+#   >=X.Y.Z, >X.Y.Z, <=X.Y.Z, <X.Y.Z, =X.Y.Z
+#   >=X.Y.Z <A.B.C space-separated comparator range (any count)
+# Prerelease rule (0.82, npm-style): a prerelease candidate only
+# matches when some comparator names a prerelease with the same
+# X.Y.Z core, so ^1.0.0 never selects 2.0.0-beta.1 but
+# ^2.0.0-beta.1 does. Build metadata (+...) is rejected.
+_VER = r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}" \
+    r"(?:-" + _IDENT + r"(?:\." + _IDENT + r")*)?"
+CONSTRAINT = re.compile(
+    r"\*|(?:\^|~)" + _VER
+    + r"|(?:(?:>=|<=|>|<|=)?" + _VER + r")"
+    + r"(?: (?:>=|<=|>|<|=)" + _VER + r")*")
+
+
+def constraint(value):
+    require(isinstance(value, str) and CONSTRAINT.fullmatch(value),
+            f"expected version constraint, got {value!r}")
+    return value
+
+
+def parts(value):
+    core, dash, pre = value.partition("-")
+    return (tuple(int(p) for p in core.split(".")),
+            tuple(pre.split(".")) if dash else None)
+
+
+def _key(value):
+    core, pre = parts(value)
+    if pre is None:
+        return core + (1, ())
+    return core + (0, tuple(
+        (0, int(p), "") if p.isdigit() else (1, 0, p) for p in pre))
+
+
+def _comparators(wanted):
+    if wanted == "*":
+        return []
+    if wanted[0] in "^~":
+        base = wanted[1:]
+        (major, minor, patch), _ = parts(base)
+        if wanted[0] == "~":
+            high = f"{major}.{minor + 1}.0"
+        elif major > 0:
+            high = f"{major + 1}.0.0"
+        elif minor > 0:
+            high = f"0.{minor + 1}.0"
+        else:
+            return [("=", base)]
+        return [(">=", base), ("<", high)]
+    out = []
+    for token in wanted.split(" "):
+        for op in (">=", "<=", ">", "<", "="):
+            if token.startswith(op):
+                out.append((op, token[len(op):]))
+                break
+        else:
+            out.append(("=", token))
+    return out
+
+
+def satisfies(found, wanted):
+    comps = _comparators(wanted)
+    core, pre = parts(found)
+    if pre is not None and not any(
+            parts(v)[1] is not None and parts(v)[0] == core
+            for _, v in comps):
+        return False
+    have = _key(found)
+    for op, value in comps:
+        want = _key(value)
+        if op == ">=" and not have >= want:
+            return False
+        if op == "<=" and not have <= want:
+            return False
+        if op == ">" and not have > want:
+            return False
+        if op == "<" and not have < want:
+            return False
+        if op == "=" and not have == want:
+            return False
+    return True
+
+
+TARGETS = ("armv7", "aarch64", "riscv64", "x86_64", "windows", "macos", "macos-arm64", "wasm32")
+
+
+def _buildtags():
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
+    from tooling import buildtags
+    return buildtags
+
+
+def targets(value):
+    require(isinstance(value, str) and value, f"expected target list, got {value!r}")
+    items = value.split(",")
+    require(all(item in TARGETS for item in items) and len(set(items)) == len(items),
+            f"invalid targets {value!r}; expected comma-separated subset of {','.join(TARGETS)}")
+    return value
+
+
+def init(path, library):
+    name = identifier(path.resolve().name)
+    kind = "lib" if library else "app"
+    path.mkdir(parents=True, exist_ok=True)
+    require(not any(path.iterdir()), f"{path} must be empty")
+    (path / "tests").mkdir()
+    (path / "nix.toml").write_text(
+        f'[package]\nname = "{name}"\nversion = "0.1.0"\nkind = "{kind}"\n\n[dependencies]\n')
+    unit = "main.nx" if library else "src/core.nx"
+    if not library:
+        (path / "src").mkdir()
+        (path / "main.nx").write_text('import "src/core.nx" as core;\nprint(core::answer());\n')
+    (path / unit).write_text('namespace core;\npublic function answer():int {return 42;}\n')
+    (path / "tests/smoke.nx").write_text(
+        f'import "{unit}" {{ answer }};\nif answer()!=42 {{set_exit_code(1);}}\n')
+    (path / ".gitignore").write_text("/build/\n")
+    print(f"Initialized {kind} {name}")
+
+
+class Package:
+    __slots__ = ("path", "name", "version", "kind", "deps", "files",
+                 "digest", "compiler", "targets", "description",
+                 "registry")
+
+    def __init__(self, path, name, version, kind, deps, files,
+                 digest, compiler="", targets="", description="",
+                 registry=None):
+        self.path, self.name, self.version, self.kind = \
+            path, name, version, kind
+        self.deps, self.files, self.digest = deps, files, digest
+        self.compiler, self.targets = compiler, targets
+        self.description, self.registry = description, registry
+
+
+def read_source(path):
+    require(path.is_file() and not path.is_symlink(), f"expected regular file {path}")
+    raw = path.read_bytes()
+    require(len(raw) <= 1048576, f"file too large {path}")
+    return raw
+
+
+def package_tool(command, data):
+    import tempfile
+    with tempfile.NamedTemporaryFile() as source:
+        source.write(data)
+        source.flush()
+        return subprocess.run([PACKAGER,command,source.name],capture_output=True,text=True)
+
+
+def parse_manifest(raw, path, strict):
+    text = raw.decode()
+    if PACKAGER.is_file():
+        result = package_tool("manifest",raw)
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+        require(result.returncode==2 and not strict, f"invalid or unsupported native manifest in {path}")
+    # Retain the full TOML syntax accepted by earlier snapshots.
+    import tomllib
+    return tomllib.loads(text)
+
+
+def registry_record(path, name, ver):
+    """Registry provenance sidecar written by `nx install` (0.82).
+
+    vendor/<name>/.nx-registry.json pins the signed envelope
+    SHA-256, Ed25519 signature and public key; the format-2 lock
+    copies them so a substituted registry package is detected.
+    Tool-generated: do not edit by hand.
+    """
+    sidecar = path / ".nx-registry.json"
+    if not sidecar.is_file():
+        return None
+    require(not sidecar.is_symlink(), f"symlink sidecar {sidecar}")
+    try:
+        record = json.loads(sidecar.read_text())
+    except ValueError:
+        raise ValueError(f"invalid registry sidecar {sidecar}")
+    require(isinstance(record, dict)
+            and record.get("name") == name
+            and record.get("version") == ver
+            and re.fullmatch(r"[0-9a-f]{64}",
+                             record.get("sha256", ""))
+            and re.fullmatch(r"[0-9a-f]{128}",
+                             record.get("signature", ""))
+            and re.fullmatch(r"[0-9a-f]{64}",
+                             record.get("public_key", ""))
+            and isinstance(record.get("yanked"), bool),
+            f"invalid registry sidecar {sidecar}")
+    if record["yanked"]:
+        print(f"warning: {name} {ver} is yanked; it is pinned by "
+              f"this project's lockfile (see PACKAGES.md)",
+              file=sys.stderr)
+    return {key: record[key] for key in
+            ("public_key", "sha256", "signature", "yanked")}
+
+
+def load(path, strict=False):
+    raw = read_source(path / "nix.toml")
+    manifest = parse_manifest(raw,path,strict)
+    require(set(manifest) <= {"package", "dependencies"}, f"unknown manifest section in {path}")
+    pkg = manifest.get("package")
+    require(isinstance(pkg, dict) and {"name","version","kind"} <= set(pkg) <= {"name","version","kind","compiler","targets","description"},
+            f"expected package name, version and kind in {path}")
+    name, ver = identifier(pkg["name"]), version(pkg["version"])
+    require(pkg["kind"] in ("app","lib"), f"invalid kind in {path}")
+    compiler = constraint(pkg["compiler"]) if "compiler" in pkg else ""
+    require(not compiler or satisfies(VERSION, compiler),
+            f"package {name} requires compiler {compiler}, found {VERSION}")
+    allowed = targets(pkg["targets"]) if "targets" in pkg else ""
+    description = pkg.get("description", "")
+    require(isinstance(description, str) and len(description) <= 512
+            and all(32 <= ord(c) <= 126 and c not in '"\\'
+                     for c in description),
+            f"invalid description in {path}")
+    deps = manifest.get("dependencies", {})
+    require(isinstance(deps, dict), f"invalid dependencies in {path}")
+    for dep, spec in deps.items():
+        identifier(dep)
+        require(isinstance(spec, dict) and set(spec)=={"path","version"}, f"{dep} requires path and version")
+        constraint(spec["version"])
+        loc = spec["path"]
+        require(isinstance(loc, str) and loc and not Path(loc).is_absolute(), f"{dep} requires a relative path")
+    files = {"main.nx": read_source(path/"main.nx")}
+    src = path/"src"
+    require(not src.is_symlink(), f"symlink source directory {src}")
+    for file in sorted(src.rglob("*.nx")):
+        require(file.resolve().is_relative_to(path), f"source outside project {file}")
+        files[file.relative_to(path).as_posix()] = read_source(file)
+    hashes = {k: hashlib.sha256(data).hexdigest() for k,data in {"nix.toml":raw, **files}.items()}
+    digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+    return Package(path,name,ver,pkg["kind"],deps,files,digest,compiler,allowed,
+                   description,registry_record(path,name,ver))
+
+
+def header(filename, data):
+    text = data.decode()
+    require("\x00" not in text, f"NUL in {filename}")
+    if SCANNER.is_file():
+        import tempfile
+        with tempfile.NamedTemporaryFile() as source:
+            source.write(data)
+            source.flush()
+            result = subprocess.run([SCANNER,source.name],capture_output=True)
+        lines = result.stdout.decode().rstrip("\n").split("\n")
+        require(result.returncode==0 and lines[0] in ("namespace","flat"), f"invalid import or namespace in {filename}")
+        return lines[0]=="namespace", lines[1:]
+    # Bootstrap fallback for users who built only nxc-self.
+    imports = []
+    tokens = (m[0] for m in TOKEN.finditer(text) if not m[0].startswith("//"))
+    word = next(tokens, "")
+    named = word=="namespace"
+    if word=="namespace":
+        next(tokens, "")
+        require(next(tokens, "")==";", f"invalid namespace in {filename}")
+        word = next(tokens, "")
+    while word=="import":
+        token = next(tokens,"")
+        require(token.startswith('"') and "\\" not in token, f"invalid import in {filename}")
+        item = token[1:-1]
+        imports.append(item)
+        while word not in (";", ""):
+            word = next(tokens,"")
+        require(word==";", f"incomplete import in {filename}")
+        word = next(tokens,"")
+    return named, imports
+
+
+def validate_imports(pkg, filename, data, test=False):
+    named, imports = header(filename,data)
+    if pkg.kind=="lib" and not test:
+        require(named, f"{pkg.name}/{filename} requires a namespace")
+    for item in imports:
+        if item.startswith("std:"):
+            name = item[4:]
+            # 0.90: std/py renamed to std/nx; the deprecated
+            # std:py/ alias was removed in 0.96.
+            require(not name.startswith("py/"),
+                    f"std:py alias removed in 0.96; use std:nx/ "
+                    f"instead of {item}")
+            require(re.fullmatch(r"[A-Za-z0-9_]+(/[A-Za-z0-9_]+)*",name) and (STD/(name+".nx")).is_file(),
+                    f"unknown standard module {item}")
+            continue
+        if item.startswith("pkg:"):
+            require(item[4:] in pkg.deps, f"{filename} imports undeclared dependency {item}")
+        else:
+            require(not item.startswith("/"), f"absolute import in {filename}")
+            dest = os.path.normpath(os.path.join(os.path.dirname(filename),item))
+            require(dest in pkg.files, f"{filename} imports unavailable source {item}")
+
+
+def digest(path):
+    hasher = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1048576), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def origin(root, path):
+    """Dependency provenance: path relative to the root package."""
+    rel = os.path.relpath(path.resolve(), root.resolve())
+    rel = Path(rel).as_posix()
+    require(all(32 <= ord(c) <= 126 and c not in '"\\' for c in rel),
+            f"package origin must be printable ASCII without quotes or backslashes: {rel!r}")
+    return rel
+
+
+_backend = None
+
+
+def backend_identity():
+    """Driver version line, naming the shared LLVM library actually
+    loaded. A driver binary hash cannot cover a swapped libLLVM."""
+    global _backend
+    if _backend is None:
+        _backend = ""
+        if DRIVER.is_file():
+            result = subprocess.run([DRIVER,"--version"],capture_output=True,text=True)
+            if result.returncode == 0:
+                _backend = result.stdout.strip()
+    return _backend
+
+
+def build_key(project, deps, mode, opts, std, backend=None, lock=""):
+    inputs = [project.digest, sorted((name,p.digest) for name,p in deps.items()),
+              mode, opts, digest(DRIVER), digest(Path(__file__)),
+              backend_identity() if backend is None else backend, lock,
+              {p.relative_to(STD).as_posix():hashlib.sha256(data).hexdigest() for p,data in std.items()},
+              {p.name:digest(p) for p in sorted(STD.glob("*.o"))}]
+    return hashlib.sha256(json.dumps(inputs,sort_keys=True).encode()).hexdigest()
+
+
+def reusable(out, stamp, key, mode):
+    if any(p.is_symlink() or not p.is_file() for p in (out,stamp)):
+        return False
+    if mode=="build" and not os.access(out, os.X_OK):
+        return False
+    return stamp.read_bytes()==(key+" "+digest(out)).encode()
+
+
+# --- nx compile: content-hash cache for direct driver builds -------
+# `nx build` already caches whole projects and --separate caches
+# units, but a direct `nxc-self build app.nx -o app` recompiled the
+# full transitive import closure every time (std:web/web measured
+# 22.6s / 818MiB). `nx compile build|obj|lib|asm source.nx -o out
+# [driver options]` runs the same driver through a content-addressed
+# cache (~/.cache/nix-compile, --cache-dir / NIX_COMPILE_CACHE_DIR):
+# the key covers the entry source and every transitively imported
+# module (resolved exactly as the frontend resolves them), the mode
+# and options, a stat fingerprint of driver/launcher/runtime
+# objects/bundled libc, the LLVM backend line (manifest-cached),
+# and the cross-linker/loader environment. Anything it cannot prove
+# covers -- unknown options, --separate/--unit-layout, an import
+# closure it cannot resolve, a failed or noisy compile -- falls
+# through to the driver uncached, so diagnostics and semantics are
+# always the driver's own. A hit is verified against the stored
+# artifact digest; a corrupted entry is rebuilt, never delivered.
+# LRU size/entry caps: tools/tooling/compile_cache.py.
+COMPILE_MODES = ("build", "obj", "lib", "asm")
+COMPILE_BOOL_OPTS = frozenset((
+    "-O0", "-O2", "-g", "--lib", "--freestanding",
+    "--custom-allocator", "--strict-threads", "--audit-heap",
+    "--audit-send-sync", "--race", "--diag-json"))
+COMPILE_VALUE_OPTS = frozenset(("--target", "--cpu", "--libc"))
+COMPILE_ENV = ("NIX_WINDOWS_CC", "NIX_MACOS_CC", "NIX_CLANG",
+               "NIX_LLD", "NIX_BACKTRACE", "NIX_LLVM_SONAME",
+               "NIX_LIBC_CACHE", "TMPDIR", "PATH", "SDKROOT",
+               "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX",
+               "LD_RUN_PATH", "DYLD_INSERT_LIBRARIES",
+               "DYLD_FALLBACK_LIBRARY_PATH", "LD_AUDIT",
+               "CC", "LD")
+
+
+def _module_logical(file, spec):
+    """Logical path of an import, mirroring module_path in
+    bootstrap/frontend_program.nx; None where the frontend rejects
+    the spec (the driver then reports it, uncached)."""
+    if spec.startswith("std:"):
+        name = spec[4:]
+        if not re.fullmatch(r"[A-Za-z0-9_]+(/[A-Za-z0-9_]+)*", name):
+            return None
+        if name.startswith("py/"):
+            return None
+        return "std/" + name + ".nx"
+    if spec.startswith("pkg:"):
+        name = spec[4:]
+        if not re.fullmatch(r"[A-Za-z0-9-]+(/[A-Za-z0-9-]+)*", name):
+            return None
+        if "/" in name:
+            return "packages/" + name + ".nx"
+        return "packages/" + name + "/main.nx"
+    if len(spec) < 4 or spec.startswith("/") \
+            or not spec.endswith(".nx") \
+            or not re.fullmatch(r"[A-Za-z0-9_./-]+", spec):
+        return None
+    parts = file.split("/")[:-1]
+    for piece in spec.split("/"):
+        if piece in ("", "."):
+            continue
+        if piece == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(piece)
+    logical = "/".join(parts)
+    if logical.startswith("std/py/"):
+        return None
+    return logical
+
+
+# Header grammar (frontend load_module, bootstrap/
+# frontend_program.nx): optional `namespace IDENT;`, then
+# consecutive `import "spec" [as IDENT | {a, b as c}];`; imports
+# load only there, first other token ends the header. This parser
+# replaces a scanner subprocess per module and is conservative:
+# anything it cannot prove tokenizes exactly like bootstrap/
+# lexer.nx (// comments only, ASCII idents, plain strings) returns
+# None -> driver passthrough. It must never miss an import the
+# frontend loads (stale hit); over-bailing only costs speed. `abi`
+# first bails too: only separate-unit stubs carry it, and the old
+# scanner silently dropped their imports.
+_HEADER_KEYWORDS = frozenset((
+    "true", "false", "print", "function", "if", "while", "else",
+    "return", "for", "enum", "defer", "break", "continue", "switch",
+    "case", "default", "let", "const", "len", "struct", "import",
+    "closure", "panic", "assert", "unreachable", "namespace", "as"))
+
+
+def _fast_imports(data):
+    n, pos, imports = len(data), 0, []
+    def skip():
+        nonlocal pos
+        while pos < n:
+            c = data[pos]
+            if c in b" \t\r\n": pos += 1
+            elif c == 0x2F and pos + 1 < n and data[pos + 1] == 0x2F:
+                while pos < n and data[pos] != 0x0A: pos += 1
+            else: return
+    def ident():
+        nonlocal pos
+        skip()
+        if pos >= n or not (data[pos] == 0x5F or 65 <= data[pos] <= 90
+                            or 97 <= data[pos] <= 122): return None
+        start = pos; pos += 1
+        while pos < n and (data[pos] == 0x5F or 48 <= data[pos] <= 57
+                           or 65 <= data[pos] <= 90
+                           or 97 <= data[pos] <= 122): pos += 1
+        return data[start:pos].decode()
+    def peek():
+        nonlocal pos
+        saved, word = pos, ident(); pos = saved; return word
+    def punct(byte):
+        nonlocal pos
+        skip()
+        if pos < n and data[pos] == byte: pos += 1; return True
+        return False
+    def name():
+        word = ident()
+        return None if word is None or word in _HEADER_KEYWORDS \
+            or word.startswith("__nx_") else word
+    first = peek()
+    if first == "abi": return None
+    if first == "namespace":
+        ident()
+        if name() is None or not punct(0x3B): return None
+    while peek() == "import":
+        ident(); skip()
+        if pos >= n or data[pos] != 0x22: return None
+        pos += 1; start = pos
+        while pos < n and data[pos] != 0x22:
+            # No escapes/controls/non-ASCII in a spec: module_path
+            # rejects them anyway; bail rather than guess.
+            if not 33 <= data[pos] <= 126 or data[pos] == 0x5C:
+                return None
+            pos += 1
+        if pos >= n: return None
+        spec = data[start:pos].decode(); pos += 1
+        if not re.fullmatch(r"[A-Za-z0-9_:./-]+", spec): return None
+        imports.append(spec)
+        if peek() == "as":
+            ident()
+            if name() is None: return None
+        elif punct(0x7B):
+            while True:
+                if name() is None: return None
+                if peek() == "as":
+                    ident()
+                    if name() is None: return None
+                if not punct(0x2C): break
+            if not punct(0x7D): return None
+        if not punct(0x3B): return None
+    return imports
+
+
+def _compile_closure(entry, entry_data=None, roots=None):
+    """Sorted [(logical path, sha256)] for entry + transitive
+    imports, or None if unresolvable exactly as the frontend
+    would (missing file, cycle, limits, ambiguous header).
+    Item 8: entry_data supplies the entry bytes under its
+    logical name (a test file staged at the project root);
+    roots maps logical prefixes ("std/", "packages/<dep>/")
+    to real directories, taking precedence, so a project
+    check/test closure resolves without staging the tree."""
+    entry = Path(entry); base = entry.parent
+    modules, active, total = {}, set(), [0]
+    def read(logical):
+        if entry_data is not None and logical == entry.name:
+            return entry_data
+        for prefix, root in (roots or {}).items():
+            if logical.startswith(prefix):
+                return (root / logical[len(prefix):]).read_bytes()
+        return (base / logical).read_bytes()
+    def visit(logical):
+        if logical in active: return False
+        if logical in modules: return True
+        if len(modules) >= 256: return False
+        try: data = read(logical)
+        except OSError: return False
+        total[0] += len(data)
+        if total[0] > 4194304 or b"\x00" in data: return False
+        imports = _fast_imports(data)
+        if imports is None: return False
+        modules[logical] = data; active.add(logical)
+        for spec in imports:
+            child = _module_logical(logical, spec)
+            if child is None or not visit(child): return False
+        active.discard(logical); return True
+    if not entry.name or not visit(entry.name): return None
+    items = sorted(modules.items())
+    # Parallel hash only when it can pay: hashlib releases the GIL
+    # on large buffers, threading is already loaded via subprocess,
+    # and concurrent.futures import (~20ms contended) would erase
+    # the gain under the 4MiB cap. Indexed results: deterministic.
+    if len(items) >= 8 and total[0] >= 262144:
+        digests = [None] * len(items)
+        def work(indices):
+            for i in indices:
+                digests[i] = hashlib.sha256(items[i][1]).hexdigest()
+        workers = min(8, os.cpu_count() or 4, len(items))
+        threads = [threading.Thread(target=work,
+                   args=(range(i, len(items), workers),))
+                   for i in range(workers)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+    else:
+        digests = [hashlib.sha256(d).hexdigest() for _, d in items]
+    return [(name, digests[i]) for i, (name, _) in enumerate(items)]
+
+
+_BACKEND_ENV = ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "LD_PRELOAD", "NIX_LLVM_LIB", "NIX_LINKER")
+
+
+def _stat_row(label, path):
+    st = os.lstat(path)
+    row = [label, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+           st.st_mode & 0o7777]
+    if (st.st_mode & 0o170000) == 0o120000:  # symlink: cover target
+        row.append(os.readlink(path))
+        try:
+            tg = os.stat(path)
+            row += [tg.st_dev, tg.st_ino, tg.st_size, tg.st_mtime_ns]
+        except OSError: row.append(None)
+    return row
+
+
+def _toolchain_fingerprint():
+    """Stat fingerprint of driver, launcher, std/*.o, bundled
+    libc, env-named linker/preload files, libLLVM beside the
+    driver or on the loader path. Entry/module contents stay
+    SHA-256 in the key; only the toolchain (~6MB, 363 files) is
+    identified by (path, dev, inode, size, mtime_ns, mode) rather
+    than hashed per hit -- the standard incremental identity
+    (ninja/make/ccache default): any normal rebuild/reinstall/
+    edit replaces the inode or bumps mtime_ns. Residual risk: a
+    same-size in-place rewrite restoring mtime_ns on the same
+    inode, or libLLVM swapped at a system path with unchanged
+    version line and environment; --rebuild is the escape hatch.
+    Delivered artifacts are still digest-verified on a hit."""
+    rows = [_stat_row("driver", DRIVER),
+            _stat_row("launcher", Path(__file__))]
+    # Item 8: resolve/header/tag/cache policy live in sibling
+    # tools; their identity is a tracked input too. Stat rows
+    # for binaries, content hashes for the small Python policy
+    # modules (a same-size edit must miss).
+    for label, sibling in (("packager", PACKAGER),
+                           ("scanner", SCANNER),
+                           ("ir-object", _sibling("ir-object"))):
+        rows.append(_stat_row(label, sibling)
+                    if sibling.is_file() else [label + "-missing"])
+    tooling = Path(__file__).resolve().parent / "tools" / "tooling"
+    if tooling.is_dir():
+        for module in sorted(tooling.glob("*.py")):
+            rows.append(["tooling/" + module.name, digest(module)])
+    else:
+        rows.append(["tooling-missing"])
+    if STD.is_dir():
+        with os.scandir(STD) as it:
+            rows += [_stat_row("std/" + e.name, e.path) for e in it
+                     if e.name.endswith(".o")]
+    else: rows.append(["std-missing"])
+    libc = DRIVER.parent / "libc"
+    if libc.is_dir():
+        stack = [(libc, "libc")]
+        while stack:
+            folder, rel = stack.pop()
+            with os.scandir(folder) as it: entries = list(it)
+            for e in entries:
+                if e.is_dir(follow_symlinks=False):
+                    stack.append((Path(e.path), rel + "/" + e.name))
+                else: rows.append(_stat_row(rel + "/" + e.name, e.path))
+    else: rows.append(["libc-missing"])
+    for name in COMPILE_ENV + _BACKEND_ENV:
+        for piece in os.environ.get(name, "").split(os.pathsep):
+            if piece and os.path.isfile(piece):
+                rows.append(_stat_row(f"env:{name}:{piece}", piece))
+    lib_dirs = [DRIVER.parent] + [Path(piece)
+        for name in _BACKEND_ENV[:2]
+        for piece in os.environ.get(name, "").split(os.pathsep) if piece]
+    for folder in lib_dirs:
+        try:
+            with os.scandir(folder) as it:
+                rows += [_stat_row(f"llvm:{folder}/{e.name}", e.path)
+                         for e in it if e.name.startswith("libLLVM")]
+        except OSError: pass
+    for tool in ("cc", "ld", "ar", "clang", "ld.lld",
+                     "ld.bfd", "x86_64-w64-mingw32-gcc"):
+        found = None
+        for piece in os.environ.get("PATH", "").split(os.pathsep):
+            candidate = Path(piece) / tool
+            if piece and os.access(candidate, os.X_OK):
+                found = candidate
+                break
+        rows.append(_stat_row("tool:" + tool, found)
+                    if found else ["tool:" + tool + "-missing"])
+    rows.sort(key=lambda row: row[0])  # dup labels => identical rows
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+
+def _unique_path(parent, directory=False):
+    """O_EXCL staging file/dir in parent (no tempfile import)."""
+    for _ in range(100):
+        path = parent / (".nx-compile-" + os.urandom(6).hex())
+        try:
+            if directory: os.mkdir(path, 0o700); return path, None
+            return path, os.open(path, os.O_CREAT | os.O_EXCL
+                                 | os.O_WRONLY, 0o600)
+        except FileExistsError: continue
+    raise OSError(f"cannot create staging file in {parent}")
+
+
+def _copy_to(fd, source):
+    with open(source, "rb") as src:
+        while True:
+            chunk = src.read(262144)
+            if not chunk: break
+            view = memoryview(chunk)
+            while view: view = view[os.write(fd, view):]
+
+
+def _stage_copy(source, parent, mode_bits):
+    """Copy source to a staging file in parent; return its path."""
+    staged, fd = _unique_path(parent)
+    try:
+        _copy_to(fd, source)
+        try: os.fchmod(fd, mode_bits)
+        except (AttributeError, OSError): os.chmod(staged, mode_bits)
+        os.close(fd); fd = None; return staged
+    except BaseException:
+        if fd is not None: os.close(fd)
+        staged.unlink(missing_ok=True); raise
+
+
+def _backend_cached(cache_dir, fingerprint):
+    """(backend line or None, manifest key). The cache-dir
+    manifest records the driver --version line (naming the LLVM
+    actually loaded) keyed by toolchain fingerprint + loader
+    environment, so hits spawn no driver. A corrupted/mismatched
+    manifest is ignored and rewritten; it can only change the key
+    (a miss), never validate a stale artifact (digest-verified)."""
+    env = {name: os.environ.get(name, "") for name in _BACKEND_ENV}
+    mkey = hashlib.sha256(json.dumps([fingerprint, env],
+                          sort_keys=True).encode()).hexdigest()
+    try:
+        record = json.loads(
+            (cache_dir / "toolchain-manifest.json").read_text())
+        backend = record.get("backend")
+        if record.get("format") == 1 and record.get("key") == mkey \
+                and isinstance(backend, str) and backend \
+                and len(backend) <= 512 \
+                and all(32 <= ord(c) <= 126 for c in backend):
+            return backend, mkey
+    except (OSError, ValueError, AttributeError): pass
+    return None, mkey
+
+
+def _backend_store(cache_dir, mkey, backend):
+    if not backend: return  # never cache a failed probe
+    staged = fd = None
+    try:
+        staged, fd = _unique_path(cache_dir)
+        os.write(fd, json.dumps({"format": 1, "key": mkey,
+                                 "backend": backend}).encode())
+        os.close(fd); fd = None
+        staged.replace(cache_dir / "toolchain-manifest.json")
+    except OSError:
+        if fd is not None: os.close(fd)
+        if staged is not None: staged.unlink(missing_ok=True)
+
+
+def _compile_key(mode, opts, entry_arg, modules, driver_digest=None,
+                 backend=None, fingerprint=None, cache_dir=None):
+    if fingerprint is None: fingerprint = _toolchain_fingerprint()
+    if backend is None and cache_dir is not None:
+        backend = _backend_cached(cache_dir, fingerprint)[0]
+    if backend is None: backend = backend_identity()
+    inputs = ["nx-compile-3", mode, opts, entry_arg, str(Path.cwd()),
+              modules, fingerprint, driver_digest or "", backend,
+              # None (unset) is distinct from "" (empty):
+              # the C bridge treats them differently.
+              {name: os.environ.get(name)
+               for name in COMPILE_ENV + _BACKEND_ENV}]
+    return hashlib.sha256(
+        json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
+def _deliver(artifact, out, mode_bits):
+    """Copy artifact to out atomically (staging in out's dir).
+    Special bits are never delivered (a forged stamp cannot
+    plant setuid) and the caller's umask is honoured."""
+    mask = os.umask(0)
+    os.umask(mask)
+    mode_bits = mode_bits & 0o777 & ~mask
+    _stage_copy(artifact, out.parent, mode_bits).replace(out)
+
+
+def _cache_evict(cache_dir, key, caps, touch_pair=None):
+    # LRU caps (tools/tooling/compile_cache.py); best-effort. Fast
+    # path: default caps + cache provably under them => eviction
+    # is a no-op but LRU touch/stale temps, so skip importing the
+    # policy module per hit. Defaults (512MiB/256) must match
+    # compile_cache.py; configured caps/oversize/stale => policy.
+    try:
+        if touch_pair:
+            for path in touch_pair:
+                try: os.utime(path, None)
+                except OSError: pass
+        if caps == [None, None] and not any(name in os.environ
+                for name in ("NIX_COMPILE_CACHE_MAX_BYTES",
+                             "NIX_COMPILE_CACHE_MAX_ENTRIES")):
+            stems, total, stale = set(), 0, False
+            with os.scandir(cache_dir) as it:
+                for e in it:
+                    if e.name.startswith(".nx-compile-"):
+                        try: stale = stale or (not e.is_symlink()
+                            and e.is_file(follow_symlinks=False)
+                            and e.stat(follow_symlinks=False).st_mtime
+                            < time.time() - 3600)
+                        except OSError: pass
+                        continue
+                    stem = e.name[:-4] if e.name.endswith(".out") \
+                        else e.name[:-5] if e.name.endswith(".json") \
+                        else None
+                    if stem is None or not re.fullmatch(
+                            r"[0-9a-f]{64}", stem): continue
+                    try:
+                        if e.is_symlink() or not e.is_file(
+                                follow_symlinks=False): continue
+                        total += e.stat(follow_symlinks=False).st_size
+                    except OSError: continue
+                    stems.add(stem)
+            if not stale and len(stems) <= 256 \
+                    and total <= 512 * 1024 * 1024: return
+        sys.path.insert(0, str(Path(__file__).resolve().parent
+                               / "tools"))
+        from tooling.compile_cache import apply_policy
+        apply_policy(cache_dir, key, caps[0], caps[1])
+    except Exception: pass
+
+
+
+# --- nx check/test: read-tracked verdict cache (item 8) ----------
+# A check/test query is memoised under a key covering every
+# tracked read: the import closure (logical path + SHA-256 per
+# module, _compile_closure), toolchain fingerprint + backend
+# line, flags/target/tags, lock and dependency digests, and an
+# environment digest. A hit therefore requires byte-identical
+# inputs; failures are never cached, so diagnostics and test
+# failures always come from a live run. Entries are HMAC-sealed
+# (tools/tooling/incremental.py): corruption or a forged pair
+# is rejected and rebuilt, never replayed. Test verdicts assume
+# deterministic tests (the standard memoised-test assumption):
+# a test reading clock/network/external files can replay a
+# PASS; --no-cache is the escape hatch. Cache directory:
+# ~/.cache/nix-incremental, --cache-dir / NIX_INCREMENTAL_CACHE_DIR.
+def _incremental_store(args):
+    if getattr(args, "no_cache", False):
+        return None
+    cache_dir = getattr(args, "cache_dir", None) or \
+        os.environ.get("NIX_INCREMENTAL_CACHE_DIR") or \
+        Path.home() / ".cache" / "nix-incremental"
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent
+                               / "tools"))
+        from tooling.incremental import Store
+        store = Store(Path(cache_dir))
+        return store if store.usable else None
+    except Exception:
+        return None  # cache unavailable: run uncached
+
+
+def _env_digest(full=False):
+    skip = {"PWD", "OLDPWD", "SHLVL", "_",
+            "NIX_INCREMENTAL_CACHE_DIR", "NIX_COMPILE_CACHE_DIR",
+            "NIX_CACHE_KEY_FILE"}
+    items = sorted((k, v) for k, v in os.environ.items()
+                   if k not in skip
+                   and (full or k.startswith("NIX_")
+                        or k in _BACKEND_ENV))
+    return hashlib.sha256(
+        json.dumps(items).encode()).hexdigest()
+
+
+def _verdict_inputs(reads, flags, extra, store=None):
+    fingerprint = _toolchain_fingerprint()
+    backend = None
+    if store is not None:
+        # Manifest-cached backend line: hits spawn no driver.
+        backend, mkey = _backend_cached(store.dir, fingerprint)
+        if backend is None:
+            backend = backend_identity()
+            try:
+                store.dir.mkdir(parents=True, exist_ok=True)
+                _backend_store(store.dir, mkey, backend)
+            except OSError:
+                pass
+    else:
+        backend = backend_identity()
+    return {"reads": [list(pair) for pair in reads],
+            "toolchain": [fingerprint, backend, VERSION],
+            "flags": list(flags), "extra": extra}
+
+
+def _cache_evict_verdicts(store):
+    # Same pair shape/caps as the compile cache (item 8 entries
+    # share the LRU policy module, separate directory).
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent
+                               / "tools"))
+        from tooling.compile_cache import apply_policy
+        apply_policy(store.dir, None)
+    except Exception:
+        pass
+
+
+def _self_profile(enabled, stages, cache_hit=None):
+    """Per-stage compiler timing receipt (item 8 P1): one JSON
+    line on stderr, only when --self-profile is passed."""
+    if enabled:
+        print(json.dumps({"schema": "nix-self-profile/1",
+                          "cache_hit": cache_hit,
+                          "stages_ms": {
+                              k: round(v * 1000, 2)
+                              for k, v in stages.items()}},
+                         sort_keys=True), file=sys.stderr)
+
+
+def _stamp_hmac(key, sha256, mode_bits):
+    """HMAC sealing a compile-cache stamp (item 8): a forged
+    artifact+stamp pair without the per-user secret (kept
+    outside the cache dir) is rejected and rebuilt. Returns
+    None when no secret is available (entry then uncacheable,
+    never delivered unverified)."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent
+                               / "tools"))
+        from tooling.incremental import load_secret
+        secret = load_secret()
+    except Exception:
+        return None
+    if secret is None:
+        return None
+    import hmac as _hmac
+    blob = json.dumps(["nx-compile-stamp/1", key, sha256,
+                       mode_bits], sort_keys=True).encode()
+    return _hmac.new(secret, blob, hashlib.sha256).hexdigest()
+
+
+def compile_cmd(argv):
+    rebuild = no_cache = self_profile = no_defcache = False
+    profile_t0 = time.monotonic()
+    cache_dir, caps = None, [None, None]  # caps: max-bytes/-entries
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--rebuild":
+            rebuild = True
+        elif argv[i] == "--no-cache":
+            no_cache = True
+        elif argv[i] == "--no-defcache":
+            no_defcache = True
+        elif argv[i] == "--self-profile":
+            self_profile = True
+        elif argv[i] == "--cache-dir" and i + 1 < len(argv):
+            i += 1
+            cache_dir = Path(argv[i])
+        elif argv[i] in ("--cache-max-bytes", "--cache-max-entries") and i + 1 < len(argv):
+            caps[argv[i].endswith("entries")] = argv[i + 1]
+            i += 1
+        else:
+            break
+        i += 1
+    rest = argv[i:]
+    if rest[:1] in (["-h"], ["--help"]):
+        print("nx compile [--rebuild|--no-cache|--no-defcache] [--cache-dir DIR] "
+              "[--cache-max-bytes N] [--cache-max-entries N] "
+              "build|obj|lib|asm source.nx -o output [driver options]\n"
+              "Content-hash-cached direct driver build; cache in "
+              "~/.cache/nix-compile or $NIX_COMPILE_CACHE_DIR, LRU-evicted "
+              "to $NIX_COMPILE_CACHE_MAX_BYTES (512MiB) and "
+              "$NIX_COMPILE_CACHE_MAX_ENTRIES (256); 0 = uncapped. "
+              "Uncacheable invocations fall through to the driver.")
+        return 0
+
+    def passthrough():
+        return subprocess.run([DRIVER, *rest]).returncode
+
+    if not DRIVER.is_file():
+        print(f"nx: build {DRIVER.name} first with make nxc-self",
+              file=sys.stderr)
+        return 1
+    if no_cache or len(rest) < 2 or rest[0] not in COMPILE_MODES:
+        return passthrough()
+    mode, source, opts = rest[0], rest[1], rest[2:]
+    out, key_opts, j = None, [], 0
+    while j < len(opts):
+        opt = opts[j]
+        if opt in COMPILE_BOOL_OPTS:
+            key_opts.append(opt)
+        elif opt in COMPILE_VALUE_OPTS and j + 1 < len(opts):
+            key_opts.extend((opt, opts[j + 1]))
+            j += 1
+        elif opt == "-o" and j + 1 < len(opts):
+            out = Path(opts[j + 1])
+            j += 1
+        else:
+            return passthrough()
+        j += 1
+    if out is None or out.is_dir() or not out.parent.is_dir():
+        return passthrough()
+    if cache_dir is None:
+        cache_dir = Path(os.environ.get("NIX_COMPILE_CACHE_DIR")
+                         or Path.home() / ".cache" / "nix-compile")
+    # Fingerprint + backend manifest first; on a manifest miss the
+    # driver --version probe (libLLVM load) overlaps closure work
+    # in a thread. Errors surface only if the closure is cacheable,
+    # preserving silent passthrough for uncacheable invocations.
+    backend = manifest_key = fingerprint = key_error = probe = None
+    try:
+        require(not cache_dir.is_symlink(), "invalid compile cache")
+        fingerprint = _toolchain_fingerprint()
+        backend, manifest_key = _backend_cached(cache_dir, fingerprint)
+        if backend is None:
+            probe = []
+            def probe_backend():
+                try: probe.append(backend_identity())
+                except BaseException as exc: probe.append(exc)
+            thread = threading.Thread(target=probe_backend,
+                                      daemon=True)
+            thread.start()
+    except (ValueError, OSError) as exc:
+        key_error = exc
+    modules = _compile_closure(source)
+    if modules is None:
+        return passthrough()
+    try:
+        if key_error is not None: raise key_error
+        cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if cache_dir.stat().st_mode & 0o022:
+            raise ValueError("compile cache dir is group/world "
+                             "writable; refusing shared cache")
+        if backend is None:
+            thread.join()
+            backend = probe[0] if probe else backend_identity()
+            if isinstance(backend, BaseException): raise backend
+            _backend_store(cache_dir, manifest_key, backend)
+        key = _compile_key(mode, key_opts, source, modules,
+                           backend=backend, fingerprint=fingerprint)
+    except (ValueError, OSError) as exc:
+        print(f"nx: compile cache unavailable ({exc}); "
+              "compiling uncached", file=sys.stderr)
+        return passthrough()
+    artifact = cache_dir / (key + ".out")
+    stamp = cache_dir / (key + ".json")
+    if not rebuild and artifact.is_file() and not artifact.is_symlink() \
+            and stamp.is_file() and not stamp.is_symlink():
+        try:
+            if stamp.stat().st_size > 65536:
+                raise ValueError("oversized cache stamp")
+            record = json.loads(stamp.read_text())
+            sealed = _stamp_hmac(key, record["sha256"],
+                                 int(record["mode"]))
+            if sealed is not None and record.get("hmac") == sealed \
+                    and record["sha256"] == digest(artifact):
+                _deliver(artifact, out, int(record["mode"]))
+                if digest(out) != record["sha256"]:
+                    raise ValueError("cache artifact changed "
+                                     "during delivery")
+                _cache_evict(cache_dir, key, caps, (artifact, stamp))
+                print("cached", source, file=sys.stderr)
+                _self_profile(self_profile,
+                              {"total": time.monotonic()
+                               - profile_t0}, cache_hit=True)
+                return 0
+        except (ValueError, OSError, KeyError, TypeError):
+            pass  # corrupted entry: rebuild below, never deliver it
+    defstats = None
+    tmp_dir, _ = _unique_path(out.parent, directory=True)
+    try:
+        fresh = tmp_dir / "output"
+        driver_opts, j = [], 0
+        while j < len(opts):
+            if opts[j] == "-o":
+                driver_opts.extend(("-o", str(fresh)))
+                j += 1
+            else:
+                driver_opts.append(opts[j])
+            j += 1
+        # Item 22: def-level incremental codegen on a whole-
+        # closure miss (native -O2 executable builds only).
+        # Any failure falls back to the driver build below, so
+        # diagnostics/semantics stay the driver's own. The
+        # binary may differ from a clean driver build (lost
+        # cross-unit inlining); output is differential-tested.
+        defstats = None
+        if (mode == "build" and not no_defcache
+                and set(key_opts) <= {"-O2"}
+                and os.environ.get("NIX_DEF_CACHE", "1") != "0"):
+            try:
+                sys.path.insert(0, str(Path(__file__).resolve()
+                                       .parent / "tools"))
+                from tooling.defcache import build as _def_build
+                work = tmp_dir / "defwork"
+                work.mkdir()
+                defstats = _def_build(
+                    DRIVER, _sibling("ir-object"), source,
+                    fresh, cache_dir, backend, fingerprint, work,
+                    len(modules))
+            except Exception:
+                defstats = None
+        if defstats is not None and fresh.is_file():
+            class _Result:
+                returncode, stdout, stderr = 0, "", ""
+            result = _Result()
+        else:
+            result = subprocess.run(
+                [DRIVER, mode, source, *driver_opts],
+                capture_output=True, text=True)
+            sys.stdout.write(result.stdout)
+            sys.stderr.write(result.stderr)
+            if result.returncode != 0 or not fresh.is_file():
+                return result.returncode
+        mode_bits = fresh.stat().st_mode & 0o7777
+        _deliver(fresh, out, mode_bits)
+        # Only a silent success is cacheable: warnings or layout
+        # output would be lost on a hit.
+        stored = False
+        # TOCTOU: only store if tracked inputs are unchanged
+        # since the key was computed.
+        unchanged = _compile_closure(source) == modules
+        if unchanged and not result.stdout and not result.stderr:
+            try:
+                _stage_copy(fresh, cache_dir,
+                            mode_bits).replace(artifact)
+                artifact_sha = digest(artifact)
+                sealed = _stamp_hmac(key, artifact_sha, mode_bits)
+                if sealed is None:
+                    raise OSError("no cache secret")
+                record = json.dumps(
+                    {"sha256": artifact_sha, "mode": mode_bits,
+                     "hmac": sealed})
+                staged, fd = _unique_path(cache_dir)
+                try:
+                    os.write(fd, record.encode())
+                    os.close(fd); fd = None
+                except BaseException:
+                    if fd is not None: os.close(fd)
+                    staged.unlink(missing_ok=True); raise
+                staged.replace(stamp)
+                stored = True
+            except OSError:
+                pass  # output already delivered; cache is best-effort
+        if stored: _cache_evict(cache_dir, key, caps)
+    finally:
+        try:
+            with os.scandir(tmp_dir) as it:
+                for e in it:
+                    if not e.is_dir(follow_symlinks=False):
+                        os.unlink(e.path)
+            tmp_dir.rmdir()
+        except OSError:
+            import shutil
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    if defstats:
+        print(f"compiled {source} (defcache "
+              f"{defstats['compiled']}/{defstats['units']} units, "
+              f"{defstats['cached']} sealed)", file=sys.stderr)
+    else:
+        print("compiled", source, file=sys.stderr)
+    _self_profile(self_profile,
+                  {"total": time.monotonic() - profile_t0},
+                  cache_hit=False)
+    return 0
+
+
+def native_resolve(root, strict):
+    # Supply snapshots and canonical filesystem identities to the Nox resolver.
+    directories = [root.resolve()]
+    packages, rows = [], [VERSION+"\n"]
+    labels = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef"
+    for path in directories:
+        pkg = load(path,strict)
+        packages.append(pkg)
+        reg = pkg.registry or {}
+        fields = [pkg.name,pkg.version,pkg.kind,pkg.digest,json.dumps(origin(root,path)),
+                  reg.get("sha256",""),reg.get("signature",""),
+                  reg.get("public_key",""),
+                  "1" if reg.get("yanked") else "0"]
+        for dep,spec in sorted(pkg.deps.items()):
+            location = (path/spec["path"]).resolve()
+            if location not in directories:
+                require(len(directories)<32,"package limit exceeded")
+                directories.append(location)
+            fields.extend([dep,spec["version"],labels[directories.index(location)],json.dumps(spec["path"])])
+        rows.append("\t".join(fields)+"\n")
+    inventory = "".join(rows).encode()
+    require(len(inventory)<=262144,"package inventory exceeds 256 KiB")
+    result = package_tool("lock",inventory)
+    require(result.returncode==0,result.stdout.strip() or "native dependency resolution failed")
+    for pkg in packages:
+        for key,data in pkg.files.items():
+            validate_imports(pkg,key,data)
+    return packages[0],{p.name:p for p in packages[1:]},result.stdout
+
+
+def resolve(root,strict=False):
+    if PACKAGER.is_file():
+        return native_resolve(root,strict)
+    require(not strict,"run make nx-tools before using --native")
+    packages, active = {}, []
+    def visit(path):
+        path = path.resolve()
+        require(path not in active, f"dependency cycle at {path}")
+        if path in packages:
+            return packages[path]
+        require(len(packages)<32, "package limit exceeded")
+        pkg = load(path)
+        require(all(p.name!=pkg.name for p in packages.values()), f"conflicting paths for {pkg.name}")
+        packages[path] = pkg
+        active.append(path)
+        for dep, spec in sorted(pkg.deps.items()):
+            other = visit(path/spec["path"])
+            require(other.name==dep and other.kind=="lib", f"expected library {dep} at {other.path}")
+            require(satisfies(other.version,spec["version"]),
+                    f"{dep} requires {spec['version']}, found {other.version}")
+        for key, data in pkg.files.items():
+            validate_imports(pkg,key,data)
+        active.pop()
+        return pkg
+    project = visit(root)
+    deps = {p.name:p for p in packages.values() if p is not project}
+    return project, deps, None
+
+
+def write_lock(root, project, deps, action, frozen, content):
+    path = root/"nix.lock"
+    if content is None:
+        records = {}
+        for name,p in deps.items():
+            record = dict(version=p.version,sha256=p.digest,origin=origin(root,p.path),
+                          dependencies=sorted(p.deps),
+                          requires={dep:spec["version"] for dep,spec in sorted(p.deps.items())})
+            if p.registry:
+                record["registry"] = p.registry
+            records[name] = record
+        content = json.dumps(dict(format=2,locked_by=VERSION,root=project.name,
+                                  direct=project.deps,packages=records),
+                             sort_keys=True,indent=2)+"\n"
+    require(not path.is_symlink(), "lock file cannot be a symlink")
+    if path.exists() and path.read_text()==content:
+        return
+    require(not frozen and (not path.exists() or action=="lock"),
+            "missing or stale lock file (dependency content or provenance changed). Run nx lock")
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=root) as temp:
+        tmp = Path(temp)/"nix.lock"
+        tmp.write_text(content)
+        tmp.replace(path)
+
+
+def fingerprint(data):
+    return hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()
+
+
+def separate(args, stage, paths, project, target, out, std):
+    """Compile each source with just its direct dependencies' interfaces."""
+    require(SCANNER.is_file(), "run make nx-imports before using --separate")
+    arch = target or "x86_64"
+    opt = "-O0" if args.debug else "-O2"
+    flags = [opt, "-g"] if args.debug else [opt]
+    cache = out.parent/("."+out.name+".units")
+    require(not cache.is_symlink(), "invalid module cache")
+    cache.mkdir(exist_ok=True)
+    tools = [digest(path) for path in (DRIVER,SCANNER,Path(__file__))] + [backend_identity()]
+    nodes = {}
+    names = ["main.nx"]
+    rows = []
+    for name in names:
+        path = stage/name
+        require(path in paths, f"missing module {name}")
+        data = path.read_bytes()
+        named, imports = header(name,data)
+        app = name=="main.nx" and project.kind=="app"
+        require(named!=app, f"{name} requires a flat app entry or a namespaced library")
+        direct = []
+        for spec in imports:
+            if spec.startswith("std:"):
+                require(app, "standard imports in separate mode require the app entry")
+                continue
+            child = ("packages/"+spec[4:]+"/main.nx" if spec.startswith("pkg:")
+                     else os.path.normpath(os.path.join(os.path.dirname(name),spec)))
+            if child not in names:
+                require(len(names)<32,"module limit")
+                names.append(child)
+            if child not in direct:
+                direct.append(child)
+        rows.append("".join("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef"[names.index(child)] for child in direct))
+        nodes[name] = dict(imports=direct,app=app,uses_std=any(s.startswith("std:") for s in imports))
+    plan = subprocess.run([SCANNER,"--order",*rows],capture_output=True,text=True)
+    require(plan.returncode==0, "import cycle in module graph")
+    order = [int(line) for line in plan.stdout.splitlines()]
+    require(sorted(order)==list(range(len(names))),"invalid native module order")
+    nodes = {names[i]:nodes[names[i]] for i in order}
+    for name,node in nodes.items():
+        path = stage/name
+        data = path.read_bytes()
+        named = not node["app"]
+        interface = ""
+        if named:
+            result = subprocess.run([SCANNER,path,"--interface"],capture_output=True,text=True)
+            require(result.returncode==0, f"{name} cannot extract separate module interface")
+            interface = result.stdout
+        # Typed headers retain imports. A dependency's ABI may affect a
+        # nested layout or template body even if this source did not change.
+        inherited = [nodes[c]["abi"] for c in node["imports"]] if interface.startswith("// typed") else []
+        abi = "a"+fingerprint(["nx33",arch,project.name,name,interface,inherited])
+        prefix = ("abi "+abi+"; ").encode() if named else b""
+        node.update(source=prefix+data,interface=interface,abi=abi,stub=prefix+interface.encode())
+    for name,node in nodes.items():
+        (stage/name).write_bytes(node["stub"])
+    objects = []
+    layouts = {}
+    manifest = dict(format=2,target=arch,optimization=opt,units={})
+    import shutil, tempfile
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        work = Path(tmp)
+        for index,(name,node) in enumerate(nodes.items()):
+            deps = {child:nodes[child]["abi"] for child in node["imports"]}
+            libraries = {p.relative_to(STD).as_posix():hashlib.sha256(b).hexdigest() for p,b in std.items()} if node["uses_std"] else {}
+            key = fingerprint([tools,arch,flags,hashlib.sha256(node["source"]).hexdigest(),deps,libraries])
+            obj,stamp = cache/(key+".o"),cache/(key+".cache")
+            schema = cache/(key+".layout")
+            hit = (not args.rebuild and schema.is_file() and not schema.is_symlink()
+                   and reusable(obj,stamp,key+digest(schema),"obj"))
+            if not hit:
+                path = stage/name
+                path.write_bytes(node["source"])
+                fresh = work/f"{index}.o"
+                cmd = [DRIVER,"obj" if node["app"] else "lib",name,"--separate","--unit-layout",
+                       "--target",arch,*flags,"-o",fresh]
+                result = subprocess.run(cmd,cwd=stage,capture_output=True,text=True)
+                path.write_bytes(node["stub"])
+                if result.returncode:
+                    raise ValueError(f"{name} failed compilation\n"+result.stdout+result.stderr)
+                record = work/"digest"
+                report = work/"layout"
+                report.write_text(result.stdout)
+                record.write_text(key+digest(report)+" "+digest(fresh))
+                report.replace(schema)
+                fresh.replace(obj)
+                record.replace(stamp)
+            if args.action=="build":
+                print("cached" if hit else "compiled",name,file=sys.stderr)
+            current = {}
+            for line in schema.read_text().splitlines():
+                ty,space,body = line.partition(" ")
+                require(space and body, f"invalid layout in {name}")
+                if ty.startswith(("nxu$","nxp$")):
+                    require(layouts.setdefault(ty,body)==body,f"ABI layout mismatch for {ty} in {name}")
+                    current[ty] = body
+            objects.append(obj)
+            manifest["units"][name] = dict(abi=node["abi"],interface=node["interface"],
+                imports=deps,layouts=current,object=obj.name,sha256=digest(obj))
+        # Exported names encode the target and canonical source interface.
+        # Check every relocation, including those inside cross-target archives.
+        defined, needed = set(), set()
+        use_host = False
+        for name,obj in zip(nodes,objects):
+            result = subprocess.run(["nm","-g",obj],text=True,capture_output=True)
+            require(result.returncode==0,result.stderr)
+            for line in result.stdout.splitlines():
+                fields = line.split()
+                if len(fields)>=2 and fields[-2]=="U" and fields[-1] in {"nx_byte","nx_kind","nx_real","nx_home","nx_temp","nx_list","nx_sha","nx_file_sha","nx_clear","nx_arg","nx_execute","nx_execute_in"}:
+                    use_host = True
+                if len(fields)<2 or not fields[-1].startswith("mini_nxu$"):
+                    continue
+                symbol = fields[-1]
+                if fields[-2]=="U":
+                    needed.add(symbol)
+                else:
+                    require("$"+nodes[name]["abi"]+"$" in symbol and symbol not in defined,
+                            f"invalid ABI definition {symbol}")
+                    defined.add(symbol)
+        require(not needed-defined, f"unresolved module ABI {sorted(needed-defined)}")
+        fresh = work/"product"
+        if target or project.kind=="lib":
+            # Keep toolchain-dependent cache keys out of archive member names.
+            members = []
+            for index,obj in enumerate(objects):
+                member = work/f"unit{index:02d}.o"
+                shutil.copyfile(obj,member)
+                members.append(member)
+            cmd = ["ar","rcsD",fresh,*members]
+        else:
+            # macOS host.o uses CommonCrypto, not OpenSSL.
+            host = [STD/"host.o"] + ([] if sys.platform == "darwin"
+                                     else ["-lcrypto"]) if use_host else []
+            cmd = ["cc",*objects,*host,STD/"threads.o","-pthread","-lm","-o",fresh]
+        require(subprocess.run(cmd).returncode==0,"module link failed")
+        report = work/"manifest"
+        manifest["output_sha256"] = digest(fresh)
+        report.write_text(json.dumps(manifest,indent=2,sort_keys=True)+"\n")
+        fresh.replace(out)
+        report.replace(cache/"manifest.json")
+    if args.action=="run":
+        return subprocess.run([out,*args.arguments]).returncode
+    print(out)
+    return 0
+
+
+def build_all_targets(args, root, project, deps, stage, paths,
+                      main, opts, bt, extra_tags):
+    """0.98: one command, every target, zero SDK.
+
+    `nx build --all-targets` cross-builds an executable for each
+    driver target against the bundled libc stubs (0.88): no cross
+    sysroot, mingw or Apple SDK. Build constraints are re-evaluated
+    per target by restaging excluded/included files. Products land
+    in build/dist/<target>/<name>[.exe] with a manifest.json of
+    SHA-256 hashes. Native x86_64 is the host build."""
+    folder = root/"build"/"dist"
+    require(not (root/"build").is_symlink(),
+            "build cannot be a symlink")
+    # Snapshot every staged source so per-target restaging can
+    # restore files excluded for an earlier target.
+    snapshot = {}
+    for pkg in [project,*deps.values()]:
+        dest = stage if pkg is project else stage/"packages"/pkg.name
+        for name,data in pkg.files.items():
+            snapshot[dest/name] = (pkg, name, data)
+    manifest = {"name": project.name, "version": project.version,
+                "compiler": VERSION, "targets": {}}
+    for target in bt.ALL_TARGETS:
+        require(not project.targets or
+                target in project.targets.split(","),
+                f"package {project.name} does not support "
+                f"target {target}")
+        tagset = bt.tag_set(target, extra_tags, VERSION)
+        excluded = []
+        for file,(pkg,name,data) in snapshot.items():
+            if bt.satisfied(data.decode(), name, tagset):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(data)
+            else:
+                require(name != "main.nx",
+                        f"main.nx excluded for target {target}")
+                if file.exists():
+                    file.unlink()
+                excluded.append(f"{pkg.name}/{name}")
+        out_dir = folder/target
+        out_dir.mkdir(parents=True, exist_ok=True)
+        exe_name = project.name + (".exe" if target=="windows"
+                                   else "")
+        out = out_dir/exe_name
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+            fresh = Path(tmp)/exe_name
+            result = subprocess.run(
+                [DRIVER,"build",main,*opts,"--target",target,
+                 "-o",fresh], cwd=root, capture_output=True,
+                text=True)
+            for text,stream in ((result.stdout,sys.stdout),
+                                (result.stderr,sys.stderr)):
+                for staged,original in paths.items():
+                    text = text.replace(str(staged)+":",
+                                        str(original)+":")
+                stream.write(text)
+            if result.returncode:
+                raise ValueError(f"cross build failed for "
+                                 f"{target}")
+            fresh.replace(out)
+        if target != "windows":
+            out.chmod(0o755)
+        manifest["targets"][target] = {
+            "file": f"{target}/{exe_name}",
+            "sha256": digest(out),
+            "size": out.stat().st_size,
+            "excluded": sorted(excluded),
+        }
+        print(f"{target}: {out} sha256 "
+              f"{manifest['targets'][target]['sha256'][:16]}...")
+    (folder/"manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True)+"\n")
+    print(folder/"manifest.json")
+    return 0
+
+
+def execute(args):
+    if args.action=="init":
+        init(args.path,args.lib)
+        return
+    root = Path.cwd()
+    project,deps,content = resolve(root,getattr(args,"native",False))
+    write_lock(root,project,deps,args.action,getattr(args,"locked",False),content)
+    if args.action=="lock":
+        verb = "Verified" if args.locked else "Locked"
+        print(f"{verb} {len(deps)} local dependencies")
+        return
+    arch = getattr(args,"target",None) or "x86_64"
+    bt = _buildtags()
+    extra_tags = [t for t in (getattr(args,"tags","") or "").split(",") if t]
+    try:
+        tagset = bt.tag_set(arch, extra_tags, VERSION)
+    except ValueError as exc:
+        raise ValueError(str(exc))
+    for pkg in [project,*deps.values()]:
+        require(not pkg.targets or arch in pkg.targets.split(","),
+                f"package {pkg.name} does not support target {arch}")
+    require(DRIVER.is_file(), f"build {DRIVER.name} first with make nxc-self")
+    def call(*cmd):
+        if cmd[0] != DRIVER:
+            return subprocess.run(cmd, cwd=root).returncode
+        result = subprocess.run(cmd,cwd=root,capture_output=True,text=True)
+        for text,stream in ((result.stdout,sys.stdout),(result.stderr,sys.stderr)):
+            for staged,original in paths.items():
+                text = text.replace(str(staged)+":", str(original)+":")
+            stream.write(text)
+        return result.returncode
+    # Build constraints are evaluated before staging so a
+    # verdict-cache hit (item 8) never stages the tree: staging
+    # all 225 std modules dominated hit latency.
+    excluded = []
+    kept = []
+    for pkg in [project,*deps.values()]:
+        for name,data in pkg.files.items():
+            # 0.98 build constraints: //nix:build lines and
+            # GOOS/GOARCH filename suffixes select files per
+            # target + --tags, Go shape. Excluded files are
+            # not staged; importing one is a compile error.
+            try:
+                keep = bt.satisfied(data.decode(), name, tagset)
+            except ValueError as exc:
+                raise ValueError(str(exc))
+            if not keep:
+                require(name != "main.nx",
+                        f"main.nx is excluded by build "
+                        f"constraints for target {arch} "
+                        f"tags {','.join(sorted(tagset))}")
+                excluded.append(f"{pkg.name}/{name}")
+                continue
+            kept.append((pkg, name, data))
+    closure_roots = {"std/": STD}
+    for dep_name, dep in deps.items():
+        closure_roots["packages/"+dep_name+"/"] = dep.path
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="nx-") as temp:
+        stage = Path(temp)
+        paths = {}
+        std = {}
+        stage_done = [False]
+        def ensure_stage():
+            if stage_done[0]:
+                return
+            stage_done[0] = True
+            std.update({p:read_source(p)
+                        for p in sorted(STD.rglob("*.nx"))})
+            (stage/"std").mkdir()
+            for path,data in std.items():
+                dest = stage/"std"/path.relative_to(STD)
+                dest.parent.mkdir(parents=True,exist_ok=True)
+                dest.write_bytes(data)
+                paths[dest] = path
+            for pkg,name,data in kept:
+                base = stage if pkg is project \
+                    else stage/"packages"/pkg.name
+                file = base/name
+                file.parent.mkdir(parents=True,exist_ok=True)
+                file.write_bytes(data)
+                paths[file] = pkg.path/name
+        if excluded and args.action in ("build","check","test","run"):
+            print("build constraints excluded: " +
+                  ", ".join(sorted(excluded)), file=sys.stderr)
+        main = stage/"main.nx"
+        opts = ["-O0", "-g"] if args.debug else ["-O2"]
+
+        if args.action=="check":
+            cmd = [DRIVER,"check",main,
+                   *(["--lib"] if project.kind=="lib" else [])]
+            store = _incremental_store(args)
+            reads = _compile_closure(root/"main.nx",
+                                     roots=closure_roots) \
+                if store else None
+            inputs = None
+            if store and reads is not None:
+                lock_file = root/"nix.lock"
+                inputs = _verdict_inputs(
+                    reads,
+                    ["check", project.kind, arch,
+                     "debug" if args.debug else "release",
+                     ",".join(sorted(extra_tags))],
+                    {"lock": digest(lock_file)
+                             if lock_file.is_file() else "",
+                     "deps": sorted((n, d.digest)
+                                    for n, d in deps.items()),
+                     "excluded": sorted(excluded),
+                     "env": _env_digest()}, store)
+                if not getattr(args, "rebuild", False):
+                    hit = store.get("check", inputs)
+                    if hit is not None:
+                        try:
+                            record = json.loads(hit)
+                            sys.stdout.write(record["stdout"])
+                            sys.stderr.write(record["stderr"])
+                            print("cached check", file=sys.stderr)
+                            _self_profile(
+                                getattr(args, "self_profile",
+                                        False), {},
+                                cache_hit=True)
+                            return 0
+                        except (ValueError, KeyError, TypeError):
+                            pass  # verified bytes, bad shape: rerun
+            ensure_stage()
+            if inputs is None:
+                return call(*cmd)
+            proc = subprocess.run(cmd, cwd=root,
+                                  capture_output=True, text=True)
+            out, err = proc.stdout, proc.stderr
+            for staged, original in paths.items():
+                out = out.replace(str(staged)+":",
+                                  str(original)+":")
+                err = err.replace(str(staged)+":",
+                                  str(original)+":")
+            sys.stdout.write(out); sys.stderr.write(err)
+            if proc.returncode == 0:
+                store.put("check", inputs, json.dumps(
+                    {"stdout": out, "stderr": err}).encode())
+                _cache_evict_verdicts(store)
+            return proc.returncode
+        if args.action=="test":
+            folder = root/"tests"
+            require(not folder.is_symlink(), "tests cannot be a symlink")
+            tests = [t for t in sorted(folder.glob("*.nx"))
+                     if bt.satisfied(read_source(t).decode(),
+                                     t.name, tagset)]
+            require(tests, "no tests/*.nx found for target "
+                    f"{arch} (build constraints applied)")
+            failures = 0
+            results = []
+            as_json = getattr(args,"json",False)
+            store = _incremental_store(args)
+            changed = set()
+            for group in getattr(args, "changed", None) or []:
+                changed.update(c.strip() for c in group.split(",")
+                               if c.strip())
+            # Toolchain-wide changes reach every test; selection
+            # by closure alone would be unsound for them.
+            # Changed paths are project-relative (plus std/);
+            # toolchain identity itself is in the verdict key.
+            select_all = any(
+                c in ("nx", "Makefile") or c.startswith(
+                    ("bootstrap/", "tools/"))
+                or (c.startswith("std/")
+                    and not c.endswith(".nx"))
+                for c in changed)
+            lock_file = root/"nix.lock"
+            for i,test in enumerate(tests):
+                data = read_source(test)
+                validate_imports(project,test.name,data,True)
+                src = stage/"test_entry.nx"
+                exe = stage/f"test{i}"
+                started = time.monotonic()
+                reads = _compile_closure(
+                    root/"test_entry.nx", entry_data=data,
+                    roots=closure_roots) \
+                    if (store or changed) else None
+                if changed and not select_all:
+                    # Reaching-test selection: run only tests
+                    # whose tracked closure reaches a changed
+                    # file; unknown closure always runs.
+                    if reads is not None:
+                        reach = {("tests/"+test.name
+                                  if name == "test_entry.nx"
+                                  else name)
+                                 for name, _ in reads}
+                        if not reach & changed:
+                            if as_json:
+                                results.append(dict(
+                                    name=test.name,
+                                    status="skip", exit_code=0,
+                                    duration_ms=0.0, output=""))
+                            else:
+                                print("SKIP", test.name,
+                                      "(unaffected)", flush=True)
+                            continue
+                inputs = None
+                if store and reads is not None:
+                    inputs = _verdict_inputs(
+                        reads,
+                        ["test", project.kind, arch,
+                         "debug" if args.debug else "release",
+                         ",".join(sorted(extra_tags))],
+                        {"name": test.name,
+                         "lock": digest(lock_file)
+                                 if lock_file.is_file() else "",
+                         "deps": sorted((n, d.digest)
+                                        for n, d in deps.items()),
+                         "excluded": sorted(excluded),
+                         "env": _env_digest(full=True),
+                         "cwd": str(root)}, store)
+                    if not getattr(args, "rebuild", False):
+                        hit = store.get("test", inputs)
+                        if hit is not None:
+                            try:
+                                output = json.loads(hit)["output"]
+                            except (ValueError, KeyError,
+                                    TypeError):
+                                output = None
+                            if output is not None:
+                                if as_json:
+                                    results.append(dict(
+                                        name=test.name,
+                                        status="pass", exit_code=0,
+                                        duration_ms=round(
+                                            (time.monotonic()
+                                             - started)*1000, 1),
+                                        output=output,
+                                        cached=True))
+                                else:
+                                    print("PASS", test.name,
+                                          "(cached)", flush=True)
+                                continue
+                ensure_stage()
+                src.write_bytes(data)
+                paths[src] = test
+                if as_json or inputs is not None:
+                    # Capture so stdout carries only the JSON
+                    # document (or so a PASS verdict can store
+                    # its output); child output rides along.
+                    rc = 0; output = ""
+                    for cmd in ([DRIVER,"build",str(src),*opts,
+                                 "-o",str(exe)], [str(exe)]):
+                        if rc:
+                            break
+                        proc = subprocess.run(
+                            cmd,cwd=root,capture_output=True,
+                            text=True)
+                        rc = proc.returncode
+                        text = proc.stdout + proc.stderr
+                        for staged,original in paths.items():
+                            text = text.replace(
+                                str(staged)+":",
+                                str(original)+":")
+                        output += text
+                    if as_json:
+                        results.append(dict(
+                            name=test.name,
+                            status="fail" if rc else "pass",
+                            exit_code=rc,
+                            duration_ms=round(
+                                (time.monotonic()-started)*1000,1),
+                            output=output))
+                    else:
+                        sys.stdout.write(output)
+                        print("FAIL" if rc else "PASS",test.name,
+                              flush=True)
+                    if not rc and inputs is not None \
+                            and len(output) <= 262144:
+                        store.put("test", inputs, json.dumps(
+                            {"output": output}).encode())
+                        _cache_evict_verdicts(store)
+                else:
+                    rc = call(DRIVER,"build",src,*opts,
+                              "-o",exe) or call(exe)
+                    print("FAIL" if rc else "PASS",test.name,
+                          flush=True)
+                failures += bool(rc)
+            if as_json:
+                print(json.dumps(dict(
+                    schema="nix-test-results/1",
+                    total=len(results),
+                    passed=sum(1 for r in results
+                               if r["status"] == "pass"),
+                    failed=failures, tests=results),
+                    indent=2,sort_keys=True))
+            return int(failures!=0)
+        ensure_stage()
+        require(args.action!="run" or project.kind=="app","run requires an app")
+        target = getattr(args,"target",None)
+        if getattr(args,"all_targets",False):
+            require(project.kind=="app",
+                    "--all-targets requires an app package")
+            require(not args.separate,
+                    "--all-targets cannot combine with --separate")
+            return build_all_targets(args, root, project, deps,
+                                     stage, paths, main, opts, bt,
+                                     extra_tags)
+        mode = "lib" if project.kind=="lib" else \
+            ("obj" if target and not getattr(args,"exe",False)
+             else "build")
+        folder = root/"build"
+        require(not folder.is_symlink(),"build cannot be a symlink")
+        folder.mkdir(exist_ok=True)
+        if target:
+            opts += ["--target",target]
+        suffix = ".exe" if target=="windows" and mode=="build" else \
+            ".wasm" if target=="wasm32" and mode=="build" else \
+            (".o" if mode!="build" else "")
+        name = project.name + ("-"+target if target else "") + suffix
+        if args.separate:
+            product = project.name+("-"+target if target else "")+".split"
+            if target or project.kind=="lib":
+                product += ".a"
+            return separate(args,stage,paths,project,target,folder/product,std)
+        out = folder/name
+        stamp = folder/("."+name+".cache")
+        lock_file = root/"nix.lock"
+        key = build_key(project,deps,mode,
+                        opts+["--tags",",".join(sorted(extra_tags))],
+                        std,
+                        lock=digest(lock_file) if lock_file.is_file() else "")
+        if not args.rebuild and reusable(out,stamp,key,mode):
+            if args.action=="build":
+                print("cached",file=sys.stderr)
+        else:
+            with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                fresh = Path(tmp)/"output"
+                rc = call(DRIVER,mode,main,*opts,"-o",fresh)
+                if rc:
+                    return rc
+                record = Path(tmp)/"record"
+                record.write_text(key+" "+digest(fresh))
+                fresh.replace(out)
+                record.replace(stamp)
+        if args.action=="run":
+            return call(out,*args.arguments)
+        print(out)
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] in (
+            "publish","install","search","info","yank","unyank",
+            "register","keygen","mirror-export","mirror-import",
+            "registry-docs","registry-serve"):
+        tool = Path(__file__).resolve().parent / "tools" / "registry.py"
+        return subprocess.run(
+            [sys.executable, str(tool), *sys.argv[1:]]).returncode
+    if len(sys.argv) > 1 and sys.argv[1] in ("proxy","proxy-serve"):
+        tool = Path(__file__).resolve().parent / "tools" / "proxy.py"
+        return subprocess.run(
+            [sys.executable, str(tool), *sys.argv[1:]]).returncode
+    if len(sys.argv) > 1 and sys.argv[1] in ("fmt","lint","vet","effects","doc","lsp","derive"):
+        tool = Path(__file__).resolve().parent / "tools" / "nix_tool.py"
+        return subprocess.run(
+            [sys.executable, str(tool), *sys.argv[1:]]).returncode
+    if len(sys.argv) > 1 and sys.argv[1] == "cheader":
+        tool = Path(__file__).resolve().parent / "tools" / "cheader.py"
+        return subprocess.run(
+            [sys.executable, str(tool), *sys.argv[1:]]).returncode
+    if len(sys.argv) > 1 and sys.argv[1] == "profile":
+        tool = Path(__file__).resolve().parent / "tools" / "profile.py"
+        return subprocess.run(
+            [sys.executable, str(tool), *sys.argv[2:]]).returncode
+    if len(sys.argv) > 1 and sys.argv[1] in ("guide","map","show"):
+        tool = Path(__file__).resolve().parent / "tools" / "agent_guide.py"
+        return subprocess.run(
+            [sys.executable, str(tool), *sys.argv[1:]]).returncode
+    if len(sys.argv) > 1 and sys.argv[1] == "compile":
+        try:
+            return compile_cmd(sys.argv[2:])
+        except (ValueError, OSError) as exc:
+            print(f"nx: {exc}", file=sys.stderr)
+            return 1
+    if len(sys.argv) > 1 and sys.argv[1] == "cover":
+        tool = Path(__file__).resolve().parent / "tools" / "coverage.py"
+        return subprocess.run(
+            [sys.executable, str(tool), *sys.argv[1:]]).returncode
+    import argparse
+    parser = argparse.ArgumentParser(prog="nx",description=__doc__)
+    commands = parser.add_subparsers(dest="action",required=True)
+    init_cmd = commands.add_parser("init")
+    init_cmd.add_argument("path",nargs="?",type=Path,default=Path("."))
+    init_cmd.add_argument("--lib",action="store_true")
+    lock = commands.add_parser("lock")
+    lock.add_argument("--native",action="store_true",help="require native manifest and dependency processing")
+    lock.add_argument("--locked",action="store_true",help="verify the lock without rewriting it")
+    for action in ("fmt","lint","vet","effects","doc","lsp","derive"):
+        cmd = commands.add_parser(action)
+        cmd.add_argument("tool_args",nargs=argparse.REMAINDER)
+    for action in ("check","build","test","run"):
+        cmd = commands.add_parser(action)
+        cmd.add_argument("--locked",action="store_true")
+        cmd.add_argument("--debug",action="store_true")
+        if action in ("check","test"):
+            cmd.add_argument("--no-cache",action="store_true",
+                             help="disable the read-tracked "
+                                  "verdict cache")
+            cmd.add_argument("--rebuild",action="store_true",
+                             help="ignore cached verdicts, "
+                                  "refresh them")
+            cmd.add_argument("--self-profile",action="store_true",
+                             help="print per-stage timing JSON "
+                                  "to stderr")
+            cmd.add_argument("--cache-dir",default=None,
+                             help="verdict cache directory "
+                                  "(default ~/.cache/"
+                                  "nix-incremental or "
+                                  "$NIX_INCREMENTAL_CACHE_DIR)")
+        if action=="test":
+            cmd.add_argument("--json",action="store_true",
+                             help="structured results "
+                                  "(schema nix-test-results/1)")
+            cmd.add_argument("--changed",action="append",
+                             default=None, metavar="FILES",
+                             help="comma-separated changed files; "
+                                  "run only tests whose import "
+                                  "closure reaches them "
+                                  "(repeatable)")
+        if action in ("build","run"):
+            cmd.add_argument("--separate",action="store_true")
+            cmd.add_argument("--rebuild",action="store_true")
+        cmd.add_argument("--tags",default="",
+                         help="comma-separated build tags "
+                              "(//nix:build constraints)")
+        if action in ("build","check","test","run"):
+            cmd.add_argument("--target",choices=(
+                "armv7","aarch64","riscv64","x86_64","windows",
+                "macos","macos-arm64","wasm32"))
+        if action=="build":
+            cmd.add_argument("--exe",action="store_true",
+                             help="with --target, build an "
+                                  "executable instead of an "
+                                  "object")
+            cmd.add_argument("--all-targets",action="store_true",
+                             help="cross-build every target "
+                                  "into build/dist (zero SDK)")
+        if action=="run":
+            cmd.add_argument("arguments",nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.action=="run" and args.arguments[:1]==["--"]:
+        args.arguments.pop(0)
+    if args.action in ("fmt","lint","vet","effects","doc","lsp","derive"):
+        tool = Path(__file__).resolve().parent / "tools" / "nix_tool.py"
+        return subprocess.run(
+            [sys.executable, str(tool), args.action, *args.tool_args]).returncode
+    try:
+        return execute(args)
+    except (ValueError,OSError) as exc:
+        print(f"nx: {exc}",file=sys.stderr)
+        return 1
+
+
+if __name__=="__main__":
+    sys.exit(main())

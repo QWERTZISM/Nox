@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: MIT
+// Health/readiness (0.96): Kubernetes probe semantics in Nox
+// shape. A HealthRegistry holds named checks, each tagged
+// for liveness/readiness/startup probes and critical or not;
+// the application pushes check state as dependencies change
+// (or probes TCP dependencies with probe_tcp), and evaluate()
+// renders the probe verdict as JSON for /healthz, /readyz and
+// /livez. A process default registry backs the web endpoints.
+//
+// Verdict rules, labelled choices: liveness fails (503) when
+// the live flag is off or a critical liveness check is down;
+// readiness fails (503) when the ready flag is off or a
+// critical readiness check is down/unknown; startup fails
+// until the started flag is set. Degraded checks and
+// non-critical failures report "degraded" with HTTP 200 —
+// the process serves, but the body says why it is unhappy.
+// Checks are pushed state, not executed callbacks (no closure
+// registry in the global); a stale check keeps its last
+// status and checked_at timestamp so staleness is visible.
+// Error code 4101 unknown check. See OBSERVABILITY.md.
+import "nx/time.nx";
+import "nx/socket.nx";
+import "nx/seam.nx";
+import "slog_attr.nx";
+
+function health_UP():long long {return 0;}
+function health_DOWN():long long {return 1;}
+function health_DEGRADED():long long {return 2;}
+function health_UNKNOWN():long long {return 3;}
+function health_LIVE():long long {return 1;}
+function health_READY():long long {return 2;}
+function health_STARTUP():long long {return 4;}
+function health_status_name(status:long long):string {
+    if status==0 {return "up";}
+    if status==1 {return "down";}
+    if status==2 {return "degraded";}
+    return "unknown";
+}
+
+class HealthReport {
+    public let status:long long;
+    public let http_code:long long;
+    public let body:String;
+    public constructor(status:long long,http_code:long long,
+                       body:String) {
+        self.status=status;
+        self.http_code=http_code;
+        self.body=move body;
+    }
+}
+
+class HealthRegistry {
+    public let names:Vector<string>;
+    public let kinds:Vector<long long>;
+    public let critical:Vector<long long>;
+    public let statuses:Vector<long long>;
+    public let details:Vector<string>;
+    public let checked_ns:Vector<long long>;
+    public let live_flag:bool;
+    public let ready_flag:bool;
+    public let started_flag:bool;
+    public let started_ns:long long;
+    public constructor() {
+        self.names=Vector<string>();
+        self.kinds=Vector<long long>();
+        self.critical=Vector<long long>();
+        self.statuses=Vector<long long>();
+        self.details=Vector<string>();
+        self.checked_ns=Vector<long long>();
+        self.live_flag=true;
+        self.ready_flag=false;
+        self.started_flag=false;
+        self.started_ns=time_time_ns();
+    }
+    public const function find(name:string):long long {
+        for i in range(0,self.names.length()) {
+            if self.names.at(i)==name {return i;}
+        }
+        return -1;
+    }
+    // Register a check for the given probe mask
+    // (health_LIVE()|health_READY()|health_STARTUP()).
+    // Re-registering updates kind/critical, keeps status.
+    public function register(name:string,kinds:long long,
+                             critical:bool):void {
+        let existing=self.find(name);
+        let critical_word:long long=0;
+        if critical {critical_word=1;}
+        if existing>=0 {
+            self.kinds.set(existing,kinds);
+            self.critical.set(existing,critical_word);
+            return;
+        }
+        self.names.push(name);
+        self.kinds.push(kinds);
+        self.critical.push(critical_word);
+        self.statuses.push(health_UNKNOWN());
+        self.details.push("");
+        self.checked_ns.push(0);
+    }
+    public function set_status(name:string,status:long long,
+            detail:string):Result<long long,int> {
+        let index=self.find(name);
+        if index<0 {
+            return Result<long long,int>.err(4101);
+        }
+        self.statuses.set(index,status);
+        self.details.set(index,detail);
+        self.checked_ns.set(index,time_time_ns());
+        return Result<long long,int>.ok(0);
+    }
+    public function set_up(name:string,
+            detail:string):Result<long long,int> {
+        return self.set_status(name,health_UP(),detail);
+    }
+    public function set_down(name:string,
+            detail:string):Result<long long,int> {
+        return self.set_status(name,health_DOWN(),detail);
+    }
+    public function remove(name:string):bool {
+        let index=self.find(name);
+        if index<0 {return false;}
+        let _removed_name=self.names.remove(index);
+        let _removed_kind=self.kinds.remove(index);
+        let _removed_critical=self.critical.remove(index);
+        let _removed_status=self.statuses.remove(index);
+        let _removed_detail=self.details.remove(index);
+        let _removed_checked=self.checked_ns.remove(index);
+        return true;
+    }
+    public const function check_status(
+            name:string):Option<long long> {
+        let index=self.find(name);
+        if index<0 {return none<long long>();}
+        return some<long long>(self.statuses.at(index));
+    }
+    public function set_live(live:bool):void {
+        self.live_flag=live;
+    }
+    public function set_ready(ready:bool):void {
+        self.ready_flag=ready;
+    }
+    public function set_started(started:bool):void {
+        self.started_flag=started;
+    }
+    // Probe a TCP dependency and record the result on a
+    // registered check. Returns true when reachable.
+    public function probe_tcp(name:string,host:string,
+            port:long long,timeout_ms:long long):bool {
+        let connection=socket_create_connection(
+            host,port,timeout_ms);
+        if connection.is_err() {
+            let detail=String.from("connect failed errno ");
+            detail.append_owned(pyi_i64_text(
+                (long long)connection.unwrap_err()));
+            let _r=self.set_status(name,health_DOWN(),
+                                  detail.to_string());
+            return false;
+        }
+        let socket_value=connection.take();
+        socket_value.close();
+        let _r=self.set_status(name,health_UP(),"tcp ok");
+        return true;
+    }
+    public const function evaluate(
+            probe_kind:long long):HealthReport {
+        let status=health_UP();
+        let http_code:long long=200;
+        if probe_kind==health_LIVE() && !self.live_flag {
+            status=health_DOWN();
+            http_code=503;
+        }
+        if probe_kind==health_READY() && !self.ready_flag {
+            status=health_DOWN();
+            http_code=503;
+        }
+        if probe_kind==health_STARTUP()
+                && !self.started_flag {
+            status=health_DOWN();
+            http_code=503;
+        }
+        for i in range(0,self.names.length()) {
+            if (self.kinds.at(i)&probe_kind)==0 {continue;}
+            let check_status=self.statuses.at(i);
+            let is_critical=self.critical.at(i)!=0;
+            // Unknown fails readiness/startup when critical;
+            // liveness only fails on an explicit down (a
+            // never-reported check must not kill the process).
+            if check_status==health_DOWN()
+                    || (check_status==health_UNKNOWN()
+                        && probe_kind!=health_LIVE()) {
+                if is_critical {
+                    status=health_DOWN();
+                    http_code=503;
+                }else {
+                    if status==health_UP() {
+                        status=health_DEGRADED();
+                    }
+                }
+            }
+            if check_status==health_DEGRADED()
+                    && status==health_UP() {
+                status=health_DEGRADED();
+            }
+        }
+        let body=self.render_json(probe_kind,status);
+        return HealthReport(status,http_code,move body);
+    }
+    public const function render_json(probe_kind:long long,
+            status:long long):String {
+        let out=String.from("{\"status\":");
+        out.append_owned(slog_json_string(
+            health_status_name(status)));
+        out.append(",\"probe\":");
+        let probe_name="readiness";
+        if probe_kind==health_LIVE() {probe_name="liveness";}
+        if probe_kind==health_STARTUP() {
+            probe_name="startup";
+        }
+        out.append_owned(slog_json_string(probe_name));
+        out.append(",\"uptime_seconds\":");
+        let uptime=(double)(time_time_ns()-self.started_ns)
+            /1000000000.0;
+        out.append_owned(slog_float_json(uptime));
+        out.append(",\"checks\":{");
+        let first=true;
+        for i in range(0,self.names.length()) {
+            if (self.kinds.at(i)&probe_kind)==0 {continue;}
+            if !first {out.append(",");}
+            first=false;
+            out.append_owned(slog_json_string(
+                self.names.at(i)));
+            out.append(":{\"status\":");
+            out.append_owned(slog_json_string(
+                health_status_name(self.statuses.at(i))));
+            out.append(",\"critical\":");
+            if self.critical.at(i)!=0 {
+                out.append("true");
+            }else {
+                out.append("false");
+            }
+            if len(self.details.at(i))>0 {
+                out.append(",\"detail\":");
+                out.append_owned(slog_json_string(
+                    self.details.at(i)));
+            }
+            if self.checked_ns.at(i)>0 {
+                out.append(",\"checked_at\":");
+                out.append_owned(slog_json_string_owned(
+                    slog_time_text(self.checked_ns.at(i))));
+            }
+            out.append("}");
+        }
+        out.append("}}");
+        return move out;
+    }
+}
+
+// ---- process default registry (lock-guarded seam box) ----
+class HealthGlobal {
+    public let registry:HealthRegistry;
+    public constructor() {
+        self.registry=HealthRegistry();
+    }
+}
+static let health_global_slot:long long=0;
+static let health_global_lock:long long=0;
+// Process-global slot/lock are touched only through seq_cst
+// atomic fetch-add on their addresses, so --strict-threads
+// builds accept them; the lock state word is 0 uninitialised,
+// 1 initialising (one winner creates the recursive seam lock),
+// >=2 holding lock id + 2.
+function healthi_atomic_add(addr:long long,
+                           delta:long long):long long {
+    // Item 28-G: safe-callable; only this module's own
+    // slot/lock globals may be atomically modified.
+    if addr!=healthi_slot_addr()
+            && addr!=healthi_lock_addr() {
+        panic("global substrate address corrupted");
+    }
+    unsafe {return nx2_atomic_add_addr(addr,delta);}
+}
+function healthi_atomic_store(addr:long long,value:long long):void {
+    let old=healthi_atomic_add(addr,0);
+    let _done=healthi_atomic_add(addr,value-old);
+}
+function healthi_slot_addr():long long {
+    let addr:long long=0;
+    unsafe {addr=(long long)addr_of(health_global_slot);}
+    return addr;
+}
+function healthi_lock_addr():long long {
+    let addr:long long=0;
+    unsafe {addr=(long long)addr_of(health_global_lock);}
+    return addr;
+}
+function healthi_slot_load():long long {
+    return healthi_atomic_add(healthi_slot_addr(),0);
+}
+function healthi_slot_store(value:long long):void {
+    healthi_atomic_store(healthi_slot_addr(),value);
+}
+function healthi_lock_id():long long {
+    let addr=healthi_lock_addr();
+    while true {
+        let state=healthi_atomic_add(addr,0);
+        if state>=2 {return state-2;}
+        if state==0 {
+            let old=healthi_atomic_add(addr,1);
+            if old==0 {
+                let id:int=0;
+                unsafe {id=nx2_lock_new(1);}
+                healthi_atomic_store(addr,(long long)id+2);
+                return (long long)id;
+            }
+        }
+    }
+    return -1;
+}
+function healthi_lock_reset():void {
+    let addr=healthi_lock_addr();
+    let state=healthi_atomic_add(addr,0);
+    if state>=2 {
+        unsafe {let _r=nx2_lock_free((int)(state-2));}
+    }
+    healthi_atomic_store(addr,0);
+}
+function healthi_lock():void {
+    unsafe {
+        let _r=nx2_lock_acquire((int)healthi_lock_id(),-1);
+    }
+}
+function healthi_unlock():void {
+    unsafe {
+        let _r=nx2_lock_release((int)healthi_lock_id());
+    }
+}
+function healthi_box_new(value:HealthGlobal):long long {
+    let box=Option<HealthGlobal>();
+    box.replace(move value);
+    let slot:long long=0;
+    unsafe {
+        let addr=(long long)addr_of(box);
+        slot=nx2_word_read(addr,0);
+        let _a=nx2_word_write(addr,0,0);
+        let _b=nx2_word_write(addr,8,0);
+        let _c=nx2_word_write(addr,16,0);
+    }
+    return slot;
+}
+function healthi_global_take():HealthGlobal {
+    if healthi_slot_load()==0 {
+        healthi_slot_store(healthi_box_new(HealthGlobal()));
+    }
+    let box=Option<HealthGlobal>();
+    unsafe {
+        let addr=(long long)addr_of(box);
+        let _a=nx2_word_write(addr,0,healthi_slot_load());
+        let _b=nx2_word_write(addr,8,1);
+        let _c=nx2_word_write(addr,16,1);
+    }
+    healthi_slot_store(0);
+    return box.take();
+}
+function healthi_global_put(value:HealthGlobal):void {
+    healthi_slot_store(healthi_box_new(move value));
+}
+function health_shutdown_global():void {
+    if healthi_slot_load()==0 {return;}
+    healthi_lock();
+    let global=healthi_global_take();
+    drop(global);
+    healthi_unlock();
+    healthi_lock_reset();
+}
+function health_default_register(name:string,kinds:long long,
+                                 critical:bool):void {
+    healthi_lock();
+    let global=healthi_global_take();
+    global.registry.register(name,kinds,critical);
+    healthi_global_put(move global);
+    healthi_unlock();
+}
+function health_default_set_status(name:string,
+        status:long long,
+        detail:string):Result<long long,int> {
+    healthi_lock();
+    let global=healthi_global_take();
+    let result=global.registry.set_status(name,status,detail);
+    healthi_global_put(move global);
+    healthi_unlock();
+    return move result;
+}
+function health_default_set_ready(ready:bool):void {
+    healthi_lock();
+    let global=healthi_global_take();
+    global.registry.set_ready(ready);
+    healthi_global_put(move global);
+    healthi_unlock();
+}
+function health_default_set_live(live:bool):void {
+    healthi_lock();
+    let global=healthi_global_take();
+    global.registry.set_live(live);
+    healthi_global_put(move global);
+    healthi_unlock();
+}
+function health_default_set_started(started:bool):void {
+    healthi_lock();
+    let global=healthi_global_take();
+    global.registry.set_started(started);
+    healthi_global_put(move global);
+    healthi_unlock();
+}
+function health_default_evaluate(
+        probe_kind:long long):HealthReport {
+    healthi_lock();
+    let global=healthi_global_take();
+    let report=global.registry.evaluate(probe_kind);
+    healthi_global_put(move global);
+    healthi_unlock();
+    return move report;
+}

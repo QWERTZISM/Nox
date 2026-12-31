@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: MIT
+import "vector.nx";
+
+// Open addressing over a power-of-two slot table with
+// triangular probing (slot += 1, 2, 3, ... under a mask,
+// which visits every slot and breaks up the primary
+// clustering linear probing suffers at high load; no
+// modulo division anywhere). Slots store dense indices
+// plus one; 0 is empty and -1 is a tombstone. Removal
+// tombstones its slot and repairs the one slot that
+// pointed at the dense element swapped into the hole, so
+// remove/take are O(1) amortized instead of rebuilding
+// the whole table per deletion. Insertion reuses the
+// first tombstone on its probe path. The table rehashes
+// when live-plus-tombstone occupancy would pass 1/2
+// (doubling only when the live set itself needs it,
+// otherwise same-size to clear tombstones) and shrinks
+// at 1/8 live occupancy, so churn stays bounded by the
+// live set; the 1/2 load bound (was 3/4) trades slot
+// memory (capacity up to twice the live set, so the
+// element ceiling halves at the vector capacity limit)
+// for fewer probes and less rehash work while growing.
+// Home slots are the low bits of key_hash: for
+// sequential integer keys that is an odd-step
+// permutation of the table (zero collisions), so no
+// finalizer is applied on the common path. Stride-
+// clustered keys (multiples of the capacity, aligned
+// pointers) collide in those low bits, so if a put
+// probe ever runs past 64 slots, `mix` flips once and
+// the table rebuilds with an xor-fold finalizer
+// (h^(h>>33)) that disperses such keys; it stays
+// flipped until the map empties or is cleared. This is
+// deterministic and does not affect iteration order.
+// Iteration order (indices/key_at/value_at) is
+// dense insertion order except that removal swaps the
+// last entry into the hole; this order is observable but
+// not a stability guarantee across removals. The legacy
+// C-seed hashmap()/map_put table (src/table.h) is a
+// separate fixed-capacity, no-deletion builtin and
+// already masks power-of-two capacities; it is unchanged.
+class HashMap<K,V> {
+    private let keys:Vector<K>;
+    private let values:Vector<V>;
+    private let slots:Vector<long long>;
+    private let tombstones:long long;
+    private let mix:bool;
+    public constructor() {
+        self.keys=Vector<K>();
+        self.values=Vector<V>();
+        self.slots=Vector<long long>();
+        self.tombstones=0;
+        self.mix=false;
+    }
+    public const function length():long long {return self.keys.length();}
+    public const function is_empty():bool {return self.keys.is_empty();}
+    public const function indices():IndexIterator {return self.keys.indices();}
+    public const function key_at(i:long long):K {return self.keys.at(i);}
+    public const function value_at(i:long long):V {return self.values.at(i);}
+    // Slot holding key, or the empty slot ending its probe
+    // path. Caller guarantees slots is non-empty and not
+    // full of live-plus-tombstone entries.
+    private const function probe(key:K):long long {
+        let mask=self.slots.length()-1;
+        let h=key_hash(key);
+        if self.mix {h=h^(h>>33);}
+        let slot=h&mask;
+        let step:long long=1;
+        while true {
+            let entry=self.slots.at(slot);
+            if entry==0 {return slot;}
+            if entry>0 && self.keys.at(entry-1)==key {
+                return slot;
+            }
+            slot=(slot+step)&mask;
+            step=step+1;
+        }
+        return -1;
+    }
+    // Like probe, but for insertion: an absent key maps to
+    // the first tombstone on its path when one exists, so
+    // tombstones are recycled instead of accumulating. A
+    // probe longer than 64 slots returns slot+capacity
+    // instead, signalling put to flip `mix` and rebuild;
+    // the caller subtracts the capacity to recover the
+    // slot. (Step cannot pass 64 in a table of 64 or
+    // fewer slots that still has an empty slot.)
+    private const function probe_insert(key:K):long long {
+        let mask=self.slots.length()-1;
+        let h=key_hash(key);
+        if self.mix {h=h^(h>>33);}
+        let slot=h&mask;
+        let step:long long=1;
+        let first_tomb:long long=-1;
+        while true {
+            let entry=self.slots.at(slot);
+            if entry==0 {
+                let found=slot;
+                if first_tomb>=0 {found=first_tomb;}
+                if step>64 {return found+mask+1;}
+                return found;
+            }
+            if entry<0 {
+                if first_tomb<0 {first_tomb=slot;}
+            }else {
+                if self.keys.at(entry-1)==key {
+                    if step>64 {return slot+mask+1;}
+                    return slot;
+                }
+            }
+            slot=(slot+step)&mask;
+            step=step+1;
+        }
+        return -1;
+    }
+    // Slot whose entry is `stale` on key's probe path.
+    // Used by erase_slot: the moved element's slot still
+    // holds its pre-removal dense index plus one, which is
+    // out of range for keys.at, so match the entry value
+    // itself instead of comparing keys.
+    private const function probe_stale(key:K,
+            stale:long long):long long {
+        let mask=self.slots.length()-1;
+        let h=key_hash(key);
+        if self.mix {h=h^(h>>33);}
+        let slot=h&mask;
+        let step:long long=1;
+        while true {
+            if self.slots.at(slot)==stale {return slot;}
+            slot=(slot+step)&mask;
+            step=step+1;
+        }
+        return -1;
+    }
+    private const function index_of(key:K):long long {
+        if self.slots.is_empty() {return -1;}
+        let entry=self.slots.at(self.probe(key));
+        if entry<=0 {return -1;}
+        return entry-1;
+    }
+    private function rebuild(n:long long):void {
+        self.tombstones=0;
+        if self.slots.length()==n {
+            for i in range(0,n) {self.slots.set(i,0);}
+        }else {
+            self.slots.clear();
+            self.slots.reserve(n);
+            for i in range(0,n) {self.slots.push(0);}
+        }
+        let mask=n-1;
+        for i in range(0,self.length()) {
+            let h=key_hash(self.keys.at(i));
+            if self.mix {h=h^(h>>33);}
+            let slot=h&mask;
+            let step:long long=1;
+            while self.slots.at(slot)!=0 {
+                slot=(slot+step)&mask;
+                step=step+1;
+            }
+            self.slots.set(slot,i+1);
+        }
+    }
+    // Pre-size the slot table for `entries` insertions.
+    public function reserve(entries:long long):void {
+        if entries<=0 {return;}
+        let n:long long=8;
+        while n<entries*2 {n=n*2;}
+        if n>self.slots.length() {self.rebuild(n);}
+    }
+    public const function contains(key:K):bool {return self.index_of(key)>=0;}
+    public const function get(key:K):Option<V> {
+        let i=self.index_of(key);
+        if i<0 {return none<V>();}
+        return some<V>(self.values.at(i));
+    }
+    public const function get_or(key:K,fallback:V):V {
+        let i=self.index_of(key);
+        if i<0 {return move fallback;}
+        return self.values.at(i);
+    }
+    // True for insertion, false for replacement.
+    public function put(key:K,value:V):bool {
+        if self.slots.is_empty() {self.rebuild(8);}
+        let n=self.slots.length();
+        let slot=self.probe_insert(key);
+        if slot>=n {
+            slot=slot-n;
+            if !self.mix {
+                self.mix=true;
+                self.rebuild(n);
+                slot=self.probe_insert(key);
+                if slot>=n {slot=slot-n;}
+            }
+        }
+        let entry=self.slots.at(slot);
+        if entry>0 {self.values.set(entry-1,move value);return false;}
+        let count=self.length();
+        let occupied=count+self.tombstones;
+        if (occupied+1)*2>n {
+            if (count+1)*2>n {
+                self.rebuild(n*2);
+            }else {
+                self.rebuild(n);
+            }
+            slot=self.probe_insert(key);
+            if slot>=self.slots.length() {
+                slot=slot-self.slots.length();
+            }
+            entry=self.slots.at(slot);
+        }
+        if entry<0 {self.tombstones=self.tombstones-1;}
+        self.keys.push(key);
+        self.values.push(move value);
+        self.slots.set(slot,count+1);
+        return true;
+    }
+    // Shared removal tail: keys/values are already
+    // swap-removed at dense index i, so the element now
+    // at i (if any) came from the last dense position and
+    // its slot still holds the old index. Tombstone the
+    // removed slot first (so the repair probe cannot
+    // false-match through it), then repair that one slot.
+    private function erase_slot(i:long long,slot:long long):void {
+        self.slots.set(slot,-1);
+        self.tombstones=self.tombstones+1;
+        if i<self.length() {
+            let moved=self.probe_stale(self.keys.at(i),
+                self.length()+1);
+            self.slots.set(moved,i+1);
+        }
+        if self.length()==0 {
+            self.slots.clear();
+            self.tombstones=0;
+            self.mix=false;
+            return;
+        }
+        let n=self.slots.length();
+        if n>16 && self.length()*8<=n {
+            self.rebuild(n/2);
+        }
+    }
+    // take transfers the value out (move-only V); remove discards it
+    // and is therefore rejected for move-only V. get/value_at copy
+    // out and are likewise copyable-V only. clear destroys values.
+    public function take(key:K):Option<V> {
+        if self.slots.is_empty() {return none<V>();}
+        let slot=self.probe(key);
+        let entry=self.slots.at(slot);
+        if entry<=0 {return none<V>();}
+        let i=entry-1;
+        let value=self.values.swap_remove(i);
+        self.keys.swap_remove(i);
+        self.erase_slot(i,slot);
+        return some<V>(move value);
+    }
+    public function remove(key:K):bool {
+        if self.slots.is_empty() {return false;}
+        let slot=self.probe(key);
+        let entry=self.slots.at(slot);
+        if entry<=0 {return false;}
+        let i=entry-1;
+        self.keys.swap_remove(i);
+        self.values.swap_remove(i);
+        self.erase_slot(i,slot);
+        return true;
+    }
+    public function clear():void {
+        self.keys.clear();
+        self.values.clear();
+        self.slots.clear();
+        self.tombstones=0;
+        self.mix=false;
+    }
+}

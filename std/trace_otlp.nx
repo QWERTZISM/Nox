@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: MIT
+// OTLP trace export (0.96): OpenTelemetry Protocol over
+// HTTP/JSON (POST /v1/traces), the encoding every collector
+// accepts on the OTLP/HTTP receiver. Spans group by resource
+// then instrumentation scope; attribute values use the proto3
+// JSON mapping (int64 as string, enum numbers, nano times as
+// strings). The exporter drains a provider queue on flush;
+// a failed batch is requeued at the front (bounded by the
+// provider max queue, overflow counted dropped).
+//
+// Divergences, labelled: OTLP/gRPC and protobuf encoding are
+// not claimed; compression is not offered; export is explicit
+// flush (see std/trace.nx on the missing batch thread), with
+// retry/backoff available as otlp_flush_retry. Partial
+// success (rejectedSpans) reduces the accepted count instead
+// of failing the batch. Error code 4002 exporter failure.
+// Proof is a labelled local fake collector on loopback in
+// tests/observability.py; no public collector is contacted.
+import "trace.nx";
+import "nx/http_client.nx";
+import "nx/json.nx";
+import "nx/os.nx";
+import "nx/time.nx";
+
+function otlpi_attr_value_json(attr:TraceAttr):String {
+    let out=String.from("{");
+    if attr.kind==0 {
+        out.append("\"stringValue\":");
+        out.append_owned(slog_json_string(attr.text));
+    }
+    if attr.kind==1 {
+        out.append("\"intValue\":");
+        let text=pyi_i64_text(attr.num);
+        out.append_owned(slog_json_string(text.to_string()));
+    }
+    if attr.kind==2 {
+        out.append("\"doubleValue\":");
+        if slogi_float_is_finite(attr.fnum) {
+            out.append_owned(slog_float_json(attr.fnum));
+        }else {
+            // proto3 JSON spells non-finite doubles as strings.
+            if attr.fnum!=attr.fnum {
+                out.append("\"NaN\"");
+            }else {
+                if attr.fnum>0.0 {out.append("\"Infinity\"");}
+                else {out.append("\"-Infinity\"");}
+            }
+        }
+    }
+    if attr.kind==3 {
+        out.append("\"boolValue\":");
+        if attr.flag {out.append("true");}
+        else {out.append("false");}
+    }
+    if attr.kind==7 {
+        out.append("\"arrayValue\":{\"values\":[");
+        let values=Vector<string>();
+        if len(attr.text)>0 {
+            let array_text=attr.text;
+            let start:long long=0;
+            let n=(long long)len(array_text);
+            for i in range(0,n+1) {
+                if i==n || array_text[i]==31 {
+                    values.push(substr(array_text,start,i));
+                    start=i+1;
+                }
+            }
+        }
+        for i in range(0,values.length()) {
+            if i>0 {out.append(",");}
+            out.append("{\"stringValue\":");
+            out.append_owned(slog_json_string(values.at(i)));
+            out.append("}");
+        }
+        out.append("]}");
+    }
+    out.append("}");
+    return move out;
+}
+function otlpi_attrs_json(attrs:Vector<TraceAttr>):String {
+    let out=String.from("[");
+    for i in range(0,attrs.length()) {
+        if i>0 {out.append(",");}
+        let attr=attrs.at(i);
+        out.append("{\"key\":");
+        out.append_owned(slog_json_string(attr.key));
+        out.append(",\"value\":");
+        out.append_owned(otlpi_attr_value_json(move attr));
+        out.append("}");
+    }
+    out.append("]");
+    return move out;
+}
+function otlpi_span_json(span:TraceSpan):String {
+    let out=String.from("{");
+    out.append("\"traceId\":");
+    out.append_owned(slog_json_string(span.trace_id));
+    out.append(",\"spanId\":");
+    out.append_owned(slog_json_string(span.span_id));
+    if len(span.parent_span_id)>0 {
+        out.append(",\"parentSpanId\":");
+        out.append_owned(slog_json_string(
+            span.parent_span_id));
+    }
+    if len(span.trace_state)>0 {
+        out.append(",\"traceState\":");
+        out.append_owned(slog_json_string(span.trace_state));
+    }
+    out.append(",\"name\":");
+    out.append_owned(slog_json_string(span.name));
+    out.append(",\"kind\":");
+    out.append_owned(pyi_i64_text(span.kind));
+    out.append(",\"startTimeUnixNano\":");
+    let start_text=pyi_i64_text(span.start_ns);
+    out.append_owned(slog_json_string(start_text.to_string()));
+    out.append(",\"endTimeUnixNano\":");
+    let end_text=pyi_i64_text(span.end_ns);
+    out.append_owned(slog_json_string(end_text.to_string()));
+    out.append(",\"attributes\":");
+    out.append_owned(otlpi_attrs_json(span.attributes()));
+    if span.dropped_attrs>0 {
+        out.append(",\"droppedAttributesCount\":");
+        out.append_owned(pyi_i64_text(span.dropped_attrs));
+    }
+    let events=slogi_attrs_decode(span.events_encoded);
+    if events.length()>0 {
+        out.append(",\"events\":[");
+        for i in range(0,events.length()) {
+            if i>0 {out.append(",");}
+            let event=events.at(i);
+            out.append("{\"timeUnixNano\":");
+            let at_text=pyi_i64_text(event.num);
+            out.append_owned(slog_json_string(
+                at_text.to_string()));
+            out.append(",\"name\":");
+            out.append_owned(slog_json_string(event.key));
+            out.append(",\"attributes\":");
+            out.append_owned(otlpi_attrs_json(
+                tracei_attrs_decode(event.group_encoded)));
+            out.append("}");
+        }
+        out.append("]");
+    }
+    if span.dropped_events>0 {
+        out.append(",\"droppedEventsCount\":");
+        out.append_owned(pyi_i64_text(span.dropped_events));
+    }
+    let links=slogi_attrs_decode(span.links_encoded);
+    if links.length()>0 {
+        out.append(",\"links\":[");
+        for i in range(0,links.length()) {
+            if i>0 {out.append(",");}
+            let link=links.at(i);
+            out.append("{\"traceId\":");
+            out.append_owned(slog_json_string(link.key));
+            out.append(",\"spanId\":");
+            out.append_owned(slog_json_string(link.text));
+            out.append(",\"attributes\":");
+            out.append_owned(otlpi_attrs_json(
+                tracei_attrs_decode(link.group_encoded)));
+            out.append(",\"flags\":");
+            out.append_owned(pyi_i64_text(link.num));
+            out.append("}");
+        }
+        out.append("]");
+    }
+    if span.dropped_links>0 {
+        out.append(",\"droppedLinksCount\":");
+        out.append_owned(pyi_i64_text(span.dropped_links));
+    }
+    out.append(",\"status\":{\"code\":");
+    out.append_owned(pyi_i64_text(span.status_code));
+    if len(span.status_message)>0 {
+        out.append(",\"message\":");
+        out.append_owned(slog_json_string(
+            span.status_message));
+    }
+    out.append("}");
+    out.append(",\"flags\":");
+    if span.sampled {out.append("1");}
+    else {out.append("0");}
+    out.append("}");
+    return move out;
+}
+// Full ExportTraceServiceRequest JSON for a span batch.
+function otlp_encode_json(spans:Vector<TraceSpan>):String {
+    let out=String.from("{\"resourceSpans\":[");
+    let resources=Vector<string>();
+    for i in range(0,spans.length()) {
+        let span=spans.at(i);
+        let seen=false;
+        for j in range(0,resources.length()) {
+            if resources.at(j)==span.resource_encoded {
+                seen=true;
+            }
+        }
+        if !seen {resources.push(span.resource_encoded);}
+    }
+    for r in range(0,resources.length()) {
+        if r>0 {out.append(",");}
+        out.append("{\"resource\":{\"attributes\":");
+        out.append_owned(otlpi_attrs_json(
+            tracei_attrs_decode(resources.at(r))));
+        out.append("},\"scopeSpans\":[");
+        let scopes=Vector<string>();
+        for i in range(0,spans.length()) {
+            let span=spans.at(i);
+            if span.resource_encoded!=resources.at(r) {
+                continue;
+            }
+            let scope=concat(span.tracer_name,
+                concat(slogi_sep(31),span.tracer_version));
+            let seen=false;
+            for j in range(0,scopes.length()) {
+                if scopes.at(j)==scope {seen=true;}
+            }
+            if !seen {scopes.push(scope);}
+        }
+        for s in range(0,scopes.length()) {
+            if s>0 {out.append(",");}
+            let scope=scopes.at(s);
+            let sep=pyi_find(scope,slogi_sep(31),0);
+            out.append("{\"scope\":{\"name\":");
+            out.append_owned(slog_json_string(
+                substr(scope,0,sep)));
+            let version=substr(scope,sep+1,
+                               (long long)len(scope));
+            if len(version)>0 {
+                out.append(",\"version\":");
+                out.append_owned(slog_json_string(version));
+            }
+            out.append("},\"spans\":[");
+            let first=true;
+            for i in range(0,spans.length()) {
+                let span=spans.at(i);
+                if span.resource_encoded!=resources.at(r) {
+                    continue;
+                }
+                let span_scope=concat(span.tracer_name,
+                    concat(slogi_sep(31),
+                           span.tracer_version));
+                if span_scope!=scope {continue;}
+                if !first {out.append(",");}
+                first=false;
+                out.append_owned(otlpi_span_json(
+                    span.clone()));
+            }
+            out.append("]}");
+        }
+        out.append("]}");
+    }
+    out.append("]}");
+    return move out;
+}
+
+class OtlpExporter {
+    public let endpoint:string;
+    public let headers_encoded:string;
+    public let timeout_ms:long long;
+    public constructor(endpoint:string) {
+        self.endpoint=endpoint;
+        self.headers_encoded="";
+        self.timeout_ms=10000;
+    }
+    public const function clone():OtlpExporter {
+        let copy=OtlpExporter(self.endpoint);
+        copy.headers_encoded=self.headers_encoded;
+        copy.timeout_ms=self.timeout_ms;
+        return move copy;
+    }
+    public function set_header(name:string,
+                               value:string):void {
+        let rule=concat(name,concat(slogi_sep(31),value));
+        if len(self.headers_encoded)>0 {
+            self.headers_encoded=concat(
+                self.headers_encoded,
+                concat(slogi_sep(30),rule));
+        }else {
+            self.headers_encoded=rule;
+        }
+    }
+    public const function traces_url():string {
+        if pyi_ends_with(self.endpoint,"/v1/traces") {
+            return self.endpoint;
+        }
+        let base=self.endpoint;
+        while len(base)>0
+                && base[(long long)len(base)-1]==47 {
+            base=substr(base,0,(long long)len(base)-1);
+        }
+        return concat(base,"/v1/traces");
+    }
+    // Export one batch; ok = accepted span count (partial
+    // success reduces it), err 4002 on transport/HTTP failure.
+    public function export_spans(
+            spans:Vector<TraceSpan>):Result<long long,int> {
+        if spans.length()==0 {
+            return Result<long long,int>.ok(0);
+        }
+        let body=otlp_encode_json(spans.clone());
+        let headers=PyHeaders();
+        headers.add("Content-Type","application/json");
+        let encoded=self.headers_encoded;
+        let start:long long=0;
+        let n=(long long)len(encoded);
+        for i in range(0,n+1) {
+            if i==n || encoded[i]==30 {
+                if i>start {
+                    let rule=substr(encoded,start,i);
+                    let sep=pyi_find(rule,slogi_sep(31),0);
+                    if sep>0 {
+                        headers.add(substr(rule,0,sep),
+                            substr(rule,sep+1,
+                                   (long long)len(rule)));
+                    }
+                }
+                start=i+1;
+            }
+        }
+        let response_r=http_client_request("POST",
+            self.traces_url(),move body,move headers,
+            self.timeout_ms);
+        if response_r.is_err() {
+            return Result<long long,int>.err(4002);
+        }
+        let response=response_r.take();
+        if response.status<200 || response.status>=300 {
+            return Result<long long,int>.err(4002);
+        }
+        let rejected=otlpi_rejected_spans(
+            response.body.clone());
+        let accepted=spans.length()-rejected;
+        if accepted<0 {accepted=0;}
+        return Result<long long,int>.ok(accepted);
+    }
+}
+function otlpi_rejected_spans(body:String):long long {
+    if body.length()==0 {return 0;}
+    let parsed=json_loads_owned(body.clone());
+    if parsed.is_err() {return 0;}
+    let value=parsed.take();
+    let partial=value.get("partialSuccess");
+    if partial.is_none() {return 0;}
+    let partial_value=partial.take();
+    let rejected=partial_value.get("rejectedSpans");
+    if rejected.is_none() {return 0;}
+    let rejected_value=rejected.take();
+    let as_int=rejected_value.as_int();
+    if as_int.is_ok() {return as_int.unwrap();}
+    let as_string=rejected_value.as_string();
+    if as_string.is_ok() {
+        let text=as_string.take();
+        let number=pyi_parse_i64(text.to_string());
+        if number.is_ok() {return number.unwrap();}
+    }
+    return 0;
+}
+// Drain the provider queue and export; on failure the batch
+// returns to the front of the queue and err 4002 propagates.
+function otlp_flush(provider:TracerProvider,
+        exporter:OtlpExporter):Result<long long,int> {
+    let spans=provider.drain_spans();
+    if spans.length()==0 {
+        return Result<long long,int>.ok(0);
+    }
+    let result=exporter.export_spans(spans.clone());
+    if result.is_err() {
+        let accepted=provider.requeue_spans(move spans);
+        return Result<long long,int>.err(4002);
+    }
+    return move result;
+}
+function otlp_flush_retry(provider:TracerProvider,
+        exporter:OtlpExporter,attempts:long long,
+        base_delay_ms:long long):Result<long long,int> {
+    let attempt:long long=0;
+    let delay=base_delay_ms;
+    while true {
+        let result=otlp_flush(provider.clone(),
+                              exporter.clone());
+        if result.is_ok() {return move result;}
+        attempt=attempt+1;
+        if attempt>=attempts {
+            return Result<long long,int>.err(4002);
+        }
+        let _slept=time_sleep((double)delay/1000.0);
+        delay=delay*2;
+        if delay>30000 {delay=30000;}
+    }
+    return Result<long long,int>.err(4002);
+}
+// Standard OTel environment configuration:
+// OTEL_EXPORTER_OTLP_TRACES_ENDPOINT wins over
+// OTEL_EXPORTER_OTLP_ENDPOINT; default http://localhost:4318.
+// OTEL_EXPORTER_OTLP_HEADERS is k=v,k=v.
+function otlp_exporter_from_env():OtlpExporter {
+    let endpoint="http://localhost:4318";
+    let generic=os_getenv("OTEL_EXPORTER_OTLP_ENDPOINT");
+    if generic.is_some() {
+        let text=generic.take();
+        if text.length()>0 {endpoint=text.to_string();}
+    }
+    let specific=os_getenv(
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
+    if specific.is_some() {
+        let text=specific.take();
+        if text.length()>0 {endpoint=text.to_string();}
+    }
+    let exporter=OtlpExporter(endpoint);
+    let headers=os_getenv("OTEL_EXPORTER_OTLP_HEADERS");
+    if headers.is_some() {
+        let text=headers.take();
+        let header_text=text.to_string();
+        let start:long long=0;
+        let n=(long long)len(header_text);
+        for i in range(0,n+1) {
+            if i==n || header_text[i]==44 {
+                let pair=pyi_trim(
+                    substr(header_text,start,i));
+                let eq=pyi_find(pair,"=",0);
+                if eq>0 {
+                    exporter.set_header(
+                        pyi_trim(substr(pair,0,eq)),
+                        pyi_trim(substr(pair,eq+1,
+                            (long long)len(pair))));
+                }
+                start=i+1;
+            }
+        }
+    }
+    return move exporter;
+}
+// In-memory exporter for tests and embedding.
+class TraceMemoryExporter {
+    public let spans:Vector<TraceSpan>;
+    public constructor() {
+        self.spans=Vector<TraceSpan>();
+    }
+    public function export_from(
+            provider:TracerProvider):long long {
+        let drained=provider.drain_spans();
+        let count=drained.length();
+        for i in range(0,drained.length()) {
+            self.spans.push(drained.at(i));
+        }
+        return count;
+    }
+    public const function length():long long {
+        return self.spans.length();
+    }
+    public function clear():void {self.spans.clear();}
+}

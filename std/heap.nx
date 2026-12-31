@@ -1,0 +1,796 @@
+// SPDX-License-Identifier: MIT
+import "hashmap.nx";
+import "outcome.nx";
+
+// Generic heaps (Blood heap row, item 13; clean-room
+// Nox design, Blood not executed). std/nx/heapq.nx is
+// the Python-shaped i64-only module; this module is
+// the generic one:
+//
+//   BinaryHeap<T>      max-heap, natural order of T
+//   MinHeap<T>         min-heap, natural order of T
+//   Reverse<T>         order-inverting wrapper, so
+//                      BinaryHeap<Reverse<T>> is a
+//                      min-heap (the Rust shape)
+//   PriorityHeap<T>    min-priority queue, move-only
+//                      values, FIFO tie-break
+//   MaxPriorityHeap<T> max-priority queue, same shape
+//
+// Comparator strategy, labelled: ordering is the
+// natural < / > of T (integers, string byte order,
+// double, or a record defining ordered comparison
+// operators). There is no stored custom comparator:
+// Nox has no generic closure type to carry one in a
+// class field, and passing a comparator to every
+// push/pop would let one heap be sifted under two
+// different orders. Reverse<T> (invert) and the
+// priority heaps (order by an explicit long long key,
+// values unordered) are the two supported ways to
+// change the order. Double NaN has no total order;
+// heap order with NaN elements is unspecified (no
+// trap, no memory unsafety).
+//
+// BinaryHeap/MinHeap elements are copied during sift
+// (Vector has no public element swap and at() copies
+// out), so T must be copyable and comparable;
+// instantiating with a move-only T is rejected, like
+// Vector.at. Move-only values belong in
+// PriorityHeap<T>, which never copies a value:
+// push transfers in, pop/try_pop/drain transfer out,
+// clear/destruction destroy each value exactly once,
+// and there is deliberately no peek_value/clone
+// (both would copy). peek_priority is the read-only
+// look at the top. Errors: Result err 1 = pop/peek
+// from an empty heap, err 2 = negative capacity or
+// mismatched from_entries lengths. Parameters are
+// owned (the Nox collection idiom): merge(other)
+// consumes other, merged(other) reads the receiver
+// and consumes other; clone other first to keep it.
+// Not thread-safe; share via std/sync.nx.
+
+// Order-inverting wrapper: Reverse(a) < Reverse(b)
+// exactly when a > b. A plain copyable struct for
+// copyable T.
+struct Reverse<T> {
+    value:T;
+    const operator <(rhs:Reverse<T>):bool {
+        return self.value>rhs.value;
+    }
+    const operator >(rhs:Reverse<T>):bool {
+        return self.value<rhs.value;
+    }
+    const operator <=(rhs:Reverse<T>):bool {
+        return self.value>=rhs.value;
+    }
+    const operator >=(rhs:Reverse<T>):bool {
+        return self.value<=rhs.value;
+    }
+    const operator ==(rhs:Reverse<T>):bool {
+        return self.value==rhs.value;
+    }
+    const operator !=(rhs:Reverse<T>):bool {
+        return self.value!=rhs.value;
+    }
+}
+
+// Max-heap: peek/pop yield the largest element.
+// push/pop are O(log n), peek O(1), from_vector and
+// heapify O(n), merge/extend O(n) (append + heapify),
+// drain O(n log n) in descending order.
+class BinaryHeap<T> {
+    private let items:Vector<T>;
+    public constructor() {self.items=Vector<T>();}
+    // Heapify a consumed vector in O(n).
+    public static function from_vector(
+            items:Vector<T>):BinaryHeap<T> {
+        let out=BinaryHeap<T>();
+        out.extend(move items);
+        return move out;
+    }
+    public static function with_capacity(
+            capacity:long long):Result<BinaryHeap<T>,int> {
+        if capacity<0 {
+            return Result<BinaryHeap<T>,int>.err(2);
+        }
+        let out=BinaryHeap<T>();
+        out.reserve(capacity);
+        return Result<BinaryHeap<T>,int>.ok(move out);
+    }
+    public const function length():long long {
+        return self.items.length();
+    }
+    public const function is_empty():bool {
+        return self.items.is_empty();
+    }
+    public const function capacity():long long {
+        return self.items.capacity();
+    }
+    public function reserve(capacity:long long):void {
+        self.items.reserve(capacity);
+    }
+    public function clear():void {self.items.clear();}
+    public const function clone():BinaryHeap<T> {
+        let out=BinaryHeap<T>();
+        out.items.reserve(self.items.length());
+        for i in range(0,self.items.length()) {
+            out.items.push(self.items.at(i));
+        }
+        return move out;
+    }
+    private function swap_at(i:long long,j:long long):void {
+        let tmp=self.items.at(i);
+        self.items.set(i,self.items.at(j));
+        self.items.set(j,move tmp);
+    }
+    private function sift_up(start:long long):void {
+        let pos=start;
+        while pos>0 {
+            let parent=(pos-1)/2;
+            if self.items.at(pos)<=self.items.at(parent) {
+                break;
+            }
+            self.swap_at(pos,parent);
+            pos=parent;
+        }
+    }
+    private function sift_down(start:long long):void {
+        let n=self.items.length();
+        let pos=start;
+        while true {
+            let child=2*pos+1;
+            if child>=n {break;}
+            if child+1<n &&
+                    self.items.at(child+1)>self.items.at(child) {
+                child=child+1;
+            }
+            if self.items.at(child)<=self.items.at(pos) {
+                break;
+            }
+            self.swap_at(pos,child);
+            pos=child;
+        }
+    }
+    // Restore the heap invariant over the current
+    // storage in O(n). A no-op on a valid heap; the
+    // storage is private, so this is for symmetry
+    // with from_vector/extend, not repair of user
+    // mutation (there is none).
+    public function heapify():void {
+        let i=self.items.length()/2-1;
+        while i>=0 {
+            self.sift_down(i);
+            i=i-1;
+        }
+    }
+    // Heap invariant check, O(n): every parent is
+    // >= both children. For tests and debugging.
+    public const function is_valid():bool {
+        for i in range(1,self.items.length()) {
+            if self.items.at(i)>self.items.at((i-1)/2) {
+                return false;
+            }
+        }
+        return true;
+    }
+    public function push(value:T):void {
+        self.items.push(move value);
+        self.sift_up(self.items.length()-1);
+    }
+    public const function peek():Option<T> {
+        if self.items.is_empty() {return none<T>();}
+        return some<T>(self.items.at(0));
+    }
+    // Must-use form of peek: err 1 when empty.
+    public const function try_peek():Result<T,int> {
+        if self.items.is_empty() {return Result<T,int>.err(1);}
+        return Result<T,int>.ok(self.items.at(0));
+    }
+    public function pop():Option<T> {
+        if self.items.is_empty() {return none<T>();}
+        if self.items.length()==1 {
+            return some<T>(self.items.pop());
+        }
+        let top=self.items.at(0);
+        let last=self.items.pop();
+        self.items.set(0,move last);
+        self.sift_down(0);
+        return some<T>(move top);
+    }
+    // Must-use form of pop: err 1 when empty.
+    public function try_pop():Result<T,int> {
+        if self.items.is_empty() {return Result<T,int>.err(1);}
+        let top=self.pop();
+        return Result<T,int>.ok(top.take());
+    }
+    // Replace the top with value, returning the old
+    // top (Python heapreplace); on an empty heap this
+    // is push and returns none. One sift-down.
+    public function replace_top(value:T):Option<T> {
+        if self.items.is_empty() {
+            self.push(move value);
+            return none<T>();
+        }
+        let top=self.items.at(0);
+        self.items.set(0,move value);
+        self.sift_down(0);
+        return some<T>(move top);
+    }
+    // Push value and pop the maximum in one step
+    // (Python heappushpop): returns value itself when
+    // it is >= the current top, without sifting.
+    public function push_pop(value:T):T {
+        if self.items.is_empty() {return move value;}
+        if value>=self.items.at(0) {
+            return move value;
+        }
+        let top=self.items.at(0);
+        self.items.set(0,move value);
+        self.sift_down(0);
+        return move top;
+    }
+    // Append a consumed vector and re-heapify, O(n).
+    public function extend(items:Vector<T>):void {
+        self.items.reserve(
+            self.items.length()+items.length());
+        for i in range(0,items.length()) {
+            self.items.push(items.at(i));
+        }
+        self.heapify();
+    }
+    // Merge a consumed heap into self, O(n).
+    public function merge(other:BinaryHeap<T>):void {
+        self.extend(other.to_vector());
+    }
+    // Merged copy: receiver read-only, other consumed.
+    public const function merged(
+            other:BinaryHeap<T>):BinaryHeap<T> {
+        let out=self.clone();
+        out.merge(move other);
+        return move out;
+    }
+    // Heap-order snapshot (not sorted).
+    public const function to_vector():Vector<T> {
+        return self.items.clone();
+    }
+    // Remove every element in descending (pop) order,
+    // leaving the heap empty.
+    public function drain():Vector<T> {
+        let out=Vector<T>();
+        out.reserve(self.items.length());
+        while !self.items.is_empty() {
+            let top=self.pop();
+            out.push(top.take());
+        }
+        return move out;
+    }
+    // Ascending sorted snapshot; the heap is unchanged.
+    public const function to_sorted_vector():Vector<T> {
+        let copy=self.clone();
+        let out=copy.drain();
+        out.reverse();
+        return move out;
+    }
+}
+
+// Min-heap: peek/pop yield the smallest element.
+// Delegates to BinaryHeap<Reverse<T>>, so the costs
+// and the copyable/comparable element rule are
+// BinaryHeap's. drain is ascending; to_sorted_vector
+// is ascending too (same convention as BinaryHeap).
+class MinHeap<T> {
+    private let inner:BinaryHeap<Reverse<T>>;
+    public constructor() {
+        self.inner=BinaryHeap<Reverse<T>>();
+    }
+    public static function from_vector(
+            items:Vector<T>):MinHeap<T> {
+        let out=MinHeap<T>();
+        out.extend(move items);
+        return move out;
+    }
+    public static function with_capacity(
+            capacity:long long):Result<MinHeap<T>,int> {
+        if capacity<0 {
+            return Result<MinHeap<T>,int>.err(2);
+        }
+        let out=MinHeap<T>();
+        out.reserve(capacity);
+        return Result<MinHeap<T>,int>.ok(move out);
+    }
+    public const function length():long long {
+        return self.inner.length();
+    }
+    public const function is_empty():bool {
+        return self.inner.is_empty();
+    }
+    public const function capacity():long long {
+        return self.inner.capacity();
+    }
+    public function reserve(capacity:long long):void {
+        self.inner.reserve(capacity);
+    }
+    public function clear():void {self.inner.clear();}
+    public const function clone():MinHeap<T> {
+        let out=MinHeap<T>();
+        out.inner.extend(self.inner.to_vector());
+        return move out;
+    }
+    public function heapify():void {self.inner.heapify();}
+    public const function is_valid():bool {
+        return self.inner.is_valid();
+    }
+    public function push(value:T):void {
+        self.inner.push(Reverse<T>(move value));
+    }
+    public const function peek():Option<T> {
+        let top=self.inner.peek();
+        if top.is_none() {return none<T>();}
+        let rev=top.unwrap();
+        return some<T>(rev.value);
+    }
+    public const function try_peek():Result<T,int> {
+        let top=self.inner.try_peek();
+        if top.is_err() {return Result<T,int>.err(1);}
+        let rev=top.unwrap();
+        return Result<T,int>.ok(rev.value);
+    }
+    public function pop():Option<T> {
+        let top=self.inner.pop();
+        if top.is_none() {return none<T>();}
+        let rev=top.take();
+        return some<T>(rev.value);
+    }
+    public function try_pop():Result<T,int> {
+        let top=self.inner.try_pop();
+        if top.is_err() {return Result<T,int>.err(1);}
+        let rev=top.take();
+        return Result<T,int>.ok(rev.value);
+    }
+    // Python heapreplace shape: old minimum out,
+    // value in, one sift. Empty heap: push, none.
+    public function replace_top(value:T):Option<T> {
+        let top=self.inner.replace_top(
+            Reverse<T>(move value));
+        if top.is_none() {return none<T>();}
+        let rev=top.take();
+        return some<T>(rev.value);
+    }
+    // Python heappushpop shape: push value, pop the
+    // minimum; returns value itself when it is <=
+    // the current minimum.
+    public function push_pop(value:T):T {
+        let top=self.inner.push_pop(Reverse<T>(move value));
+        return top.value;
+    }
+    public function extend(items:Vector<T>):void {
+        let wrapped=Vector<Reverse<T>>();
+        wrapped.reserve(items.length());
+        for i in range(0,items.length()) {
+            wrapped.push(Reverse<T>(items.at(i)));
+        }
+        self.inner.extend(move wrapped);
+    }
+    public function merge(other:MinHeap<T>):void {
+        self.extend(other.to_vector());
+    }
+    public const function merged(
+            other:MinHeap<T>):MinHeap<T> {
+        let out=self.clone();
+        out.merge(move other);
+        return move out;
+    }
+    // Heap-order snapshot (not sorted).
+    public const function to_vector():Vector<T> {
+        let items=self.inner.to_vector();
+        let out=Vector<T>();
+        out.reserve(items.length());
+        for i in range(0,items.length()) {
+            let rev=items.at(i);
+            out.push(rev.value);
+        }
+        return move out;
+    }
+    // Remove every element in ascending (pop) order,
+    // leaving the heap empty.
+    public function drain():Vector<T> {
+        let items=self.inner.drain();
+        let out=Vector<T>();
+        out.reserve(items.length());
+        for i in range(0,items.length()) {
+            let rev=items.at(i);
+            out.push(rev.value);
+        }
+        return move out;
+    }
+    // Ascending sorted snapshot; the heap is unchanged.
+    public const function to_sorted_vector():Vector<T> {
+        let copy=self.clone();
+        return copy.drain();
+    }
+}
+
+// One popped priority-queue entry. priority is a
+// plain field; the value transfers out exactly once
+// through take_value (fields cannot be moved out of
+// a class, and a copying value() would reject
+// move-only T at instantiation).
+class PriorityEntry<T> {
+    public let priority:long long;
+    private let boxed:Option<T>;
+    public constructor(priority:long long,value:T) {
+        self.priority=priority;
+        self.boxed=some<T>(move value);
+    }
+    public function take_value():T {
+        return self.boxed.take();
+    }
+}
+
+// Shared priority-queue core behind PriorityHeap
+// (min-first) and MaxPriorityHeap (max-first);
+// documented internal, use the wrappers. Values live
+// in dense slots; the heap array holds slot ids and
+// sifting swaps only long longs, so values are never
+// copied and may be move-only. heap_pos[slot] is the
+// slot's index in the heap array, which makes the
+// swap_remove that extracts a popped value O(1) to
+// repair. Ties on priority break by insertion
+// sequence (FIFO) in both orientations; sequence
+// numbers are checked long longs, so push traps
+// rather than wrapping after 2^63-1 pushes.
+// No decrease-key/change-priority: there are no
+// stable handles to an entry (the Rust BinaryHeap
+// position too); push a new entry and ignore the
+// stale one on pop, or drain and rebuild.
+class PriorityHeapCore<T> {
+    private let values:Vector<T>;
+    private let priorities:Vector<long long>;
+    private let seqs:Vector<long long>;
+    private let heap_pos:Vector<long long>;
+    private let heap_slots:Vector<long long>;
+    private let next_seq:long long;
+    private let max_first:bool;
+    public constructor(max_first:bool) {
+        self.values=Vector<T>();
+        self.priorities=Vector<long long>();
+        self.seqs=Vector<long long>();
+        self.heap_pos=Vector<long long>();
+        self.heap_slots=Vector<long long>();
+        self.next_seq=0;
+        self.max_first=max_first;
+    }
+    public const function length():long long {
+        return self.heap_slots.length();
+    }
+    public const function is_empty():bool {
+        return self.heap_slots.is_empty();
+    }
+    public const function is_max_first():bool {
+        return self.max_first;
+    }
+    public function reserve(capacity:long long):void {
+        self.values.reserve(capacity);
+        self.priorities.reserve(capacity);
+        self.seqs.reserve(capacity);
+        self.heap_pos.reserve(capacity);
+        self.heap_slots.reserve(capacity);
+    }
+    // Destroys every queued value exactly once.
+    public function clear():void {
+        self.values.clear();
+        self.priorities.clear();
+        self.seqs.clear();
+        self.heap_pos.clear();
+        self.heap_slots.clear();
+        self.next_seq=0;
+    }
+    // True when slot a must pop before slot b.
+    private const function before(
+            a:long long,b:long long):bool {
+        let pa=self.priorities.at(a);
+        let pb=self.priorities.at(b);
+        if pa!=pb {
+            if self.max_first {return pa>pb;}
+            return pa<pb;
+        }
+        return self.seqs.at(a)<self.seqs.at(b);
+    }
+    private function swap_heap(i:long long,j:long long):void {
+        let a=self.heap_slots.at(i);
+        let b=self.heap_slots.at(j);
+        self.heap_slots.set(i,b);
+        self.heap_slots.set(j,a);
+        self.heap_pos.set(a,j);
+        self.heap_pos.set(b,i);
+    }
+    private function sift_up(start:long long):void {
+        let pos=start;
+        while pos>0 {
+            let parent=(pos-1)/2;
+            if !self.before(self.heap_slots.at(pos),
+                    self.heap_slots.at(parent)) {
+                break;
+            }
+            self.swap_heap(pos,parent);
+            pos=parent;
+        }
+    }
+    private function sift_down(start:long long):void {
+        let n=self.heap_slots.length();
+        let pos=start;
+        while true {
+            let child=2*pos+1;
+            if child>=n {break;}
+            if child+1<n && self.before(
+                    self.heap_slots.at(child+1),
+                    self.heap_slots.at(child)) {
+                child=child+1;
+            }
+            if !self.before(self.heap_slots.at(child),
+                    self.heap_slots.at(pos)) {
+                break;
+            }
+            self.swap_heap(pos,child);
+            pos=child;
+        }
+    }
+    public function heapify():void {
+        let i=self.heap_slots.length()/2-1;
+        while i>=0 {
+            self.sift_down(i);
+            i=i-1;
+        }
+    }
+    public const function is_valid():bool {
+        for i in range(1,self.heap_slots.length()) {
+            if self.before(self.heap_slots.at(i),
+                    self.heap_slots.at((i-1)/2)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Append without sifting; from_entries heapifies
+    // once at the end (O(n) build). Sequence numbers
+    // follow append order, so ties stay FIFO.
+    public function append_entry(
+            priority:long long,value:T):void {
+        let slot=self.values.length();
+        self.values.push(move value);
+        self.priorities.push(priority);
+        self.seqs.push(self.next_seq);
+        self.next_seq=self.next_seq+1;
+        self.heap_pos.push(self.heap_slots.length());
+        self.heap_slots.push(slot);
+    }
+    public function push(priority:long long,value:T):void {
+        self.append_entry(priority,move value);
+        self.sift_up(self.heap_slots.length()-1);
+    }
+    public const function peek_priority():Option<long long> {
+        if self.heap_slots.is_empty() {
+            return none<long long>();
+        }
+        let slot=self.heap_slots.at(0);
+        return some<long long>(self.priorities.at(slot));
+    }
+    // Extract the top entry. The value leaves through
+    // swap_remove on its slot; the slot that fills
+    // the hole keeps its heap position through the
+    // heap_pos repair below.
+    public function pop_entry():Option<PriorityEntry<T>> {
+        if self.heap_slots.is_empty() {
+            return none<PriorityEntry<T>>();
+        }
+        let slot=self.heap_slots.at(0);
+        let priority=self.priorities.at(slot);
+        let last_slot=self.heap_slots.pop();
+        if !self.heap_slots.is_empty() {
+            self.heap_slots.set(0,last_slot);
+            self.heap_pos.set(last_slot,0);
+            self.sift_down(0);
+        }
+        // Slot ids are dense: removing `slot` moves the
+        // last slot into its place in every parallel
+        // vector. That moved slot's heap entry must
+        // name its new id.
+        let moved=self.values.length()-1;
+        let moved_pos=self.heap_pos.at(moved);
+        let value=self.values.swap_remove(slot);
+        let _p=self.priorities.swap_remove(slot);
+        let _s=self.seqs.swap_remove(slot);
+        let _h=self.heap_pos.swap_remove(slot);
+        if moved!=slot {
+            self.heap_slots.set(moved_pos,slot);
+        }
+        return some<PriorityEntry<T>>(
+            PriorityEntry<T>(priority,move value));
+    }
+    public function pop():Option<T> {
+        let entry=self.pop_entry();
+        if entry.is_none() {return none<T>();}
+        let taken=entry.take();
+        return some<T>(taken.take_value());
+    }
+    // Must-use form of pop: err 1 when empty.
+    public function try_pop():Result<T,int> {
+        let entry=self.pop_entry();
+        if entry.is_none() {return Result<T,int>.err(1);}
+        let taken=entry.take();
+        return Result<T,int>.ok(taken.take_value());
+    }
+    // Must-use form of pop_entry: err 1 when empty.
+    public function try_pop_entry(
+            ):Result<PriorityEntry<T>,int> {
+        let entry=self.pop_entry();
+        if entry.is_none() {
+            return Result<PriorityEntry<T>,int>.err(1);
+        }
+        return Result<PriorityEntry<T>,int>.ok(entry.take());
+    }
+    // Remove every value in pop order, leaving the
+    // queue empty. Values transfer into the vector.
+    public function drain():Vector<T> {
+        let out=Vector<T>();
+        out.reserve(self.length());
+        while !self.is_empty() {
+            let value=self.pop();
+            out.push(value.take());
+        }
+        return move out;
+    }
+}
+
+// Min-priority queue: smallest priority pops first,
+// FIFO among equal priorities. Values may be
+// move-only. merge consumes other and re-queues its
+// entries in its pop order after the existing ones,
+// so existing entries win priority ties against
+// merged ones (documented, deterministic).
+class PriorityHeap<T> {
+    private let core:PriorityHeapCore<T>;
+    public constructor() {
+        self.core=PriorityHeapCore<T>(false);
+    }
+    // O(n) heapify build from parallel consumed
+    // vectors; err 2 when the lengths differ (both
+    // vectors are consumed either way, values
+    // destroyed on the error path).
+    public static function from_entries(
+            priorities:Vector<long long>,
+            values:Vector<T>):Result<PriorityHeap<T>,int> {
+        if priorities.length()!=values.length() {
+            return Result<PriorityHeap<T>,int>.err(2);
+        }
+        let out=PriorityHeap<T>();
+        out.reserve(values.length());
+        // Reverse + pop transfers values in original
+        // order in O(n); remove(0) would shift O(n^2).
+        values.reverse();
+        let i:long long=0;
+        while !values.is_empty() {
+            let value=values.pop();
+            out.core.append_entry(priorities.at(i),
+                move value);
+            i=i+1;
+        }
+        out.core.heapify();
+        return Result<PriorityHeap<T>,int>.ok(move out);
+    }
+    public const function length():long long {
+        return self.core.length();
+    }
+    public const function is_empty():bool {
+        return self.core.is_empty();
+    }
+    public function reserve(capacity:long long):void {
+        self.core.reserve(capacity);
+    }
+    public function clear():void {self.core.clear();}
+    public function heapify():void {self.core.heapify();}
+    public const function is_valid():bool {
+        return self.core.is_valid();
+    }
+    public function push(priority:long long,value:T):void {
+        self.core.push(priority,move value);
+    }
+    public const function peek_priority():Option<long long> {
+        return self.core.peek_priority();
+    }
+    public function pop():Option<T> {
+        return self.core.pop();
+    }
+    public function try_pop():Result<T,int> {
+        return self.core.try_pop();
+    }
+    public function pop_entry():Option<PriorityEntry<T>> {
+        return self.core.pop_entry();
+    }
+    public function try_pop_entry(
+            ):Result<PriorityEntry<T>,int> {
+        return self.core.try_pop_entry();
+    }
+    public function merge(other:PriorityHeap<T>):void {
+        while !other.is_empty() {
+            let entry=other.pop_entry();
+            let taken=entry.take();
+            self.push(taken.priority,taken.take_value());
+        }
+    }
+    public function drain():Vector<T> {
+        return self.core.drain();
+    }
+}
+
+// Max-priority queue: largest priority pops first,
+// FIFO among equal priorities. Otherwise identical
+// to PriorityHeap, including move-only values and
+// merge tie semantics.
+class MaxPriorityHeap<T> {
+    private let core:PriorityHeapCore<T>;
+    public constructor() {
+        self.core=PriorityHeapCore<T>(true);
+    }
+    public static function from_entries(
+            priorities:Vector<long long>,
+            values:Vector<T>):Result<MaxPriorityHeap<T>,int> {
+        if priorities.length()!=values.length() {
+            return Result<MaxPriorityHeap<T>,int>.err(2);
+        }
+        let out=MaxPriorityHeap<T>();
+        out.reserve(values.length());
+        values.reverse();
+        let i:long long=0;
+        while !values.is_empty() {
+            let value=values.pop();
+            out.core.append_entry(priorities.at(i),
+                move value);
+            i=i+1;
+        }
+        out.core.heapify();
+        return Result<MaxPriorityHeap<T>,int>.ok(move out);
+    }
+    public const function length():long long {
+        return self.core.length();
+    }
+    public const function is_empty():bool {
+        return self.core.is_empty();
+    }
+    public function reserve(capacity:long long):void {
+        self.core.reserve(capacity);
+    }
+    public function clear():void {self.core.clear();}
+    public function heapify():void {self.core.heapify();}
+    public const function is_valid():bool {
+        return self.core.is_valid();
+    }
+    public function push(priority:long long,value:T):void {
+        self.core.push(priority,move value);
+    }
+    public const function peek_priority():Option<long long> {
+        return self.core.peek_priority();
+    }
+    public function pop():Option<T> {
+        return self.core.pop();
+    }
+    public function try_pop():Result<T,int> {
+        return self.core.try_pop();
+    }
+    public function pop_entry():Option<PriorityEntry<T>> {
+        return self.core.pop_entry();
+    }
+    public function try_pop_entry(
+            ):Result<PriorityEntry<T>,int> {
+        return self.core.try_pop_entry();
+    }
+    public function merge(other:MaxPriorityHeap<T>):void {
+        while !other.is_empty() {
+            let entry=other.pop_entry();
+            let taken=entry.take();
+            self.push(taken.priority,taken.take_value());
+        }
+    }
+    public function drain():Vector<T> {
+        return self.core.drain();
+    }
+}

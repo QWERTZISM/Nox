@@ -1,0 +1,108 @@
+# `std/heap.nx`
+
+Import: `import "std/heap.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 7 top-level, 92 methods.
+
+- `struct Reverse` — `struct Reverse<T> {`
+- `class BinaryHeap` — `class BinaryHeap<T> {`
+- `class MinHeap` — `class MinHeap<T> {`
+- `class PriorityEntry` — `class PriorityEntry<T> {`
+- `class PriorityHeapCore` — `class PriorityHeapCore<T> {`
+- `class PriorityHeap` — `class PriorityHeap<T> {`
+- `class MaxPriorityHeap` — `class MaxPriorityHeap<T> {`
+
+## Methods
+
+- `from_vector( items:Vector<T>):BinaryHeap<T>`
+- `with_capacity( capacity:long long):Result<BinaryHeap<T>,int>`
+- `length():long long`
+- `is_empty():bool`
+- `capacity():long long`
+- `reserve(capacity:long long):void`
+- `clear():void`
+- `clone():BinaryHeap<T>`
+- `heapify():void`
+- `is_valid():bool`
+- `push(value:T):void`
+- `peek():Option<T>`
+- `try_peek():Result<T,int>`
+- `pop():Option<T>`
+- `try_pop():Result<T,int>`
+- `replace_top(value:T):Option<T>`
+- `push_pop(value:T):T`
+- `extend(items:Vector<T>):void`
+- `merge(other:BinaryHeap<T>):void`
+- `merged( other:BinaryHeap<T>):BinaryHeap<T>`
+- `to_vector():Vector<T>`
+- `drain():Vector<T>`
+- `to_sorted_vector():Vector<T>`
+- `from_vector( items:Vector<T>):MinHeap<T>`
+- `with_capacity( capacity:long long):Result<MinHeap<T>,int>`
+- `length():long long`
+- `is_empty():bool`
+- `capacity():long long`
+- `reserve(capacity:long long):void`
+- `clear():void`
+- `clone():MinHeap<T>`
+- `heapify():void`
+- `is_valid():bool`
+- `push(value:T):void`
+- `peek():Option<T>`
+- `try_peek():Result<T,int>`
+- `pop():Option<T>`
+- `try_pop():Result<T,int>`
+- `replace_top(value:T):Option<T>`
+- `push_pop(value:T):T`
+- `extend(items:Vector<T>):void`
+- `merge(other:MinHeap<T>):void`
+- `merged( other:MinHeap<T>):MinHeap<T>`
+- `to_vector():Vector<T>`
+- `drain():Vector<T>`
+- `to_sorted_vector():Vector<T>`
+- `take_value():T`
+- `length():long long`
+- `is_empty():bool`
+- `is_max_first():bool`
+- `reserve(capacity:long long):void`
+- `clear():void`
+- `heapify():void`
+- `is_valid():bool`
+- `append_entry( priority:long long,value:T):void`
+- `push(priority:long long,value:T):void`
+- `peek_priority():Option<long long>`
+- `pop_entry():Option<PriorityEntry<T>>`
+- `pop():Option<T>`
+- `try_pop():Result<T,int>`
+- `try_pop_entry( ):Result<PriorityEntry<T>,int>`
+- `drain():Vector<T>`
+- `from_entries( priorities:Vector<long long>, values:Vector<T>):Result<PriorityHeap<T>,int>`
+- `length():long long`
+- `is_empty():bool`
+- `reserve(capacity:long long):void`
+- `clear():void`
+- `heapify():void`
+- `is_valid():bool`
+- `push(priority:long long,value:T):void`
+- `peek_priority():Option<long long>`
+- `pop():Option<T>`
+- `try_pop():Result<T,int>`
+- `pop_entry():Option<PriorityEntry<T>>`
+- `try_pop_entry( ):Result<PriorityEntry<T>,int>`
+- `merge(other:PriorityHeap<T>):void`
+- `drain():Vector<T>`
+- `from_entries( priorities:Vector<long long>, values:Vector<T>):Result<MaxPriorityHeap<T>,int>`
+- `length():long long`
+- `is_empty():bool`
+- `reserve(capacity:long long):void`
+- `clear():void`
+- `heapify():void`
+- `is_valid():bool`
+- `push(priority:long long,value:T):void`
+- `peek_priority():Option<long long>`
+- `pop():Option<T>`
+- `try_pop():Result<T,int>`
+- `pop_entry():Option<PriorityEntry<T>>`
+- `try_pop_entry( ):Result<PriorityEntry<T>,int>`
+- `merge(other:MaxPriorityHeap<T>):void`
+- `drain():Vector<T>`

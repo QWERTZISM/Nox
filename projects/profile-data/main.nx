@@ -1,0 +1,582 @@
+// SPDX-License-Identifier: MIT
+// profile-data: bounded JSON+CSV data pipeline (Nox 0.122.0).
+//
+// Reads JSON records and CSV rows, validates both against one
+// schema, aggregates score by group, stores the records in
+// SQLite (:memory:) with a deliberate failing-batch rollback
+// proof, and only then writes a zlib-compressed JSON summary
+// plus a CSV summary. Every validation failure exits nonzero
+// before either output file is opened, so a failed run creates
+// no partial output (a pre-existing output file is left
+// untouched, never truncated).
+//
+// Bounded memory (explicit caps, all enforced before use):
+//   MAX_INPUT_BYTES     16384  per input file (read into a
+//                              MAX+1 buffer; one extra byte
+//                              proves oversize without ever
+//                              loading the whole file)
+//   MAX_RECORDS_SOURCE    512  JSON records and CSV data rows
+//   MAX_FIELD_BYTES       128  name/group, bytes, printable
+//   MAX_GROUPS            128  distinct groups (bounds the
+//                              JSON payload and CSV output)
+//   MAX_DECOMPRESSED    65536  cap for the zlib round-trip
+//                              decompression (zip-bomb guard)
+//   id 1..1000000000, score 0..1000000 (checked arithmetic;
+//   worst-case total 1024*1000000 fits easily in i64)
+//
+// Exit codes: 0 ok, 2 usage, 3 oversize input, 4 malformed
+// JSON, 5 malformed CSV, 6 schema error, 7 I/O or internal.
+import "std:nx/json";
+import "std:nx/csv";
+import "std:nx/zlib";
+import "std:nx/sys";
+import "std:sql";
+
+function max_input_bytes():long long {return 16384;}
+function max_records_source():long long {return 512;}
+function max_field_bytes():long long {return 128;}
+function max_groups():long long {return 128;}
+function max_decompressed():long long {return 65536;}
+
+function fail(code:int,msg:string):int {
+    let written=sys_stderr_write(msg);
+    if written<0 {print("error: stderr write failed");}
+    return code;
+}
+
+// Read at most MAX_INPUT_BYTES from path. Err 1 = I/O error,
+// err 2 = oversize (file has more than the cap).
+function read_capped(path:string):Result<String,int> {
+    let buf:unsigned char[]=alloc(16385);
+    let count=read_file(path,buf);
+    if count<0 {return Result<String,int>.err(1);}
+    if count>max_input_bytes() {
+        return Result<String,int>.err(2);
+    }
+    let used=slice(buf,0,count);
+    let text=String();
+    text.reserve(count);
+    for i in range(0,count) {text.append_byte(used[i]);}
+    return Result<String,int>.ok(move text);
+}
+
+// name/group rule: 1..MAX_FIELD_BYTES printable ASCII bytes
+// (no controls, no NUL, no DEL). Consumes its argument.
+function field_ok(value:String):bool {
+    let n=value.length();
+    if n<1 || n>max_field_bytes() {return false;}
+    for i in range(0,n) {
+        let b=value.byte_at(i);
+        if b<32 || b==127 {return false;}
+    }
+    return true;
+}
+
+// Strict unsigned decimal: digits only, no sign/space/empty,
+// value <= max. Returns -1 on any violation. Consumes input.
+function parse_uint(value:String,max:long long):long long {
+    let n=value.length();
+    if n<1 || n>10 {return -1;}
+    let out:long long=0;
+    for i in range(0,n) {
+        let b=value.byte_at(i);
+        if b<48 || b>57 {return -1;}
+        out=out*10+((long long)b-48);
+        if out>max {return -1;}
+    }
+    return out;
+}
+
+// Byte-lexicographic compare of legacy strings: -1, 0 or 1.
+function compare_text(a:string,b:string):long long {
+    let na=(long long)len(a);
+    let nb=(long long)len(b);
+    let n=na;
+    if nb<n {n=nb;}
+    for i in range(0,n) {
+        if a[i]!=b[i] {
+            if a[i]<b[i] {return -1;}
+            return 1;
+        }
+    }
+    if na<nb {return -1;}
+    if na>nb {return 1;}
+    return 0;
+}
+
+function write_string_file(path:string,data:String):bool {
+    let n=data.length();
+    let bytes:unsigned char[]=alloc((int)n);
+    for i in range(0,n) {bytes[i]=data.byte_at(i);}
+    let written=write_file(path,bytes);
+    return written==n;
+}
+
+function run():int {
+    if argc()!=5 {
+        return fail(2,"usage: profile-data <records.json> <rows.csv> <output.z> <output.csv>\n");
+    }
+    // ---- Load both inputs under the byte cap. ----
+    let json_in_r=read_capped(arg(1));
+    if json_in_r.is_err() {
+        if json_in_r.unwrap_err()==2 {
+            return fail(3,"error: oversize JSON input (cap 16384 bytes)\n");
+        }
+        return fail(7,"error: cannot read JSON input\n");
+    }
+    let json_in=json_in_r.take();
+    let csv_in_r=read_capped(arg(2));
+    if csv_in_r.is_err() {
+        if csv_in_r.unwrap_err()==2 {
+            return fail(3,"error: oversize CSV input (cap 16384 bytes)\n");
+        }
+        return fail(7,"error: cannot read CSV input\n");
+    }
+    let csv_in=csv_in_r.take();
+
+    // Record store: parallel vectors, at most 1024 entries.
+    let ids=Vector<long long>();
+    let names=Vector<string>();
+    let groups=Vector<string>();
+    let scores=Vector<long long>();
+
+    // ---- Parse and validate JSON records. ----
+    // Schema: top-level array of 1..512 objects, each with
+    // exactly {id:int, name:string, group:string,
+    // score:int} in range. PyJsonValue kind: 2 int, 4 string,
+    // 5 array, 6 object; bool (1) and double (3) are rejected
+    // for id/score, so types are strict.
+    let doc_r=json_loads_owned(move json_in);
+    if doc_r.is_err() {
+        let pos=doc_r.unwrap_err();
+        let msg=String.from("error: malformed JSON at byte ");
+        msg.append_i64(pos-1);
+        msg.append("\n");
+        return fail(4,msg.to_string());
+    }
+    let doc=doc_r.take();
+    if doc.kind!=5 || doc.length()<1
+            || doc.length()>max_records_source() {
+        return fail(6,"error: schema: JSON top level must be an array of 1..512 records\n");
+    }
+    let json_records=doc.length();
+    for r in range(0,json_records) {
+        let item_o=doc.at(r);
+        if item_o.is_none() {
+            return fail(6,"error: schema: missing JSON record\n");
+        }
+        let item=item_o.take();
+        if item.kind!=6 || item.length()!=4 {
+            return fail(6,"error: schema: JSON record must be an object with exactly id,name,group,score\n");
+        }
+        let id_o=item.get("id");
+        let name_o=item.get("name");
+        let group_o=item.get("group");
+        let score_o=item.get("score");
+        if id_o.is_none() || name_o.is_none()
+                || group_o.is_none() || score_o.is_none() {
+            return fail(6,"error: schema: JSON record missing a required field\n");
+        }
+        let id_v=id_o.take();
+        let name_v=name_o.take();
+        let group_v=group_o.take();
+        let score_v=score_o.take();
+        if id_v.kind!=2 || score_v.kind!=2
+                || name_v.kind!=4 || group_v.kind!=4 {
+            return fail(6,"error: schema: JSON field type mismatch (id/score int, name/group string)\n");
+        }
+        if id_v.int_value<1 || id_v.int_value>1000000000
+                || score_v.int_value<0
+                || score_v.int_value>1000000 {
+            return fail(6,"error: schema: JSON id/score out of range\n");
+        }
+        let name_r=name_v.as_string();
+        let group_r=group_v.as_string();
+        if name_r.is_err() || group_r.is_err() {
+            return fail(6,"error: schema: JSON name/group not a string\n");
+        }
+        let name_s=name_r.take();
+        let group_s=group_r.take();
+        if !field_ok(name_s.clone())
+                || !field_ok(group_s.clone()) {
+            return fail(6,"error: schema: JSON name/group empty, over 128 bytes, or non-printable\n");
+        }
+        ids.push(id_v.int_value);
+        names.push(name_s.to_string());
+        groups.push(group_s.to_string());
+        scores.push(score_v.int_value);
+    }
+
+    // ---- Parse and validate CSV rows. ----
+    // Header must be exactly id,name,group,score; 1..512 data
+    // rows, 4 fields each, same ranges as JSON. An
+    // unterminated quote is a csv_parse error (malformed);
+    // wrong header/field count/values are schema errors.
+    let rows_r=csv_parse(move csv_in);
+    if rows_r.is_err() {
+        let code=rows_r.unwrap_err();
+        let msg=String.from("error: malformed CSV (code ");
+        msg.append_i64((long long)code);
+        msg.append(")\n");
+        return fail(5,msg.to_string());
+    }
+    let rows=rows_r.take();
+    if rows.length()<2
+            || rows.length()>max_records_source()+1 {
+        return fail(6,"error: schema: CSV must have a header plus 1..512 data rows\n");
+    }
+    let csv_records=rows.length()-1;
+    let header=rows.remove(0);
+    if header.length()!=4 {
+        return fail(6,"error: schema: CSV header must be id,name,group,score\n");
+    }
+    let h0=header.remove(0);
+    let h1=header.remove(0);
+    let h2=header.remove(0);
+    let h3=header.remove(0);
+    if !h0.equals_text("id") || !h1.equals_text("name")
+            || !h2.equals_text("group")
+            || !h3.equals_text("score") {
+        return fail(6,"error: schema: CSV header must be id,name,group,score\n");
+    }
+    while rows.length()>0 {
+        let row=rows.remove(0);
+        if row.length()!=4 {
+            return fail(6,"error: schema: CSV row must have exactly 4 fields\n");
+        }
+        let f_id=row.remove(0);
+        let f_name=row.remove(0);
+        let f_group=row.remove(0);
+        let f_score=row.remove(0);
+        let id=parse_uint(f_id.clone(),1000000000);
+        let score=parse_uint(f_score.clone(),1000000);
+        if id<1 || score<0 {
+            return fail(6,"error: schema: CSV id/score must be unsigned decimal in range\n");
+        }
+        if !field_ok(f_name.clone())
+                || !field_ok(f_group.clone()) {
+            return fail(6,"error: schema: CSV name/group empty, over 128 bytes, or non-printable\n");
+        }
+        ids.push(id);
+        names.push(f_name.to_string());
+        groups.push(f_group.to_string());
+        scores.push(score);
+    }
+
+    // ---- Cross-record validation and aggregation. ----
+    let records=ids.length();
+    for i in range(0,records) {
+        for j in range(i+1,records) {
+            if ids.at(i)==ids.at(j) {
+                return fail(6,"error: schema: duplicate id across JSON/CSV records\n");
+            }
+        }
+    }
+    let g_names=Vector<string>();
+    let g_counts=Vector<long long>();
+    let g_totals=Vector<long long>();
+    let total_score:long long=0;
+    for i in range(0,records) {
+        total_score=total_score+scores.at(i);
+        let found:long long=-1;
+        for g in range(0,g_names.length()) {
+            if g_names.at(g)==groups.at(i) {found=g;}
+        }
+        if found<0 {
+            if g_names.length()>=max_groups() {
+                return fail(6,"error: schema: more than 128 distinct groups\n");
+            }
+            g_names.push(groups.at(i));
+            g_counts.push(1);
+            g_totals.push(scores.at(i));
+        }else {
+            g_counts.set(found,g_counts.at(found)+1);
+            g_totals.set(found,
+                g_totals.at(found)+scores.at(i));
+        }
+    }
+    // Sort groups by name (bubble sort; at most 128 groups).
+    let group_count=g_names.length();
+    for i in range(0,group_count) {
+        for j in range(0,group_count-1) {
+            if compare_text(g_names.at(j),
+                    g_names.at(j+1))>0 {
+                let tn=g_names.at(j);
+                g_names.set(j,g_names.at(j+1));
+                g_names.set(j+1,tn);
+                let tc=g_counts.at(j);
+                g_counts.set(j,g_counts.at(j+1));
+                g_counts.set(j+1,tc);
+                let tt=g_totals.at(j);
+                g_totals.set(j,g_totals.at(j+1));
+                g_totals.set(j+1,tt);
+            }
+        }
+    }
+
+    // ---- Build the JSON payload and CSV summary in memory. --
+    let payload_obj=json_object();
+    payload_obj.put(String.from("records"),
+        json_int(records));
+    payload_obj.put(String.from("total_score"),
+        json_int(total_score));
+    let payload_groups=json_array();
+    for g in range(0,group_count) {
+        let entry=json_object();
+        entry.put(String.from("group"),
+            json_string(String.from(g_names.at(g))));
+        entry.put(String.from("count"),
+            json_int(g_counts.at(g)));
+        entry.put(String.from("total"),
+            json_int(g_totals.at(g)));
+        payload_groups.append(move entry);
+    }
+    payload_obj.put(String.from("groups"),
+        move payload_groups);
+    let payload=json_dumps(move payload_obj);
+    payload.append("\n");
+    if payload.length()>max_decompressed() {
+        return fail(7,"error: internal: payload exceeds decompressed cap\n");
+    }
+    let csv_rows=Vector<Vector<String>>();
+    let csv_header=Vector<String>();
+    csv_header.push(String.from("group"));
+    csv_header.push(String.from("count"));
+    csv_header.push(String.from("total"));
+    csv_rows.push(move csv_header);
+    for g in range(0,group_count) {
+        let row=Vector<String>();
+        row.push(String.from(g_names.at(g)));
+        let count_text=String();
+        count_text.append_i64(g_counts.at(g));
+        row.push(move count_text);
+        let total_text=String();
+        total_text.append_i64(g_totals.at(g));
+        row.push(move total_text);
+        csv_rows.push(move row);
+    }
+    let csv_out=csv_format(move csv_rows);
+
+    // ---- Round-trips, all before any output is written. ----
+    // JSON: re-parse the payload and check the record count.
+    let reparse_r=json_loads(payload.to_string());
+    if reparse_r.is_err() {
+        return fail(7,"error: internal: payload JSON round-trip failed\n");
+    }
+    let reparse=reparse_r.take();
+    let reparse_records_o=reparse.get("records");
+    if reparse_records_o.is_none() {
+        return fail(7,"error: internal: payload JSON round-trip lost records\n");
+    }
+    let reparse_records=reparse_records_o.take();
+    if reparse_records.kind!=2
+            || reparse_records.int_value!=records {
+        return fail(7,"error: internal: payload JSON round-trip count mismatch\n");
+    }
+    // CSV: re-parse the summary and check the row count.
+    let csv_reparse_r=csv_parse(csv_out.clone());
+    if csv_reparse_r.is_err() {
+        return fail(7,"error: internal: CSV round-trip failed\n");
+    }
+    let csv_reparse=csv_reparse_r.take();
+    if csv_reparse.length()!=group_count+1 {
+        return fail(7,"error: internal: CSV round-trip row count mismatch\n");
+    }
+    // zlib: compress, decompress under the cap, byte-compare;
+    // also prove a too-small cap is rejected (err 2).
+    let compressed_r=zlib_compress(payload.clone());
+    if compressed_r.is_err() {
+        return fail(7,"error: internal: zlib compress failed\n");
+    }
+    let compressed=compressed_r.take();
+    let inflated_r=zlib_decompress_capped(
+        compressed.clone(),max_decompressed());
+    if inflated_r.is_err() {
+        return fail(7,"error: internal: capped zlib decompress failed\n");
+    }
+    let inflated=inflated_r.take();
+    if !inflated.equals_owned(payload.clone()) {
+        return fail(7,"error: internal: zlib round-trip bytes differ\n");
+    }
+    let too_small_r=zlib_decompress_capped(
+        compressed.clone(),payload.length()-1);
+    if too_small_r.is_ok() {
+        return fail(7,"error: internal: decompression cap was not enforced\n");
+    }
+    let too_small_code=too_small_r.unwrap_err();
+    if too_small_code!=2 {
+        return fail(7,"error: internal: decompression cap error code was not 2\n");
+    }
+
+    // ---- SQLite: insert all records in one transaction. ----
+    let db_r=sql_open("sqlite",":memory:");
+    if db_r.is_err() {
+        return fail(7,"error: cannot open SQLite :memory:\n");
+    }
+    let db=db_r.take();
+    let made=db.exec("CREATE TABLE records(id INTEGER PRIMARY KEY, name TEXT NOT NULL, grp TEXT NOT NULL, score INTEGER NOT NULL)",sql_args());
+    if made.is_err() {
+        return fail(7,"error: SQLite CREATE TABLE failed\n");
+    }
+    let made_result=made.take();
+    if made_result.rows_affected<0 {
+        return fail(7,"error: SQLite CREATE TABLE failed\n");
+    }
+    let tx_r=db.begin();
+    if tx_r.is_err() {
+        return fail(7,"error: SQLite BEGIN failed\n");
+    }
+    let tx=tx_r.take();
+    for i in range(0,records) {
+        let args=sql_args();
+        args.push(sql_int(ids.at(i)));
+        args.push(sql_text(names.at(i)));
+        args.push(sql_text(groups.at(i)));
+        args.push(sql_int(scores.at(i)));
+        let inserted=tx.exec(
+            "INSERT INTO records VALUES(?,?,?,?)",move args);
+        if inserted.is_err() {
+            let rolled=db.rollback_tx(move tx);
+            if rolled.is_err() {
+                return fail(7,"error: SQLite insert and rollback both failed\n");
+            }
+            return fail(7,"error: SQLite insert failed; transaction rolled back\n");
+        }
+        let inserted_result=inserted.take();
+        if inserted_result.rows_affected!=1 {
+            let rolled=db.rollback_tx(move tx);
+            if rolled.is_err() {
+                return fail(7,"error: SQLite insert and rollback both failed\n");
+            }
+            return fail(7,"error: SQLite insert affected != 1 row; rolled back\n");
+        }
+    }
+    let committed=db.commit_tx(move tx);
+    if committed.is_err() {
+        return fail(7,"error: SQLite COMMIT failed\n");
+    }
+    let count_q=db.query(
+        "SELECT COUNT(*) FROM records",sql_args());
+    if count_q.is_err() {
+        return fail(7,"error: SQLite COUNT failed\n");
+    }
+    let count_rows=count_q.take();
+    if !count_rows.next() {
+        return fail(7,"error: SQLite COUNT returned no row\n");
+    }
+    let count_r=count_rows.scan_int(0);
+    if count_r.is_err() {
+        return fail(7,"error: SQLite COUNT scan failed\n");
+    }
+    let db_rows=count_r.unwrap();
+    if db_rows!=records {
+        return fail(7,"error: SQLite row count != records\n");
+    }
+
+    // Deliberately failing batch: a valid sentinel insert
+    // followed by a duplicate-primary-key insert must fail,
+    // and rollback must leave the row count unchanged.
+    let tx2_r=db.begin();
+    if tx2_r.is_err() {
+        return fail(7,"error: SQLite BEGIN (probe) failed\n");
+    }
+    let tx2=tx2_r.take();
+    let probe_args=sql_args();
+    probe_args.push(sql_int(1000000001));
+    probe_args.push(sql_text("__rollback_probe__"));
+    probe_args.push(sql_text("__probe__"));
+    probe_args.push(sql_int(0));
+    let probe_inserted=tx2.exec(
+        "INSERT INTO records VALUES(?,?,?,?)",
+        move probe_args);
+    if probe_inserted.is_err() {
+        let rolled=db.rollback_tx(move tx2);
+        if rolled.is_err() {
+            return fail(7,"error: SQLite probe insert and rollback both failed\n");
+        }
+        return fail(7,"error: SQLite probe insert failed\n");
+    }
+    let probe_result=probe_inserted.take();
+    if probe_result.rows_affected!=1 {
+        return fail(7,"error: SQLite probe insert affected != 1 row\n");
+    }
+    let dup_args=sql_args();
+    dup_args.push(sql_int(ids.at(0)));
+    dup_args.push(sql_text("__duplicate__"));
+    dup_args.push(sql_text("__probe__"));
+    dup_args.push(sql_int(0));
+    let dup_inserted=tx2.exec(
+        "INSERT INTO records VALUES(?,?,?,?)",move dup_args);
+    if dup_inserted.is_ok() {
+        let rolled=db.rollback_tx(move tx2);
+        if rolled.is_err() {
+            return fail(7,"error: SQLite duplicate insert succeeded and rollback failed\n");
+        }
+        return fail(7,"error: SQLite duplicate primary key was not rejected\n");
+    }
+    let dup_code=dup_inserted.unwrap_err();
+    let rolled_back=db.rollback_tx(move tx2);
+    if rolled_back.is_err() {
+        return fail(7,"error: SQLite rollback failed\n");
+    }
+    let count2_q=db.query(
+        "SELECT COUNT(*) FROM records",sql_args());
+    if count2_q.is_err() {
+        return fail(7,"error: SQLite COUNT after rollback failed\n");
+    }
+    let count2_rows=count2_q.take();
+    if !count2_rows.next() {
+        return fail(7,"error: SQLite COUNT after rollback returned no row\n");
+    }
+    let count2_r=count2_rows.scan_int(0);
+    if count2_r.is_err() {
+        return fail(7,"error: SQLite COUNT scan after rollback failed\n");
+    }
+    let db_rows_after=count2_r.unwrap();
+    db.close();
+    if db_rows_after!=db_rows {
+        return fail(7,"error: SQLite rollback changed the row count\n");
+    }
+
+    // ---- Only now write outputs. ----
+    if !write_string_file(arg(4),csv_out.clone()) {
+        return fail(7,"error: cannot write CSV output\n");
+    }
+    if !write_string_file(arg(3),compressed.clone()) {
+        return fail(7,"error: cannot write compressed output\n");
+    }
+
+    // ---- Summary. ----
+    let summary=String();
+    summary.append("status=ok\n");
+    summary.append("json_records=");
+    summary.append_i64(json_records);
+    summary.append("\ncsv_records=");
+    summary.append_i64(csv_records);
+    summary.append("\nrecords=");
+    summary.append_i64(records);
+    summary.append("\ngroups=");
+    summary.append_i64(group_count);
+    summary.append("\ntotal_score=");
+    summary.append_i64(total_score);
+    summary.append("\npayload_bytes=");
+    summary.append_i64(payload.length());
+    summary.append("\ncompressed_bytes=");
+    summary.append_i64(compressed.length());
+    summary.append("\nroundtrip=json+csv+zlib ok\n");
+    summary.append("capped_decompress_rejected=true\n");
+    summary.append("db_rows=");
+    summary.append_i64(db_rows);
+    summary.append("\ndb_rows_after_rollback=");
+    summary.append_i64(db_rows_after);
+    summary.append("\nrollback_duplicate_error=");
+    summary.append_i64((long long)dup_code);
+    summary.append("\noutput_z=");
+    summary.append(arg(3));
+    summary.append("\noutput_csv=");
+    summary.append(arg(4));
+    print(summary.to_string());
+    return 0;
+}
+
+set_exit_code(run());

@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MIT
+// The same scanner is compiled by nixc and by nxc. Offsets are byte offsets.
+// Negative end positions report a lexical error to the diagnostic layer.
+function scan_digit(c:int):bool { return c >= '0' && c <= '9'; }
+function scan_alpha(c:int):bool {
+    return c=='_' || (c>='a' && c<='z') || (c>='A' && c<='Z');
+}
+// Length-taking variants for the frontend token window: len() is a
+// strlen, so scanning the window through the two-argument forms
+// rescans it for every token. The two-argument forms keep their own
+// bodies: when the seed compiles this scanner, LLVM hoists the
+// bounds-check strlen only when n is visibly len(s).
+function scan_space(s:string, pos:long long):long long {
+    let n=(long long)len(s);
+    while pos<n {
+        let c=(int)text_byte(s,pos,n);
+        if c==' ' || c=='\n' || c=='\t' || c=='\r' {
+            pos=pos+1;
+            continue;
+        }
+        if c=='/' && pos+1<n && text_byte(s,pos+1,n)=='/' {
+            while pos<n && text_byte(s,pos,n)!='\n' {pos=pos+1;}
+            continue;
+        }
+        break;
+    }
+    return pos;
+}
+function scan_space_n(s:string, pos:long long, n:long long):long long {
+    while pos<n {
+        let c=(int)text_byte(s,pos,n);
+        if c==' ' || c=='\n' || c=='\t' || c=='\r' {
+            pos=pos+1;
+            continue;
+        }
+        if c=='/' && pos+1<n && text_byte(s,pos+1,n)=='/' {
+            while pos<n && text_byte(s,pos,n)!='\n' {pos=pos+1;}
+            continue;
+        }
+        break;
+    }
+    return pos;
+}
+function scan_escape(c:int):int {
+    if c=='n' {return 10;}
+    if c=='t' {return 9;}
+    if c=='r' {return 13;}
+    if c=='0' {return 0;}
+    if c=='\\' || c=='\'' || c=='"' {return c;}
+    return -1;
+}
+
+// F-string literal (0.76): f"..." is one token. Literal text keeps
+// the plain-string escape rules; {{ and }} are literal braces and a
+// single } is an error (-6). Inside { ... } the text is an ordinary
+// expression: quoted strings/chars and nested f-strings are skipped
+// as units so braces inside them do not affect the depth. The
+// format-spec part after a top-level ':' is scanned as expression
+// text here and validated by the frontend. Single-line only, like
+// plain strings. Returns the end offset or a negative error code.
+function scan_quoted_end(s:string,pos:long long,n:long long):long long {
+    let quote=(int)text_byte(s,pos,n);pos=pos+1;let size=0;
+    while pos<n {
+        let b=(int)text_byte(s,pos,n);pos=pos+1;
+        if b==quote {
+            if quote=='\'' && size!=1 {return -3;}
+            return pos;
+        }
+        if b=='\n' || b=='\r' {return -1;}
+        if b=='\\' {
+            if pos==n {return -1;}
+            let escaped=scan_escape((int)text_byte(s,pos,n));pos=pos+1;
+            if escaped<0 || (quote=='"' && (escaped==0 || escaped==39)) ||
+                (quote=='\'' && escaped==34) {return -2;}
+        }
+        size=size+1;
+    }
+    return -1;
+}
+function scan_fstring_end(s:string,pos:long long,n:long long):long long {
+    let i=pos+2;let depth=0;
+    while i<n {
+        let c=(int)text_byte(s,i,n);
+        if c=='\n' || c=='\r' {return -1;}
+        if depth==0 {
+            if c=='"' {return i+1;}
+            if c=='\\' {
+                if i+1>=n {return -1;}
+                let escaped=scan_escape((int)text_byte(s,i+1,n));
+                if escaped<0 || escaped==0 || escaped==39 {return -2;}
+                i=i+2;continue;
+            }
+            if c=='{' {
+                if i+1<n && text_byte(s,i+1,n)=='{' {i=i+2;continue;}
+                depth=1;i=i+1;continue;
+            }
+            if c=='}' {
+                if i+1<n && text_byte(s,i+1,n)=='}' {i=i+2;continue;}
+                return -6;
+            }
+            i=i+1;continue;
+        }
+        if c=='"' || c=='\'' {
+            let end=scan_quoted_end(s,i,n);
+            if end<0 {return end;}
+            i=end;continue;
+        }
+        if (c=='f' || c=='F') && i+1<n && text_byte(s,i+1,n)=='"' {
+            let end=scan_fstring_end(s,i,n);
+            if end<0 {return end;}
+            i=end;continue;
+        }
+        if c=='{' {depth=depth+1;}
+        if c=='}' {depth=depth-1;}
+        i=i+1;
+    }
+    return -1;
+}
+function scan_end(s:string,pos:long long):long long {
+    let n=(long long)len(s);
+    if pos>=n {return n;}
+    let c=(int)text_byte(s,pos,n);
+    pos=pos+1;
+    if (c=='f' || c=='F') && pos<n && text_byte(s,pos,n)=='"' {
+        return scan_fstring_end(s,pos-1,n);
+    }
+    if scan_alpha(c) {
+        while pos<n {
+            let b=(int)text_byte(s,pos,n);
+            if !scan_alpha(b) && !scan_digit(b) {break;}
+            pos=pos+1;
+        }
+        return pos;
+    }
+    if c=='"' || c=='\'' {
+        let size=0;
+        while pos<n {
+            let b=(int)text_byte(s,pos,n);pos=pos+1;
+            if b==c {
+                if c=='\'' && size!=1 {return -3;}
+                return pos;
+            }
+            if b=='\n' || b=='\r' {return -1;}
+            if b=='\\' {
+                if pos==n {return -1;}
+                let escaped=scan_escape((int)text_byte(s,pos,n));pos=pos+1;
+                if escaped<0 || (c=='"' && (escaped==0 || escaped==39)) ||
+                    (c=='\'' && escaped==34) {return -2;}
+            }
+            size=size+1;
+        }
+        return -1;
+    }
+    if scan_digit(c) || (c=='.' && pos<n && scan_digit((int)text_byte(s,pos,n))) {
+        if c=='0' && pos<n && (text_byte(s,pos,n)=='x' || text_byte(s,pos,n)=='X' || text_byte(s,pos,n)=='b' || text_byte(s,pos,n)=='B') {
+            let hex=text_byte(s,pos,n)=='x' || text_byte(s,pos,n)=='X';pos=pos+1;
+            let any=false;
+            while pos<n {
+                let b=(int)text_byte(s,pos,n);
+                if !scan_digit(b) && !(hex && ((b>='a' && b<='f') || (b>='A' && b<='F'))) {break;}
+                if !hex && b>'1' {break;}
+                any=true;pos=pos+1;
+            }
+            if !any {return -4;}
+            return pos;
+        }
+        while pos<n && scan_digit((int)text_byte(s,pos,n)) {pos=pos+1;}
+        if c!='.' && pos+1<n && text_byte(s,pos,n)=='.' && scan_digit((int)text_byte(s,pos+1,n)) {
+            pos=pos+1;
+            while pos<n && scan_digit((int)text_byte(s,pos,n)) {pos=pos+1;}
+        }
+        if pos<n && (text_byte(s,pos,n)=='e' || text_byte(s,pos,n)=='E') {
+            pos=pos+1;
+            if pos<n && (text_byte(s,pos,n)=='+' || text_byte(s,pos,n)=='-') {pos=pos+1;}
+            if pos==n || !scan_digit((int)text_byte(s,pos,n)) {return -4;}
+            while pos<n && scan_digit((int)text_byte(s,pos,n)) {pos=pos+1;}
+        }
+        if pos<n && (text_byte(s,pos,n)=='f' || text_byte(s,pos,n)=='F') {pos=pos+1;}
+        return pos;
+    }
+    if pos<n {
+        let b=(int)text_byte(s,pos,n);
+        if (b=='=' && (c=='!' || c=='=' || c=='<' || c=='>')) ||
+           (b==c && (c=='&' || c=='|' || c=='<' || c=='>' || c=='.')) {return pos+1;}
+    }
+    let punctuation="+-*/%&|^~!<>=(){}[];,:.";
+    let i=0;
+    while i<(long long)len(punctuation) {
+        if c==(int)punctuation[i] {return pos;}
+        i=i+1;
+    }
+    return -5;
+}
+function scan_end_n(s:string,pos:long long,n:long long):long long {
+    if pos>=n {return n;}
+    let c=(int)text_byte(s,pos,n);
+    pos=pos+1;
+    if (c=='f' || c=='F') && pos<n && text_byte(s,pos,n)=='"' {
+        return scan_fstring_end(s,pos-1,n);
+    }
+    if scan_alpha(c) {
+        while pos<n {
+            let b=(int)text_byte(s,pos,n);
+            if !scan_alpha(b) && !scan_digit(b) {break;}
+            pos=pos+1;
+        }
+        return pos;
+    }
+    if c=='"' || c=='\'' {
+        let size=0;
+        while pos<n {
+            let b=(int)text_byte(s,pos,n);pos=pos+1;
+            if b==c {
+                if c=='\'' && size!=1 {return -3;}
+                return pos;
+            }
+            if b=='\n' || b=='\r' {return -1;}
+            if b=='\\' {
+                if pos==n {return -1;}
+                let escaped=scan_escape((int)text_byte(s,pos,n));pos=pos+1;
+                if escaped<0 || (c=='"' && (escaped==0 || escaped==39)) ||
+                    (c=='\'' && escaped==34) {return -2;}
+            }
+            size=size+1;
+        }
+        return -1;
+    }
+    if scan_digit(c) || (c=='.' && pos<n && scan_digit((int)text_byte(s,pos,n))) {
+        if c=='0' && pos<n && (text_byte(s,pos,n)=='x' || text_byte(s,pos,n)=='X' || text_byte(s,pos,n)=='b' || text_byte(s,pos,n)=='B') {
+            let hex=text_byte(s,pos,n)=='x' || text_byte(s,pos,n)=='X';pos=pos+1;
+            let any=false;
+            while pos<n {
+                let b=(int)text_byte(s,pos,n);
+                if !scan_digit(b) && !(hex && ((b>='a' && b<='f') || (b>='A' && b<='F'))) {break;}
+                if !hex && b>'1' {break;}
+                any=true;pos=pos+1;
+            }
+            if !any {return -4;}
+            return pos;
+        }
+        while pos<n && scan_digit((int)text_byte(s,pos,n)) {pos=pos+1;}
+        if c!='.' && pos+1<n && text_byte(s,pos,n)=='.' && scan_digit((int)text_byte(s,pos+1,n)) {
+            pos=pos+1;
+            while pos<n && scan_digit((int)text_byte(s,pos,n)) {pos=pos+1;}
+        }
+        if pos<n && (text_byte(s,pos,n)=='e' || text_byte(s,pos,n)=='E') {
+            pos=pos+1;
+            if pos<n && (text_byte(s,pos,n)=='+' || text_byte(s,pos,n)=='-') {pos=pos+1;}
+            if pos==n || !scan_digit((int)text_byte(s,pos,n)) {return -4;}
+            while pos<n && scan_digit((int)text_byte(s,pos,n)) {pos=pos+1;}
+        }
+        if pos<n && (text_byte(s,pos,n)=='f' || text_byte(s,pos,n)=='F') {pos=pos+1;}
+        return pos;
+    }
+    if pos<n {
+        let b=(int)text_byte(s,pos,n);
+        if (b=='=' && (c=='!' || c=='=' || c=='<' || c=='>')) ||
+           (b==c && (c=='&' || c=='|' || c=='<' || c=='>' || c=='.')) {return pos+1;}
+    }
+    let punctuation="+-*/%&|^~!<>=(){}[];,:.";
+    let i=0;
+    while i<(long long)len(punctuation) {
+        if c==(int)punctuation[i] {return pos;}
+        i=i+1;
+    }
+    return -5;
+}

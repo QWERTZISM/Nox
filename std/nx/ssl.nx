@@ -1,0 +1,551 @@
+// SPDX-License-Identifier: MIT
+// Python ssl module (0.67 tier 2) subset over the OpenSSL host
+// seam (labelled: TLS record/crypto is OpenSSL, not pure Nox).
+// Certificate verification is ON by default for clients
+// (ssl_create_default_context: CERT_REQUIRED + default CA paths
+// + SNI + hostname check), like Python. Errors: Result err 1001
+// handshake/verify failure (see ssl_last_error()), 1002 context
+// setup failure, errno for socket-level failures. Minimum TLS
+// version is 1.2. ALPN (0.91): set_alpn_protocols on the
+// context (comma-separated preference order, e.g.
+// "h2,http/1.1"); server selection is server-preference,
+// no overlap continues without ALPN (HTTP/1.1 fallback);
+// alpn() on the wrapped socket reports the negotiated
+// protocol or "". 0.95 crypto/tls depth: version/cipher/
+// ciphersuite/group policy, mTLS verify modes + client-CA
+// list, SNI multi-cert (exact + one-label wildcard, strict
+// mode), session tickets/cache + client session export and
+// resumption, cert load from memory (ACME), X.509 inspection
+// and EC P-256 self-signed/CSR/account-key helpers. Go-shaped
+// surface is std/tls.nx + std/tls_acme.nx. Remainder: OCSP
+// stapling, CRLs, TLS client-cert selection callbacks.
+import "socket.nx";
+
+function ssl_CERT_NONE():long long {return 0;}
+function ssl_CERT_OPTIONAL():long long {return 1;}
+function ssl_CERT_REQUIRED():long long {return 2;}
+function ssl_last_error():String {
+    let n:int=0;
+    unsafe {n=nx2_ssl_last_error();}
+    return pyi2_out_string();
+}
+function ssl_last_verify_code():long long {
+    let code:long long=0;
+    unsafe {code=nx2_ssl_last_verify();}
+    return code;
+}
+
+class PyTlsSocket {
+    private let ssl_id:int;
+    private let fd:int;
+    private let closed:bool;
+    private let buffer:String;
+    public constructor(ssl_id:int,fd:int) {
+        self.ssl_id=ssl_id;
+        self.fd=fd;
+        self.closed=false;
+        self.buffer=String();
+    }
+    public const function fileno():long long {return (long long)self.fd;}
+    public const function is_closed():bool {return self.closed;}
+    public function close():void {
+        if !self.closed {
+            self.closed=true;
+            unsafe {
+                nx2_ssl_shutdown(self.ssl_id);
+                nx2_ssl_free(self.ssl_id);
+                nx2_sock_close(self.fd);
+            }
+        }
+    }
+    destructor() {self.close();}
+    public function send(data:String):Result<long long,int> {
+        if self.closed {return Result<long long,int>.err(9);}
+        pyi2_stage(move data);
+        let n:int=0;
+        unsafe {n=nx2_ssl_write_staged(self.ssl_id);}
+        if n<0 {return Result<long long,int>.err(-n);}
+        return Result<long long,int>.ok((long long)n);
+    }
+    public function sendall(data:String):Result<long long,int> {
+        let total=data.length();
+        let sent:long long=0;
+        while sent<total {
+            let chunk=data.substring(sent,total);
+            let r=self.send(move chunk);
+            if r.is_err() {return move r;}
+            let n=r.unwrap();
+            if n==0 {return Result<long long,int>.err(32);}
+            sent=sent+n;
+        }
+        return Result<long long,int>.ok(total);
+    }
+    public function send_text(text:string):Result<long long,int> {
+        return self.sendall(String.from(text));
+    }
+    private function recv_raw(max:long long):Result<String,int> {
+        if self.closed {return Result<String,int>.err(9);}
+        let n:int=0;
+        unsafe {n=nx2_ssl_read(self.ssl_id,(int)max);}
+        if n<0 {return Result<String,int>.err(-n);}
+        return Result<String,int>.ok(pyi2_out_string());
+    }
+    public function recv(max:long long):Result<String,int> {
+        if max<=0 {return Result<String,int>.err(22);}
+        if self.buffer.length()>0 {
+            let take=max;
+            if take>self.buffer.length() {take=self.buffer.length();}
+            let out=self.buffer.substring(0,take);
+            let rest=self.buffer.substring(take,self.buffer.length());
+            self.buffer.clear();
+            self.buffer.append_owned(move rest);
+            return Result<String,int>.ok(move out);
+        }
+        return self.recv_raw(max);
+    }
+    private function fill_buffer():Result<long long,int> {
+        let chunk=self.recv_raw(65536);
+        if chunk.is_err() {
+            return Result<long long,int>.err(chunk.unwrap_err());
+        }
+        let data=chunk.take();
+        let n=data.length();
+        self.buffer.append_owned(move data);
+        return Result<long long,int>.ok(n);
+    }
+    public function recv_line(limit:long long):Result<String,int> {
+        while true {
+            let at=self.buffer.find_byte(10);
+            if at>=0 {
+                let out=self.buffer.substring(0,at+1);
+                let rest=self.buffer.substring(at+1,self.buffer.length());
+                self.buffer.clear();
+                self.buffer.append_owned(move rest);
+                return Result<String,int>.ok(move out);
+            }
+            if self.buffer.length()>limit {
+                return Result<String,int>.err(27);
+            }
+            let filled=self.fill_buffer();
+            if filled.is_err() {
+                return Result<String,int>.err(filled.unwrap_err());
+            }
+            if filled.unwrap()==0 {
+                let out=self.buffer.clone();
+                self.buffer.clear();
+                return Result<String,int>.ok(move out);
+            }
+        }
+        return Result<String,int>.err(5);
+    }
+    public function recv_exactly(n:long long):Result<String,int> {
+        while self.buffer.length()<n {
+            let filled=self.fill_buffer();
+            if filled.is_err() {
+                return Result<String,int>.err(filled.unwrap_err());
+            }
+            if filled.unwrap()==0 {
+                return Result<String,int>.err(104);
+            }
+        }
+        let out=self.buffer.substring(0,n);
+        let rest=self.buffer.substring(n,self.buffer.length());
+        self.buffer.clear();
+        self.buffer.append_owned(move rest);
+        return Result<String,int>.ok(move out);
+    }
+    public const function version():String {
+        let n:int=0;
+        unsafe {n=nx2_ssl_version(self.ssl_id);}
+        if n<0 {return String();}
+        return pyi2_out_string();
+    }
+    public const function cipher():String {
+        let n:int=0;
+        unsafe {n=nx2_ssl_cipher(self.ssl_id);}
+        if n<0 {return String();}
+        return pyi2_out_string();
+    }
+    public const function peer_subject():String {
+        let n:int=0;
+        unsafe {n=nx2_ssl_peer_subject(self.ssl_id);}
+        if n<0 {return String();}
+        return pyi2_out_string();
+    }
+    // Negotiated ALPN protocol ("h2", "http/1.1") or "".
+    public const function alpn():String {
+        let n:int=0;
+        unsafe {n=nx2_ssl_alpn(self.ssl_id);}
+        if n<0 {return String();}
+        return pyi2_out_string();
+    }
+    // Serialized session (DER) for resumption; empty when the
+    // peer issued none. For TLS 1.3 read application data first
+    // so post-handshake tickets are processed.
+    public function session_export():String {
+        let n:int=0;
+        unsafe {n=nx2_ssl_session_export(self.ssl_id);}
+        if n<=0 {return String();}
+        return pyi2_out_string();
+    }
+    public const function session_reused():bool {
+        let r:int=0;
+        unsafe {r=nx2_ssl_session_reused(self.ssl_id);}
+        return r==1;
+    }
+    // key=value lines: version/cipher/alpn/sni/reused/verify/
+    // group/peer_subject/peer_issuer/peer_sans.
+    public const function info():String {
+        let n:int=0;
+        unsafe {n=nx2_ssl_info(self.ssl_id);}
+        if n<0 {return String();}
+        return pyi2_out_string();
+    }
+    public const function sni_hostname():String {
+        let n:int=0;
+        unsafe {n=nx2_ssl_sni(self.ssl_id);}
+        if n<0 {return String();}
+        return pyi2_out_string();
+    }
+    public function settimeout_ms(ms:long long)
+            :Result<long long,int> {
+        if self.closed {return Result<long long,int>.err(9);}
+        let r:int=0;
+        unsafe {r=nx2_sock_set_timeout(self.fd,ms);}
+        if r<0 {return Result<long long,int>.err(-r);}
+        return Result<long long,int>.ok(0);
+    }
+    public const function verify_result():long long {
+        let code:long long=0;
+        unsafe {code=nx2_ssl_verify_result(self.ssl_id);}
+        return code;
+    }
+}
+
+class PySslContext {
+    private let ctx:int;
+    private let server:bool;
+    private let verify_mode:long long;
+    private let closed:bool;
+    private let owned:bool;
+    public constructor(ctx:int,server:bool,verify_mode:long long) {
+        self.ctx=ctx;
+        self.server=server;
+        self.verify_mode=verify_mode;
+        self.closed=false;
+        self.owned=true;
+    }
+    // Seam handle, for borrowed views (ssl_context_borrowed).
+    public const function handle():int {return self.ctx;}
+    public function disown():void {self.owned=false;}
+    public const function is_server():bool {return self.server;}
+    public const function verify_mode_value():long long {
+        return self.verify_mode;
+    }
+    public function close():void {
+        if !self.closed {
+            self.closed=true;
+            if self.owned {
+                unsafe {nx2_ssl_ctx_free(self.ctx);}
+            }
+        }
+    }
+    destructor() {self.close();}
+    public function load_verify_locations(cafile:string):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_load_verify(self.ctx,cafile,"");}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    public function load_cert_chain(certfile:string,keyfile:string):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_load_cert(self.ctx,certfile,keyfile);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    public function set_min_version(version:long long):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_set_min_version(self.ctx,(int)version);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    // ALPN protocols in preference order, comma-separated
+    // ("h2,http/1.1"). Call before wrap_socket. err 1002 on a
+    // malformed list or unavailable TLS seam.
+    public function set_alpn_protocols(protocols:string)
+            :Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_set_alpn(self.ctx,protocols);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    public function set_max_version(version:long long):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_set_max_version(self.ctx,(int)version);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    // TLS <=1.2 cipher list, OpenSSL names, colon-separated,
+    // server preference enforced. err 1002 if none selectable.
+    public function set_ciphers(list:string):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_set_ciphers(self.ctx,list);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    // TLS 1.3 ciphersuites, colon-separated OpenSSL names.
+    public function set_ciphersuites(list:string):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_set_ciphersuites(self.ctx,list);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    // Key-exchange groups, colon-separated (X25519:P-256:...).
+    public function set_groups(list:string):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_set_groups(self.ctx,list);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    // Change verify mode after creation (mTLS: server
+    // CERT_REQUIRED rejects clients without a valid cert).
+    public function set_verify_mode(mode:long long):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_set_verify(self.ctx,(int)mode);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        self.verify_mode=mode;
+        return Result<long long,int>.ok(0);
+    }
+    // CA names sent in CertificateRequest (mTLS client hints).
+    public function set_client_ca(cafile:string):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_set_client_ca(self.ctx,cafile);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    public function set_session_tickets(on:bool):Result<long long,int> {
+        let r:int=0;
+        let flag:int=0;
+        if on {flag=1;}
+        unsafe {r=nx2_ssl_ctx_set_tickets(self.ctx,flag);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    // mode: 0 off, 1 server, 2 client, 3 both.
+    public function set_session_cache(mode:long long,timeout_s:long long):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_set_session_cache(self.ctx,(int)mode,timeout_s);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    // Rotate TLS ticket keys: previously issued tickets stop
+    // resuming (fresh full handshakes instead).
+    public function rotate_ticket_keys():Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_rotate_ticket_keys(self.ctx);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    // SNI multi-cert: hostname exact or "*.example.test"
+    // (one label). Re-adding a hostname replaces its cert
+    // (rotation); policy stays this context's.
+    public function add_sni_cert(hostname:string,certfile:string,keyfile:string):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_add_sni(self.ctx,hostname,certfile,keyfile);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    public function clear_sni_certs():Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_clear_sni(self.ctx);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    // Strict SNI: unknown hostname (with SNI certs present)
+    // aborts with unrecognized_name instead of default cert.
+    public function set_sni_strict(on:bool):Result<long long,int> {
+        let r:int=0;
+        let flag:int=0;
+        if on {flag=1;}
+        unsafe {r=nx2_ssl_ctx_set_sni_strict(self.ctx,flag);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    // Load cert chain from PEM text (leaf first), e.g. an
+    // ACME-issued chain, replacing the current chain.
+    public function load_cert_chain_mem(pem:String):Result<long long,int> {
+        pyi2_stage(move pem);
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_load_cert_mem_staged(self.ctx);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    public function load_key_file(keyfile:string):Result<long long,int> {
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_load_key_file(self.ctx,keyfile);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    public function load_key_mem(pem:String):Result<long long,int> {
+        pyi2_stage(move pem);
+        let r:int=0;
+        unsafe {r=nx2_ssl_ctx_load_key_mem_staged(self.ctx);}
+        if r<0 {return Result<long long,int>.err(1002);}
+        return Result<long long,int>.ok(0);
+    }
+    // Client wrap resuming a session_export() blob (empty =
+    // fresh). Check session_reused() on the result.
+    public function wrap_socket_session(sock:PySocket,server_hostname:string,session:String):Result<PyTlsSocket,int> {
+        let fd=sock.detach_fd();
+        pyi2_stage(move session);
+        let id:int=0;
+        unsafe {id=nx2_ssl_wrap_session(self.ctx,fd,server_hostname);}
+        if id<0 {
+            unsafe {nx2_sock_close(fd);}
+            return Result<PyTlsSocket,int>.err(1001);
+        }
+        return Result<PyTlsSocket,int>.ok(PyTlsSocket(id,fd));
+    }
+    // Wrap a connected (client) or accepted (server) socket. The
+    // socket is consumed; on handshake failure it is closed.
+    // server_hostname drives SNI + hostname verification (client).
+    public function wrap_socket(sock:PySocket,server_hostname:string):Result<PyTlsSocket,int> {
+        let fd=sock.detach_fd();
+        let id:int=0;
+        unsafe {id=nx2_ssl_wrap(self.ctx,fd,server_hostname);}
+        if id<0 {
+            unsafe {nx2_sock_close(fd);}
+            return Result<PyTlsSocket,int>.err(1001);
+        }
+        return Result<PyTlsSocket,int>.ok(PyTlsSocket(id,fd));
+    }
+}
+function ssl_create_default_context():Result<PySslContext,int> {
+    let ctx:int=0;
+    unsafe {ctx=nx2_ssl_ctx_new(0,2);}
+    if ctx<0 {return Result<PySslContext,int>.err(1002);}
+    return Result<PySslContext,int>.ok(
+        PySslContext(ctx,false,ssl_CERT_REQUIRED()));
+}
+function ssl_client_context(verify_mode:long long):Result<PySslContext,int> {
+    let ctx:int=0;
+    unsafe {ctx=nx2_ssl_ctx_new(0,(int)verify_mode);}
+    if ctx<0 {return Result<PySslContext,int>.err(1002);}
+    return Result<PySslContext,int>.ok(
+        PySslContext(ctx,false,verify_mode));
+}
+function ssl_server_context(certfile:string,keyfile:string):Result<PySslContext,int> {
+    let ctx:int=0;
+    unsafe {ctx=nx2_ssl_ctx_new(1,0);}
+    if ctx<0 {return Result<PySslContext,int>.err(1002);}
+    let context=PySslContext(ctx,true,ssl_CERT_NONE());
+    let loaded=context.load_cert_chain(certfile,keyfile);
+    if loaded.is_err() {
+        return Result<PySslContext,int>.err(loaded.unwrap_err());
+    }
+    return Result<PySslContext,int>.ok(move context);
+}
+// Unverified client context: explicit opt-out, never the default
+// (Python ssl._create_unverified_context equivalent).
+function ssl_create_unverified_context():Result<PySslContext,int> {
+    return ssl_client_context(ssl_CERT_NONE());
+}
+
+// Server context with client-certificate policy (mTLS):
+// verify CERT_REQUIRED + client CA file (also sent as the
+// CertificateRequest CA list). Empty cafile skips CA loading.
+function ssl_server_context_mtls(certfile:string,keyfile:string,verify_mode:long long,cafile:string):Result<PySslContext,int> {
+    let ctx:int=0;
+    unsafe {ctx=nx2_ssl_ctx_new(1,(int)verify_mode);}
+    if ctx<0 {return Result<PySslContext,int>.err(1002);}
+    let context=PySslContext(ctx,true,verify_mode);
+    let loaded=context.load_cert_chain(certfile,keyfile);
+    if loaded.is_err() {
+        return Result<PySslContext,int>.err(loaded.unwrap_err());
+    }
+    if (long long)len(cafile)>0 {
+        let ca=context.load_verify_locations(cafile);
+        if ca.is_err() {
+            return Result<PySslContext,int>.err(ca.unwrap_err());
+        }
+        let listed=context.set_client_ca(cafile);
+        if listed.is_err() {
+            return Result<PySslContext,int>.err(listed.unwrap_err());
+        }
+    }
+    return Result<PySslContext,int>.ok(move context);
+}
+// Client context presenting a certificate (mTLS client).
+function ssl_client_context_cert(verify_mode:long long,certfile:string,keyfile:string):Result<PySslContext,int> {
+    let created=ssl_client_context(verify_mode);
+    if created.is_err() {return move created;}
+    let context=created.take();
+    let loaded=context.load_cert_chain(certfile,keyfile);
+    if loaded.is_err() {
+        return Result<PySslContext,int>.err(loaded.unwrap_err());
+    }
+    return Result<PySslContext,int>.ok(move context);
+}
+// X.509 inspection as key=value lines (subject/issuer/serial/
+// sans/not_before/not_after epoch/fingerprint_sha256/is_ca/
+// sig_alg/key_alg). err 1002 on unreadable cert.
+function ssl_x509_inspect_file(path:string):Result<String,int> {
+    let n:int=0;
+    unsafe {n=nx2_x509_inspect_file(path);}
+    if n<0 {return Result<String,int>.err(1002);}
+    return Result<String,int>.ok(pyi2_out_string());
+}
+function ssl_x509_inspect_pem(pem:String):Result<String,int> {
+    pyi2_stage(move pem);
+    let n:int=0;
+    unsafe {n=nx2_x509_inspect_staged();}
+    if n<0 {return Result<String,int>.err(1002);}
+    return Result<String,int>.ok(pyi2_out_string());
+}
+function ssl_x509_verify_pair(certfile:string,keyfile:string):Result<long long,int> {
+    let r:int=0;
+    unsafe {r=nx2_x509_verify_pair(certfile,keyfile);}
+    if r<0 {return Result<long long,int>.err(1002);}
+    return Result<long long,int>.ok(0);
+}
+// EC P-256 self-signed cert (key load-or-create at key_out).
+// sans comma-separated DNS/IP. acme_hex: 64-hex SHA-256 for
+// the RFC 8737 tls-alpn-01 acmeIdentifier extension, or "".
+function ssl_x509_selfsigned(cert_out:string,key_out:string,cn:string,sans:string,days:long long,acme_hex:string):Result<long long,int> {
+    let r:int=0;
+    unsafe {r=nx2_x509_selfsigned(cert_out,key_out,cn,sans,days,acme_hex);}
+    if r<0 {return Result<long long,int>.err(1002);}
+    return Result<long long,int>.ok(0);
+}
+// PKCS#10 CSR (DER bytes) for ACME finalize; EC key
+// load-or-create at key_out so renewals can reuse the key.
+function ssl_x509_csr(key_out:string,cn:string,sans:string):Result<String,int> {
+    let n:int=0;
+    unsafe {n=nx2_x509_csr(key_out,cn,sans);}
+    if n<=0 {return Result<String,int>.err(1002);}
+    return Result<String,int>.ok(pyi2_out_string());
+}
+// ACME account key: EC P-256 load-or-create; returns
+// "x=<64 hex>\ny=<64 hex>\n" JWK coordinates.
+function ssl_ec_account_key(path:string):Result<String,int> {
+    let n:int=0;
+    unsafe {n=nx2_ec_account_key(path);}
+    if n<=0 {return Result<String,int>.err(1002);}
+    return Result<String,int>.ok(pyi2_out_string());
+}
+// ES256 sign: raw 64-byte r||s (JWS form) over SHA-256.
+function ssl_ec_sign(path:string,message:String):Result<String,int> {
+    pyi2_stage(move message);
+    let n:int=0;
+    unsafe {n=nx2_ec_sign_staged(path);}
+    if n<=0 {return Result<String,int>.err(1002);}
+    return Result<String,int>.ok(pyi2_out_string());
+}
+
+// Borrowed view of a live context handle: same operations,
+// destructor does not free. The owner must outlive the view.
+function ssl_context_borrowed(handle:int,server:bool,verify_mode:long long):PySslContext {
+    let view=PySslContext(handle,server,verify_mode);
+    view.disown();
+    return move view;
+}

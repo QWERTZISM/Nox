@@ -1,0 +1,1196 @@
+// SPDX-License-Identifier: MIT
+// bootstrap/frontend_records.nx -- frontend layer: class/record layout, inheritance, vtables, constructors, accumulator tail-recursion scan.
+// Split from frontend.nx in 0.73.0-dev (clean-code tranche);
+// contiguous original lines 1445-2185, order preserved, no
+// semantics change. Interface: member_id, derives, method_owner/field_owner, record_type/record_body, construct, acc_scan/tail_exact_call, comptime evaluation (moved from frontend_expr in 0.121 for the 1,200-line layer budget). Uses core+types.
+// Imports: none directly; frontend.nx imports layers in order
+// after runtime/text/result/diag/tables. Combined-source globals
+// are shared across layers (same model as diag.nx). Acyclic:
+// a layer may use earlier layers only (checked in tests/modules.py).
+function member_id(owner:string,name:string):string {return join(owner,"$$",name);}
+static let parents:string="";
+static let protected_member:bool=false;
+static let method_modifier:string="";
+static let table_ir:string="";
+
+function lookup_text(table:string,key:string):string {
+    let at=find(table,key,false);if at<0 {return "";}
+    return payload(table,at);
+}
+// Edge/loop captures handed from scoped_block/loop_body to
+// their callers through globals (struct values cannot be
+// stored in a static yet); capture values themselves are
+// plain locals everywhere else.
+static let edge_base:string="";static let edge_tail:string="";
+static let edge_chunks:string="";static let edge_big:string="";
+static let edge_overlay:string="";static let edge_base_len:long long=0;
+static let edge_tail_len:long long=0;static let edge_chunks_len:long long=0;
+static let edge_big_len:long long=0;static let edge_overlay_len:long long=0;
+static let edge_state_serial:long long=0;static let edge_tail_off:long long=0;
+static let edge_chunks_off:long long=0;static let edge_big_off:long long=0;
+static let edge_base_off:long long=0;static let edge_lo:long long=0;
+static let edge_hi:long long=0;static let edge_local_hi:long long=0;
+static let edge_mat_serial:long long=0;static let edge_suffix:long long=0;function edge_capture_set(cap:BindingCapture):void {
+    edge_base=cap.base;edge_tail=cap.tail;edge_chunks=cap.chunks;
+    edge_big=cap.big;edge_overlay=cap.overlay;edge_base_len=cap.base_len;
+    edge_tail_len=cap.tail_len;edge_chunks_len=cap.chunks_len;
+    edge_big_len=cap.big_len;edge_overlay_len=cap.overlay_len;
+    edge_state_serial=cap.state_serial;edge_tail_off=cap.tail_off;
+    edge_chunks_off=cap.chunks_off;edge_big_off=cap.big_off;
+    edge_base_off=cap.base_off;edge_lo=cap.lo;edge_hi=cap.hi;
+    edge_local_hi=cap.local_hi;edge_mat_serial=cap.mat_serial;edge_suffix=cap.suffix_code;
+}
+function edge_capture():BindingCapture {
+    return BindingCapture(edge_base,edge_tail,edge_chunks,edge_big,
+        edge_overlay,edge_base_len,edge_tail_len,edge_chunks_len,
+        edge_big_len,edge_overlay_len,edge_state_serial,edge_tail_off,
+        edge_chunks_off,edge_big_off,edge_base_off,edge_lo,edge_hi,
+        edge_local_hi,edge_mat_serial,edge_suffix);
+}
+// Must-use Result (0.122, SEMANTICS S6.24): bare discard was
+// already rejected; now a named Result binding or parameter
+// that is never referenced is rejected at scope/body exit.
+// let _ = ...; and any _-prefixed name are the explicit
+// discard forms. A reference is any non-local find_binding
+// resolving to the tracked id (check, return, transfer,
+// capture, drop, assignment all count; conditional use
+// counts, as with ordinary unused-variable rules).
+// Frontend-only: Result is outside the C seed subset (S9).
+function must_use_result(k:string):bool {
+    return is_record(k) && starts_with(type_name(k),"Result$g$");
+}
+function must_use_reject():void {
+    reject("Result must be used: bind and check it (is_ok/is_err/unwrap), return it, or discard it explicitly with let _ = ...;");
+}
+static let mu_tracked:string="";function must_use_track(name:string,kind:string):void {
+    if indexing || bad || !must_use_result(kind) {return;}
+    if name!="" && name[0]=='_' {return;}
+    let span=binding_field(binding_entry(0),3);
+    mu_tracked=join(mu_tracked,last_binding_id,
+        join("|",name,join("|",number(current_scope),
+        join("|",span,"|0;"))));
+}
+function must_use_mark(id:string):void {
+    if mu_tracked=="" {return;}
+    // Fast path: absent or already used (the common case
+    // for identifier lookups inside the binding's scope).
+    let probe=mu_tracked;let needed=false;
+    while probe!="" {
+        let sep=split_at(probe,';');
+        let entry=substr(probe,0,sep);probe=substr(probe,sep+1,len(probe));
+        if substr(entry,0,split_at(entry,'|'))==id &&
+            entry[len(entry)-1]=='0' {needed=true;}
+    }
+    if !needed {return;}
+    let out="";let rest=mu_tracked;
+    while rest!="" {
+        let sep=split_at(rest,';');
+        let entry=substr(rest,0,sep);rest=substr(rest,sep+1,len(rest));
+        if substr(entry,0,split_at(entry,'|'))==id &&
+            entry[len(entry)-1]=='0' {
+            entry=concat(substr(entry,0,len(entry)-1),"1");
+        }
+        out=join(out,entry,";");
+    }
+    mu_tracked=out;
+}
+function must_use_check(scope:long long,all:bool):void {
+    if mu_tracked=="" {return;}
+    let out="";let rest=mu_tracked;
+    while rest!="" {
+        let sep=split_at(rest,';');
+        let entry=substr(rest,0,sep);rest=substr(rest,sep+1,len(rest));
+        let f1=split_at(entry,'|');
+        let tail=substr(entry,f1+1,len(entry));
+        let f2=split_at(tail,'|');
+        let name=substr(tail,0,f2);tail=substr(tail,f2+1,len(tail));
+        let f3=split_at(tail,'|');
+        mark=0;let entry_scope=read_number(substr(tail,0,f3));
+        tail=substr(tail,f3+1,len(tail));
+        let f4=split_at(tail,'|');
+        mark=0;let span=read_number(substr(tail,0,f4));
+        let used=tail[len(tail)-1]=='1';
+        if all || entry_scope==scope {
+            if !used && !bad {
+                error(join("Result must be used: binding `",name,
+                    "` is never used; check it (is_ok/is_err/unwrap), return it, or discard it explicitly with let _ = ...; (rename it with a leading _ to discard a parameter)"),span);
+                bad=true;
+            }
+        }else {out=join(out,entry,";");}
+    }
+    mu_tracked=out;
+}
+
+// Edge capture comparison/merge (0.122): windows over the
+// segmented binding table, compared over the local prefix
+// only (module suffix is immutable inside a body). No
+// whole-table string is materialized on if/loop/switch/
+// break edges; the common path is a chunkwise raw compare
+// plus overlay-state comparison, with entry iteration as
+// the fallback when a materialization baked states into
+// raw entries on one side only.
+static let loop_base:string="";static let loop_tail:string="";
+static let loop_chunks:string="";static let loop_big:string="";
+static let loop_overlay:string="";static let loop_base_len:long long=0;
+static let loop_tail_len:long long=0;static let loop_chunks_len:long long=0;
+static let loop_big_len:long long=0;static let loop_overlay_len:long long=0;
+static let loop_state_serial:long long=0;static let loop_tail_off:long long=0;
+static let loop_chunks_off:long long=0;static let loop_big_off:long long=0;
+static let loop_base_off:long long=0;static let loop_lo:long long=0;
+static let loop_hi:long long=0;static let loop_local_hi:long long=0;
+static let loop_mat_serial:long long=0;static let loop_suffix:long long=0;function loop_capture_set(cap:BindingCapture):void {
+    loop_base=cap.base;loop_tail=cap.tail;loop_chunks=cap.chunks;
+    loop_big=cap.big;loop_overlay=cap.overlay;loop_base_len=cap.base_len;
+    loop_tail_len=cap.tail_len;loop_chunks_len=cap.chunks_len;
+    loop_big_len=cap.big_len;loop_overlay_len=cap.overlay_len;
+    loop_state_serial=cap.state_serial;loop_tail_off=cap.tail_off;
+    loop_chunks_off=cap.chunks_off;loop_big_off=cap.big_off;
+    loop_base_off=cap.base_off;loop_lo=cap.lo;loop_hi=cap.hi;
+    loop_local_hi=cap.local_hi;loop_mat_serial=cap.mat_serial;loop_suffix=cap.suffix_code;
+}
+function loop_capture():BindingCapture {
+    return BindingCapture(loop_base,loop_tail,loop_chunks,loop_big,
+        loop_overlay,loop_base_len,loop_tail_len,loop_chunks_len,
+        loop_big_len,loop_overlay_len,loop_state_serial,loop_tail_off,
+        loop_chunks_off,loop_big_off,loop_base_off,loop_lo,loop_hi,
+        loop_local_hi,loop_mat_serial,loop_suffix);
+}
+function cap_seg(cap:BindingCapture,i:long long):string {
+    if i==0 {return cap.tail;} if i==1 {return cap.chunks;}
+    if i==2 {return cap.big;} return cap.base;
+}
+function cap_seg_len(cap:BindingCapture,i:long long):long long {
+    if i==0 {return cap.tail_len;} if i==1 {return cap.chunks_len;}
+    if i==2 {return cap.big_len;} return cap.base_len;
+}
+function cap_seg_start(cap:BindingCapture,i:long long):long long {
+    if i==0 {return cap.tail_off;} if i==1 {return cap.chunks_off;}
+    if i==2 {return cap.big_off;} return cap.base_off;
+}
+function cap_seg_logoff(cap:BindingCapture,i:long long):long long {
+    if i==0 {return 0;} if i==1 {return cap.tail_len;}
+    if i==2 {return cap.tail_len+cap.chunks_len;}
+    return cap.tail_len+cap.chunks_len+cap.big_len;
+}
+static let cap_loc_seg:long long=0;static let cap_loc_pos:long long=0;
+function cap_locate(cap:BindingCapture,at:long long):void {
+    for i in range(0,4) {
+        let off=cap_seg_logoff(cap,i);let n=cap_seg_len(cap,i);
+        if at<off+n || i==3 {cap_loc_seg=i;cap_loc_pos=at-off;return;}
+    }
+}
+function cap_byte(cap:BindingCapture,at:long long):unsigned char {
+    cap_locate(cap,at);let start=cap_seg_start(cap,cap_loc_seg);
+    return text_byte(cap_seg(cap,cap_loc_seg),start+cap_loc_pos,
+        start+cap_seg_len(cap,cap_loc_seg));
+}
+function cap_entry_end(cap:BindingCapture,at:long long):long long {
+    cap_locate(cap,at);let seg=cap_seg(cap,cap_loc_seg);
+    let start=cap_seg_start(cap,cap_loc_seg);
+    let n=start+cap_seg_len(cap,cap_loc_seg);
+    return at-cap_loc_pos+binding_entry_end_n(seg,start+cap_loc_pos,n)-start;
+}
+function cap_overlay_state(cap:BindingCapture,id:string):string {
+    let i=0;
+    while i<cap.overlay_len {
+        let colon=i;
+        while text_byte(cap.overlay,colon,cap.overlay_len)!=':' {colon=colon+1;}
+        let pos=colon+1;let n=0;
+        while digit(text_byte(cap.overlay,pos,cap.overlay_len)) {
+            n=n*10+((long long)text_byte(cap.overlay,pos,cap.overlay_len)-'0');
+            pos=pos+1;
+        }
+        if matches_n(cap.overlay,i,colon,id,cap.overlay_len) {
+            return text_part(cap.overlay,pos+1,pos+1+n,cap.overlay_len);
+        }
+        i=pos+1+n+1;
+    }
+    return "";
+}
+function cap_raw_entry(cap:BindingCapture,at:long long):string {
+    cap_locate(cap,at);let seg=cap_seg(cap,cap_loc_seg);
+    let start=cap_seg_start(cap,cap_loc_seg);
+    let n=start+cap_seg_len(cap,cap_loc_seg);
+    return text_part(seg,start+cap_loc_pos,
+        binding_entry_end_n(seg,start+cap_loc_pos,n)-1,n);
+}
+function cap_entry(cap:BindingCapture,at:long long):string {
+    let entry=cap_raw_entry(cap,at);
+    if cap.overlay_len==0 {return entry;}
+    let state=cap_overlay_state(cap,concat("b",binding_id(entry)));
+    if state=="" {return entry;}
+    return bt_entry_with_state(entry,state);
+}
+// Chunkwise raw byte equality of the local windows; no
+// allocation (whole-segment chunks compare with strcmp).
+function cap_raw_equal(a:BindingCapture,b:BindingCapture):bool {
+    let ai=a.lo;let bi=b.lo;
+    while ai<a.local_hi {
+        cap_locate(a,ai);let aseg=cap_loc_seg;let apos=cap_loc_pos;
+        cap_locate(b,bi);let bseg=cap_loc_seg;let bpos=cap_loc_pos;
+        let chunk=cap_seg_len(a,aseg)-apos;
+        let other=cap_seg_len(b,bseg)-bpos;
+        if other<chunk {chunk=other;}
+        if a.local_hi-ai<chunk {chunk=a.local_hi-ai;}
+        let astart=cap_seg_start(a,aseg)+apos;
+        let bstart=cap_seg_start(b,bseg)+bpos;
+        let atext=cap_seg(a,aseg);let btext=cap_seg(b,bseg);
+        if astart==0 && bstart==0 && chunk==(long long)len(atext) &&
+            chunk==(long long)len(btext) {
+            if atext!=btext {return false;}
+        }else {
+            let alimit=cap_seg_start(a,aseg)+cap_seg_len(a,aseg);
+            let blimit=cap_seg_start(b,bseg)+cap_seg_len(b,bseg);
+            for k in range(0,chunk) {
+                if text_byte(atext,astart+k,alimit)!=
+                    text_byte(btext,bstart+k,blimit) {return false;}
+            }
+        }
+        ai=ai+chunk;bi=bi+chunk;
+    }
+    return true;
+}
+function cap_has_id(cap:BindingCapture,id:string):bool {
+    let at=cap.lo;let want=id;
+    while at<cap.local_hi {
+        if cap_byte(cap,at)=='|' {at=at+1;continue;}
+        cap_locate(cap,at);let seg=cap_seg(cap,cap_loc_seg);
+        let start=cap_seg_start(cap,cap_loc_seg);
+        let limit=start+cap_seg_len(cap,cap_loc_seg);
+        let colon=start+cap_loc_pos;
+        while text_byte(seg,colon,limit)!=':' {colon=colon+1;}
+        if matches_n(seg,start+cap_loc_pos,colon,want,limit) {
+            return true;
+        }
+        at=cap_entry_end(cap,at);
+    }
+    return false;
+}
+// Newest overlay state per id, as "id=state;" entries.
+function cap_overlay_newest(cap:BindingCapture):string {
+    let out="";let seen="";let i=0;
+    while i<cap.overlay_len {
+        let colon=i;
+        while text_byte(cap.overlay,colon,cap.overlay_len)!=':' {colon=colon+1;}
+        let id=text_part(cap.overlay,i,colon,cap.overlay_len);
+        let pos=colon+1;let n=0;
+        while digit(text_byte(cap.overlay,pos,cap.overlay_len)) {
+            n=n*10+((long long)text_byte(cap.overlay,pos,cap.overlay_len)-'0');
+            pos=pos+1;
+        }
+        if !listed(seen,id) {
+            seen=join(seen,id,"|");
+            out=join(out,id,join("=",
+                text_part(cap.overlay,pos+1,pos+1+n,cap.overlay_len),";"));
+        }
+        i=pos+1+n+1;
+    }
+    return out;
+}
+function cap_overlay_equal(a:BindingCapture,b:BindingCapture):bool {
+    if a.overlay_len==0 && b.overlay_len==0 {return true;}
+    let both=join(cap_overlay_newest(a),cap_overlay_newest(b),"");
+    let seen="";let rest=both;
+    while rest!="" {
+        let sep=split_at(rest,';');
+        let entry=substr(rest,0,sep);rest=substr(rest,sep+1,len(rest));
+        let id=substr(entry,0,split_at(entry,'='));
+        if listed(seen,id) {continue;}
+        seen=join(seen,id,"|");
+        if cap_has_id(a,id) &&
+            cap_overlay_state(a,id)!=cap_overlay_state(b,id) {
+            return false;
+        }
+    }
+    return true;
+}
+function edge_equal(a:BindingCapture,b:BindingCapture):bool {
+    join_checks=join_checks+1;
+    if a.local_hi-a.lo!=b.local_hi-b.lo {return false;}
+    // Same underlying table, same window end and length:
+    // the windows are the same suffix, whatever lo says.
+    if a.hi==b.hi && a.tail==b.tail && a.chunks==b.chunks &&
+        a.big==b.big && a.base==b.base && a.overlay==b.overlay &&
+        a.tail_len==b.tail_len && a.chunks_len==b.chunks_len &&
+        a.big_len==b.big_len && a.base_len==b.base_len &&
+        a.tail_off==b.tail_off && a.chunks_off==b.chunks_off &&
+        a.big_off==b.big_off && a.base_off==b.base_off &&
+        a.overlay_len==b.overlay_len {return true;}
+    if cap_raw_equal(a,b) {return cap_overlay_equal(a,b);}
+    // Raw entries differ: a materialization may have baked
+    // an overlay state into raw form on one side. Compare
+    // effective entries.
+    let ai=a.lo;let bi=b.lo;
+    while ai<a.local_hi && bi<b.local_hi {
+        if cap_byte(a,ai)=='|' || cap_byte(b,bi)=='|' {
+            ai=ai+1;bi=bi+1;continue;
+        }
+        if cap_entry(a,ai)!=cap_entry(b,bi) {return false;}
+        ai=cap_entry_end(a,ai);bi=cap_entry_end(b,bi);
+    }
+    return ai>=a.local_hi && bi>=b.local_hi;
+}
+// First effective entry in a that differs from b ("" if the
+// local windows match); diagnostics only, on mismatch.
+function cap_changed(a:BindingCapture,b:BindingCapture):string {
+    let ai=a.lo;let bi=b.lo;
+    while ai<a.local_hi && bi<b.local_hi {
+        if cap_byte(a,ai)=='|' || cap_byte(b,bi)=='|' {
+            ai=ai+1;bi=bi+1;continue;
+        }
+        let entry=cap_entry(a,ai);
+        if entry!=cap_entry(b,bi) {return entry;}
+        ai=cap_entry_end(a,ai);bi=cap_entry_end(b,bi);
+    }
+    return "";
+}
+function join_error(prefix:string,left:BindingCapture,
+        right:BindingCapture,left_edge:string,right_edge:string,
+        repair:string):void {
+    let lentry=cap_changed(left,right);
+    let rentry=cap_changed(right,left);
+    if lentry!="" && rentry!="" {
+        let name=binding_field(lentry,0);
+        let msg=join(prefix,name,join(": ",left_edge," edge "));
+        msg=join(msg,state_desc(binding_field(lentry,6)),
+            join(", ",right_edge," edge "));
+        msg=join(msg,state_desc(binding_field(rentry,6)),
+            join("; repair: ",repair,""));
+        ownership_error(msg);
+        note_at(concat("binding declared here: ",name),decl_span(lentry));
+        diag_notes(concat("b",binding_id(lentry)));
+        return;
+    }
+    ownership_error(concat(prefix,"unknown binding"));
+}
+// Carry outer-binding consumption out of a plain block.
+// With no materialization inside the block, every state
+// change is in the edge overlay; otherwise scan entries.
+function merge_consumed(cap:BindingCapture,saved_mat:long long):void {
+    if cap.mat_serial==saved_mat {
+        let rest=cap_overlay_newest(cap);
+        while rest!="" {
+            let sep=split_at(rest,';');
+            let entry=substr(rest,0,sep);rest=substr(rest,sep+1,len(rest));
+            let eq=split_at(entry,'=');
+            let id=substr(entry,0,eq);
+            let state=substr(entry,eq+1,len(entry));
+            if state!="" && !starts_with(state,"end_view") {
+                let at=view_binding_at(id);
+                if at>=0 && binding_state(at)=="" {
+                    set_binding_state(at,state);
+                }
+            }
+        }
+        return;
+    }
+    let at=cap.lo;
+    while at<cap.local_hi {
+        if cap_byte(cap,at)=='|' {at=at+1;continue;}
+        let entry=cap_entry(cap,at);
+        let state=binding_field(entry,6);
+        if state!="" && !starts_with(state,"end_view") {
+            let id=concat("b",binding_id(entry));
+            let found=view_binding_at(id);
+            if found>=0 && binding_state(found)=="" {
+                set_binding_state(found,state);
+            }
+        }
+        at=cap_entry_end(cap,at);
+    }
+}
+
+function parent_type(ty:string):string {return lookup_text(parents,ty);}
+function derives(child:string,ancestor:string):bool {
+    let t=child;
+    while t!="" {
+        if t==ancestor {return true;}
+        t=parent_type(t);
+    }
+    return false;
+}
+function method_owner(ty:string,name:string):string {
+    let t=ty;
+    while t!="" {
+        if find(mm_bucket(member_id(t,name),""),member_id(t,name),false)>=0 {return t;}
+        t=parent_type(t);
+    }
+    return ty;
+}
+function field_owner(ty:string,name:string):string {
+    if parents=="" {return ty;}
+    let t=ty;
+    while t!="" {
+        let fields=record_fields(t);let i=0;
+        while i<(long long)len(fields) {
+            let first=tag_end(fields,i);while fields[i]!=',' {i=i+1;}
+            if matches(fields,first,i,name) {return t;}
+            i=i+1;
+        }
+        t=parent_type(t);
+    }
+    return ty;
+}
+function can_access(ty:string,id:string,name:string):bool {
+    if ty!=enclosing_type && find(pm_bucket(id,""),id,false)>=0 {
+        reject(join("private member ",ty,concat(".",name)));return false;
+    }
+    if find(pi_bucket(id,""),id,false)>=0 && !derives(enclosing_type,ty) {
+        reject(join("protected member ",ty,concat(".",name)));return false;
+    }
+    return true;
+}
+function slot_count(names:string):long long {
+    let count=0;
+    for i in range(0,len(names)) {if names[i]==',' {count=count+1;}}
+    return count;
+}
+function check_override(ty:string,name:string,id:string,sig:string,modifier:string):void {
+    let inherited=parent_type(ty);
+    let parent=method_owner(inherited,name);let other=member_id(parent,name);
+    let base=member_id(ty,name);
+    if id!=base && (modifier!="" || find(vs_bucket(base,""),base,false)>=0) {
+        reject("virtual methods cannot be overloaded");return;
+    }
+    if modifier!="" && (method_mode!="m" && method_mode!="c" || hidden_method || find(cl_bucket(ty,""),ty,false)<0) {
+        reject("virtual methods require public or protected class instances");return;
+    }
+    if modifier=="override" {
+        let slot=find(vs_bucket(other,""),other,false);
+        if slot<0 {reject("override requires a virtual parent method");return;}
+        let m=find(mm_bucket(other,""),other,false);
+        if entry_marker(mm_bucket(other,""),m)!=method_mode[0] || lookup_text(fn_bucket(other,""),other)!=sig {
+            reject("override signature mismatch");return;
+        }
+        if find(pi_bucket(other,""),other,false)<0 && find(pi_bucket(id,""),id,false)>=0 {reject("override reduces visibility");return;}
+        vs_bucket(id,join(join("v",id,":"),payload(vs_bucket(other,""),slot),"."));
+        return;
+    }
+    if inherited!="" && find(mm_bucket(other,""),other,false)>=0 {
+        reject("inherited methods require an explicit virtual override");return;
+    }
+    if modifier=="" {return;}
+    if modifier=="abstract" {
+        if find(ac_bucket(ty,""),ty,false)<0 {reject("abstract method requires abstract class");return;}
+        am_bucket(id,join("x",id,":."));
+    }
+    let names=lookup_text(vl_bucket(ty,""),ty);
+    vs_bucket(id,join(join("v",id,":"),number(slot_count(names)),"."));
+    vl_bucket(ty,join(join("v",ty,":"),join(names,name,","),"."));
+}
+function finish_layout(ty:string,fields:string,layout:string,tight:bool):void {
+    let body=layout;let names=lookup_text(vl_bucket(ty,""),ty);
+    if names!="" {
+        let root=lookup_text(tw_bucket(parent_type(ty),""),parent_type(ty));
+        if root=="" {
+            root=ty;
+            ti_bucket(ty,join(join("i",ty,":"),number(slot_count(fields)),"."));
+            if body!="" {body=concat(body,", ");}
+            body=concat(body,"ptr");
+        }
+        tw_bucket(ty,join(join("v",ty,":"),root,"."));
+        let entries="";let i=0;
+        while i<(long long)len(names) {
+            let begin=i;while names[i]!=',' {i=i+1;}
+            let name=substr(names,begin,i);i=i+1;
+            let impl=member_id(method_owner(ty,name),name);
+            if entries!="" {entries=concat(entries,", ");}
+            if find(am_bucket(impl,""),impl,false)>=0 {
+                if find(ac_bucket(ty,""),ty,false)<0 {reject(concat("missing abstract implementation ",name));return;}
+                entries=concat(entries,"ptr null");
+            }else {entries=join(entries,"ptr",concat(function_prefix,impl));}
+        }
+        let head=join("@vtable$",ty," = private constant [");
+        if !ir_off() {append_table_ir(join(join(head,number(slot_count(names))," x ptr] ["),entries,"]\n"));}
+    }
+    if body=="" {reject("empty struct");return;}
+    body=join("{",body,"}");if tight {body=join("<",body,">");}
+    if report_layout {print(join(ty," ",body));}
+    if !ir_off() {if len(record_ir)>1024 {if len(layout_chunks)>65536 {layout_big=concat(layout_big,layout_chunks);layout_chunks="";}layout_chunks=concat(layout_chunks,record_ir);record_ir="";}
+    record_ir=concat(record_ir,join("%rec_",ty,join(" = type ",body,"\n")));}
+}
+function table_address(ty:string,ptr:string):string {
+    let root=lookup_text(tw_bucket(ty,""),ty);
+    let index=lookup_text(ti_bucket(root,""),root);let addr=fresh("%field");
+    if !ir_off() {line(join(addr," = getelementptr %rec_",join(root,", ptr ",join(ptr,", i32 0, i32 ",index))));}
+    return addr;
+}
+function install_table(ty:string,ptr:string):void {
+    if find(tw_bucket(ty,""),ty,false)>=0 {put_ptr(table_address(ty,ptr),concat("@vtable$",ty));}
+}
+function virtual_target(ty:string,id:string,ptr:string):string {
+    let slot=lookup_text(vs_bucket(id,""),id);
+    if slot=="" {return "";}
+    let table=get_ptr(table_address(ty,ptr));let entry=fresh("%p");
+    if !ir_off() {line(join(entry," = getelementptr ptr, ptr ",join(table,", i32 ",slot)));}
+    let target=get_ptr(entry);nonnull(target);return target;
+}
+function visible_member(owner:string,name:string):bool {
+    return can_access(owner,member_id(owner,name),name);
+}
+function member_private(is_class:bool):bool {
+    protected_member=false;
+    if take("protected") {
+        if !is_class {reject("protected requires a class");}
+        protected_member=true;return false;
+    }
+    if take("public") {return false;}
+    if take("private") {return true;}
+    return is_class;
+}
+static let record_env:string="";
+static let record_jobs:string="";
+static let record_context:string="";
+static let making_records:string="";
+static let record_depth:long long=0;
+
+function skip_type_list():void {
+    need("<");let depth=1;
+    while !bad && depth>0 {
+        if token=="" || token=="{" || token==";" {reject("unclosed type list");return;}
+        if token==">" || token==">>" || token==">=" {type_close();depth=depth-1;}
+        else {if token=="<" {depth=depth+1;}advance();}
+    }
+}
+function type_close():void {
+    // Split adjacent closing brackets in type position only.
+    if token==">>" || token==">=" {cursor=start+1;advance();return;}
+    need(">");
+}
+function record_type(tight:bool,overlap:bool,is_class:bool):void {
+    resolve_value();
+    let name=identifier();
+    if indexing && find(rec_bucket(name,""),name,false)>=0 {reject("duplicate record template");return;}
+    if !take("<") {record_body(name,tight,overlap,is_class);return;}
+    if tight || overlap {reject("generic records require unpacked structs or classes");return;}
+    if indexing && (record_id(name)!="" || find(et_bucket(name,""),name,false)>=0 || find(cy_bucket(name,""),name,false)>=0 || find(fn_bucket(name,""),name,false)>=0 || builtin_bound(name) || find(ia_bucket(name,""),name,false)>=0) {
+        reject("duplicate type");return;
+    }
+    let params="";let count=0;let seen="";
+    while !bad {
+        let p=identifier();
+        if count>=8 || listed(seen,p) || p==name {reject("invalid record parameters");return;}
+        seen=join(seen,p,"|");count=count+1;
+        let rule="";
+        if take(":") {
+            rule=read_bounds();
+        }
+        params=join(params,join(p,",",rule),";");
+        if !take(",") {break;}
+    }
+    need(">");
+    if indexing {
+        let mode="s";if is_class {mode="c";}
+        rec_bucket(name,join(join(mode,name,":"),join(field(start),field(count),params),"."));
+    }
+    if take("extends") {
+        if !is_class {reject("extends requires a class");return;}
+        resolve_value();
+        let parent=identifier();
+        if find(cl_bucket(parent,""),parent,false)<0 && find(rec_bucket(parent,""),parent,false)<0 {reject("parent must be a previously declared class");return;}
+        if token=="<" {skip_type_list();}
+    }
+    if take("implements") {validate_implements();}
+    need("{");let depth=1;
+    while !bad && depth>0 {
+        if token=="" {reject("unclosed record template");return;}
+        if token=="{" {depth=depth+1;}
+        if token=="}" {depth=depth-1;}
+        advance();
+    }
+}
+function record_part(s:string):string {return concat(field((long long)len(s)),s);}
+function read_part_n(s:string,limit:long long):string {
+    let n=read_number_n(s,limit);let begin=mark;mark=mark+n;
+    return text_part(s,begin,mark,limit);
+}
+function read_part(s:string):string {
+    return read_part_n(s,(long long)len(s));
+}
+function index_specialization(key:string,body:long long,env:string,is_class:bool):void {
+    if writing {reject("record specialization was not indexed");return;}
+    if listed(making_records,key) {reject("recursive record requires indirection");return;}
+    let old_stack=making_records;making_records=join(making_records,key,"|");
+    let old_start=start;let old_cursor=cursor;let old_token=token;let old_mark=mark;
+    let old_tree=statements;let old_big=statements_big;let old_chunks=statements_chunks;let old_tail=statements_tail;let old_len=statements_len;let old_big_len=statements_big_len;let old_chunks_len=statements_chunks_len;let old_tail_len=statements_tail_len;let old_env=record_env;let old_context=record_context;
+    let old_owner=enclosing_type;let old_mode=method_mode;let old_hidden=hidden_method;
+    let old_modifier=method_modifier;let old_protected=protected_member;
+    let old_types=type_names;let old_args=actuals;let old_generic=active_generic;
+    let old_result=returning;let was_indexing=indexing;let irq=in_interrupt;
+    statements="";statements_big="";statements_chunks="";statements_tail="";statements_len=0;statements_big_len=0;statements_chunks_len=0;statements_tail_len=0;record_env=env;record_context=key;type_names="";actuals="";
+    indexing=true;in_interrupt=false;cursor=body;advance();
+    record_body(key,false,false,is_class);
+    if !bad {
+        flatten_statements();
+        let job=join(field(body),record_part(key),join(record_part(env),record_part(statements),""));
+        append_record_job(job);
+    }
+    statements=old_tree;statements_big=old_big;statements_chunks=old_chunks;statements_tail=old_tail;statements_len=old_len;statements_big_len=old_big_len;statements_chunks_len=old_chunks_len;statements_tail_len=old_tail_len;record_env=old_env;record_context=old_context;
+    enclosing_type=old_owner;method_mode=old_mode;hidden_method=old_hidden;
+    method_modifier=old_modifier;protected_member=old_protected;
+    type_names=old_types;actuals=old_args;active_generic=old_generic;returning=old_result;
+    indexing=was_indexing;in_interrupt=irq;making_records=old_stack;
+    start=old_start;cursor=old_cursor;token=old_token;mark=old_mark;
+}
+function record_use(name:string):string {
+    if record_depth>=24 {reject("record specialization nesting limit");return "";}
+    record_depth=record_depth+1;
+    let result=record_args(name);
+    record_depth=record_depth-1;return result;
+}
+function record_args(name:string):string {
+    let idx=find(rec_bucket(name,""),name,false);
+    let meta=payload(rec_bucket(name,""),idx);mark=0;
+    let body=read_number(meta);let count=read_number(meta);let params=substr(meta,mark,len(meta));
+    if !take("<") {reject("explicit record type arguments required");return "";}
+    let kinds="";let env="";let dependent=false;
+    for i in range(0,count) {
+        if i>0 && !take(",") {reject("wrong record argument count");return "";}
+        if bad || token==">" || token==">>" {reject("wrong record argument count");return "";}
+        let k=annotation();if bad {return "";}
+        if digit(k[0]) || k=="?" {dependent=true;}
+        let sep=split_at(params,',');let end=split_at(params,';');
+        let param=substr(params,0,sep);let rule=substr(params,sep+1,end);
+        if rule!="" && !dependent {verify_bounds(rule,k);if bad {return "";}}
+        env=join(join("t",param,":"),k,concat(".",env));if separate_units && !dependent && (is_record(k) || is_enum(k)) {
+            let nominal=type_name(k);
+            kinds=join(kinds,join("$",number((long long)len(nominal)),"$"),nominal);
+        }else {kinds=concat(kinds,k);}
+        params=substr(params,end+1,len(params));
+    }
+    if token=="," {reject("wrong record argument count");return "";}
+    type_close();if bad {return "";}
+    if dependent {return "?";}
+    let key=join(name,"$g$",kinds);
+    if record_id(key)=="" {
+        if find(ac_bucket(name,""),name,false)>=0 {ac_bucket(key,join("x",key,":."));}
+        index_specialization(key,body,env,entry_marker(rec_bucket(name,""),idx)=='c');
+    }
+    return key;
+}
+function lower_record_job(offset:long long):long long {
+    mark=offset;let body=read_number(record_jobs);let key=read_part(record_jobs);
+    record_env=read_part(record_jobs);flatten_statements();let saved=statements;let saved_len=statements_len;statements=read_part(record_jobs);statements_len=(long long)len(statements);
+    let next=mark;let previous=node_pos;node_pos=0;record_context=key;
+    cursor=body;advance();record_body(key,false,false,find(cl_bucket(key,""),key,false)>=0);
+    statements=saved;statements_len=saved_len;record_env="";record_context="";node_pos=previous;
+    return next;
+}
+function record_body(key:string,tight:bool,overlap:bool,is_class:bool):void {
+    let parent="";
+    if take("extends") {
+        if !is_class {reject("extends requires a class");return;}
+        resolve_value();
+        parent=identifier();
+        if find(rec_bucket(parent,""),parent,false)>=0 {parent=record_use(parent);if bad {return;}}
+        if parent==key || find(cl_bucket(parent,""),parent,false)<0 {reject("parent must be a previously declared class");return;}
+        if indexing {
+            parents=join(join("p",key,":"),parent,concat(".",parents));
+            vl_bucket(key,join(join("v",key,":"),lookup_text(vl_bucket(parent,""),parent),"."));
+            if find(rn_bucket(parent,""),parent,false)>=0 {rn_bucket(key,join("x",key,":."));}
+        }
+    }
+    let contracts="";
+    if take("implements") {
+        while !bad {
+            let rule=identifier();
+            if listed(contracts,rule) {reject("duplicate implements clause");return;}
+            contracts=join(contracts,rule,"|");
+            if !take(",") {break;}
+        }
+    }
+    need("{");
+    if indexing && (find(cy_bucket(key,""),key,false)>=0 || find(et_bucket(key,""),key,false)>=0 || record_id(key)!="" || builtin_bound(key) || find(ia_bucket(key,""),key,false)>=0) {reject("duplicate struct");return;}
+    let layout="";let fields="";let seen="";let largest=0;
+    if parent!="" {
+        layout=concat("%rec_",parent);fields=concat(record_id(parent),"$base,");
+    }
+    let hidden=false;
+    while !bad && token!="}" {
+        hidden=member_private(is_class);
+        if (is_class && (token=="get" || token=="set")) || token=="virtual" || token=="override" || token=="abstract" || token=="function" || token=="constructor" || token=="destructor" || token=="static" || token=="const" {break;}
+        let restricted=protected_member;let prop=is_class && take("property");
+        if is_class && !prop && take("storage") {
+            if !hidden || fields!="" {reject("storage must be the first private field");return;}
+            need(":");let element=annotation();need(";");
+            if bad {return;}
+            if freestanding && !custom_heap {reject("storage requires a hosted or custom allocator");return;}
+            heap_used=true;
+            if indexing {
+                rn_bucket(key,join("x",key,":."));
+                st_bucket(key,join(join("s",key,":"),element,"."));
+            }
+            fields=concat(element,"$storage,");layout="{ptr,i64,i64}";seen="fstorage:.";
+            continue;
+        }
+        if is_class && !prop {need("let");}
+        let name=identifier();need(":");let k=annotation();need(";");
+        if bad {return;}
+        if resource_kind(k) {
+            if !is_class && closure_meta_of(k)=="" {reject("resource fields require a class");return;}
+            if indexing && find(rn_bucket(key,""),key,false)<0 {rn_bucket(key,join("x",key,":."));}
+        }
+        if parent!="" {
+            let getter=concat("$get$",name);
+            if field_owner(key,name)!=key || find(mm_bucket(member_id(method_owner(parent,getter),getter),""),member_id(method_owner(parent,getter),getter),false)>=0 {
+                reject("field hides inherited field");return;
+            }
+        }
+        if indexing && restricted {pi_bucket(member_id(key,name),join("x",member_id(key,name),":."));}
+        if indexing && prop {pr_bucket(member_id(key,name),join("x",member_id(key,name),":."));}
+        if find(seen,name,false)>=0 {reject("duplicate field");return;}
+        if indexing && hidden {pm_bucket(member_id(key,name),join("x",member_id(key,name),":."));}
+        seen=join(join("f",name,":."),seen,"");
+        fields=join(fields,k,concat(name,","));
+        if overlap {
+            if !contains_byte("hjlcwuvqfd",k[0]) {reject("union requires numeric fields");return;}
+            if scalar_width(k)>largest {largest=scalar_width(k);layout=concat("i",number(largest));}
+        }else {
+            if layout!="" {layout=concat(layout,", ");}
+            layout=concat(layout,llvm(k));
+        }
+    }
+    if bad {return;}
+
+    if indexing {
+        register_record(key,fields);
+        if is_class {cl_bucket(key,join("x",key,":."));}
+        if tight {pk_bucket(key,join("x",key,":."));}
+        if overlap {un_bucket(key,join("x",key,":."));}
+    }
+    enclosing_type=key;let has_ctor=false;
+    while !bad && token!="}" {
+        if tight || overlap {reject("methods require an unpacked struct or class");return;}
+        method_mode="m";method_modifier="";
+        if token=="destructor" {
+            if !is_class {reject("destructor requires a class");return;}
+            if indexing && find(rn_bucket(key,""),key,false)<0 {rn_bucket(key,join("x",key,":."));}
+            method_mode="d";
+        }else {if token=="constructor" {
+            if !is_class || has_ctor {reject("expected one constructor per class");return;}
+            has_ctor=true;method_mode="k";
+        }else {
+            if is_class && (token=="get" || token=="set") {
+                computed_used=true;method_modifier=token;
+                if token=="get" {method_mode="c";}
+                advance();
+            }else {
+            if token=="virtual" || token=="override" || token=="abstract" {method_modifier=token;advance();}
+            if take("const") {method_mode="c";}else {if take("static") {method_mode="s";}}
+            if token!="operator" {need("function");}
+            }
+            if token=="constructor" || token=="destructor" || find(seen,token,false)>=0 {reject("method conflicts with field or constructor");return;}
+        }}
+        if bad {return;}
+        hidden_method=hidden;
+        definition(false);
+        if token!="}" {hidden=member_private(is_class);if token=="}" {reject("expected member");return;}}
+    }
+    if indexing && !bad {finish_layout(key,fields,layout,tight);}
+    while indexing && !bad && contracts!="" {
+        let sep=split_at(contracts,'|');
+        verify_methods(key,substr(contracts,0,sep));
+        contracts=substr(contracts,sep+1,len(contracts));
+    }
+    enclosing_type="";method_mode="";
+    need("}");
+    if is_class && !has_ctor {reject("class requires a constructor");}
+}
+function ctor_assignment():void {
+    if ctor_fields=="" {reject("all fields already initialized");return;}
+    let end=split_at(ctor_fields,',');let name=substr(ctor_fields,tag_end(ctor_fields,0),end);
+    let k=tag_at(ctor_fields,0);
+    if name=="$storage" {
+        need("self");need(".");need("storage");need("=");need("empty_storage");need("(");need(")");need(";");
+        line(concat("store {ptr,i64,i64} zeroinitializer, ptr ",ctor_ptr));
+        ctor_index=1;ctor_fields=substr(ctor_fields,end+1,len(ctor_fields));return;
+    }
+    if name=="$base" {
+        let parent=parent_type(enclosing_type);
+        if !visible_member(parent,"constructor") {return;}
+        owner_site=start;need("super");need("(");
+        let value=invoke_direct(member_id(parent,"constructor"),owner_site,"value");
+        owner_site=-1;need(";");
+        if bad {return;}
+        store_value(field_pointer(enclosing_type,ctor_ptr,0),Operand(k,value));
+        ctor_index=1;ctor_fields=substr(ctor_fields,end+1,len(ctor_fields));return;
+    }
+    need("self");need(".");need(name);need("=");
+    owner_site=start;let v=transfer_expression(k);owner_site=-1;need(";");
+    if bad {return;}
+    store_value(field_pointer(enclosing_type,ctor_ptr,ctor_index),v);
+    ctor_index=ctor_index+1;ctor_fields=substr(ctor_fields,end+1,len(ctor_fields));
+}
+function field_pointer(ty:string,ptr:string,index:long long):string {
+    if find(un_bucket(ty,""),ty,false)>=0 {index=0;}
+    let p=fresh("%field");
+    line(join(p," = getelementptr %rec_",join(ty,", ptr ",join(ptr,", i32 0, i32 ",number(index)))));
+    return p;
+}
+function construct(result_tag:string,ty:string):string {
+    if in_interrupt {reject("struct construction in interrupt handler");return "0";}
+    need("(");
+    let fields=record_fields(ty);
+    let ptr=allocate(concat("%rec_",ty));
+    let overlap=find(un_bucket(ty,""),ty,false)>=0;
+    if overlap {line(join("store %rec_",ty,concat(" zeroinitializer, ptr ",ptr)));}
+    let j=0;let i=0;
+    while !bad && i<(long long)len(fields) {
+        if j>0 {need(",");}
+        let k=tag_at(fields,i);
+        let saved_escape=closure_escape;
+        if token=="closure" || (token!="" && alpha(token[0])) {closure_escape=true;}
+        let value=transfer_expression(k);
+        closure_escape=saved_escape;
+        store_value(field_pointer(ty,ptr,j),value);j=j+1;
+        if overlap {break;}
+        while fields[i]!=',' {i=i+1;} i=i+1;
+    }
+    need(")");return load_slot(result_tag,ptr);
+}
+function get_ptr(slot:string):string {
+    let p=fresh("%p");if !ir_off() {line(join(p," = load ptr, ptr ",slot));}return p;
+}
+function put_ptr(slot:string,p:string):void {if !ir_off() {line(join("store ptr ",p,concat(", ptr ",slot)));}}
+function nonnull(p:string):void {
+    let missing=fresh("%t");if !ir_off() {line(join(missing," = icmp eq ptr ",concat(p,", null")));}guard_reason(missing,"allocation failure");
+}
+function free_collection(item:string):void {
+    let p=get_ptr(substr(item,1,len(item)));
+    if !ir_off() {line(join(join("call void @",heap_symbol("free"),"(ptr "),p,")"));}
+}
+function release(all:bool):void {
+    // Iterate logical offsets; no table materialization, and
+    // most entries (module globals) need no entry copy.
+    let i=0;
+    while i<binding_table_len {
+        if binding_is_bar(i) {if !all {return;}i=i+1;continue;}
+        let next=binding_entry_next(i);
+        if binding_cleanup_tag(i)!=0 {
+            let entry=binding_entry(i);
+            if binding_field(entry,6)=="" {
+                let tag=binding_field(entry,4);let data=binding_field(entry,5);
+                if tag=="~" {line(data);}
+                if tag=="?" {
+                    if starts_with(data,"P;") {print_encoded(data);}
+                    else {print_operand(data);}
+                }
+                if contains_byte("&^",tag[0]) {destroy_object(data);}
+                if contains_byte("xXzm",tag[0]) {free_collection(data);}
+            }
+        }
+        i=next;
+    }
+}
+// Tail-call-friendly emission (0.43): accumulator self-recursion + tail calls; see README.
+static let acc_active:bool=false;
+static let acc_op:string="";
+static let acc_slot:string="";
+static let acc_label:string="";
+static let acc_entry_block:long long=0;
+static let acc_returns:string="";
+static let acc_param_kinds:string="";
+static let acc_param_slots:string="";
+static let acc_rec_order:long long=0;
+static let acc_rec_e_start:long long=0;
+static let acc_rec_e_end:long long=0;
+static let acc_rec_args:long long=0;
+static let acc_rec_semi:long long=0;
+static let expr_limit:long long=0;
+static let tail_expect:long long=0;
+static let invoke_serial:long long=0;
+static let scan_pos:long long=0;
+static let scan_tok:string="";
+static let scan_tok_start:long long=0;
+static let scan_tok_end:long long=0;
+function acc_cleanup_pending():bool {return binding_cleanup_pending();}
+function acc_jump_allowed():bool {
+    return !acc_cleanup_pending() && loans==0 && views=="" && live_slots=="" && exposed_slots=="" && unsafe_depth==0;
+}
+function acc_scalar_signature(signature:string):bool {
+    let i=0;
+    while i<(long long)len(signature) {
+        let item=tag_at(signature,i);
+        if len(item)!=1 || !contains_byte("hlcvjwuqbfd",item[0]) {return false;}
+        i=i+(long long)len(item);
+    }
+    return true;
+}
+function acc_next_token():bool {
+    let size=source_size;
+    while scan_pos<size {
+        let c=text_byte(source,scan_pos,size);
+        if c==' ' || c=='\n' || c=='\t' || c=='\r' {scan_pos=scan_pos+1;continue;}
+        if c=='/' && scan_pos+1<size && text_byte(source,scan_pos+1,size)=='/' {
+            while scan_pos<size && text_byte(source,scan_pos,size)!='\n' {scan_pos=scan_pos+1;}
+            continue;
+        }
+        break;
+    }
+    if scan_pos>=size {scan_tok="";return false;}
+    scan_tok_start=scan_pos;
+    let c=text_byte(source,scan_pos,size);
+    if alpha(c) {
+        while scan_pos<size && (alpha(text_byte(source,scan_pos,size)) || digit(text_byte(source,scan_pos,size))) {scan_pos=scan_pos+1;}
+    } else {if digit(c) {
+        while scan_pos<size && (alpha(text_byte(source,scan_pos,size)) || digit(text_byte(source,scan_pos,size)) || text_byte(source,scan_pos,size)=='.') {scan_pos=scan_pos+1;}
+    } else {if c=='"' || c=='\'' {
+        scan_pos=scan_pos+1;
+        while scan_pos<size && text_byte(source,scan_pos,size)!=c && text_byte(source,scan_pos,size)!='\n' {
+            if text_byte(source,scan_pos,size)=='\\' {scan_pos=scan_pos+1;}
+            scan_pos=scan_pos+1;
+        }
+        if scan_pos<size {scan_pos=scan_pos+1;}
+        scan_tok_end=scan_pos;scan_tok="\"s\"";return true;
+    } else {
+        let two="";
+        if scan_pos+1<size {two=text_part(source,scan_pos,scan_pos+2,size);}
+        if two=="==" || two=="!=" || two=="<=" || two==">=" || two=="&&" || two=="||" || two=="<<" || two==">>" || two=="::" {
+            scan_pos=scan_pos+2;
+        } else {scan_pos=scan_pos+1;}
+    }}}
+    scan_tok_end=scan_pos;
+    scan_tok=text_part(source,scan_tok_start,scan_tok_end,size);
+    return true;
+}
+function acc_tok(texts:string,n:long long):string {
+    let i=0;let j=0;
+    while i<(long long)len(texts) {
+        let size=0;
+        while texts[i]!=' ' {size=size*10+((long long)texts[i]-'0');i=i+1;}
+        i=i+1;
+        if j==n {return substr(texts,i,i+size);}
+        i=i+size+1;j=j+1;
+    }
+    return "";
+}
+function acc_num(list:string,n:long long):long long {
+    let i=0;let j=0;
+    while i<(long long)len(list) {
+        let value=0;
+        while list[i]!=' ' {value=value*10+((long long)list[i]-'0');i=i+1;}
+        i=i+1;
+        if j==n {return value;}
+        j=j+1;
+    }
+    return 0;
+}
+function acc_is_self_call(texts:string,lo:long long,hi:long long,name:string):bool {
+    if hi-lo<3 {return false;}
+    if acc_tok(texts,lo)!=name || acc_tok(texts,lo+1)!="(" || acc_tok(texts,hi-1)!=")" {return false;}
+    let depth=0;
+    for i in range(lo+1,hi) {
+        let tok=acc_tok(texts,i);
+        if tok=="(" || tok=="[" {depth=depth+1;}
+        if tok==")" || tok=="]" {depth=depth-1;}
+        if depth==0 && i!=hi-1 {return false;}
+        if depth<0 {return false;}
+    }
+    return depth==0;
+}
+function acc_has_self(texts:string,lo:long long,hi:long long,name:string):bool {
+    for i in range(lo,hi) {
+        if acc_tok(texts,i)==name && (i==lo || acc_tok(texts,i-1)!=".") {return true;}
+    }
+    return false;
+}
+function acc_operand_end(tok:string):bool {
+    if tok==")" || tok=="]" {return true;}
+    if tok=="" {return false;}
+    return alpha(tok[0]) || digit(tok[0]) || tok[0]=='"';
+}
+// Analyze one return expression. scan_pos is just past `return`.
+// Returns 0 disqualify, 1 plain return, 2 accumulator return.
+function acc_collect_return(name:string,param_count:long long,return_at:long long):long long {
+    let texts="";let starts="";let ends="";let count=0;let depth=0;let semi=0;
+    while acc_next_token() {
+        if scan_tok==";" && depth==0 {semi=scan_tok_start;break;}
+        if scan_tok=="{" || scan_tok=="}" {return 0;}
+        if scan_tok=="(" || scan_tok=="[" {depth=depth+1;}
+        if scan_tok==")" || scan_tok=="]" {depth=depth-1;if depth<0 {return 0;}}
+        texts=join(texts,field((long long)len(scan_tok)),concat(scan_tok," "));
+        starts=concat(starts,field(scan_tok_start));
+        ends=concat(ends,field(scan_tok_end));
+        count=count+1;
+        if count>256 {return 0;}
+    }
+    if semi==0 || count==0 {return 0;}
+    let level=0;
+    for i in range(0,count) {
+        let tok=acc_tok(texts,i);
+        if (tok=="+" || tok=="*") && level==0 && i>0 && i+1<count && acc_operand_end(acc_tok(texts,i-1)) {
+            if acc_op=="" || acc_op==tok {
+                let order=-1;let e_lo=0;let e_hi=0;let call_lo=0;let call_hi=0;
+                if acc_is_self_call(texts,i+1,count,name) && (!acc_has_self(texts,0,i,name) || acc_is_self_call(texts,0,i,name)) {
+                    order=0;e_lo=0;e_hi=i;call_lo=i+1;call_hi=count;
+                } else {if acc_is_self_call(texts,0,i,name) && (!acc_has_self(texts,i+1,count,name) || acc_is_self_call(texts,i+1,count,name)) {
+                    order=1;e_lo=i+1;e_hi=count;call_lo=0;call_hi=i;
+                }}
+                if order>=0 {
+                    let args=0;let inner=0;
+                    for j in range(call_lo+2,call_hi-1) {
+                        let arg_tok=acc_tok(texts,j);
+                        if arg_tok=="(" || arg_tok=="[" {inner=inner+1;}
+                        if arg_tok==")" || arg_tok=="]" {inner=inner-1;}
+                        if arg_tok=="," && inner==0 {args=args+1;}
+                    }
+                    if call_hi-call_lo>3 {args=args+1;}
+                    if args!=param_count {return 0;}
+                    acc_op=tok;
+                    acc_returns=concat(acc_returns,concat(field(return_at),concat(field(order),concat(field(acc_num(starts,e_lo)),concat(field(acc_num(ends,e_hi-1)),concat(field(acc_num(ends,call_lo+1)),field(semi)))))));
+                    return 2;
+                }
+            }
+        }
+        if tok=="(" || tok=="[" {level=level+1;}
+        if tok==")" || tok=="]" {level=level-1;}
+    }
+    if acc_has_self(texts,0,count,name) {return 0;}
+    return 1;
+}
+function acc_scan(name:string,body_at:long long,param_count:long long):bool {
+    scan_pos=body_at;acc_op="";acc_returns="";
+    if !acc_next_token() || scan_tok!="{" {return false;}
+    let depth=1;let prev="";let found=false;
+    while acc_next_token() {
+        if scan_tok=="{" {depth=depth+1;prev=scan_tok;continue;}
+        if scan_tok=="}" {
+            depth=depth-1;
+            if depth==0 {break;}
+            prev=scan_tok;continue;
+        }
+        if scan_tok=="match" && prev!="." {return false;}
+        if scan_tok=="return" && prev!="." {
+            let code=acc_collect_return(name,param_count,scan_tok_start);
+            if code==0 {return false;}
+            if code==2 {found=true;}
+            prev=";";continue;
+        }
+        if scan_tok==name && prev!="." {return false;}
+        prev=scan_tok;
+    }
+    return found;
+}
+function acc_lookup(return_at:long long):bool {
+    let i=0;
+    while i<(long long)len(acc_returns) {
+        let at=0;
+        for field_index in range(0,6) {
+            let value=0;
+            while acc_returns[i]!=' ' {value=value*10+((long long)acc_returns[i]-'0');i=i+1;}
+            i=i+1;
+            if field_index==0 {at=value;}
+            if field_index==1 {acc_rec_order=value;}
+            if field_index==2 {acc_rec_e_start=value;}
+            if field_index==3 {acc_rec_e_end=value;}
+            if field_index==4 {acc_rec_args=value;}
+            if field_index==5 {acc_rec_semi=value;}
+        }
+        if at==return_at {return true;}
+    }
+    return false;
+}
+// True when the return expression at return_at is exactly one direct
+// call: return name(args);
+function tail_exact_call(return_at:long long):bool {
+    scan_pos=return_at;
+    if !acc_next_token() || scan_tok!="return" {return false;}
+    if !acc_next_token() || scan_tok=="" || !alpha(scan_tok[0]) {return false;}
+    if !acc_next_token() || scan_tok!="(" {return false;}
+    let depth=1;
+    while acc_next_token() {
+        if scan_tok=="(" || scan_tok=="[" {depth=depth+1;}
+        if scan_tok==")" || scan_tok=="]" {depth=depth-1;}
+        if depth==0 {
+            if scan_tok!=")" {return false;}
+            return acc_next_token() && scan_tok==";";
+        }
+        if scan_tok=="{" || scan_tok=="}" || scan_tok==";" {return false;}
+    }
+    return false;
+}
+function bytes_per(k:string):string {
+    if k=="b" || k=="h" || k=="j" {return "1";}
+    if k=="w" || k=="l" {return "2";}
+    if k=="c" || k=="u" || k=="f" {return "4";}
+    return "8";
+}
+
+// Interpret a bounded, side-effect-free subset directly from indexed bodies.
+// Products of two signed 32-bit operands always fit the 64-bit accumulator.
+static let ct_budget:long long=0;
+function ct_check(n:long long):long long {
+    if n < -2147483648 || n > 2147483647 {reject("comptime integer overflow");return 0;}
+    return n;
+}
+function ct_digits(raw:string):long long {
+    let n=0;
+    for i in range(0,len(raw)) {
+        if !digit(raw[i]) {reject("comptime requires decimal integers");return 0;}
+        n=n*10+((long long)raw[i]-'0');
+        if n>2147483648 {reject("comptime integer overflow");return 0;}
+    }
+    return n;
+}
+function ct_call(key:string,env:string,depth:long long):long long {
+    let idx=find(ct_bucket(key,""),key,false);
+    if idx<0 {reject("comptime requires a non-generic int function with int parameters");return 0;}
+    let info=payload(ct_bucket(key,""),idx);mark=0;
+    let body=read_number(info);let i=mark;let bindings="";
+    while !bad && i<(long long)len(info) {
+        let a=i;while info[i]!=',' {i=i+1;}
+        let name=substr(info,a,i);i=i+1;
+        let n=ct_expr(env,depth+1,1);
+        if bad {return 0;}
+        let text="";if n<0 {text=concat("-",number(-n));}else {text=number(n);}
+        bindings=join(join("a",name,":"),text,concat(".",bindings));
+        if i<(long long)len(info) {need(",");}
+    }
+    need(")");if bad {return 0;}
+    let resume=start;cursor=body;advance();need("{");need("return");
+    let result=ct_expr(bindings,depth+1,1);
+    need(";");need("}");
+    if !bad {cursor=resume;advance();}
+    return result;
+}
+function ct_atom(env:string,depth:long long):long long {
+    if take("(") {let v=ct_expr(env,depth+1,1);need(")");return v;}
+    if take("-") {
+        if take("2147483648") {return -2147483648;}
+        return ct_check(-ct_expr(env,depth+1,11));
+    }
+    if token!="" && digit(token[0]) {let n=ct_check(ct_digits(token));advance();return n;}
+    let pos=start;let key=identifier();if bad {return 0;}
+    if take("(") {return ct_call(unit_call(key,pos),env,depth);}
+    let at=find(env,key,false);
+    if at<0 {reject("comptime cannot read runtime state");return 0;}
+    let raw=payload(env,at);
+    if starts_with(raw,"-") {return -ct_digits(substr(raw,1,len(raw)));}
+    return ct_digits(raw);
+}
+function ct_expr(env:string,depth:long long,min_rank:long long):long long {
+    if bad {return 0;}
+    if depth>=48 || ct_budget<=0 {reject("comptime evaluation limit");return 0;}
+    ct_budget=ct_budget-1;
+    let a=ct_atom(env,depth);
+    while !bad {
+        let op=token;let rank=precedence(op);
+        if rank<min_rank {break;}
+        if rank<9 {reject("unsupported comptime operator");return 0;}
+        advance();let b=ct_expr(env,depth+1,rank+1);
+        if bad {return 0;}
+        if op=="+" {a=ct_check(a+b);continue;}
+        if op=="-" {a=ct_check(a-b);continue;}
+        if op=="*" {a=ct_check(a*b);continue;}
+        if b==0 {reject("comptime division by zero");return 0;}
+        if a==-2147483648 && b==-1 {reject("comptime integer overflow");return 0;}
+        if op=="/" {a=a/b;}else {a=a%b;}
+    }
+    return a;
+}
+function ct_value():string {
+    need("(");ct_budget=4096;let n=ct_expr("",0,1);need(")");
+    if bad {return "0";}
+    let text="";if n<0 {text=concat("-",number(-n));}else {text=number(n);}
+    let id=fresh("%c");line(join(id," = add i32 0, ",text));return id;
+}

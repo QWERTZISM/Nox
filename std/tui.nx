@@ -1,0 +1,1037 @@
+// SPDX-License-Identifier: MIT
+import "terminal.nx";
+import "tui_widget.nx";
+import "tui_text.nx";
+
+// Facade: re-exports (by transitive import)
+// std/tui_widget.nx, std/tui_text.nx, split out for the
+// 1,200-line file cap. API unchanged.
+
+// Retained-mode TUI widgets (item 13 tranche C).
+// Clean-room Nox design; Blood not executed/copied.
+//
+// Widgets live in a flat arena inside TuiApp
+// (recursive classes are not expressible, the same
+// shape std/cli.nx uses): builders return the
+// widget index, children are index lists, layout is
+// row/column containers with fixed sizes and flex
+// weights. render(buf) consumes and returns the
+// ScreenBuffer (move-only ownership), draws the
+// whole tree, records each widget's rectangle for
+// mouse hit-testing, and records where the text
+// cursor belongs (app_cursor_x/y/visible) so the
+// caller can position the real terminal cursor.
+// handle_event() dispatches TermEvents from
+// std/terminal.nx: Tab/Shift-Tab cycle focus among
+// list and input widgets, arrows/j/k/PageUp/PageDown
+// /Home/End move a list selection, Enter activates
+// a list item or submits an input (recorded in
+// last_action_text as "activate:<widget>:<item>"
+// or "submit:<widget>"), typing/backspace/delete/
+// arrows/Home/End/Ctrl+A/E/U/K edit an input,
+// bracketed paste inserts into the focused input,
+// mouse press focuses and selects list rows, and
+// Ctrl+C requests quit (disable with
+// set_ctrl_c_quit(false); Escape quits only when
+// set_escape_quit(true)). Every visible control is
+// wired: text, box/border with title, selectable
+// list, input field with placeholder and caret,
+// progress bar, row/col/flex layout.
+//
+// Remainder, labelled: no scrollbars (list scrolls
+// to keep the selection visible), no text selection
+// or clipboard, input is single-line (paste strips
+// newlines), one combining mark per cell (terminal
+// cell contract), Persian/Arabic text renders in
+// logical order without shaping/bidi, and there is
+// no damage tracking beyond ScreenBuffer's diff
+// encoder (render redraws the buffer; the diff
+// keeps terminal output minimal).
+//
+// Unsafe/FFI: none. 0 externs, 0 unsafe blocks.
+
+class TuiApp {
+    private let widgets:Vector<TuiWidget>;
+    private let focus:long long;
+    private let quit:bool;
+    private let ctrl_c_quit:bool;
+    private let escape_quit:bool;
+    private let last_action:String;
+    private let cursor_x:long long;
+    private let cursor_y:long long;
+    private let cursor_visible:bool;
+    private let screen:ScreenBuffer;
+    public constructor() {
+        self.widgets=Vector<TuiWidget>();
+        self.focus=-1;
+        self.quit=false;
+        self.ctrl_c_quit=true;
+        self.escape_quit=false;
+        self.last_action=String();
+        self.cursor_x=0;
+        self.cursor_y=0;
+        self.cursor_visible=false;
+        self.screen=ScreenBuffer(80,24);
+    }
+    public function init_root():void {
+        self.widgets.push(TuiWidget(4,-1,String()));
+        self.screen.init_cells();
+    }
+    // Internal frame buffer: set_size + render_frame
+    // + screen_clone is the loop-friendly shape
+    // (render(buf) consumes its argument).
+    public function set_size(w:long long,h:long long)
+            :bool {
+        return self.screen.resize(w,h);
+    }
+    public const function frame_width():long long {
+        return self.screen.width();
+    }
+    public const function frame_height():long long {
+        return self.screen.height();
+    }
+    public function render_frame():void {
+        self.screen.clear();
+        let drawn=self.render(self.screen.clone());
+        self.screen.copy_from(move drawn);
+    }
+    public const function screen_clone():ScreenBuffer {
+        return self.screen.clone();
+    }
+    public const function widget_count():long long {
+        return self.widgets.length();
+    }
+    public const function root_index():long long {
+        return 0;
+    }
+    public const function focus_index():long long {
+        return self.focus;
+    }
+    public const function quit_requested():bool {
+        return self.quit;
+    }
+    public function request_quit():void {
+        self.quit=true;
+    }
+    public function set_ctrl_c_quit(on:bool):void {
+        self.ctrl_c_quit=on;
+    }
+    public function set_escape_quit(on:bool):void {
+        self.escape_quit=on;
+    }
+    public const function last_action_text():String {
+        return self.last_action.clone();
+    }
+    public function clear_action():void {
+        self.last_action.clear();
+    }
+    // Last rendered rectangle as "x,y,w,h".
+    public function rect_of(index:long long):String {
+        let widget=self.widget_clone(index);
+        let out=String();
+        out.append_i64(widget.x);
+        out.append(",");
+        out.append_i64(widget.y);
+        out.append(",");
+        out.append_i64(widget.w);
+        out.append(",");
+        out.append_i64(widget.h);
+        return move out;
+    }
+    public function kind_of(index:long long)
+            :long long {
+        let widget=self.widget_clone(index);
+        return widget.kind;
+    }
+    public function list_count(index:long long)
+            :long long {
+        let widget=self.widget_clone(index);
+        return widget.item_count();
+    }
+    public const function app_cursor_x():long long {
+        return self.cursor_x;
+    }
+    public const function app_cursor_y():long long {
+        return self.cursor_y;
+    }
+    public const function app_cursor_visible():bool {
+        return self.cursor_visible;
+    }
+    // Arena access by rotation (move-only elements
+    // have no peek): clone out / replace in place,
+    // preserving order.
+    private function widget_clone(index:long long)
+            :TuiWidget {
+        let result=TuiWidget(1,-1,String());
+        let count=self.widgets.length();
+        for i in range(0,count) {
+            let widget=self.widgets.remove(0);
+            if i==index {
+                result.kind=widget.kind;
+                result.parent=widget.parent;
+                result.x=widget.x;
+                result.y=widget.y;
+                result.w=widget.w;
+                result.h=widget.h;
+                result.fixed=widget.fixed;
+                result.flex=widget.flex;
+                result.gap=widget.gap;
+                result.fg=widget.fg;
+                result.bg=widget.bg;
+                result.attrs=widget.attrs;
+                result.selected=widget.selected;
+                result.scroll=widget.scroll;
+                result.caret=widget.caret;
+                result.value=widget.value;
+                result.wrap=widget.wrap;
+                result.text.clear();
+                result.text.append_owned(
+                    widget.text.clone());
+                result.aux.clear();
+                result.aux.append_owned(
+                    widget.aux.clone());
+                result.children.clear();
+                result.children.extend(
+                    widget.children.clone());
+            }
+            self.widgets.push(move widget);
+        }
+        return move result;
+    }
+    private function widget_replace(index:long long,
+            replacement:TuiWidget):void {
+        let count=self.widgets.length();
+        let pending=replacement.clone();
+        for i in range(0,count) {
+            let widget=self.widgets.remove(0);
+            if i==index {
+                let dropped=move widget;
+                self.widgets.push(pending.clone());
+            }else {
+                self.widgets.push(move widget);
+            }
+        }
+    }
+    private function add_widget(parent:long long,
+            kind:long long,text:String):long long {
+        let index=self.widgets.length();
+        self.widgets.push(TuiWidget(kind,parent,
+            move text));
+        if parent>=0 && parent<index {
+            let parent_widget=self.widget_clone(parent);
+            parent_widget.children.push(index);
+            self.widget_replace(parent,
+                move parent_widget);
+        }
+        if kind==5 || kind==6 {
+            if self.focus<0 {self.focus=index;}
+        }
+        return index;
+    }
+    public function add_row(parent:long long)
+            :long long {
+        return self.add_widget(parent,3,String());
+    }
+    public function add_col(parent:long long)
+            :long long {
+        return self.add_widget(parent,4,String());
+    }
+    public function add_box(parent:long long,
+            title:String):long long {
+        return self.add_widget(parent,2,move title);
+    }
+    public function add_text(parent:long long,
+            text:String):long long {
+        return self.add_widget(parent,1,move text);
+    }
+    public function add_list(parent:long long)
+            :long long {
+        return self.add_widget(parent,5,String());
+    }
+    public function add_input(parent:long long,
+            placeholder:String):long long {
+        let index=self.add_widget(parent,6,String());
+        let widget=self.widget_clone(index);
+        widget.aux.clear();
+        widget.aux.append_owned(move placeholder);
+        self.widget_replace(index,move widget);
+        return index;
+    }
+    public function add_progress(parent:long long)
+            :long long {
+        return self.add_widget(parent,7,String());
+    }
+    // Append an item; newlines in the item are
+    // stripped (items are newline-joined, see
+    // TuiWidget). Returns the new item count, or -1
+    // when index is not a list.
+    public function list_add_item(index:long long,
+            item:String):long long {
+        let widget=self.widget_clone(index);
+        if widget.kind!=5 {return -1;}
+        let clean=String();
+        for i in range(0,item.length()) {
+            let b=item.byte_at(i);
+            if b!=10 && b!=13 {clean.append_byte(b);}
+        }
+        if widget.text.length()>0 {
+            widget.text.append_byte(10);
+        }
+        widget.text.append_owned(move clean);
+        let count=widget.item_count();
+        self.widget_replace(index,move widget);
+        return count;
+    }
+    public function list_clear(index:long long):void {
+        let widget=self.widget_clone(index);
+        widget.text.clear();
+        widget.selected=0;
+        widget.scroll=0;
+        self.widget_replace(index,move widget);
+    }
+    public function list_selected(index:long long)
+            :long long {
+        let widget=self.widget_clone(index);
+        return widget.selected;
+    }
+    public function list_set_selected(index:long long,
+            selected:long long):void {
+        let widget=self.widget_clone(index);
+        let count=widget.item_count();
+        let value=selected;
+        if value<0 {value=0;}
+        if count>0 && value>=count {value=count-1;}
+        widget.selected=value;
+        self.widget_replace(index,move widget);
+    }
+    public function list_item_text(index:long long,
+            item:long long):String {
+        let widget=self.widget_clone(index);
+        return widget.item_at(item);
+    }
+    public function set_text(index:long long,
+            text:String):void {
+        let widget=self.widget_clone(index);
+        widget.text.clear();
+        widget.text.append_owned(move text);
+        if widget.kind==6 {
+            widget.caret=tui_cp_count(
+                widget.text.clone());
+        }
+        self.widget_replace(index,move widget);
+    }
+    public function text_of(index:long long):String {
+        let widget=self.widget_clone(index);
+        return widget.text.clone();
+    }
+    public function set_fixed(index:long long,
+            size:long long):void {
+        let widget=self.widget_clone(index);
+        widget.fixed=size;
+        self.widget_replace(index,move widget);
+    }
+    public function set_flex(index:long long,
+            weight:long long):void {
+        let widget=self.widget_clone(index);
+        widget.flex=weight;
+        if widget.flex<0 {widget.flex=0;}
+        self.widget_replace(index,move widget);
+    }
+    public function set_gap(index:long long,
+            gap:long long):void {
+        let widget=self.widget_clone(index);
+        widget.gap=gap;
+        if widget.gap<0 {widget.gap=0;}
+        self.widget_replace(index,move widget);
+    }
+    public function set_style(index:long long,
+            style:AnsiStyle):void {
+        let widget=self.widget_clone(index);
+        widget.fg=style.fg;
+        widget.bg=style.bg;
+        widget.attrs=style.attrs;
+        self.widget_replace(index,move widget);
+    }
+    public function set_wrap(index:long long,
+            wrap:bool):void {
+        let widget=self.widget_clone(index);
+        widget.wrap=wrap;
+        self.widget_replace(index,move widget);
+    }
+    public function set_progress(index:long long,
+            permille:long long):void {
+        let widget=self.widget_clone(index);
+        let value=permille;
+        if value<0 {value=0;}
+        if value>1000 {value=1000;}
+        widget.value=value;
+        self.widget_replace(index,move widget);
+    }
+    public function progress_value(index:long long)
+            :long long {
+        let widget=self.widget_clone(index);
+        return widget.value;
+    }
+    public function set_focus(index:long long):bool {
+        if index<0 || index>=self.widgets.length() {
+            return false;
+        }
+        let widget=self.widget_clone(index);
+        if !widget.is_focusable() {return false;}
+        self.focus=index;
+        return true;
+    }
+    public function focus_next():void {
+        self.cycle_focus(1);
+    }
+    public function focus_prev():void {
+        self.cycle_focus(-1);
+    }
+    private function cycle_focus(step:long long):void {
+        let count=self.widgets.length();
+        if count==0 {return;}
+        let at=self.focus;
+        for tries in range(0,count) {
+            at=at+step;
+            if at>=count {at=0;}
+            if at<0 {at=count-1;}
+            let widget=self.widget_clone(at);
+            if widget.is_focusable() {
+                self.focus=at;
+                return;
+            }
+        }
+    }
+    // Draw the whole tree into buf (consumed and
+    // returned). The buffer is not cleared first;
+    // callers clear it or rely on widgets covering
+    // their rectangles (containers do not paint a
+    // background unless styled via a box).
+    public function render(buf:ScreenBuffer)
+            :ScreenBuffer {
+        self.cursor_visible=false;
+        let w=buf.width();
+        let h=buf.height();
+        return self.render_widget(0,move buf,0,0,w,h);
+    }
+    private function render_widget(index:long long,
+            buf:ScreenBuffer,x:long long,y:long long,
+            w:long long,h:long long):ScreenBuffer {
+        let widget=self.widget_clone(index);
+        widget.x=x;
+        widget.y=y;
+        widget.w=w;
+        widget.h=h;
+        self.widget_replace(index,widget.clone());
+        if w<=0 || h<=0 {return move buf;}
+        if widget.kind==3 || widget.kind==4 {
+            return self.render_container(index,
+                move buf,x,y,w,h);
+        }
+        if widget.kind==2 {
+            return self.render_box(index,move buf,
+                x,y,w,h);
+        }
+        if widget.kind==1 {
+            return self.draw_text_into(widget.clone(),
+                move buf,x,y,w,h);
+        }
+        if widget.kind==5 {
+            return self.draw_list(index,widget.clone(),
+                move buf,x,y,w,h);
+        }
+        if widget.kind==6 {
+            return self.draw_input(index,widget.clone(),
+                move buf,x,y,w,h);
+        }
+        if widget.kind==7 {
+            return self.draw_progress(widget.clone(),
+                move buf,x,y,w,h);
+        }
+        return move buf;
+    }
+    private function render_container(index:long long,
+            buf:ScreenBuffer,x:long long,y:long long,
+            w:long long,h:long long):ScreenBuffer {
+        let widget=self.widget_clone(index);
+        let horizontal=widget.kind==3;
+        let total=w;
+        if !horizontal {total=h;}
+        let sizes=self.child_sizes(widget.clone(),
+            total);
+        return self.render_children(widget.clone(),0,
+            move sizes,move buf,x,y,w,h,0);
+    }
+    // Child sizes along the container axis: fixed
+    // sizes first, gaps between children, remaining
+    // space split by flex weight (remainder cells go
+    // to the earliest flex children).
+    private function child_sizes(widget:TuiWidget,
+            total:long long):Vector<long long> {
+        let sizes=Vector<long long>();
+        let count=widget.children.length();
+        let fixed_sum:long long=0;
+        let flex_sum:long long=0;
+        for i in range(0,count) {
+            let child=self.widget_clone(
+                widget.children.at(i));
+            if child.fixed>0 {
+                fixed_sum=fixed_sum+child.fixed;
+            }else {
+                flex_sum=flex_sum+child.flex;
+            }
+        }
+        let gaps:long long=0;
+        if count>1 {gaps=widget.gap*(count-1);}
+        let remaining=total-fixed_sum-gaps;
+        if remaining<0 {remaining=0;}
+        let flex_left=remaining;
+        let flex_weight_left=flex_sum;
+        for i in range(0,count) {
+            let child=self.widget_clone(
+                widget.children.at(i));
+            if child.fixed>0 {
+                sizes.push(child.fixed);
+            }else {
+                if flex_weight_left<=0
+                        || child.flex<=0 {
+                    sizes.push(0);
+                }else {
+                    let share=flex_left*child.flex
+                        /flex_weight_left;
+                    sizes.push(share);
+                    flex_left=flex_left-share;
+                    flex_weight_left=
+                        flex_weight_left-child.flex;
+                }
+            }
+        }
+        return move sizes;
+    }
+    private function render_children(widget:TuiWidget,
+            at:long long,sizes:Vector<long long>,
+            buf:ScreenBuffer,x:long long,y:long long,
+            w:long long,h:long long,
+            offset:long long):ScreenBuffer {
+        if at>=widget.children.length() {
+            return move buf;
+        }
+        let horizontal=widget.kind==3;
+        let child_index=widget.children.at(at);
+        let size=sizes.at(at);
+        let child_x=x;
+        let child_y=y;
+        let child_w=w;
+        let child_h=h;
+        if horizontal {
+            child_x=x+offset;
+            child_w=size;
+        }else {
+            child_y=y+offset;
+            child_h=size;
+        }
+        let next=self.render_widget(child_index,
+            move buf,child_x,child_y,child_w,child_h);
+        let next_offset=offset+size+widget.gap;
+        return self.render_children(widget.clone(),
+            at+1,sizes.clone(),move next,x,y,w,h,
+            next_offset);
+    }
+    private function render_box(index:long long,
+            buf:ScreenBuffer,x:long long,y:long long,
+            w:long long,h:long long):ScreenBuffer {
+        let widget=self.widget_clone(index);
+        let style=widget.style();
+        let focused=self.focus_inside(index);
+        let border_style=style;
+        if focused {
+            border_style=style.add_attr(
+                ansi_attr_bold());
+        }
+        if w>=2 && h>=2 {
+            let drawn=self.draw_box_border(
+                widget.clone(),move buf,x,y,w,h,
+                border_style);
+            if w>2 && h>2 {
+                let inner=self.widget_clone(index);
+                let sizes=self.child_sizes(
+                    inner.clone(),h-2);
+                // Box children stack vertically.
+                let col_widget=inner.clone();
+                col_widget.kind=4;
+                return self.render_children(
+                    move col_widget,0,move sizes,move drawn,
+                    x+1,y+1,w-2,h-2,0);
+            }
+            return move drawn;
+        }
+        return move buf;
+    }
+    private function draw_box_border(widget:TuiWidget,
+            buf:ScreenBuffer,x:long long,y:long long,
+            w:long long,h:long long,
+            style:AnsiStyle):ScreenBuffer {
+        for col in range(x,x+w) {
+            let a=buf.set_cell(col,y,
+                term_cell_char(9472,style));
+            let b=buf.set_cell(col,y+h-1,
+                term_cell_char(9472,style));
+        }
+        for row in range(y,y+h) {
+            let a=buf.set_cell(x,row,
+                term_cell_char(9474,style));
+            let b=buf.set_cell(x+w-1,row,
+                term_cell_char(9474,style));
+        }
+        let c1=buf.set_cell(x,y,
+            term_cell_char(9484,style));
+        let c2=buf.set_cell(x+w-1,y,
+            term_cell_char(9488,style));
+        let c3=buf.set_cell(x,y+h-1,
+            term_cell_char(9492,style));
+        let c4=buf.set_cell(x+w-1,y+h-1,
+            term_cell_char(9496,style));
+        if widget.text.length()>0 && w>4 {
+            let title=String.from(" ");
+            title.append_owned(widget.text.clone());
+            title.append(" ");
+            let end_x=buf.write_text_at(x+2,y,
+                move title,style);
+        }
+        return move buf;
+    }
+    private function draw_text_into(widget:TuiWidget,
+            buf:ScreenBuffer,x:long long,y:long long,
+            w:long long,h:long long):ScreenBuffer {
+        let style=widget.style();
+        let lines=Vector<String>();
+        if widget.wrap {
+            lines.extend(tui_wrap_lines(
+                widget.text.clone(),w));
+        }else {
+            let parts=widget.text.split_byte(10);
+            lines.extend(move parts);
+        }
+        let row:long long=0;
+        while lines.length()>0 && row<h {
+            let line=lines.remove(0);
+            let end_x=buf.write_text_at(x,y+row,
+                move line,style);
+            row=row+1;
+        }
+        return move buf;
+    }
+    private function draw_list(index:long long,
+            widget:TuiWidget,buf:ScreenBuffer,
+            x:long long,y:long long,w:long long,
+            h:long long):ScreenBuffer {
+        let count=widget.item_count();
+        let selected=widget.selected;
+        if selected>=count && count>0 {
+            selected=count-1;
+        }
+        if selected<0 {selected=0;}
+        let scroll=widget.scroll;
+        if selected<scroll {scroll=selected;}
+        if selected>=scroll+h {
+            scroll=selected-h+1;
+        }
+        if scroll<0 {scroll=0;}
+        if scroll!=widget.scroll
+                || selected!=widget.selected {
+            let updated=widget.clone();
+            updated.scroll=scroll;
+            updated.selected=selected;
+            self.widget_replace(index,move updated);
+        }
+        let focused=self.focus==index;
+        for row in range(0,h) {
+            let item_index=scroll+row;
+            if item_index<count {
+                let style=widget.style();
+                let marker="  ";
+                if item_index==selected {
+                    marker="> ";
+                    style=style.add_attr(
+                        ansi_attr_reverse());
+                    if focused {
+                        style=style.add_attr(
+                            ansi_attr_bold());
+                    }
+                }
+                let line=String.from(marker);
+                let item=widget.item_at(item_index);
+                line.append_owned(move item);
+                let padded=ansi_pad_right(move line,w);
+                let end_x=buf.write_text_at(x,
+                    y+row,move padded,style);
+            }
+        }
+        return move buf;
+    }
+    private function draw_input(index:long long,
+            widget:TuiWidget,buf:ScreenBuffer,
+            x:long long,y:long long,w:long long,
+            h:long long):ScreenBuffer {
+        let style=widget.style();
+        let focused=self.focus==index;
+        let shown=widget.text.clone();
+        let shown_style=style;
+        if shown.length()==0 {
+            shown.clear();
+            shown.append_owned(widget.aux.clone());
+            shown_style=style.add_attr(ansi_attr_dim());
+        }
+        if focused {
+            shown_style=shown_style.add_attr(
+                ansi_attr_underline());
+        }
+        // Horizontal scroll: keep the caret visible.
+        let caret=widget.caret;
+        let total_cp=tui_cp_count(widget.text.clone());
+        if caret>total_cp {caret=total_cp;}
+        let caret_width=tui_cp_width_prefix(
+            widget.text.clone(),caret);
+        let offset:long long=0;
+        if caret_width>=w {
+            offset=caret_width-w+1;
+        }
+        let visible=tui_slice_width(shown.clone(),
+            offset,w);
+        let padded=ansi_pad_right(move visible,w);
+        let end_x=buf.write_text_at(x,y,move padded,
+            shown_style);
+        if focused {
+            self.cursor_x=x+caret_width-offset;
+            if self.cursor_x>=x+w {
+                self.cursor_x=x+w-1;
+            }
+            self.cursor_y=y;
+            self.cursor_visible=true;
+        }
+        return move buf;
+    }
+    private function draw_progress(widget:TuiWidget,
+            buf:ScreenBuffer,x:long long,y:long long,
+            w:long long,h:long long):ScreenBuffer {
+        let style=widget.style();
+        let percent=widget.value/10;
+        let label=String();
+        label.append_i64(percent);
+        label.append("%");
+        let label_width=label.length();
+        let bar_width=w-label_width-1;
+        if bar_width<1 {bar_width=1;}
+        let filled=bar_width*widget.value/1000;
+        let bar=String();
+        for i in range(0,bar_width) {
+            if i<filled {
+                let block=ansi_encode_cp(9608);
+                bar.append_owned(move block);
+            }else {
+                let shade=ansi_encode_cp(9617);
+                bar.append_owned(move shade);
+            }
+        }
+        bar.append(" ");
+        bar.append_owned(move label);
+        let end_x=buf.write_text_at(x,y,move bar,
+            style);
+        return move buf;
+    }
+    private function focus_inside(index:long long)
+            :bool {
+        if self.focus<0 {return false;}
+        let at=self.focus;
+        while at>=0 {
+            if at==index {return true;}
+            let widget=self.widget_clone(at);
+            at=widget.parent;
+        }
+        return false;
+    }
+
+    // Dispatch one input event. Returns true when
+    // consumed. See module header for the key map.
+    public function handle_event(event:TermEvent)
+            :bool {
+        if event.kind==1 && event.code==99
+                && event.has_mod(4) && self.ctrl_c_quit {
+            self.quit=true;
+            self.set_action(String.from("quit"));
+            return true;
+        }
+        if event.kind==2 && event.code==1
+                && self.escape_quit {
+            self.quit=true;
+            self.set_action(String.from("quit"));
+            return true;
+        }
+        if event.kind==2 && event.code==3 {
+            if event.has_mod(1) {
+                self.focus_prev();
+            }else {
+                self.focus_next();
+            }
+            return true;
+        }
+        if event.kind==3 {
+            return self.handle_mouse(event.clone());
+        }
+        if self.focus<0 {return false;}
+        let widget=self.widget_clone(self.focus);
+        if widget.kind==5 {
+            return self.handle_list_event(
+                event.clone());
+        }
+        if widget.kind==6 {
+            return self.handle_input_event(
+                event.clone());
+        }
+        return false;
+    }
+    private function set_action(action:String):void {
+        self.last_action.clear();
+        self.last_action.append_owned(move action);
+    }
+    private function handle_mouse(event:TermEvent)
+            :bool {
+        if event.code!=1 {return false;}
+        // Deepest focusable widget under the point:
+        // smallest area wins.
+        let best:long long=-1;
+        let best_area:long long=0;
+        for i in range(0,self.widgets.length()) {
+            let widget=self.widget_clone(i);
+            if widget.is_focusable()
+                    && event.x>=widget.x
+                    && event.x<widget.x+widget.w
+                    && event.y>=widget.y
+                    && event.y<widget.y+widget.h {
+                let area=widget.w*widget.h;
+                if best<0 || area<best_area {
+                    best=i;
+                    best_area=area;
+                }
+            }
+        }
+        if best<0 {return false;}
+        self.focus=best;
+        let widget=self.widget_clone(best);
+        if widget.kind!=5 {
+            let dropped_widget=move widget;
+            return true;
+        }
+        let row=widget.scroll+(event.y-widget.y);
+        if row>=0 && row<widget.item_count() {
+            widget.selected=row;
+        }
+        self.widget_replace(best,move widget);
+        return true;
+    }
+    private function handle_list_event(event:TermEvent)
+            :bool {
+        let index=self.focus;
+        let widget=self.widget_clone(index);
+        let count=widget.item_count();
+        if count==0 {return false;}
+        let selected=widget.selected;
+        let handled=true;
+        if event.kind==2 && event.code==12 {
+            selected=selected+1;
+        }else {
+            if event.kind==2 && event.code==11 {
+                selected=selected-1;
+            }else {
+                if event.kind==1 && event.code==106
+                        && event.mods==0 {
+                    selected=selected+1;
+                }else {
+                    if event.kind==1
+                            && event.code==107
+                            && event.mods==0 {
+                        selected=selected-1;
+                    }else {
+                        if event.kind==2
+                                && event.code==10 {
+                            selected=selected
+                                +widget.h;
+                        }else {
+                            if event.kind==2
+                                    && event.code==9 {
+                                selected=selected
+                                    -widget.h;
+                            }else {
+                                if event.kind==2
+                                        && event.code==7 {
+                                    selected=0;
+                                }else {
+                                    if event.kind==2
+                                            && event.code
+                                                ==8 {
+                                        selected=count-1;
+                                    }else {
+                                        if event.kind==2
+                                                && event.code
+                                                    ==2 {
+                                            let action=
+                                                String.from(
+                                                "activate:");
+                                            action.append_i64(
+                                                index);
+                                            action.append(
+                                                ":");
+                                            action.append_i64(
+                                                selected);
+                                            self.set_action(
+                                                move action);
+                                        }else {
+                                            handled=false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if selected<0 {selected=0;}
+        if selected>=count {selected=count-1;}
+        widget.selected=selected;
+        self.widget_replace(index,move widget);
+        return handled;
+    }
+    private function handle_input_event(
+            event:TermEvent):bool {
+        let index=self.focus;
+        let widget=self.widget_clone(index);
+        let total=tui_cp_count(widget.text.clone());
+        let caret=widget.caret;
+        if caret>total {caret=total;}
+        if event.kind==4 {
+            // Paste: insert, newlines stripped.
+            let reader=AnsiUtf8Reader(
+                event.text.clone());
+            while reader.remaining()>0 {
+                let decoded=reader.next();
+                if decoded.status==0
+                        && decoded.cp>=32
+                        && decoded.cp!=127 {
+                    let grown=tui_insert_cp(
+                        widget.text.clone(),caret,
+                        decoded.cp);
+                    widget.text.clear();
+                    widget.text.append_owned(
+                        move grown);
+                    caret=caret+1;
+                }
+            }
+            widget.caret=caret;
+            self.widget_replace(index,move widget);
+            return true;
+        }
+        if event.kind==1 && event.mods==0 {
+            let grown=tui_insert_cp(
+                widget.text.clone(),caret,event.code);
+            widget.text.clear();
+            widget.text.append_owned(move grown);
+            widget.caret=caret+1;
+            self.widget_replace(index,move widget);
+            return true;
+        }
+        if event.kind==1 && event.has_mod(4) {
+            if event.code==97 {
+                widget.caret=0;
+                self.widget_replace(index,
+                    move widget);
+                return true;
+            }
+            if event.code==101 {
+                widget.caret=total;
+                self.widget_replace(index,
+                    move widget);
+                return true;
+            }
+            if event.code==117 {
+                let kept=tui_slice_cp(
+                    widget.text.clone(),caret,total);
+                widget.text.clear();
+                widget.text.append_owned(move kept);
+                widget.caret=0;
+                self.widget_replace(index,
+                    move widget);
+                return true;
+            }
+            if event.code==107 {
+                let kept=tui_slice_cp(
+                    widget.text.clone(),0,caret);
+                widget.text.clear();
+                widget.text.append_owned(move kept);
+                widget.caret=caret;
+                self.widget_replace(index,
+                    move widget);
+                return true;
+            }
+            return false;
+        }
+        if event.kind!=2 {return false;}
+        if event.code==4 {
+            if caret>0 {
+                let shrunk=tui_delete_cp(
+                    widget.text.clone(),caret-1);
+                widget.text.clear();
+                widget.text.append_owned(move shrunk);
+                widget.caret=caret-1;
+            }
+            self.widget_replace(index,move widget);
+            return true;
+        }
+        if event.code==5 {
+            if caret<total {
+                let shrunk=tui_delete_cp(
+                    widget.text.clone(),caret);
+                widget.text.clear();
+                widget.text.append_owned(move shrunk);
+                widget.caret=caret;
+            }
+            self.widget_replace(index,move widget);
+            return true;
+        }
+        if event.code==13 {
+            if caret>0 {caret=caret-1;}
+            widget.caret=caret;
+            self.widget_replace(index,move widget);
+            return true;
+        }
+        if event.code==14 {
+            if caret<total {caret=caret+1;}
+            widget.caret=caret;
+            self.widget_replace(index,move widget);
+            return true;
+        }
+        if event.code==7 {
+            widget.caret=0;
+            self.widget_replace(index,move widget);
+            return true;
+        }
+        if event.code==8 {
+            widget.caret=total;
+            self.widget_replace(index,move widget);
+            return true;
+        }
+        if event.code==2 {
+            let action=String.from("submit:");
+            action.append_i64(index);
+            self.set_action(move action);
+            return true;
+        }
+        return false;
+    }
+
+}
+function tui_new():TuiApp {
+    let app=TuiApp();
+    app.init_root();
+    return move app;
+}

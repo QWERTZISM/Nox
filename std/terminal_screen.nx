@@ -1,0 +1,639 @@
+// SPDX-License-Identifier: MIT
+import "ansi.nx";
+
+// Terminal cell model and screen buffer with
+// diff encoder. Split from std/terminal.nx
+// for the
+// 1,200-line file cap; import
+// "std/terminal.nx" for the full surface (this
+// file is not a standalone entry point,
+// though importing it directly also works).
+
+// ---- cells ----
+class TermCell {
+    public let cp:long long;
+    public let comb:long long;
+    public let fg:long long;
+    public let bg:long long;
+    public let attrs:long long;
+    public constructor(cp:long long,comb:long long,
+            fg:long long,bg:long long,
+            attrs:long long) {
+        self.cp=cp;
+        self.comb=comb;
+        self.fg=fg;
+        self.bg=bg;
+        self.attrs=attrs;
+    }
+    public const function clone():TermCell {
+        return TermCell(self.cp,self.comb,self.fg,
+            self.bg,self.attrs);
+    }
+    public const function is_blank():bool {
+        return self.cp==32 && self.comb==0;
+    }
+    public const function is_continuation():bool {
+        return self.cp==-1;
+    }
+    public const function is_default_blank():bool {
+        return self.is_blank() && self.fg==0
+            && self.bg==0 && self.attrs==0;
+    }
+    public const function equals(other:TermCell):bool {
+        return self.cp==other.cp
+            && self.comb==other.comb
+            && self.fg==other.fg
+            && self.bg==other.bg
+            && self.attrs==other.attrs;
+    }
+    public const function style():AnsiStyle {
+        return AnsiStyle(self.fg,self.bg,self.attrs);
+    }
+    public const function width():long long {
+        if self.cp==-1 {return 0;}
+        return ansi_char_width(self.cp);
+    }
+}
+function term_cell_blank():TermCell {
+    return TermCell(32,0,0,0,0);
+}
+function term_cell_styled_blank(style:AnsiStyle)
+        :TermCell {
+    return TermCell(32,0,style.fg,style.bg,
+        style.attrs);
+}
+function term_cell_char(cp:long long,style:AnsiStyle)
+        :TermCell {
+    return TermCell(cp,0,style.fg,style.bg,
+        style.attrs);
+}
+
+// ---- screen buffer ----
+class ScreenBuffer {
+    private let w:long long;
+    private let h:long long;
+    private let cells:Vector<TermCell>;
+    private let cx:long long;
+    private let cy:long long;
+    // Internal: use term_screen_new().
+    public constructor(w:long long,h:long long) {
+        self.w=w;
+        self.h=h;
+        self.cells=Vector<TermCell>();
+        self.cx=0;
+        self.cy=0;
+    }
+    public function init_cells():void {
+        self.cells.clear();
+        self.cells.reserve(self.w*self.h);
+        for i in range(0,self.w*self.h) {
+            self.cells.push(term_cell_blank());
+        }
+    }
+    public const function width():long long {
+        return self.w;
+    }
+    public const function height():long long {
+        return self.h;
+    }
+    public const function cursor_x():long long {
+        return self.cx;
+    }
+    public const function cursor_y():long long {
+        return self.cy;
+    }
+    public function set_cursor(x:long long,
+            y:long long):void {
+        self.cx=x;
+        self.cy=y;
+        if self.cx<0 {self.cx=0;}
+        if self.cy<0 {self.cy=0;}
+        if self.cx>=self.w {self.cx=self.w-1;}
+        if self.cy>=self.h {self.cy=self.h-1;}
+    }
+    public const function clone():ScreenBuffer {
+        let out=ScreenBuffer(self.w,self.h);
+        out.cx=self.cx;
+        out.cy=self.cy;
+        out.cells.extend(self.cells.clone());
+        return move out;
+    }
+    // Replace contents with a copy of other (same
+    // class, so private fields are reachable).
+    public function copy_from(other:ScreenBuffer)
+            :void {
+        self.w=other.w;
+        self.h=other.h;
+        self.cx=other.cx;
+        self.cy=other.cy;
+        self.cells.clear();
+        self.cells.extend(other.cells.clone());
+    }
+    public const function in_bounds(x:long long,
+            y:long long):bool {
+        return x>=0 && y>=0 && x<self.w && y<self.h;
+    }
+    public const function cell_at(x:long long,
+            y:long long):Option<TermCell> {
+        if !self.in_bounds(x,y) {
+            return none<TermCell>();
+        }
+        return some<TermCell>(
+            self.cells.at(y*self.w+x));
+    }
+    private const function raw_at(x:long long,
+            y:long long):TermCell {
+        return self.cells.at(y*self.w+x);
+    }
+    private function raw_set(x:long long,y:long long,
+            cell:TermCell):void {
+        self.cells.set(y*self.w+x,cell);
+    }
+    // Set one cell, maintaining wide-char pairing:
+    // overwriting either half of a wide character
+    // blanks the other half; a wide lead at the last
+    // column degrades to a styled space. False when
+    // out of bounds (no trap: layout code clips).
+    public function set_cell(x:long long,y:long long,
+            cell:TermCell):bool {
+        if !self.in_bounds(x,y) {return false;}
+        let old=self.raw_at(x,y);
+        if old.is_continuation() && x>0 {
+            let lead=self.raw_at(x-1,y);
+            self.raw_set(x-1,y,
+                term_cell_styled_blank(lead.style()));
+        }
+        if old.width()==2 && x+1<self.w {
+            let cont=self.raw_at(x+1,y);
+            self.raw_set(x+1,y,
+                term_cell_styled_blank(cont.style()));
+        }
+        if cell.width()==2 {
+            if x+1>=self.w {
+                self.raw_set(x,y,
+                    term_cell_styled_blank(
+                        cell.style()));
+                return true;
+            }
+            let next_old=self.raw_at(x+1,y);
+            if next_old.width()==2 && x+2<self.w {
+                let cont=self.raw_at(x+2,y);
+                self.raw_set(x+2,y,
+                    term_cell_styled_blank(
+                        cont.style()));
+            }
+            self.raw_set(x,y,cell);
+            self.raw_set(x+1,y,TermCell(-1,0,cell.fg,
+                cell.bg,cell.attrs));
+            return true;
+        }
+        self.raw_set(x,y,cell);
+        return true;
+    }
+    public function clear():void {
+        self.clear_with(ansi_style_default());
+    }
+    public function clear_with(style:AnsiStyle):void {
+        let blank=term_cell_styled_blank(style);
+        for i in range(0,self.w*self.h) {
+            self.cells.set(i,blank);
+        }
+    }
+    public function fill_rect(x:long long,y:long long,
+            rect_w:long long,rect_h:long long,
+            cell:TermCell):void {
+        for row in range(y,y+rect_h) {
+            for col in range(x,x+rect_w) {
+                let placed=self.set_cell(col,row,cell);
+            }
+        }
+    }
+    // Write text left-to-right from (x,y), clipping
+    // at the right edge. Combining marks attach to
+    // the previous cell written (or the cell left of
+    // x when first). Stops at newline; other controls
+    // are skipped. Returns the x just past the last
+    // cell written (== x when nothing fit).
+    public function write_text_at(x:long long,
+            y:long long,text:String,style:AnsiStyle)
+            :long long {
+        if y<0 || y>=self.h {return x;}
+        let reader=AnsiUtf8Reader(move text);
+        let col=x;
+        while reader.remaining()>0 {
+            let decoded=reader.next();
+            if decoded.status!=0 {
+                if col>=self.w {return col;}
+                let placed=self.set_cell(col,y,
+                    term_cell_char(65533,style));
+                col=col+1;
+            }else {
+                let cp=decoded.cp;
+                if cp==10 {return col;}
+                if cp>=32 && cp!=127 {
+                    let char_w=ansi_char_width(cp);
+                    if char_w==0 {
+                        self.attach_combining(col,y,cp);
+                    }else {
+                        if col>=self.w {return col;}
+                        let placed=self.set_cell(col,y,
+                            term_cell_char(cp,style));
+                        col=col+char_w;
+                        if col>self.w {col=self.w;}
+                    }
+                }
+            }
+        }
+        return col;
+    }
+    private function attach_combining(col:long long,
+            y:long long,cp:long long):void {
+        let target=col-1;
+        if target<0 {return;}
+        if target>=self.w {target=self.w-1;}
+        let cell=self.raw_at(target,y);
+        if cell.is_continuation() && target>0 {
+            target=target-1;
+            cell=self.raw_at(target,y);
+        }
+        self.raw_set(target,y,TermCell(cell.cp,cp,
+            cell.fg,cell.bg,cell.attrs));
+    }
+    // Row text, trailing blank cells trimmed, wide
+    // continuations skipped, combining appended.
+    public const function line_text(y:long long)
+            :String {
+        let out=String();
+        if y<0 || y>=self.h {return move out;}
+        let last:long long=-1;
+        for col in range(0,self.w) {
+            let cell=self.raw_at(col,y);
+            if !cell.is_blank()
+                    && !cell.is_continuation() {
+                last=col;
+            }
+        }
+        for col in range(0,last+1) {
+            let cell=self.raw_at(col,y);
+            if !cell.is_continuation() {
+                let encoded=ansi_encode_cp(cell.cp);
+                out.append_owned(move encoded);
+                if cell.comb!=0 {
+                    let mark=ansi_encode_cp(cell.comb);
+                    out.append_owned(move mark);
+                }
+            }
+        }
+        return move out;
+    }
+    // Scroll rows top..bottom up by n (content moves
+    // toward top), blanking the freed rows at bottom
+    // with style. n is clamped to the region height.
+    public function scroll_up_region(top:long long,
+            bottom:long long,n:long long,
+            style:AnsiStyle):void {
+        let region=self.clamp_region(top,bottom);
+        let lo=region/100000;
+        let hi=region%100000;
+        if lo>hi || n<=0 {return;}
+        let count=n;
+        if count>hi-lo+1 {count=hi-lo+1;}
+        for row in range(lo,hi+1-count) {
+            self.copy_row(row+count,row);
+        }
+        for row in range(hi+1-count,hi+1) {
+            self.blank_row(row,style);
+        }
+    }
+    public function scroll_down_region(top:long long,
+            bottom:long long,n:long long,
+            style:AnsiStyle):void {
+        let region=self.clamp_region(top,bottom);
+        let lo=region/100000;
+        let hi=region%100000;
+        if lo>hi || n<=0 {return;}
+        let count=n;
+        if count>hi-lo+1 {count=hi-lo+1;}
+        let row=hi;
+        while row>=lo+count {
+            self.copy_row(row-count,row);
+            row=row-1;
+        }
+        for blank in range(lo,lo+count) {
+            self.blank_row(blank,style);
+        }
+    }
+    // Packed lo*100000+hi after clamping to screen;
+    // lo>hi signals an empty region.
+    private const function clamp_region(top:long long,
+            bottom:long long):long long {
+        let lo=top;
+        let hi=bottom;
+        if lo<0 {lo=0;}
+        if hi>=self.h {hi=self.h-1;}
+        return lo*100000+hi;
+    }
+    private function copy_row(from_row:long long,
+            to_row:long long):void {
+        for col in range(0,self.w) {
+            let cell=self.raw_at(col,from_row);
+            self.raw_set(col,to_row,cell);
+        }
+    }
+    private function blank_row(row:long long,
+            style:AnsiStyle):void {
+        let blank=term_cell_styled_blank(style);
+        for col in range(0,self.w) {
+            self.raw_set(col,row,blank);
+        }
+    }
+    // Insert n blank lines at y within top..bottom,
+    // pushing lines down (lines past bottom drop).
+    public function insert_lines_at(y:long long,
+            top:long long,bottom:long long,
+            n:long long,style:AnsiStyle):void {
+        if y<top || y>bottom || n<=0 {return;}
+        self.scroll_down_region(y,bottom,n,style);
+    }
+    public function delete_lines_at(y:long long,
+            top:long long,bottom:long long,
+            n:long long,style:AnsiStyle):void {
+        if y<top || y>bottom || n<=0 {return;}
+        self.scroll_up_region(y,bottom,n,style);
+    }
+    // Insert n blank cells at (x,y), shifting the
+    // rest of the row right (cells past the edge
+    // drop). Wide pairs split by the shift are
+    // blanked on the orphaned half.
+    public function insert_chars_at(x:long long,
+            y:long long,n:long long,
+            style:AnsiStyle):void {
+        if !self.in_bounds(x,y) || n<=0 {return;}
+        let count=n;
+        if count>self.w-x {count=self.w-x;}
+        let col=self.w-1;
+        while col>=x+count {
+            let cell=self.raw_at(col-count,y);
+            self.raw_set(col,y,cell);
+            col=col-1;
+        }
+        let blank=term_cell_styled_blank(style);
+        for fill in range(x,x+count) {
+            self.raw_set(fill,y,blank);
+        }
+        self.repair_row(y);
+    }
+    public function delete_chars_at(x:long long,
+            y:long long,n:long long,
+            style:AnsiStyle):void {
+        if !self.in_bounds(x,y) || n<=0 {return;}
+        let count=n;
+        if count>self.w-x {count=self.w-x;}
+        for col in range(x,self.w-count) {
+            let cell=self.raw_at(col+count,y);
+            self.raw_set(col,y,cell);
+        }
+        let blank=term_cell_styled_blank(style);
+        for fill in range(self.w-count,self.w) {
+            self.raw_set(fill,y,blank);
+        }
+        self.repair_row(y);
+    }
+    public function erase_chars_at(x:long long,
+            y:long long,n:long long,
+            style:AnsiStyle):void {
+        if !self.in_bounds(x,y) || n<=0 {return;}
+        let blank=term_cell_styled_blank(style);
+        let end=x+n;
+        if end>self.w {end=self.w;}
+        for col in range(x,end) {
+            let placed=self.set_cell(col,y,blank);
+        }
+    }
+    // Blank orphaned wide halves in a row after a
+    // shift: a continuation not preceded by a wide
+    // lead, or a wide lead not followed by one.
+    private function repair_row(y:long long):void {
+        for col in range(0,self.w) {
+            let cell=self.raw_at(col,y);
+            if cell.is_continuation() {
+                let orphan=true;
+                if col>0 {
+                    let lead=self.raw_at(col-1,y);
+                    if lead.width()==2 {orphan=false;}
+                }
+                if orphan {
+                    self.raw_set(col,y,
+                        term_cell_styled_blank(
+                            cell.style()));
+                }
+            }
+            if cell.width()==2 {
+                let orphan=true;
+                if col+1<self.w {
+                    let cont=self.raw_at(col+1,y);
+                    if cont.is_continuation() {
+                        orphan=false;
+                    }
+                }
+                if orphan {
+                    self.raw_set(col,y,
+                        term_cell_styled_blank(
+                            cell.style()));
+                }
+            }
+        }
+    }
+    // Full redraw: home, then each row positioned
+    // explicitly (safe in raw mode, no reliance on
+    // newline translation), trailing blank-default
+    // cells trimmed, SGR emitted only on change,
+    // final reset if needed.
+    public const function full_encode():String {
+        let out=ansi_cursor_home();
+        let current=ansi_style_default();
+        for row in range(0,self.h) {
+            let last=self.last_content_col(row);
+            if last>=0 {
+                let move_seq=ansi_cursor_to(row+1,1);
+                out.append_owned(move move_seq);
+                for col in range(0,last+1) {
+                    let cell=self.raw_at(col,row);
+                    if !cell.is_continuation() {
+                        let cell_style=cell.style();
+                        if !cell_style.equals(current) {
+                            current=cell_style;
+                            let sgr=ansi_sgr(current);
+                            out.append_owned(move sgr);
+                        }
+                        let encoded=ansi_encode_cp(
+                            cell.cp);
+                        out.append_owned(move encoded);
+                        if cell.comb!=0 {
+                            let mark=ansi_encode_cp(
+                                cell.comb);
+                            out.append_owned(move mark);
+                        }
+                    }
+                }
+            }
+        }
+        if !current.is_default() {
+            let reset=ansi_reset();
+            out.append_owned(move reset);
+        }
+        return move out;
+    }
+    private const function last_content_col(
+            row:long long):long long {
+        let last:long long=-1;
+        for col in range(0,self.w) {
+            let cell=self.raw_at(col,row);
+            if !cell.is_default_blank()
+                    && !cell.is_continuation() {
+                last=col;
+            }
+        }
+        return last;
+    }
+    // Minimal redraw from prev (consumed; clone it
+    // first to keep it). See module header.
+    public const function diff_encode(
+            prev:ScreenBuffer):String {
+        if prev.w!=self.w || prev.h!=self.h {
+            let out=ansi_clear_screen();
+            let full=self.full_encode();
+            out.append_owned(move full);
+            return move out;
+        }
+        let out=String();
+        let current=ansi_style_default();
+        let style_known=false;
+        let cursor_col:long long=-1;
+        let cursor_row:long long=-1;
+        for row in range(0,self.h) {
+            let col:long long=0;
+            while col<self.w {
+                let cell=self.raw_at(col,row);
+                let before=prev.raw_at(col,row);
+                if cell.equals(before)
+                        || cell.is_continuation() {
+                    col=col+1;
+                }else {
+                    if self.rest_blank_default(row,col) {
+                        if !current.is_default()
+                                || !style_known {
+                            let reset=ansi_reset();
+                            out.append_owned(move reset);
+                            current=ansi_style_default();
+                            style_known=true;
+                        }
+                        if cursor_col!=col
+                                || cursor_row!=row {
+                            let move_seq=ansi_cursor_to(
+                                row+1,col+1);
+                            out.append_owned(
+                                move move_seq);
+                        }
+                        let erased=String();
+                        erased.append_byte(27);
+                        erased.append("[K");
+                        out.append_owned(move erased);
+                        cursor_col=col;
+                        cursor_row=row;
+                        col=self.w;
+                    }else {
+                        if cursor_col!=col
+                                || cursor_row!=row {
+                            let move_seq=ansi_cursor_to(
+                                row+1,col+1);
+                            out.append_owned(
+                                move move_seq);
+                        }
+                        let cell_style=cell.style();
+                        if !style_known
+                                || !cell_style.equals(
+                                    current) {
+                            current=cell_style;
+                            style_known=true;
+                            let sgr=ansi_sgr(current);
+                            out.append_owned(move sgr);
+                        }
+                        let encoded=ansi_encode_cp(
+                            cell.cp);
+                        out.append_owned(move encoded);
+                        if cell.comb!=0 {
+                            let mark=ansi_encode_cp(
+                                cell.comb);
+                            out.append_owned(move mark);
+                        }
+                        let char_w=cell.width();
+                        if char_w<1 {char_w=1;}
+                        cursor_col=col+char_w;
+                        cursor_row=row;
+                        col=col+char_w;
+                    }
+                }
+            }
+        }
+        if style_known && !current.is_default() {
+            let reset=ansi_reset();
+            out.append_owned(move reset);
+        }
+        return move out;
+    }
+    private const function rest_blank_default(
+            row:long long,from_col:long long):bool {
+        for col in range(from_col,self.w) {
+            let cell=self.raw_at(col,row);
+            if !cell.is_default_blank() {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Resize preserving the overlapping top-left
+    // region (no reflow -- labelled; terminals that
+    // reflow wrapped lines differ). False on invalid
+    // size, buffer unchanged.
+    public function resize(new_w:long long,
+            new_h:long long):bool {
+        if !termi_size_valid(new_w,new_h) {
+            return false;
+        }
+        let fresh=ScreenBuffer(new_w,new_h);
+        fresh.init_cells();
+        let rows=self.h;
+        if new_h<rows {rows=new_h;}
+        let cols=self.w;
+        if new_w<cols {cols=new_w;}
+        for row in range(0,rows) {
+            for col in range(0,cols) {
+                let cell=self.raw_at(col,row);
+                fresh.raw_set(col,row,cell);
+            }
+        }
+        for row in range(0,new_h) {
+            fresh.repair_row(row);
+        }
+        fresh.cx=self.cx;
+        fresh.cy=self.cy;
+        self.copy_from(move fresh);
+        self.set_cursor(self.cx,self.cy);
+        return true;
+    }
+}
+function termi_size_valid(w:long long,h:long long)
+        :bool {
+    return w>=1 && h>=1 && w<=2000 && h<=2000
+        && w*h<=4000000;
+}
+function term_screen_new(w:long long,h:long long)
+        :Result<ScreenBuffer,int> {
+    if !termi_size_valid(w,h) {
+        return Result<ScreenBuffer,int>.err(22);
+    }
+    let screen=ScreenBuffer(w,h);
+    screen.init_cells();
+    return Result<ScreenBuffer,int>.ok(move screen);
+}

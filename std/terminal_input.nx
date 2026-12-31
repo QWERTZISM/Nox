@@ -1,0 +1,810 @@
+// SPDX-License-Identifier: MIT
+import "ansi.nx";
+
+// Terminal input events and incremental input
+// parser. Split from std/terminal.nx for the
+// 1,200-line file cap; import
+// "std/terminal.nx" for the full surface (this
+// file is not a standalone entry point,
+// though importing it directly also works).
+
+// ---- input events ----
+function term_event_none():long long {return 0;}
+function term_event_char():long long {return 1;}
+function term_event_key():long long {return 2;}
+function term_event_mouse():long long {return 3;}
+function term_event_paste():long long {return 4;}
+function term_event_focus():long long {return 5;}
+function term_event_report():long long {return 6;}
+function term_event_unknown():long long {return 7;}
+
+function term_key_escape():long long {return 1;}
+function term_key_enter():long long {return 2;}
+function term_key_tab():long long {return 3;}
+function term_key_backspace():long long {return 4;}
+function term_key_delete():long long {return 5;}
+function term_key_insert():long long {return 6;}
+function term_key_home():long long {return 7;}
+function term_key_end():long long {return 8;}
+function term_key_page_up():long long {return 9;}
+function term_key_page_down():long long {return 10;}
+function term_key_up():long long {return 11;}
+function term_key_down():long long {return 12;}
+function term_key_left():long long {return 13;}
+function term_key_right():long long {return 14;}
+// F1..F12 are 20..31.
+function term_key_f(n:long long):long long {
+    return 19+n;
+}
+
+function term_mod_shift():long long {return 1;}
+function term_mod_alt():long long {return 2;}
+function term_mod_ctrl():long long {return 4;}
+function term_mod_super():long long {return 8;}
+function term_mod_hyper():long long {return 16;}
+function term_mod_meta():long long {return 32;}
+
+function term_mouse_press():long long {return 1;}
+function term_mouse_release():long long {return 0;}
+function term_mouse_motion():long long {return 2;}
+function term_mouse_left():long long {return 0;}
+function term_mouse_middle():long long {return 1;}
+function term_mouse_right():long long {return 2;}
+function term_mouse_wheel_up():long long {return 64;}
+function term_mouse_wheel_down():long long {
+    return 65;
+}
+
+class TermEvent {
+    public let kind:long long;
+    // char: codepoint. key: term_key_*. mouse:
+    // term_mouse_press/release/motion. focus: 1 in,
+    // 0 out. report: 6 = cursor position (x=col,
+    // y=row, 0-based).
+    public let code:long long;
+    public let mods:long long;
+    public let x:long long;
+    public let y:long long;
+    public let button:long long;
+    // paste text; raw sequence for unknown events.
+    public let text:String;
+    public constructor(kind:long long,code:long long,
+            mods:long long,x:long long,y:long long,
+            button:long long,text:String) {
+        self.kind=kind;
+        self.code=code;
+        self.mods=mods;
+        self.x=x;
+        self.y=y;
+        self.button=button;
+        self.text=move text;
+    }
+    public const function clone():TermEvent {
+        return TermEvent(self.kind,self.code,self.mods,
+            self.x,self.y,self.button,
+            self.text.clone());
+    }
+    public const function is_char(cp:long long):bool {
+        return self.kind==1 && self.code==cp
+            && self.mods==0;
+    }
+    public const function is_key(code:long long):bool {
+        return self.kind==2 && self.code==code;
+    }
+    public const function has_mod(bit:long long):bool {
+        let masked=self.mods&bit;
+        return masked!=0;
+    }
+    // Stable text form for logs/tests, e.g.
+    // "char:97:0", "key:11:4", "mouse:1:0:9:4:0",
+    // "paste:5", "focus:1", "report:6:9:4",
+    // "unknown:3" (kind:code:mods[:x:y:button]).
+    public const function describe():String {
+        let out=String();
+        if self.kind==1 {out.append("char:");}
+        else {
+            if self.kind==2 {out.append("key:");}
+            else {
+                if self.kind==3 {out.append("mouse:");}
+                else {
+                    if self.kind==4 {
+                        out.append("paste:");
+                        out.append_i64(
+                            self.text.length());
+                        return move out;
+                    }
+                    if self.kind==5 {
+                        out.append("focus:");
+                        out.append_i64(self.code);
+                        return move out;
+                    }else {
+                        if self.kind==6 {
+                            out.append("report:");
+                        }else {out.append("unknown:");}
+                    }
+                }
+            }
+        }
+        out.append_i64(self.code);
+        out.append(":");
+        if self.kind==3 || self.kind==6 {
+            out.append_i64(self.x);
+            out.append(":");
+            out.append_i64(self.y);
+            out.append(":");
+            out.append_i64(self.button);
+            out.append(":");
+            out.append_i64(self.mods);
+        }else {
+            out.append_i64(self.mods);
+        }
+        return move out;
+    }
+}
+function term_event_make(kind:long long,
+        code:long long,mods:long long):TermEvent {
+    return TermEvent(kind,code,mods,0,0,0,String());
+}
+
+// Incremental parser; see module header for the
+// ESC/flush and ctrl-alias contract.
+class TermInputParser {
+    private let buf:String;
+    private let in_paste:bool;
+    private let paste_text:String;
+    private let pending_event:TermEvent;
+    private let csi_prefix:long long;
+    public constructor() {
+        self.buf=String();
+        self.in_paste=false;
+        self.paste_text=String();
+        self.pending_event=term_event_make(0,0,0);
+        self.csi_prefix=0;
+    }
+    public const function pending_bytes():long long {
+        return self.buf.length();
+    }
+    public const function is_pasting():bool {
+        return self.in_paste;
+    }
+    public function feed(data:String)
+            :Vector<TermEvent> {
+        self.buf.append_owned(move data);
+        return self.drain(false);
+    }
+    // Force out anything held pending: a lone ESC
+    // becomes Escape, an incomplete sequence becomes
+    // unknown with its raw bytes, an unterminated
+    // paste becomes a paste event with what arrived.
+    public function flush():Vector<TermEvent> {
+        return self.drain(true);
+    }
+    private function drain(force:bool)
+            :Vector<TermEvent> {
+        let events=Vector<TermEvent>();
+        let pos:long long=0;
+        let total=self.buf.length();
+        let keep_from=total;
+        while pos<total {
+            let step=self.parse_one(pos,force);
+            if step<0 {
+                // Incomplete: keep buf[pos..] pending.
+                keep_from=pos;
+                pos=total;
+            }else {
+                let consumed=step/1000000;
+                let has_event=step%1000000;
+                if has_event==1 {
+                    let event=self.take_pending_event();
+                    events.push(move event);
+                }
+                pos=pos+consumed;
+                if consumed==0 {
+                    keep_from=pos;
+                    pos=total;
+                }
+            }
+        }
+        if keep_from>0 {
+            let rest=self.buf.substring(keep_from,
+                total);
+            self.buf.clear();
+            self.buf.append_owned(move rest);
+        }
+        if force && self.in_paste {
+            self.in_paste=false;
+            let text=self.paste_text.clone();
+            self.paste_text.clear();
+            events.push(TermEvent(4,0,0,0,0,0,
+                move text));
+        }
+        return move events;
+    }
+    // parse_one returns consumed*1000000 + has_event,
+    // or -1 when more bytes are needed (and force is
+    // false). The event itself is stashed in
+    // pending_event because a method cannot return
+    // two move-only values.
+    private function take_pending_event():TermEvent {
+        let event=self.pending_event.clone();
+        return move event;
+    }
+    private function stash(event:TermEvent):long long {
+        self.pending_event.kind=event.kind;
+        self.pending_event.code=event.code;
+        self.pending_event.mods=event.mods;
+        self.pending_event.x=event.x;
+        self.pending_event.y=event.y;
+        self.pending_event.button=event.button;
+        self.pending_event.text.clear();
+        self.pending_event.text.append_owned(
+            event.text.clone());
+        return 1;
+    }
+    private const function byte_at(pos:long long)
+            :long long {
+        return (long long)self.buf.byte_at(pos);
+    }
+    // UTF-8 decode in self.buf at pos (AnsiDecode
+    // status contract from std/ansi.nx).
+    private const function decode_buf(pos:long long)
+            :AnsiDecode {
+        let total=self.buf.length();
+        let b0=self.byte_at(pos);
+        if b0<128 {return AnsiDecode(b0,pos+1,0);}
+        let need:long long=0;
+        let cp:long long=0;
+        let min_cp:long long=0;
+        if b0>=194 && b0<=223 {
+            need=2; cp=b0-192; min_cp=128;
+        }else {
+            if b0>=224 && b0<=239 {
+                need=3; cp=b0-224; min_cp=2048;
+            }else {
+                if b0>=240 && b0<=244 {
+                    need=4; cp=b0-240; min_cp=65536;
+                }else {
+                    return AnsiDecode(65533,pos+1,1);
+                }
+            }
+        }
+        if pos+need>total {
+            return AnsiDecode(65533,total,2);
+        }
+        for k in range(1,need) {
+            let b=self.byte_at(pos+k);
+            if b<128 || b>191 {
+                return AnsiDecode(65533,pos+1,1);
+            }
+            cp=cp*64+(b-128);
+        }
+        if cp<min_cp || cp>1114111
+                || (cp>=55296 && cp<=57343) {
+            return AnsiDecode(65533,pos+1,1);
+        }
+        return AnsiDecode(cp,pos+need,0);
+    }
+    private function unknown_event(pos:long long,
+            end_pos:long long):long long {
+        let raw=self.buf.substring(pos,end_pos);
+        let has=self.stash(TermEvent(7,0,0,0,0,0,
+            move raw));
+        return (end_pos-pos)*1000000+has;
+    }
+    private function parse_one(pos:long long,
+            force:bool):long long {
+        let total=self.buf.length();
+        if self.in_paste {
+            return self.parse_paste(pos,force);
+        }
+        let b=self.byte_at(pos);
+        if b==27 {
+            return self.parse_escape(pos,force);
+        }
+        if b==13 {
+            let consumed:long long=1;
+            if pos+1<total && self.byte_at(pos+1)==10 {
+                consumed=2;
+            }
+            let has=self.stash(term_event_make(2,2,0));
+            return consumed*1000000+has;
+        }
+        if b==10 {
+            let has=self.stash(term_event_make(2,2,4));
+            return 1000000+has;
+        }
+        if b==9 {
+            let has=self.stash(term_event_make(2,3,0));
+            return 1000000+has;
+        }
+        if b==127 {
+            let has=self.stash(term_event_make(2,4,0));
+            return 1000000+has;
+        }
+        if b==8 {
+            let has=self.stash(term_event_make(2,4,4));
+            return 1000000+has;
+        }
+        if b==0 {
+            let has=self.stash(term_event_make(1,32,4));
+            return 1000000+has;
+        }
+        if b>=1 && b<=26 {
+            let has=self.stash(term_event_make(1,
+                96+b,4));
+            return 1000000+has;
+        }
+        if b>=28 && b<=31 {
+            let has=self.stash(term_event_make(1,
+                64+b,4));
+            return 1000000+has;
+        }
+        if b<32 {
+            // Other C0: unknown, raw byte kept.
+            return self.unknown_event(pos,pos+1);
+        }
+        let decoded=self.decode_buf(pos);
+        if decoded.status==2 && !force {return -1;}
+        let consumed=decoded.next-pos;
+        if consumed<1 {consumed=1;}
+        let has=self.stash(term_event_make(1,
+            decoded.cp,0));
+        return consumed*1000000+has;
+    }
+    private function parse_paste(pos:long long,
+            force:bool):long long {
+        let total=self.buf.length();
+        // Search for ESC [ 2 0 1 ~
+        let i=pos;
+        while i+5<total {
+            if self.byte_at(i)==27
+                    && self.byte_at(i+1)==91
+                    && self.byte_at(i+2)==50
+                    && self.byte_at(i+3)==48
+                    && self.byte_at(i+4)==49
+                    && self.byte_at(i+5)==126 {
+                let chunk=self.buf.substring(pos,i);
+                self.paste_text.append_owned(
+                    move chunk);
+                self.in_paste=false;
+                let text=self.paste_text.clone();
+                self.paste_text.clear();
+                let has=self.stash(TermEvent(4,0,0,0,0,
+                    0,move text));
+                return (i+6-pos)*1000000+has;
+            }
+            i=i+1;
+        }
+        if force {
+            let chunk=self.buf.substring(pos,total);
+            self.paste_text.append_owned(move chunk);
+            self.in_paste=false;
+            let text=self.paste_text.clone();
+            self.paste_text.clear();
+            let has=self.stash(TermEvent(4,0,0,0,0,0,
+                move text));
+            return (total-pos)*1000000+has;
+        }
+        // Keep the last 5 bytes: they may be a split
+        // terminator. Move the rest into paste_text.
+        let keep_from=total-5;
+        if keep_from<=pos {return -1;}
+        let chunk=self.buf.substring(pos,keep_from);
+        self.paste_text.append_owned(move chunk);
+        return (keep_from-pos)*1000000;
+    }
+    private function parse_escape(pos:long long,
+            force:bool):long long {
+        let total=self.buf.length();
+        if pos+1>=total {
+            if !force {return -1;}
+            let has=self.stash(term_event_make(2,1,0));
+            return 1000000+has;
+        }
+        let b=self.byte_at(pos+1);
+        if b==91 {
+            return self.parse_csi(pos,force);
+        }
+        if b==79 {
+            return self.parse_ss3(pos,force);
+        }
+        if b==93 {
+            return self.parse_osc(pos,force);
+        }
+        if b==27 {
+            let has=self.stash(term_event_make(2,1,0));
+            return 1000000+has;
+        }
+        // Alt + key/char.
+        if b==13 {
+            let has=self.stash(term_event_make(2,2,2));
+            return 2000000+has;
+        }
+        if b==9 {
+            let has=self.stash(term_event_make(2,3,2));
+            return 2000000+has;
+        }
+        if b==127 {
+            let has=self.stash(term_event_make(2,4,2));
+            return 2000000+has;
+        }
+        if b<32 {
+            let has=self.stash(term_event_make(1,
+                96+b,6));
+            return 2000000+has;
+        }
+        let decoded=self.decode_buf(pos+1);
+        if decoded.status==2 && !force {return -1;}
+        let consumed=decoded.next-pos;
+        let has=self.stash(term_event_make(1,
+            decoded.cp,2));
+        return consumed*1000000+has;
+    }
+    private function parse_ss3(pos:long long,
+            force:bool):long long {
+        let total=self.buf.length();
+        if pos+2>=total {
+            if !force {return -1;}
+            return self.unknown_event(pos,total);
+        }
+        let final=self.byte_at(pos+2);
+        let code:long long=0;
+        if final==80 {code=20;}
+        if final==81 {code=21;}
+        if final==82 {code=22;}
+        if final==83 {code=23;}
+        if final==65 {code=11;}
+        if final==66 {code=12;}
+        if final==67 {code=14;}
+        if final==68 {code=13;}
+        if final==72 {code=7;}
+        if final==70 {code=8;}
+        if code==0 {
+            return self.unknown_event(pos,pos+3);
+        }
+        let has=self.stash(term_event_make(2,code,0));
+        return 3000000+has;
+    }
+    private function parse_osc(pos:long long,
+            force:bool):long long {
+        let total=self.buf.length();
+        let i=pos+2;
+        while i<total {
+            let b=self.byte_at(i);
+            if b==7 {
+                return self.unknown_event(pos,i+1);
+            }
+            if b==27 && i+1<total
+                    && self.byte_at(i+1)==92 {
+                return self.unknown_event(pos,i+2);
+            }
+            i=i+1;
+        }
+        if !force {return -1;}
+        return self.unknown_event(pos,total);
+    }
+    // CSI parameters between start..end (exclusive):
+    // ';' separated, ':' subparameters flattened as
+    // separate entries after a -2 marker is overkill;
+    // subparameter values are returned in a parallel
+    // fashion: entry = value, and the subparameter
+    // of entry k is not kept except the event-type
+    // subparameter of the modifier parameter, which
+    // parse_csi reads directly. Empty param = -1.
+    private function csi_params(start:long long,
+            end_pos:long long):Vector<long long> {
+        let params=Vector<long long>();
+        let value:long long=-1;
+        let i=start;
+        while i<end_pos {
+            let b=self.byte_at(i);
+            if b==59 {
+                params.push(value);
+                value=-1;
+            }else {
+                if b==58 {
+                    // Skip subparameter digits; the
+                    // modifier event type is handled
+                    // by csi_event_type().
+                    while i<end_pos
+                            && self.byte_at(i)!=59 {
+                        i=i+1;
+                    }
+                    i=i-1;
+                }else {
+                    if b>=48 && b<=57 {
+                        if value<0 {value=0;}
+                        value=value*10+(b-48);
+                        if value>100000000 {
+                            value=100000000;
+                        }
+                    }
+                }
+            }
+            i=i+1;
+        }
+        params.push(value);
+        return move params;
+    }
+    // Kitty event-type subparameter of the second
+    // parameter (ESC [ cp ; mods : type u): 1 press,
+    // 2 repeat, 3 release; 0 when absent.
+    private const function csi_event_type(
+            start:long long,end_pos:long long)
+            :long long {
+        let semis:long long=0;
+        let i=start;
+        while i<end_pos {
+            let b=self.byte_at(i);
+            if b==59 {semis=semis+1;}
+            if b==58 && semis==1 {
+                let value:long long=0;
+                let j=i+1;
+                while j<end_pos {
+                    let digit=self.byte_at(j);
+                    if digit<48 || digit>57 {
+                        return value;
+                    }
+                    value=value*10+(digit-48);
+                    j=j+1;
+                }
+                return value;
+            }
+            i=i+1;
+        }
+        return 0;
+    }
+    private function param_or(params:Vector<long long>,
+            index:long long,fallback:long long)
+            :long long {
+        if index>=params.length() {return fallback;}
+        let value=params.at(index);
+        if value<0 {return fallback;}
+        return value;
+    }
+    private function mods_of(params:Vector<long long>,
+            index:long long):long long {
+        let raw=self.param_or(params.clone(),index,1);
+        if raw<=1 {return 0;}
+        return raw-1;
+    }
+    private function parse_csi(pos:long long,
+            force:bool):long long {
+        let total=self.buf.length();
+        let i=pos+2;
+        self.csi_prefix=0;
+        if i<total {
+            let b=self.byte_at(i);
+            if b==63 || b==60 || b==61 || b==62 {
+                self.csi_prefix=b;
+                i=i+1;
+            }
+        }
+        let param_start=i;
+        while i<total {
+            let b=self.byte_at(i);
+            if b>=48 && b<=63 {i=i+1;}
+            else {
+                if b>=32 && b<=47 {
+                    i=i+1;
+                    while i<total {
+                        let inner=self.byte_at(i);
+                        if inner>=32 && inner<=47 {
+                            i=i+1;
+                        }else {
+                            return self.csi_final(pos,
+                                param_start,i,force);
+                        }
+                    }
+                    return self.csi_final(pos,
+                        param_start,i,force);
+                }
+                return self.csi_final(pos,param_start,
+                    i,force);
+            }
+        }
+        if !force {return -1;}
+        return self.unknown_event(pos,total);
+    }
+    private function csi_final(pos:long long,
+            param_start:long long,at:long long,
+            force:bool):long long {
+        let total=self.buf.length();
+        if at>=total {
+            if !force {return -1;}
+            return self.unknown_event(pos,total);
+        }
+        let final=self.byte_at(at);
+        if final>=64 && final<=126 {
+            return self.dispatch_csi(pos,param_start,
+                at,final);
+        }
+        return self.unknown_event(pos,at+1);
+    }
+    private function dispatch_csi(pos:long long,
+            param_start:long long,final_at:long long,
+            final:long long):long long {
+        let consumed=final_at+1-pos;
+        let params=self.csi_params(param_start,
+            final_at);
+        let prefix=self.csi_prefix;
+        // SGR mouse: ESC [ < b ; x ; y M/m
+        if prefix==60 && (final==77 || final==109) {
+            let raw=self.param_or(params.clone(),0,0);
+            let mx=self.param_or(params.clone(),1,1)-1;
+            let my=self.param_or(params.clone(),2,1)-1;
+            let mods:long long=0;
+            let shift_bit=raw&4;
+            if shift_bit!=0 {mods=mods+1;}
+            let alt_bit=raw&8;
+            if alt_bit!=0 {mods=mods+2;}
+            let ctrl_bit=raw&16;
+            if ctrl_bit!=0 {mods=mods+4;}
+            let button=raw&3;
+            let wheel_bit=raw&64;
+            if wheel_bit!=0 {button=64+button;}
+            let action:long long=1;
+            if final==109 {action=0;}
+            let motion_bit=raw&32;
+            if motion_bit!=0 && final==77 {
+                action=2;
+            }
+            let has=self.stash(TermEvent(3,action,
+                mods,mx,my,button,String()));
+            return consumed*1000000+has;
+        }
+        if prefix!=0 {
+            // Private-mode replies, kitty keyboard
+            // flags (CSI ? flags u / CSI > flags u),
+            // DA responses: unknown, raw kept.
+            return self.unknown_event(pos,final_at+1);
+        }
+        // Cursor keys and friends.
+        let key_code:long long=0;
+        if final==65 {key_code=11;}
+        if final==66 {key_code=12;}
+        if final==67 {key_code=14;}
+        if final==68 {key_code=13;}
+        if final==69 {key_code=12;}
+        if final==70 {key_code=8;}
+        if final==72 {key_code=7;}
+        if final==80 {key_code=20;}
+        if final==81 {key_code=21;}
+        if final==83 {key_code=23;}
+        if key_code!=0 {
+            let mods=self.mods_of(params.clone(),1);
+            let count=self.param_or(params.clone(),
+                0,1);
+            let event=term_event_make(2,key_code,mods);
+            event.x=count;
+            let has=self.stash(move event);
+            return consumed*1000000+has;
+        }
+        if final==90 {
+            // Shift-Tab (backtab).
+            let has=self.stash(term_event_make(2,3,1));
+            return consumed*1000000+has;
+        }
+        if final==73 {
+            let has=self.stash(term_event_make(5,1,0));
+            return consumed*1000000+has;
+        }
+        if final==79 {
+            let has=self.stash(term_event_make(5,0,0));
+            return consumed*1000000+has;
+        }
+        if final==82 {
+            // F3 with modifiers (CSI 1;mod R) vs
+            // cursor position report (CSI row;col R):
+            // heuristic in module header terms --
+            // row 1 with a plausible modifier value
+            // is F3; anything else is the report.
+            let first=self.param_or(params.clone(),0,1);
+            let second=self.param_or(params.clone(),
+                1,1);
+            if first==1 && second>=2 && second<=8 {
+                let has=self.stash(term_event_make(2,
+                    22,second-1));
+                return consumed*1000000+has;
+            }
+            let has=self.stash(TermEvent(6,6,0,
+                second-1,first-1,0,String()));
+            return consumed*1000000+has;
+        }
+        if final==126 {
+            return self.dispatch_csi_tilde(pos,
+                consumed,params.clone());
+        }
+        if final==117 {
+            return self.dispatch_csi_u(pos,consumed,
+                param_start,final_at,params.clone());
+        }
+        return self.unknown_event(pos,final_at+1);
+    }
+    private function dispatch_csi_tilde(pos:long long,
+            consumed:long long,
+            params:Vector<long long>):long long {
+        let code=self.param_or(params.clone(),0,0);
+        let mods=self.mods_of(params.clone(),1);
+        if code==200 {
+            self.in_paste=true;
+            self.paste_text.clear();
+            return consumed*1000000;
+        }
+        if code==27 {
+            // modifyOtherKeys: CSI 27;mods;cp ~
+            let cp=self.param_or(params.clone(),2,0);
+            let has=self.stash(term_event_make(1,cp,
+                mods));
+            return consumed*1000000+has;
+        }
+        let key_code:long long=0;
+        if code==1 || code==7 {key_code=7;}
+        if code==2 {key_code=6;}
+        if code==3 {key_code=5;}
+        if code==4 || code==8 {key_code=8;}
+        if code==5 {key_code=9;}
+        if code==6 {key_code=10;}
+        if code==11 {key_code=20;}
+        if code==12 {key_code=21;}
+        if code==13 {key_code=22;}
+        if code==14 {key_code=23;}
+        if code==15 {key_code=24;}
+        if code==17 {key_code=25;}
+        if code==18 {key_code=26;}
+        if code==19 {key_code=27;}
+        if code==20 {key_code=28;}
+        if code==21 {key_code=29;}
+        if code==23 {key_code=30;}
+        if code==24 {key_code=31;}
+        if key_code==0 {
+            return self.unknown_event(pos,
+                pos+consumed);
+        }
+        let has=self.stash(term_event_make(2,key_code,
+            mods));
+        return consumed*1000000+has;
+    }
+    private function dispatch_csi_u(pos:long long,
+            consumed:long long,param_start:long long,
+            final_at:long long,
+            params:Vector<long long>):long long {
+        let cp=self.param_or(params.clone(),0,0);
+        let mods=self.mods_of(params.clone(),1);
+        let event_type=self.csi_event_type(param_start,
+            final_at);
+        if event_type==3 {mods=mods+64;}
+        if event_type==2 {mods=mods+128;}
+        if cp==27 {
+            let has=self.stash(term_event_make(2,1,
+                mods));
+            return consumed*1000000+has;
+        }
+        if cp==13 {
+            let has=self.stash(term_event_make(2,2,
+                mods));
+            return consumed*1000000+has;
+        }
+        if cp==9 {
+            let has=self.stash(term_event_make(2,3,
+                mods));
+            return consumed*1000000+has;
+        }
+        if cp==127 {
+            let has=self.stash(term_event_make(2,4,
+                mods));
+            return consumed*1000000+has;
+        }
+        if cp>=57344 {
+            // Kitty functional-key PUA range: not
+            // mapped yet (labelled remainder), raw
+            // sequence preserved as unknown.
+            return self.unknown_event(pos,
+                pos+consumed);
+        }
+        let has=self.stash(term_event_make(1,cp,mods));
+        return consumed*1000000+has;
+    }
+}
+function term_mod_release():long long {return 64;}
+function term_mod_repeat():long long {return 128;}

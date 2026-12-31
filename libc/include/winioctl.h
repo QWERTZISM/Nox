@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT
+#ifndef _NIX_WINIOCTL_H
+#define _NIX_WINIOCTL_H
+#include <windows.h>
+#define FSCTL_GET_REPARSE_POINT 0x000900A8
+#define IO_REPARSE_TAG_SYMLINK 0xA000000C
+#define IO_REPARSE_TAG_MOUNT_POINT 0xA0000003
+#endif

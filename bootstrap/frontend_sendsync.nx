@@ -1,0 +1,663 @@
+// SPDX-License-Identifier: MIT
+// bootstrap/frontend_sendsync.nx -- frontend layer: Send/Sync
+// thread-safety proof (0.79). Marker traits are auto-derived
+// field-by-field for structs/classes/enums (Option/Result are the
+// payload-carrying records), from captures for inferred closure
+// environments, and from type arguments for generic records.
+// `T: Send` / `T: Sync` bounds, fiber/thread spawn, channel
+// send/receive and erasure into a `closure ... send` named type
+// are the checked boundaries. Positive impls are unsafe and
+// audited (--audit-send-sync, lint L011); negative impls restrict.
+// Interface: ss_check (offender text or ""), ss_require,
+// ss_boundary_check, ss_impl_decl, ss_audit_print,
+// ss_closure_flags_ok. Uses core+types; expr/program call into it.
+// Imports: none directly; frontend.nx imports layers in order.
+// Combined-source globals are shared across layers (diag.nx
+// model). Frontend-only: the C seed rejects impl/send syntax
+// (SEMANTICS S9), exactly like closures (0.77) and async (0.78).
+//
+// Classification, honestly: scalars, bool, float, enums and
+// callback (function-pointer) types are Send+Sync. Legacy
+// `string` is neither: it is an untracked raw view that may alias
+// a mutable buffer or arena, with no lifetime parameter; owned
+// `String` (Vector<unsigned char> field) derives Send+Sync.
+// Raw pointer bindings cannot be stored in a field or parameter
+// at all in this language; std/sync.nx RawPtr<T> wraps an address
+// explicitly and is !Send/!Sync. addr_of/string_addr results are
+// plain integers: sending one is unsafe-code responsibility.
+// A named erased closure type is Send/Sync only when declared
+// `closure [mut|once] [send] [sync] Name`; erasure then checks
+// the environment captures, because the erased value itself no
+// longer knows them. Unmarked named closures are neither.
+static let ss_impls:string="";
+static let ss_impl_count:long long=0;
+static let ss_audit:bool=false;
+
+// Display name for diagnostics: Base<Arg, Arg> for generic
+// records, the plain name otherwise.
+function ss_display(k:string):string {
+    if k=="s" {return "string";}
+    if !is_record(k) && !is_enum(k) && !is_cb(k) {
+        if digit(k[0]) || k=="?" {return "type parameter";}
+        if k=="v" {return "long long";}
+        if k=="c" {return "int";}
+        if k=="q" {return "unsigned long long";}
+        if k=="u" {return "unsigned int";}
+        if k=="h" {return "char";}
+        if k=="j" {return "unsigned char";}
+        if k=="l" {return "short";}
+        if k=="w" {return "unsigned short";}
+        if k=="f" {return "float";}
+        if k=="d" {return "double";}
+        return type_name(k);
+    }
+    let name=type_name(k);
+    let at=ss_find(name,"$g$");
+    if at<0 {return name;}
+    let base=substr(name,0,at);
+    let kinds=substr(name,at+3,len(name));
+    if contains_byte(kinds,'$') {return base;}
+    let out=concat(base,"<");
+    let i=0;let first=true;
+    while i<(long long)len(kinds) {
+        let tag=tag_at(kinds,i);i=tag_end(kinds,i);
+        if !first {out=concat(out,", ");}
+        first=false;
+        out=concat(out,ss_display(tag));
+    }
+    return concat(out,">");
+}
+function ss_find(text:string,needle:string):long long {
+    let n=(long long)len(text);let m=(long long)len(needle);
+    for i in range(0,n-m+1) {
+        if matches_n(text,i,i+m,needle,n) {return i;}
+    }
+    return -1;
+}
+function ss_base(name:string):string {
+    let at=ss_find(name,"$g$");
+    if at<0 {return name;}
+    return substr(name,0,at);
+}
+function ss_kinds(name:string):string {
+    let at=ss_find(name,"$g$");
+    if at<0 {return "";}
+    return substr(name,at+3,len(name));
+}
+// Registry entry fields, #-separated, entries newline-separated:
+// trait # polarity(+/-) # base # params(comma) #
+// bounds(per param comma, per bound &) # unsafe(0/1) # offset
+function ss_entry_field(entry:string,n:long long):string {
+    let i=0;let limit=(long long)len(entry);
+    for j in range(0,n) {
+        while i<limit && text_byte(entry,i,limit)!='#' {i=i+1;}
+        i=i+1;
+    }
+    let begin=i;
+    while i<limit && text_byte(entry,i,limit)!='#' {i=i+1;}
+    return text_part(entry,begin,i,limit);
+}
+function ss_impl_for(base:string,trait:string):string {
+    let rest=ss_impls;
+    while rest!="" {
+        let sep=split_at(rest,'\n');
+        let entry=substr(rest,0,sep);
+        if ss_entry_field(entry,0)==trait &&
+           ss_entry_field(entry,2)==base {return entry;}
+        if sep>=(long long)len(rest) {rest="";}
+        else {rest=substr(rest,sep+1,len(rest));}
+    }
+    return "";
+}
+// Check the type arguments of a concrete generic record against
+// the bounds recorded on a positive impl. Returns offender or "".
+function ss_impl_args(entry:string,name:string,trait:string,
+                      seen:string,depth:long long):string {
+    let params=ss_entry_field(entry,3);
+    let bounds=ss_entry_field(entry,4);
+    let kinds=ss_kinds(name);
+    if params=="" {
+        if kinds!="" {
+            return join("`",ss_base(name),
+                "<...>` is not covered by the impl for its base type; use a generic impl");
+        }
+        return "";
+    }
+    if kinds=="" || contains_byte(kinds,'$') {
+        return join("cannot prove ",trait,
+            " for a generic type without concrete type arguments");
+    }
+    let rest=bounds;let index=0;
+    while true {
+        let sep=split_at(rest,',');
+        let per=substr(rest,0,sep);
+        if index>=tag_count(kinds) {
+            return "impl type parameter count does not match the type";
+        }
+        let arg_tag=nth_tag(kinds,index);
+        let rules=per;
+        while rules!="" {
+            let cut=split_at(rules,'&');
+            let rule=substr(rules,0,cut);
+            if rule=="Send" || rule=="Sync" {
+                let inner=ss_check(arg_tag,rule,seen,depth+1);
+                if inner!="" {
+                    return concat(concat(concat("type argument `",
+                        ss_display(arg_tag)),concat("` does not satisfy the ",
+                        rule)),concat(" bound of the unsafe impl: ",inner));
+                }
+            }
+            if cut>=(long long)len(rules) {rules="";}
+            else {rules=substr(rules,cut+1,len(rules));}
+        }
+        index=index+1;
+        if sep>=(long long)len(rest) {break;}
+        rest=substr(rest,sep+1,len(rest));
+    }
+    if index!=tag_count(kinds) {
+        return "impl type parameter count does not match the type";
+    }
+    return "";
+}
+// Inferred closure environment: captures decide. A borrow capture
+// can never cross (Send); a shared borrow may be shared only if
+// the borrowed type is Sync; borrow_mut is neither. FnMut/FnOnce
+// values are not Sync (calling needs exclusive access), matching
+// Rust. Rec captures defer to the named type's own markers.
+function ss_closure_env(meta:string,trait:string,seen:string,
+                        depth:long long):string {
+    let mode=closure_field(meta,0);
+    if trait=="Sync" && mode!="f" {
+        return join("a ",closure_mode_name(mode),
+            " closure is not Sync (calling it requires exclusive access)");
+    }
+    let caps=closure_field(meta,5);
+    let rest=caps;
+    while rest!="" {
+        let sep=split_at(rest,';');
+        let entry=substr(rest,0,sep);
+        let first=split_at(entry,':');
+        let cap_name=substr(entry,0,first);
+        let tail=substr(entry,first+1,len(entry));
+        let second=split_at(tail,':');
+        let cap_mode=substr(tail,0,second);
+        let tag=substr(tail,second+1,len(tail));
+        if cap_mode=="borrow_mut" {
+            return join(join("capture `",cap_name,
+                "` (borrow_mut) is not "),trait,
+                " (exclusive borrow cannot cross or be shared)");
+        }
+        if cap_mode=="borrow" && trait=="Send" {
+            return join("capture `",cap_name,
+                "` (borrow) is not Send (borrowed captures cannot cross a thread/fiber boundary)");
+        }
+        let want=trait;
+        if cap_mode=="borrow" {want="Sync";}
+        let inner=ss_check(tag,want,seen,depth+1);
+        if inner!="" {
+            return join(join("capture `",cap_name,"`: "),inner,"");
+        }
+        if sep>=(long long)len(rest) {rest="";}
+        else {rest=substr(rest,sep+1,len(rest));}
+    }
+    return "";
+}
+// Core derivation. Returns "" when k satisfies trait, else a
+// diagnostic naming the offending field/capture/type argument.
+// seen is a |-list of record names on the current path; revisiting
+// one is coinductively accepted (recursive types through
+// Vector/Option), exactly like Rust auto-trait derivation.
+function ss_check(k:string,trait:string,seen:string,
+                  depth:long long):string {
+    if depth>64 {
+        return join("cannot prove ",trait," (type nesting too deep)");
+    }
+    if k=="" || k=="?" || digit(k[0]) {
+        return join("a type parameter is not known to be ",trait,
+            " (add a `T: Send` or `T: Sync` bound)");
+    }
+    if k=="s" {
+        return join("`string` is not ",trait,
+            " (legacy string is an untracked raw view; use owned String)");
+    }
+    if is_cb(k) || is_enum(k) {
+        let entry=ss_impl_for(type_name(k),trait);
+        if entry!="" && ss_entry_field(entry,1)=="-" {
+            return concat(concat(concat("`",type_name(k)),
+                concat("` is not ",trait)),
+                concat(concat(" (explicit !",trait),
+                concat(" impl for ",concat(type_name(k),")"))));
+        }
+        return "";
+    }
+    if !is_record(k) {return "";}
+    let name=type_name(k);
+    let base=ss_base(name);
+    let entry=ss_impl_for(base,trait);
+    if entry!="" {
+        if ss_entry_field(entry,1)=="-" {
+            return concat(concat(concat("`",ss_display(k)),
+                concat("` is not ",trait)),
+                concat(concat(" (explicit !",trait),
+                concat(" impl for ",concat(base,")"))));
+        }
+        return ss_impl_args(entry,name,trait,seen,depth);
+    }
+    let meta=closure_meta(name);
+    if meta!="" {
+        if closure_field(meta,1)=="e" {
+            return ss_closure_env(meta,trait,seen,depth);
+        }
+        let flags=closure_field(meta,7);
+        let marked=false;
+        if trait=="Send" && len(flags)>=1 && flags[0]=='1' {
+            marked=true;
+        }
+        if trait=="Sync" && len(flags)>=2 && flags[1]=='1' {
+            marked=true;
+        }
+        if marked {
+            if trait=="Sync" && closure_field(meta,0)!="f" {
+                return join("a ",closure_mode_name(closure_field(meta,0)),
+                    " closure is not Sync (calling it requires exclusive access)");
+            }
+            return "";
+        }
+        let marker="sync";if trait=="Send" {marker="send";}
+        return concat(concat(concat("`",name),
+            concat("` is not ",trait)),
+            concat(" (named closure type is not declared `closure ",
+            concat(marker,"`; its captures are erased)")));
+    }
+    if listed(seen,name) {return "";}
+    let inner_seen=join(seen,name,"|");
+    let fields=record_fields(name);
+    let i=0;
+    while i<(long long)len(fields) {
+        let tag=tag_at(fields,i);
+        let begin=tag_end(fields,i);
+        let end=begin;
+        while fields[end]!=',' {end=end+1;}
+        let field_name=substr(fields,begin,end);
+        let inner=ss_check(tag,trait,inner_seen,depth+1);
+        if inner!="" {
+            if field_name=="$storage" {
+                return join(join("element type of `",ss_display(k),
+                    "`: "),inner,"");
+            }
+            if field_name=="$base" {
+                return join(join("base class of `",ss_display(k),
+                    "`: "),inner,"");
+            }
+            return concat(concat(concat("field `",field_name),
+                concat("` of `",ss_display(k))),
+                concat("`: ",inner));
+        }
+        i=end+1;
+    }
+    return "";
+}
+function ss_require(k:string,trait:string,boundary:string):void {
+    if bad {return;}
+    let offender=ss_check(k,trait,"",0);
+    if offender!="" {
+        reject(concat(concat(concat(trait," boundary violated at "),
+            boundary),concat(": ",offender)));
+    }
+}
+// Erasure into a send/sync-marked named closure type checks the
+// environment captures here, at the one point they are still
+// known. Called from typed() in frontend_types.
+function ss_closure_flags_ok(from:string,to:string):bool {
+    let to_meta=closure_meta_of(to);
+    if to_meta=="" || closure_field(to_meta,1)!="n" {return true;}
+    let flags=closure_field(to_meta,7);
+    let want_send=len(flags)>=1 && flags[0]=='1';
+    let want_sync=len(flags)>=2 && flags[1]=='1';
+    if !want_send && !want_sync {return true;}
+    let from_meta=closure_meta_of(from);
+    if from_meta!="" && closure_field(from_meta,1)=="n" {
+        let have=closure_field(from_meta,7);
+        if want_send && !(len(have)>=1 && have[0]=='1') {
+            reject(join("closure type `",type_name(from),
+                "` is not declared send; it cannot become a send closure type"));
+            return false;
+        }
+        if want_sync && !(len(have)>=2 && have[1]=='1') {
+            reject(join("closure type `",type_name(from),
+                "` is not declared sync; it cannot become a sync closure type"));
+            return false;
+        }
+        return true;
+    }
+    if want_send {
+        let offender=ss_check(from,"Send","",0);
+        if offender!="" {
+            reject(join(join("closure captures are not Send for `",
+                type_name(to),"` (declared `closure send`): "),
+                offender,""));
+            return false;
+        }
+    }
+    if want_sync {
+        let offender=ss_check(from,"Sync","",0);
+        if offender!="" {
+            reject(join(join("closure captures are not Sync for `",
+                type_name(to),"` (declared `closure sync`): "),
+                offender,""));
+            return false;
+        }
+    }
+    return true;
+}
+// Checked call boundaries, keyed on the callee the frontend
+// already resolved. signature is result tag + argument tags.
+// std/sync.nx wrappers whose get() copies the payload out; the
+// copy-out guard in frontend_expr keys on this list.
+function ss_sync_wrapper(base:string):bool {
+    return listed("Mutex|RwLock|Rc|Arc|Cell|RefCell|Local|",base);
+}
+function ss_boundary_check(key:string,signature:string):void {
+    if bad {return;}
+    let at=ss_find(key,"$$");
+    let owner="";let method=key;
+    if at>=0 {
+        owner=substr(key,0,at);
+        method=substr(key,at+2,len(key));
+        let cut=split_at(method,'$');
+        method=substr(method,0,cut);
+    }
+    let result=tag_at(signature,0);
+    let arg0="";
+    if (long long)len(signature)>(long long)len(result) {
+        arg0=tag_at(signature,(long long)len(result));
+    }
+    let owner_base=ss_base(owner);
+    if listed("AsyncRuntime|AsyncScope|",owner_base) &&
+       listed("spawn|spawn_stack|spawn_result|spawn_result_stack|",
+              method) {
+        ss_require(arg0,"Send",
+            join("fiber spawn (",owner_base,concat(".",concat(method,")"))));
+        return;
+    }
+    if key=="async_main" {
+        ss_require(arg0,"Send","fiber spawn (async_main)");
+        return;
+    }
+    if listed("AsyncChannel|WebChannel|PyQueue|PyLifoQueue|",
+              owner_base) &&
+       listed("send|send_timeout|try_send|put|put_nowait|recv|recv_timeout|try_recv|get|get_nowait|",
+              method) {
+        let kinds=ss_kinds(owner);
+        if kinds!="" && !contains_byte(kinds,'$') {
+            ss_require(tag_at(kinds,0),"Send",
+                join("channel boundary (",owner_base,
+                    concat("<T>.",concat(method,")"))));
+        }
+        return;
+    }
+    if listed("parallel_run|threading_thread|web_spawn|",key) {
+        ss_require(arg0,"Send",
+            join("thread spawn (",key,")"));
+        return;
+    }
+    if listed("PyThread|WebTask|",owner_base) &&
+       method=="constructor" {
+        ss_require(arg0,"Send",
+            join("thread spawn (",owner_base," constructor)"));
+        return;
+    }
+}
+// ---- impl declarations ----
+// unsafe impl<T:Send> Send for Mutex<T>;
+// impl<T> !Send for Rc<T>;
+// Positive impls require unsafe; negative impls restrict and do
+// not. One impl per (type, trait); duplicates are rejected so the
+// audit list is the whole story.
+function ss_bounds_text(rules:string):string {
+    let out="";let rest=rules;
+    while rest!="" {
+        let sep=split_at(rest,'|');
+        let rule=substr(rest,0,sep);
+        if rule!="" {
+            if out!="" {out=concat(out,"&");}
+            out=concat(out,rule);
+        }
+        if sep>=(long long)len(rest) {rest="";}
+        else {rest=substr(rest,sep+1,len(rest));}
+    }
+    return out;
+}
+function ss_template_arity(base:string):long long {
+    let at=find(rec_bucket(base,""),base,false);
+    if at<0 {return -1;}
+    let meta=payload(rec_bucket(base,""),at);
+    let saved=mark;mark=0;
+    read_number(meta);
+    let count=read_number(meta);
+    mark=saved;
+    return count;
+}
+function type_name_taken(name:string):bool {
+    return builtin_bound(name) ||
+        find(ia_bucket(name,""),name,false)>=0 ||
+        find(et_bucket(name,""),name,false)>=0 ||
+        find(cy_bucket(name,""),name,false)>=0 ||
+        find(rec_bucket(name,""),name,false)>=0 ||
+        record_id(name)!="";
+}
+function validate_implements():void {
+    let contracts="";
+    while !bad {
+        let rule=identifier();
+        if listed(contracts,rule) {reject("duplicate implements clause");return;}
+        contracts=join(contracts,rule,"|");
+        if indexing {
+            let at=find(ia_bucket(rule,""),rule,false);
+            if at<0 || entry_marker(ia_bucket(rule,""),at)!='i' {
+                reject(concat("unknown method interface ",rule));return;
+            }
+        }
+        if !take(",") {break;}
+    }
+}
+function ss_impl_decl():void {
+    let at=start;
+    let is_unsafe=take("unsafe");
+    need("impl");
+    let params="";let bounds="";
+    if take("<") {
+        while !bad {
+            let param=identifier();
+            if params==param || starts_with(params,concat(param,",")) ||
+               ss_find(params,concat(",",concat(param,",")))>=0 ||
+               (len(params)>len(param) && substr(params,len(params)-len(param)-1,len(params))==concat(",",param)) {
+                reject("duplicate impl type parameter");return;
+            }
+            let rule="";
+            if take(":") {rule=ss_bounds_text(read_bounds());
+            let brest=rule;
+            while brest!="" {
+                let bsep=split_at(brest,'&');
+                let br=substr(brest,0,bsep);
+                if br!="Send" && br!="Sync" {
+                    reject(join("impl parameter bound `",br,
+                        "` is not enforced; only Send/Sync bounds are allowed on marker impls"));
+                    return;
+                }
+                if bsep>=(long long)len(brest) {brest="";}
+                else {brest=substr(brest,bsep+1,len(brest));}
+            }
+        }
+            if params!="" {params=concat(params,",");bounds=concat(bounds,",");}
+            params=concat(params,param);
+            bounds=concat(bounds,rule);
+            if !take(",") {break;}
+        }
+        need(">");
+    }
+    let polarity="+";
+    if take("!") {polarity="-";}
+    let trait=identifier();
+    if trait!="Send" && trait!="Sync" {
+        reject("only Send and Sync marker impls are supported");
+        return;
+    }
+    if polarity=="+" && !is_unsafe {
+        reject(join("positive ",trait,
+            " impl requires unsafe (the compiler cannot verify it); write `unsafe impl ...`"));
+        return;
+    }
+    need("for");
+    let base=identifier();
+    let args="";
+    if take("<") {
+        while !bad {
+            let arg_name=identifier();
+            while token!="" && token!="," && token!=">" &&
+                  alpha(token[0]) {
+                arg_name=join(arg_name," ",identifier());
+            }
+            if args!="" {args=concat(args,",");}
+            args=concat(args,arg_name);
+            if !take(",") {break;}
+        }
+        need(">");
+    }
+    need(";");
+    if bad || !indexing {return;}
+    if record_id(base)=="" && ss_template_arity(base)<0 &&
+       find(et_bucket(base,""),base,false)<0 &&
+       find(cy_bucket(base,""),base,false)<0 {
+        reject(join("impl target `",base,
+            "` is not a declared type (declare the type before its impl)"));
+        return;
+    }
+    let arity=ss_template_arity(base);
+    if arity>=0 {
+        let pcount=0;
+        if params!="" {
+            pcount=1;
+            for i in range(0,len(params)) {
+                if params[i]==',' {pcount=pcount+1;}
+            }
+        }
+        if pcount!=arity {
+            reject(join("impl for `",base,
+                "` must declare exactly its type parameters (arity mismatch)"));
+            return;
+        }
+        if args!=params {
+            reject(concat(concat("generic impl for `",base),
+                concat("` must name its type parameters in order, e.g. `impl<T> Send for ",
+                concat(base,"<T>`"))));
+            return;
+        }
+    }else {
+        if params!="" || args!="" {
+            reject(join("impl for non-generic type `",base,
+                "` takes no type parameters"));
+            return;
+        }
+    }
+    if ss_impl_for(base,trait)!="" {
+        reject(concat(concat(concat("duplicate ",trait),
+            " impl for `"),
+            concat(base,"` (one impl per type and trait)")));
+        return;
+    }
+    let entry=join(trait,"#",polarity);
+    entry=join(entry,"#",base);
+    entry=join(entry,"#",params);
+    entry=join(entry,"#",bounds);
+    let unsafe_flag="0";if is_unsafe {unsafe_flag="1";}
+    entry=join(entry,"#",unsafe_flag);
+    entry=join(entry,"#",number(at));
+    if ss_impls!="" {ss_impls=concat(ss_impls,"\n");}
+    ss_impls=concat(ss_impls,entry);
+    ss_impl_count=ss_impl_count+1;
+}
+function ss_file_at(offset:long long):string {
+    let file=origin;let mark_saved=mark;mark=0;
+    let spans_len=(long long)len(spans);
+    while mark<spans_len {
+        let at=read_number_n(spans,spans_len);
+        if at>offset {break;}
+        read_number_n(spans,spans_len);
+        read_number_n(spans,spans_len);
+        let n=read_number_n(spans,spans_len);
+        file=text_part(spans,mark,mark+n,spans_len);
+        mark=mark+n;
+    }
+    mark=mark_saved;
+    return file;
+}
+function ss_audit_print():void {
+    print(join("send-sync audit: ",number(ss_impl_count),
+        " impl(s)"));
+    let rest=ss_impls;
+    while rest!="" {
+        let sep=split_at(rest,'\n');
+        let entry=substr(rest,0,sep);
+        let trait=ss_entry_field(entry,0);
+        let polarity=ss_entry_field(entry,1);
+        let base=ss_entry_field(entry,2);
+        let params=ss_entry_field(entry,3);
+        let bounds=ss_entry_field(entry,4);
+        let line_text="impl";
+        if ss_entry_field(entry,5)=="1" {
+            line_text="unsafe impl";
+        }
+        if params!="" {
+            line_text=concat(line_text,"<");
+            let names=params;let rules=bounds;let first=true;
+            while names!="" {
+                let cut=split_at(names,',');
+                let name=substr(names,0,cut);
+                let cut2=split_at(rules,',');
+                let rule=substr(rules,0,cut2);
+                if !first {line_text=concat(line_text,", ");}
+                first=false;
+                line_text=concat(line_text,name);
+                if rule!="" {
+                    line_text=join(line_text,":",
+                        ss_bounds_pretty(rule));
+                }
+                if cut>=(long long)len(names) {names="";rules="";}
+                else {
+                    names=substr(names,cut+1,len(names));
+                    rules=substr(rules,cut2+1,len(rules));
+                }
+            }
+            line_text=concat(line_text,">");
+        }
+        line_text=concat(line_text," ");
+        if polarity=="-" {line_text=concat(line_text,"!");}
+        line_text=join(line_text,trait," for ");
+        line_text=concat(line_text,base);
+        if params!="" {
+            line_text=join(line_text,"<",concat(params,">"));
+        }
+        line_text=concat(line_text,";");
+        let offset=0;
+        let text=ss_entry_field(entry,6);
+        for i in range(0,len(text)) {
+            offset=offset*10+((long long)text[i]-'0');
+        }
+        print(join("  ",line_text,
+            join(" (",ss_file_at(offset),")")));
+        if sep>=(long long)len(rest) {rest="";}
+        else {rest=substr(rest,sep+1,len(rest));}
+    }
+}
+function ss_bounds_pretty(rule:string):string {
+    let out="";let rest=rule;
+    while rest!="" {
+        let sep=split_at(rest,'&');
+        if out!="" {out=concat(out," & ");}
+        out=concat(out,substr(rest,0,sep));
+        if sep>=(long long)len(rest) {rest="";}
+        else {rest=substr(rest,sep+1,len(rest));}
+    }
+    return out;
+}

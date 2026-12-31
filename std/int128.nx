@@ -1,0 +1,826 @@
+// SPDX-License-Identifier: MIT
+// 128-bit integer library types (item 15 group D): U128 and
+// I128 as plain structs of two unsigned 64-bit limbs (hi, lo).
+// These are library types, NOT language primitives: there is
+// no i128/u128 type, literal, or operator in Nox, values do
+// not participate in ordinary arithmetic syntax, and the
+// primitives matrix row stays partial for that reason.
+//
+// Checked contract, consistent with scalar checked semantics
+// (overflow never wraps silently):
+//   *_checked operations return Result<_,int> and report
+//     err 1  overflow (including I128_MIN / -1, negating or
+//            taking abs of I128_MIN, a left shift that would
+//            discard a set bit, a narrowing cast out of range)
+//     err 2  division or remainder by zero
+//     err 3  invalid argument (shift count outside [0,127],
+//            negative exponent)
+//     err 4  parse error (empty, bad digit, sign where the
+//            type has none, stray characters; no whitespace
+//            or underscores are accepted)
+//     err 5  parse overflow (well-formed but out of range)
+//   wrapping_* operations are the explicit opt-in to modulo
+//   2^128 arithmetic, mirroring wrapping_add and friends for
+//   scalar types. wrapping_shl/shr mask the shift count to
+//   [0,127] (count & 127), labelled here because scalar
+//   wrapping shifts are the only precedent and they take the
+//   count modulo the width.
+// Division truncates toward zero and the remainder takes the
+// dividend's sign, like scalar Nox/C division. Right shift of
+// I128 is arithmetic (sign-extending); of U128, logical.
+// Left shift *_checked also rejects discarding set bits
+// (err 1); right shifts discard bits normally, only the count
+// is checked there.
+//
+// Implementation notes: multiplication is built from 32-bit
+// limb products so no intermediate exceeds 64 bits; general
+// division is binary long division (128 steps, constant time
+// in the operand values but not constant-time against cache
+// or branch observation -- do not use for secrets). String
+// conversion divides by 10^9 chunks. Differential evidence:
+// tests/item15_rows.py against Python big integers, edges
+// included.
+import "outcome.nx";import "string.nx";
+
+struct U128 { hi:unsigned long long; lo:unsigned long long; }
+struct I128 { hi:unsigned long long; lo:unsigned long long; }
+
+// ---- constructors and constants ----
+function u128_zero():U128 {return U128(0,0);}
+function u128_one():U128 {return U128(0,1);}
+function u128_max():U128 {
+    return U128(18446744073709551615,18446744073709551615);
+}
+function i128_zero():I128 {return I128(0,0);}
+function i128_one():I128 {return I128(0,1);}
+function i128_max():I128 {
+    return I128(9223372036854775807,18446744073709551615);
+}
+function i128_min():I128 {
+    return I128(9223372036854775808,0);
+}
+function u128_from_u64(v:unsigned long long):U128 {
+    return U128(0,v);
+}
+function u128_from_parts(hi:unsigned long long,
+        lo:unsigned long long):U128 {return U128(hi,lo);}
+function i128_from_parts(hi:unsigned long long,
+        lo:unsigned long long):I128 {return I128(hi,lo);}
+// Sign-extending widening from i64.
+function i128_from_i64(v:long long):I128 {
+    if v>=0 {return I128(0,(unsigned long long)v);}
+    // lo = 2^64+v = (2^64-1) - (-(v+1)).
+    return I128(18446744073709551615,
+        18446744073709551615-(unsigned long long)(-(v+1)));
+}
+// Reinterpretation between the two types (same limbs).
+function i128_to_u128_bits(v:I128):U128 {return U128(v.hi,v.lo);}
+function u128_to_i128_bits(v:U128):I128 {return I128(v.hi,v.lo);}
+
+function u128_is_zero(a:U128):bool {return a.hi==0 && a.lo==0;}
+function i128_is_zero(a:I128):bool {return a.hi==0 && a.lo==0;}
+function i128_is_negative(a:I128):bool {
+    return a.hi>=9223372036854775808;
+}
+function u128_eq(a:U128,b:U128):bool {
+    return a.hi==b.hi && a.lo==b.lo;
+}
+function i128_eq(a:I128,b:I128):bool {
+    return a.hi==b.hi && a.lo==b.lo;
+}
+// -1, 0, 1.
+function u128_cmp(a:U128,b:U128):long long {
+    if a.hi!=b.hi {
+        if a.hi<b.hi {return -1;}
+        return 1;
+    }
+    if a.lo!=b.lo {
+        if a.lo<b.lo {return -1;}
+        return 1;
+    }
+    return 0;
+}
+function i128_cmp(a:I128,b:I128):long long {
+    let an=i128_is_negative(a);
+    let bn=i128_is_negative(b);
+    if an!=bn {
+        if an {return -1;}
+        return 1;
+    }
+    return u128_cmp(U128(a.hi,a.lo),U128(b.hi,b.lo));
+}
+
+// ---- narrowing casts (checked) ----
+function u128_to_u64_checked(a:U128)
+        :Result<unsigned long long,int> {
+    if a.hi!=0 {
+        return Result<unsigned long long,int>.err(1);
+    }
+    return Result<unsigned long long,int>.ok(a.lo);
+}
+function u128_to_i64_checked(a:U128):Result<long long,int> {
+    if a.hi!=0 || a.lo>9223372036854775807 {
+        return Result<long long,int>.err(1);
+    }
+    return Result<long long,int>.ok((long long)a.lo);
+}
+function i128_to_i64_checked(a:I128):Result<long long,int> {
+    if !i128_is_negative(a) {
+        if a.hi!=0 || a.lo>9223372036854775807 {
+            return Result<long long,int>.err(1);
+        }
+        return Result<long long,int>.ok((long long)a.lo);
+    }
+    if a.hi!=18446744073709551615
+            || a.lo<9223372036854775808 {
+        return Result<long long,int>.err(1);
+    }
+    if a.lo==9223372036854775808 {
+        return Result<long long,int>.ok(-9223372036854775807-1);
+    }
+    // Magnitude is 2^64-lo, in [1,2^63).
+    let mag=18446744073709551615-a.lo+1;
+    return Result<long long,int>.ok(-(long long)mag);
+}
+function i128_to_u64_checked(a:I128)
+        :Result<unsigned long long,int> {
+    if i128_is_negative(a) || a.hi!=0 {
+        return Result<unsigned long long,int>.err(1);
+    }
+    return Result<unsigned long long,int>.ok(a.lo);
+}
+// Widening/narrowing between U128 and I128 by value.
+function u128_to_i128_checked(a:U128):Result<I128,int> {
+    if a.hi>=9223372036854775808 {
+        return Result<I128,int>.err(1);
+    }
+    return Result<I128,int>.ok(I128(a.hi,a.lo));
+}
+function i128_to_u128_checked(a:I128):Result<U128,int> {
+    if i128_is_negative(a) {
+        return Result<U128,int>.err(1);
+    }
+    return Result<U128,int>.ok(U128(a.hi,a.lo));
+}
+
+// ---- bitwise ----
+function u128_and(a:U128,b:U128):U128 {
+    return U128(a.hi & b.hi,a.lo & b.lo);
+}
+function u128_or(a:U128,b:U128):U128 {
+    return U128(a.hi | b.hi,a.lo | b.lo);
+}
+function u128_xor(a:U128,b:U128):U128 {
+    return U128(a.hi ^ b.hi,a.lo ^ b.lo);
+}
+function u128_not(a:U128):U128 {return U128(~a.hi,~a.lo);}
+function i128_and(a:I128,b:I128):I128 {
+    return I128(a.hi & b.hi,a.lo & b.lo);
+}
+function i128_or(a:I128,b:I128):I128 {
+    return I128(a.hi | b.hi,a.lo | b.lo);
+}
+function i128_xor(a:I128,b:I128):I128 {
+    return I128(a.hi ^ b.hi,a.lo ^ b.lo);
+}
+function i128_not(a:I128):I128 {return I128(~a.hi,~a.lo);}
+
+function int128i_popcount64(v:unsigned long long):long long {
+    let x=v;
+    let n:long long=0;
+    while x!=0 {x=x & (x-1);n=n+1;}
+    return n;
+}
+function u128_popcount(a:U128):long long {
+    return int128i_popcount64(a.hi)+int128i_popcount64(a.lo);
+}
+function i128_popcount(a:I128):long long {
+    return int128i_popcount64(a.hi)+int128i_popcount64(a.lo);
+}
+function u128_leading_zeros(a:U128):long long {
+    if a.hi!=0 {
+        let n:long long=0;
+        let x=a.hi;
+        while x<9223372036854775808 {x=x<<1;n=n+1;}
+        return n;
+    }
+    if a.lo!=0 {
+        let n:long long=64;
+        let x=a.lo;
+        while x<9223372036854775808 {x=x<<1;n=n+1;}
+        return n;
+    }
+    return 128;
+}
+function u128_trailing_zeros(a:U128):long long {
+    if a.lo!=0 {
+        let n:long long=0;
+        let x=a.lo;
+        while (x & 1)==0 {x=x>>1;n=n+1;}
+        return n;
+    }
+    if a.hi!=0 {
+        let n:long long=64;
+        let x=a.hi;
+        while (x & 1)==0 {x=x>>1;n=n+1;}
+        return n;
+    }
+    return 128;
+}
+
+// ---- wrapping arithmetic (explicit modulo 2^128) ----
+function u128_wrapping_add(a:U128,b:U128):U128 {
+    let lo=wrapping_add(a.lo,b.lo);
+    let carry:unsigned long long=0;
+    if lo<a.lo {carry=1;}
+    return U128(wrapping_add(wrapping_add(a.hi,b.hi),carry),lo);
+}
+function u128_wrapping_sub(a:U128,b:U128):U128 {
+    let lo=wrapping_sub(a.lo,b.lo);
+    let borrow_bit:unsigned long long=0;
+    if a.lo<b.lo {borrow_bit=1;}
+    return U128(wrapping_sub(wrapping_sub(a.hi,b.hi),borrow_bit),lo);
+}
+function u128_wrapping_neg(a:U128):U128 {
+    return u128_wrapping_sub(u128_zero(),a);
+}
+function i128_wrapping_add(a:I128,b:I128):I128 {
+    let r=u128_wrapping_add(U128(a.hi,a.lo),U128(b.hi,b.lo));
+    return I128(r.hi,r.lo);
+}
+function i128_wrapping_sub(a:I128,b:I128):I128 {
+    let r=u128_wrapping_sub(U128(a.hi,a.lo),U128(b.hi,b.lo));
+    return I128(r.hi,r.lo);
+}
+function i128_wrapping_neg(a:I128):I128 {
+    let r=u128_wrapping_neg(U128(a.hi,a.lo));
+    return I128(r.hi,r.lo);
+}
+
+// 64x64 -> 128 product from 32-bit halves; every partial
+// product fits in 64 bits and the cross-term sums are bounded
+// well below 2^64, so checked scalar arithmetic never traps.
+function int128i_mul64(a:unsigned long long,
+        b:unsigned long long):U128 {
+    let al=a & 4294967295;
+    let ah=a>>32;
+    let bl=b & 4294967295;
+    let bh=b>>32;
+    let ll=al*bl;
+    let lh=al*bh;
+    let hl=ah*bl;
+    let hh=ah*bh;
+    let cross=(ll>>32)+(lh & 4294967295)+(hl & 4294967295);
+    let hi=hh+(lh>>32)+(hl>>32)+(cross>>32);
+    let lo=(ll & 4294967295) | (cross<<32);
+    return U128(hi,lo);
+}
+// True when the full product needs more than 128 bits.
+function int128i_mul_overflows(a:U128,b:U128):bool {
+    if a.hi!=0 && b.hi!=0 {return true;}
+    let cross_hi:unsigned long long=0;
+    if a.hi!=0 {
+        // a.hi * b.lo must fit above the low product's hi.
+        if b.lo!=0 && a.hi>18446744073709551615/b.lo {
+            return true;
+        }
+        cross_hi=a.hi*b.lo;
+    }
+    if b.hi!=0 {
+        if a.lo!=0 && b.hi>18446744073709551615/a.lo {
+            return true;
+        }
+        let term=b.hi*a.lo;
+        if term>18446744073709551615-cross_hi {return true;}
+        cross_hi=cross_hi+term;
+    }
+    let low=int128i_mul64(a.lo,b.lo);
+    return cross_hi>18446744073709551615-low.hi;
+}
+function u128_wrapping_mul(a:U128,b:U128):U128 {
+    let low=int128i_mul64(a.lo,b.lo);
+    let hi=wrapping_add(low.hi,
+        wrapping_add(wrapping_mul(a.hi,b.lo),
+            wrapping_mul(a.lo,b.hi)));
+    return U128(hi,low.lo);
+}
+function i128_wrapping_mul(a:I128,b:I128):I128 {
+    let r=u128_wrapping_mul(U128(a.hi,a.lo),U128(b.hi,b.lo));
+    return I128(r.hi,r.lo);
+}
+
+// ---- checked arithmetic ----
+function u128_add_checked(a:U128,b:U128):Result<U128,int> {
+    let lo=wrapping_add(a.lo,b.lo);
+    let carry:unsigned long long=0;
+    if lo<a.lo {carry=1;}
+    if a.hi>18446744073709551615-b.hi-carry {
+        return Result<U128,int>.err(1);
+    }
+    return Result<U128,int>.ok(U128(a.hi+b.hi+carry,lo));
+}
+function u128_sub_checked(a:U128,b:U128):Result<U128,int> {
+    if u128_cmp(a,b)<0 {return Result<U128,int>.err(1);}
+    return Result<U128,int>.ok(u128_wrapping_sub(a,b));
+}
+function u128_mul_checked(a:U128,b:U128):Result<U128,int> {
+    if int128i_mul_overflows(a,b) {
+        return Result<U128,int>.err(1);
+    }
+    return Result<U128,int>.ok(u128_wrapping_mul(a,b));
+}
+function u128_neg_checked(a:U128):Result<U128,int> {
+    if !u128_is_zero(a) {return Result<U128,int>.err(1);}
+    return Result<U128,int>.ok(a);
+}
+function i128_add_checked(a:I128,b:I128):Result<I128,int> {
+    let r=i128_wrapping_add(a,b);
+    if i128_is_negative(a)==i128_is_negative(b)
+            && i128_is_negative(r)!=i128_is_negative(a) {
+        return Result<I128,int>.err(1);
+    }
+    return Result<I128,int>.ok(r);
+}
+function i128_sub_checked(a:I128,b:I128):Result<I128,int> {
+    let r=i128_wrapping_sub(a,b);
+    if i128_is_negative(a)!=i128_is_negative(b)
+            && i128_is_negative(r)!=i128_is_negative(a) {
+        return Result<I128,int>.err(1);
+    }
+    return Result<I128,int>.ok(r);
+}
+function int128i_magnitude(a:I128):U128 {
+    if !i128_is_negative(a) {return U128(a.hi,a.lo);}
+    return u128_wrapping_neg(U128(a.hi,a.lo));
+}
+function i128_mul_checked(a:I128,b:I128):Result<I128,int> {
+    let ma=int128i_magnitude(a);
+    let mb=int128i_magnitude(b);
+    if int128i_mul_overflows(ma,mb) {
+        return Result<I128,int>.err(1);
+    }
+    let mag=u128_wrapping_mul(ma,mb);
+    let negative=i128_is_negative(a)!=i128_is_negative(b);
+    let limit=U128(9223372036854775807,18446744073709551615);
+    if negative {limit=U128(9223372036854775808,0);}
+    if u128_cmp(mag,limit)>0 {
+        return Result<I128,int>.err(1);
+    }
+    if negative {
+        let r=u128_wrapping_neg(mag);
+        return Result<I128,int>.ok(I128(r.hi,r.lo));
+    }
+    return Result<I128,int>.ok(I128(mag.hi,mag.lo));
+}
+function i128_neg_checked(a:I128):Result<I128,int> {
+    if i128_eq(a,i128_min()) {
+        return Result<I128,int>.err(1);
+    }
+    return Result<I128,int>.ok(i128_wrapping_neg(a));
+}
+function i128_abs_checked(a:I128):Result<I128,int> {
+    if i128_eq(a,i128_min()) {
+        return Result<I128,int>.err(1);
+    }
+    if i128_is_negative(a) {
+        return Result<I128,int>.ok(i128_wrapping_neg(a));
+    }
+    return Result<I128,int>.ok(a);
+}
+
+// ---- shifts ----
+function int128i_shl_bits(a:U128,n:long long):U128 {
+    // Caller guarantees 0<=n<=127.
+    if n==0 {return a;}
+    if n<64 {
+        return U128((a.hi<<(unsigned long long)n)
+                | (a.lo>>(unsigned long long)(64-n)),
+            a.lo<<(unsigned long long)n);
+    }
+    if n==64 {return U128(a.lo,0);}
+    return U128(a.lo<<(unsigned long long)(n-64),0);
+}
+function int128i_shr_bits(a:U128,n:long long):U128 {
+    if n==0 {return a;}
+    if n<64 {
+        return U128(a.hi>>(unsigned long long)n,
+            (a.lo>>(unsigned long long)n)
+                | (a.hi<<(unsigned long long)(64-n)));
+    }
+    if n==64 {return U128(0,a.hi);}
+    return U128(0,a.hi>>(unsigned long long)(n-64));
+}
+function u128_shl_checked(a:U128,n:long long)
+        :Result<U128,int> {
+    if n<0 || n>127 {return Result<U128,int>.err(3);}
+    // Discarding a set bit is overflow (err 1), so the
+    // operand must have at least n leading zeros.
+    if u128_leading_zeros(a)<n {
+        return Result<U128,int>.err(1);
+    }
+    return Result<U128,int>.ok(int128i_shl_bits(a,n));
+}
+function u128_shr_checked(a:U128,n:long long)
+        :Result<U128,int> {
+    if n<0 || n>127 {return Result<U128,int>.err(3);}
+    return Result<U128,int>.ok(int128i_shr_bits(a,n));
+}
+function u128_wrapping_shl(a:U128,n:long long):U128 {
+    return int128i_shl_bits(a,n & 127);
+}
+function u128_wrapping_shr(a:U128,n:long long):U128 {
+    return int128i_shr_bits(a,n & 127);
+}
+function i128_shl_checked(a:I128,n:long long)
+        :Result<I128,int> {
+    if n<0 || n>127 {return Result<I128,int>.err(3);}
+    // Shift the magnitude and compare against the sign's
+    // limit: this accepts -1<<127 == I128_MIN and rejects
+    // both discarded bits and sign flips.
+    let mag=int128i_magnitude(a);
+    if u128_leading_zeros(mag)<n {
+        return Result<I128,int>.err(1);
+    }
+    let shifted=int128i_shl_bits(mag,n);
+    let limit=U128(9223372036854775807,18446744073709551615);
+    if i128_is_negative(a) {
+        limit=U128(9223372036854775808,0);
+    }
+    if u128_cmp(shifted,limit)>0 {
+        return Result<I128,int>.err(1);
+    }
+    if i128_is_negative(a) {
+        let r=u128_wrapping_neg(shifted);
+        return Result<I128,int>.ok(I128(r.hi,r.lo));
+    }
+    return Result<I128,int>.ok(I128(shifted.hi,shifted.lo));
+}
+function i128_shr_checked(a:I128,n:long long)
+        :Result<I128,int> {
+    // Arithmetic shift: sign-extending.
+    if n<0 || n>127 {return Result<I128,int>.err(3);}
+    let r=int128i_shr_bits(U128(a.hi,a.lo),n);
+    if i128_is_negative(a) && n>0 {
+        let fill=int128i_shl_bits(u128_max(),128-n);
+        r=u128_or(r,fill);
+    }
+    return Result<I128,int>.ok(I128(r.hi,r.lo));
+}
+function i128_wrapping_shl(a:I128,n:long long):I128 {
+    let r=int128i_shl_bits(U128(a.hi,a.lo),n & 127);
+    return I128(r.hi,r.lo);
+}
+function i128_wrapping_shr(a:I128,n:long long):I128 {
+    let checked=i128_shr_checked(a,n & 127);
+    return checked.unwrap();
+}
+
+// ---- division ----
+// Binary long division; divisor must be nonzero.
+struct Int128DivMod { q:U128; r:U128; }
+function int128i_divmod(a:U128,b:U128):Int128DivMod {
+    let q=u128_zero();
+    let r=u128_zero();
+    let i:long long=127;
+    while i>=0 {
+        r=int128i_shl_bits(r,1);
+        let bit:unsigned long long=0;
+        if i>=64 {
+            bit=(a.hi>>(unsigned long long)(i-64)) & 1;
+        }else {
+            bit=(a.lo>>(unsigned long long)i) & 1;
+        }
+        r.lo=r.lo | bit;
+        if u128_cmp(r,b)>=0 {
+            r=u128_wrapping_sub(r,b);
+            if i>=64 {
+                q.hi=q.hi | ((unsigned long long)1
+                    <<(unsigned long long)(i-64));
+            }else {
+                q.lo=q.lo | ((unsigned long long)1
+                    <<(unsigned long long)i);
+            }
+        }
+        i=i-1;
+    }
+    return Int128DivMod(q,r);
+}
+function u128_div_checked(a:U128,b:U128):Result<U128,int> {
+    if u128_is_zero(b) {return Result<U128,int>.err(2);}
+    let dm=int128i_divmod(a,b);
+    return Result<U128,int>.ok(dm.q);
+}
+function u128_rem_checked(a:U128,b:U128):Result<U128,int> {
+    if u128_is_zero(b) {return Result<U128,int>.err(2);}
+    let dm=int128i_divmod(a,b);
+    return Result<U128,int>.ok(dm.r);
+}
+function i128_div_checked(a:I128,b:I128):Result<I128,int> {
+    if i128_is_zero(b) {return Result<I128,int>.err(2);}
+    if i128_eq(a,i128_min()) && i128_eq(b,i128_from_i64(-1)) {
+        return Result<I128,int>.err(1);
+    }
+    let dm=int128i_divmod(int128i_magnitude(a),
+        int128i_magnitude(b));
+    if i128_is_negative(a)!=i128_is_negative(b) {
+        let r=u128_wrapping_neg(dm.q);
+        return Result<I128,int>.ok(I128(r.hi,r.lo));
+    }
+    return Result<I128,int>.ok(I128(dm.q.hi,dm.q.lo));
+}
+function i128_rem_checked(a:I128,b:I128):Result<I128,int> {
+    if i128_is_zero(b) {return Result<I128,int>.err(2);}
+    // I128_MIN % -1 is 0 mathematically and does not overflow
+    // as a remainder; the magnitude path below yields that.
+    let dm=int128i_divmod(int128i_magnitude(a),
+        int128i_magnitude(b));
+    if i128_is_negative(a) {
+        let r=u128_wrapping_neg(dm.r);
+        return Result<I128,int>.ok(I128(r.hi,r.lo));
+    }
+    return Result<I128,int>.ok(I128(dm.r.hi,dm.r.lo));
+}
+function u128_gcd(a:U128,b:U128):U128 {
+    let x=a;
+    let y=b;
+    while !u128_is_zero(y) {
+        let dm=int128i_divmod(x,y);
+        let r=dm.r;
+        x=y;
+        y=r;
+    }
+    return x;
+}
+function u128_pow_checked(a:U128,exp:long long)
+        :Result<U128,int> {
+    if exp<0 {return Result<U128,int>.err(3);}
+    let result=u128_one();
+    let base=a;
+    let e=exp;
+    while e>0 {
+        if (e & 1)==1 {
+            let step=u128_mul_checked(result,base);
+            if step.is_err() {
+                return Result<U128,int>.err(1);
+            }
+            result=step.unwrap();
+        }
+        e=e>>1;
+        if e>0 {
+            let squared=u128_mul_checked(base,base);
+            if squared.is_err() {
+                return Result<U128,int>.err(1);
+            }
+            base=squared.unwrap();
+        }
+    }
+    return Result<U128,int>.ok(result);
+}
+function i128_pow_checked(a:I128,exp:long long)
+        :Result<I128,int> {
+    if exp<0 {return Result<I128,int>.err(3);}
+    let result=i128_one();
+    let base=a;
+    let e=exp;
+    while e>0 {
+        if (e & 1)==1 {
+            let step=i128_mul_checked(result,base);
+            if step.is_err() {
+                return Result<I128,int>.err(1);
+            }
+            result=step.unwrap();
+        }
+        e=e>>1;
+        if e>0 {
+            let squared=i128_mul_checked(base,base);
+            if squared.is_err() {
+                return Result<I128,int>.err(1);
+            }
+            base=squared.unwrap();
+        }
+    }
+    return Result<I128,int>.ok(result);
+}
+
+// ---- decimal and hex text ----
+// Divide by a small (<=10^9) divisor via 32-bit limbs;
+// returns quotient and writes the remainder through the
+// struct because there are no out-parameters.
+struct Int128SmallDiv { q:U128; r:unsigned long long; }
+function int128i_divmod_small(a:U128,d:unsigned long long)
+        :Int128SmallDiv {
+    let limbs:unsigned long long[4]=[a.hi>>32,
+        a.hi & 4294967295,a.lo>>32,a.lo & 4294967295];
+    let out:unsigned long long[4]=[0,0,0,0];
+    let rem:unsigned long long=0;
+    for i in range(0,4) {
+        let cur=(rem<<32) | limbs[i];
+        out[i]=cur/d;
+        rem=cur%d;
+    }
+    return Int128SmallDiv(U128((out[0]<<32) | out[1],
+        (out[2]<<32) | out[3]),rem);
+}
+function u128_to_string(a:U128):String {
+    if u128_is_zero(a) {return String.from("0");}
+    // Chunks of 9 digits, least significant first; 128 bits
+    // need at most 39 digits, i.e. 5 chunks.
+    let chunks:unsigned long long[5]=[0,0,0,0,0];
+    let count:long long=0;
+    let value=a;
+    while !u128_is_zero(value) {
+        let step=int128i_divmod_small(value,1000000000);
+        chunks[count]=step.r;
+        count=count+1;
+        value=step.q;
+    }
+    let out=String();
+    out.append_u64(chunks[count-1]);
+    let i=count-2;
+    while i>=0 {
+        // Zero-pad each lower chunk to 9 digits.
+        let chunk=chunks[i];
+        let divisor:unsigned long long=100000000;
+        while divisor>0 {
+            out.append_byte((unsigned char)
+                (48+(long long)(chunk/divisor)));
+            chunk=chunk%divisor;
+            divisor=divisor/10;
+        }
+        i=i-1;
+    }
+    return move out;
+}
+function i128_to_string(a:I128):String {
+    if !i128_is_negative(a) {
+        return u128_to_string(U128(a.hi,a.lo));
+    }
+    let out=String.from("-");
+    let mag=u128_to_string(int128i_magnitude(a));
+    out.append_owned(move mag);
+    return move out;
+}
+function u128_to_hex_string(a:U128):String {
+    // Lowercase, no 0x prefix, no leading zeros ("0" for 0).
+    if u128_is_zero(a) {return String.from("0");}
+    let out=String();
+    let started=false;
+    let i:long long=31;
+    while i>=0 {
+        let nibble:unsigned long long=0;
+        if i>=16 {
+            nibble=(a.hi>>(unsigned long long)((i-16)*4)) & 15;
+        }else {
+            nibble=(a.lo>>(unsigned long long)(i*4)) & 15;
+        }
+        if nibble!=0 || started {
+            started=true;
+            if nibble<10 {
+                out.append_byte((unsigned char)
+                    (48+(long long)nibble));
+            }else {
+                out.append_byte((unsigned char)
+                    (87+(long long)nibble));
+            }
+        }
+        i=i-1;
+    }
+    return move out;
+}
+function i128_to_hex_string(a:I128):String {
+    // Sign-magnitude hex, like Python hex() for negatives.
+    if !i128_is_negative(a) {
+        return u128_to_hex_string(U128(a.hi,a.lo));
+    }
+    let out=String.from("-");
+    let mag=u128_to_hex_string(int128i_magnitude(a));
+    out.append_owned(move mag);
+    return move out;
+}
+// Strict decimal parse: optional '+' (and '-' for I128),
+// then one or more ASCII digits, nothing else.
+function int128i_parse_digits(text:string,start:long long,
+        limit:U128):Result<U128,int> {
+    let n=(long long)len(text);
+    if start>=n {return Result<U128,int>.err(4);}
+    let value=u128_zero();
+    let i=start;
+    while i<n {
+        let c=text[i];
+        if c<48 || c>57 {return Result<U128,int>.err(4);}
+        let digit=(unsigned long long)((long long)c-48);
+        // value = value*10+digit, checked against limit.
+        let step=int128i_divmod_small(limit,10);
+        if u128_cmp(value,step.q)>0 {
+            return Result<U128,int>.err(5);
+        }
+        if u128_cmp(value,step.q)==0 && digit>step.r {
+            return Result<U128,int>.err(5);
+        }
+        let scaled=u128_wrapping_mul(value,u128_from_u64(10));
+        value=u128_wrapping_add(scaled,u128_from_u64(digit));
+        i=i+1;
+    }
+    return Result<U128,int>.ok(value);
+}
+function u128_from_string(text:string):Result<U128,int> {
+    let start:long long=0;
+    if (long long)len(text)>0 && text[0]==43 {start=1;}
+    return int128i_parse_digits(text,start,u128_max());
+}
+function i128_from_string(text:string):Result<I128,int> {
+    let n=(long long)len(text);
+    let start:long long=0;
+    let negative=false;
+    if n>0 && text[0]==43 {start=1;}
+    if n>0 && text[0]==45 {start=1;negative=true;}
+    let limit=U128(9223372036854775807,18446744073709551615);
+    if negative {limit=U128(9223372036854775808,0);}
+    let parsed=int128i_parse_digits(text,start,limit);
+    if parsed.is_err() {
+        return Result<I128,int>.err(parsed.unwrap_err());
+    }
+    let mag=parsed.unwrap();
+    if negative {
+        let r=u128_wrapping_neg(mag);
+        return Result<I128,int>.ok(I128(r.hi,r.lo));
+    }
+    return Result<I128,int>.ok(I128(mag.hi,mag.lo));
+}
+// Strict hex parse: optional sign as above, optional 0x/0X
+// prefix, then one or more hex digits (either case).
+function int128i_parse_hex_digits(text:string,start:long long,
+        limit:U128):Result<U128,int> {
+    let n=(long long)len(text);
+    let i=start;
+    if i+1<n && text[i]==48
+            && (text[i+1]==120 || text[i+1]==88) {
+        i=i+2;
+    }
+    if i>=n {return Result<U128,int>.err(4);}
+    let value=u128_zero();
+    while i<n {
+        let c=text[i];
+        let digit:unsigned long long=0;
+        if c>=48 && c<=57 {
+            digit=(unsigned long long)((long long)c-48);
+        }else {
+            if c>=97 && c<=102 {
+                digit=(unsigned long long)((long long)c-87);
+            }else {
+                if c>=65 && c<=70 {
+                    digit=(unsigned long long)((long long)c-55);
+                }else {
+                    return Result<U128,int>.err(4);
+                }
+            }
+        }
+        // value = value*16+digit, checked against limit.
+        let shifted=int128i_shr_bits(limit,4);
+        if u128_cmp(value,shifted)>0 {
+            return Result<U128,int>.err(5);
+        }
+        if u128_cmp(value,shifted)==0 {
+            // Form the candidate and compare against the
+            // limit directly (it cannot wrap: value equals
+            // limit>>4 here, so value*16+digit <= limit+15
+            // and limit <= 2^128-1 with low nibble room
+            // checked by the compare).
+            let candidate=u128_wrapping_add(
+                int128i_shl_bits(value,4),u128_from_u64(digit));
+            if u128_cmp(candidate,limit)>0 {
+                return Result<U128,int>.err(5);
+            }
+            value=candidate;
+        }else {
+            value=u128_wrapping_add(
+                int128i_shl_bits(value,4),u128_from_u64(digit));
+        }
+        i=i+1;
+    }
+    return Result<U128,int>.ok(value);
+}
+function u128_from_hex_string(text:string):Result<U128,int> {
+    let start:long long=0;
+    if (long long)len(text)>0 && text[0]==43 {start=1;}
+    return int128i_parse_hex_digits(text,start,u128_max());
+}
+function i128_from_hex_string(text:string):Result<I128,int> {
+    let n=(long long)len(text);
+    let start:long long=0;
+    let negative=false;
+    if n>0 && text[0]==43 {start=1;}
+    if n>0 && text[0]==45 {start=1;negative=true;}
+    let limit=U128(9223372036854775807,18446744073709551615);
+    if negative {limit=U128(9223372036854775808,0);}
+    let parsed=int128i_parse_hex_digits(text,start,limit);
+    if parsed.is_err() {
+        return Result<I128,int>.err(parsed.unwrap_err());
+    }
+    let mag=parsed.unwrap();
+    if negative {
+        let r=u128_wrapping_neg(mag);
+        return Result<I128,int>.ok(I128(r.hi,r.lo));
+    }
+    return Result<I128,int>.ok(I128(mag.hi,mag.lo));
+}

@@ -1,0 +1,1106 @@
+// SPDX-License-Identifier: MIT
+// Go encoding/gob + encoding/binary parity (0.94).
+//
+// Gob: wire-compatible subset. Encoder/Decoder speak the
+// real gob format (length-prefixed messages, type
+// descriptions with ids from 65, delta-encoded struct
+// fields, zero fields omitted, gob unsigned/signed varints,
+// byte-reversed float acc) for bool/int/uint64/float64/
+// string/[]byte, slices, maps (string keys in the builder
+// API; int/uint/bool keys decode to their text form and
+// encode back from it), and named structs of those, nested.
+// Bytes produced here decode with Go's gob.Decoder and
+// vice versa for that subset (golden vectors in
+// tests/encoding.py, live Go cross-check when obtainable).
+// Divergences, labelled: no pointers/interfaces/complex/
+// channels/functions, no GobEncoder/BinaryMarshaler/Text-
+// Marshaler custom types, map iteration is sorted by key
+// (Go randomizes; output still decodes identically), empty
+// slice/map struct fields are omitted like nil ones, and
+// struct identity is name+field list (no package path).
+// Errors: 3101 invalid, 3102 unsupported type, 3103
+// truncated/overflow.
+//
+// Binary: Go encoding/binary fixed-width big/little endian
+// put/get, PutUvarint/PutVarint (LEB128, distinct from gob
+// varints) with overflow errors, and format-string packing
+// via std/nx/struct.nx.
+import "nx/struct.nx";
+
+// ---- encoding/binary ----
+class BinaryOrder {
+    public let big:bool;
+    public constructor(big:bool) {self.big=big;}
+    public const function put_u16(value:unsigned long long):String {
+        let out=PyBuilder();
+        out.append_u64_bytes(value,2,self.big);
+        return out.finish();
+    }
+    public const function put_u32(value:unsigned long long):String {
+        let out=PyBuilder();
+        out.append_u64_bytes(value,4,self.big);
+        return out.finish();
+    }
+    public const function put_u64(value:unsigned long long):String {
+        let out=PyBuilder();
+        out.append_u64_bytes(value,8,self.big);
+        return out.finish();
+    }
+    public const function put_i16(value:long long):String {
+        return self.put_u16(pyi_signed_to_u64(value));
+    }
+    public const function put_i32(value:long long):String {
+        return self.put_u32(pyi_signed_to_u64(value));
+    }
+    public const function put_i64(value:long long):String {
+        return self.put_u64(pyi_signed_to_u64(value));
+    }
+    public const function put_f32(value:double):String {
+        return self.put_u32(pyi_float_bits((float)value));
+    }
+    public const function put_f64(value:double):String {
+        return self.put_u64(pyi_double_bits(value));
+    }
+    public const function get_u16(data:String,pos:long long)
+            :Result<unsigned long long,int> {
+        return self.get_uint(data.clone(),pos,2);
+    }
+    public const function get_u32(data:String,pos:long long)
+            :Result<unsigned long long,int> {
+        return self.get_uint(data.clone(),pos,4);
+    }
+    public const function get_u64(data:String,pos:long long)
+            :Result<unsigned long long,int> {
+        return self.get_uint(data.clone(),pos,8);
+    }
+    private const function get_uint(data:String,pos:long long,
+                                    size:long long)
+            :Result<unsigned long long,int> {
+        if pos<0 || pos+size>data.length() {
+            return Result<unsigned long long,int>.err(3103);
+        }
+        return Result<unsigned long long,int>.ok(
+            pyi_read_int_bytes(data.clone(),pos,size,self.big));
+    }
+    public const function get_i16(data:String,pos:long long)
+            :Result<long long,int> {
+        let r=self.get_uint(data.clone(),pos,2);
+        if r.is_err() {return Result<long long,int>.err(3103);}
+        return Result<long long,int>.ok(
+            pyi_u64_to_signed(r.unwrap(),2,true));
+    }
+    public const function get_i32(data:String,pos:long long)
+            :Result<long long,int> {
+        let r=self.get_uint(data.clone(),pos,4);
+        if r.is_err() {return Result<long long,int>.err(3103);}
+        return Result<long long,int>.ok(
+            pyi_u64_to_signed(r.unwrap(),4,true));
+    }
+    public const function get_i64(data:String,pos:long long)
+            :Result<long long,int> {
+        let r=self.get_uint(data.clone(),pos,8);
+        if r.is_err() {return Result<long long,int>.err(3103);}
+        return Result<long long,int>.ok(
+            pyi_u64_to_signed(r.unwrap(),8,true));
+    }
+    public const function get_f32(data:String,pos:long long)
+            :Result<double,int> {
+        let r=self.get_uint(data.clone(),pos,4);
+        if r.is_err() {return Result<double,int>.err(3103);}
+        return Result<double,int>.ok(pyi_bits_float(r.unwrap()));
+    }
+    public const function get_f64(data:String,pos:long long)
+            :Result<double,int> {
+        let r=self.get_uint(data.clone(),pos,8);
+        if r.is_err() {return Result<double,int>.err(3103);}
+        return Result<double,int>.ok(pyi_bits_double(r.unwrap()));
+    }
+}
+function binary_big_endian():BinaryOrder {return BinaryOrder(true);}
+function binary_little_endian():BinaryOrder {
+    return BinaryOrder(false);
+}
+// Go binary.Size for the struct format subset.
+function binary_size(format:string):Result<long long,int> {
+    return struct_calcsize(format);
+}
+function binary_put_uvarint(value:unsigned long long):String {
+    let out=String();
+    let v=value;
+    while v>=128 {
+        out.append_byte((unsigned char)(v%128+128));
+        v=v/128;
+    }
+    out.append_byte((unsigned char)v);
+    return move out;
+}
+function binary_put_varint(value:long long):String {
+    let ux:unsigned long long=0;
+    if value>=0 {ux=(unsigned long long)(value)*2;}
+    else {
+        let mag=(unsigned long long)(-(value+1))+1;
+        ux=mag*2-1;
+    }
+    return binary_put_uvarint(ux);
+}
+class VarintRead {
+    public let uint_value:unsigned long long;
+    public let int_value:long long;
+    public let next_pos:long long;
+    public constructor() {
+        self.uint_value=0;
+        self.int_value=0;
+        self.next_pos=0;
+    }
+}
+function binary_get_uvarint(data:String,pos:long long)
+        :Result<VarintRead,int> {
+    let value:unsigned long long=0;
+    let shift:unsigned long long=0;
+    let i=pos;
+    while i<data.length() {
+        let b=data.byte_at(i);
+        i=i+1;
+        if shift==63 {
+            // Tenth byte may only contribute bit 63.
+            if b>1 {return Result<VarintRead,int>.err(3103);}
+            value=value+((unsigned long long)(b)<<shift);
+            let out=VarintRead();
+            out.uint_value=value;
+            out.next_pos=i;
+            return Result<VarintRead,int>.ok(move out);
+        }
+        value=value+(((unsigned long long)(b)%128)<<shift);
+        if b<128 {
+            let out=VarintRead();
+            out.uint_value=value;
+            out.next_pos=i;
+            return Result<VarintRead,int>.ok(move out);
+        }
+        shift=shift+7;
+        if shift>63 {return Result<VarintRead,int>.err(3103);}
+    }
+    return Result<VarintRead,int>.err(3103);
+}
+function binary_get_varint(data:String,pos:long long)
+        :Result<VarintRead,int> {
+    let r=binary_get_uvarint(data.clone(),pos);
+    if r.is_err() {return move r;}
+    let out=r.take();
+    let ux=out.uint_value;
+    if ux%2==0 {
+        if ux/2>9223372036854775807 {
+            out.int_value=pyi_u64_to_signed(ux/2,8,true);
+        }else {out.int_value=(long long)(ux/2);}
+    }else {
+        out.int_value=-(long long)(ux/2)-1;
+    }
+    return Result<VarintRead,int>.ok(move out);
+}
+
+// ---- gob value model ----
+// Children are stored as internal repr strings (the compiler
+// rejects self-referential generic fields, as in json.nx).
+// Repr: b0|b1, i<dec>;, u<dec>;, f<16hex>;, s<len>:<bytes>,
+// y<len>:<bytes>, a<hintlen>:<hint><n>;<items>,
+// m<khlen>:<khint><vhlen>:<vhint><n>;<klen>:<key><item>,
+// t<namelen>:<name><n>;<flen>:<field><item>.
+class GobValue {
+    // kind 0 bool 1 int 2 uint 3 float 4 string 5 bytes
+    // 6 slice 7 map 8 struct.
+    public let kind:long long;
+    public let bool_value:bool;
+    public let int_value:long long;
+    public let uint_value:unsigned long long;
+    public let double_value:double;
+    private let text:String;
+    private let name:String;
+    private let keys:Vector<String>;
+    private let items:Vector<String>;
+    private let hint1:String;
+    private let hint2:String;
+    public constructor(kind:long long) {
+        self.kind=kind;
+        self.bool_value=false;
+        self.int_value=0;
+        self.uint_value=0;
+        self.double_value=0.0;
+        self.text=String();
+        self.name=String();
+        self.keys=Vector<String>();
+        self.items=Vector<String>();
+        self.hint1=String();
+        self.hint2=String();
+    }
+    public const function as_string():String {
+        return self.text.clone();
+    }
+    public const function struct_name():String {
+        return self.name.clone();
+    }
+    public const function length():long long {
+        if self.kind==4 || self.kind==5 {
+            return self.text.length();
+        }
+        return self.items.length();
+    }
+    public function set_text(value:String):void {
+        self.text.clear();
+        self.text.append_owned(move value);
+    }
+    public function set_name(value:String):void {
+        self.name.clear();
+        self.name.append_owned(move value);
+    }
+    public function set_hints(first:String,second:String):void {
+        self.hint1.clear();
+        self.hint1.append_owned(move first);
+        self.hint2.clear();
+        self.hint2.append_owned(move second);
+    }
+    public const function hint_first():String {
+        return self.hint1.clone();
+    }
+    public const function hint_second():String {
+        return self.hint2.clone();
+    }
+    public function append(value:GobValue):void {
+        if self.hint1.length()==0 {
+            self.hint1.append_owned(value.repr());
+        }
+        self.items.push(value.repr());
+    }
+    public function put(key:string,value:GobValue):void {
+        if self.hint2.length()==0 {
+            self.hint2.append_owned(value.repr());
+        }
+        for i in range(0,self.keys.length()) {
+            let existing=self.key_clone_at(i);
+            if existing.equals_text(key) {
+                self.items.set(i,value.repr());
+                return;
+            }
+        }
+        self.keys.push(String.from(key));
+        self.items.push(value.repr());
+    }
+    public function field(name:string,value:GobValue):void {
+        for i in range(0,self.keys.length()) {
+            let existing=self.key_clone_at(i);
+            if existing.equals_text(name) {
+                self.items.set(i,value.repr());
+                return;
+            }
+        }
+        self.keys.push(String.from(name));
+        self.items.push(value.repr());
+    }
+    private function key_clone_at(i:long long):String {
+        let drained=Vector<String>();
+        while self.keys.length()>0 {
+            drained.push(self.keys.remove(0));
+        }
+        let copy=String();
+        let idx:long long=0;
+        while drained.length()>0 {
+            let item=drained.remove(0);
+            if idx==i {copy.append_owned(item.clone());}
+            self.keys.push(move item);
+            idx=idx+1;
+        }
+        return move copy;
+    }
+    private function item_clone_at(i:long long):String {
+        let drained=Vector<String>();
+        while self.items.length()>0 {
+            drained.push(self.items.remove(0));
+        }
+        let copy=String();
+        let idx:long long=0;
+        while drained.length()>0 {
+            let item=drained.remove(0);
+            if idx==i {copy.append_owned(item.clone());}
+            self.items.push(move item);
+            idx=idx+1;
+        }
+        return move copy;
+    }
+    public function key_at(i:long long):String {
+        return self.key_clone_at(i);
+    }
+    public function at(i:long long):Option<GobValue> {
+        if i<0 || i>=self.items.length() {
+            return none<GobValue>();
+        }
+        let parsed=gob_parse_repr(self.item_clone_at(i));
+        return some<GobValue>(parsed.take());
+    }
+    public function get(key:string):Option<GobValue> {
+        for i in range(0,self.keys.length()) {
+            let candidate=self.key_clone_at(i);
+            if candidate.equals_text(key) {
+                let parsed=gob_parse_repr(self.item_clone_at(i));
+                return some<GobValue>(parsed.take());
+            }
+        }
+        return none<GobValue>();
+    }
+    public function keys_clone():Vector<String> {
+        let out=Vector<String>();
+        for i in range(0,self.keys.length()) {
+            out.push(self.key_clone_at(i));
+        }
+        return move out;
+    }
+    public function clone():GobValue {
+        let parsed=gob_parse_repr(self.repr());
+        return parsed.take();
+    }
+    public function is_zero():bool {
+        if self.kind==0 {return !self.bool_value;}
+        if self.kind==1 {return self.int_value==0;}
+        if self.kind==2 {return self.uint_value==0;}
+        if self.kind==3 {return self.double_value==0.0;}
+        if self.kind==4 || self.kind==5 {
+            return self.text.length()==0;
+        }
+        if self.kind==6 || self.kind==7 {
+            return self.items.length()==0;
+        }
+        for i in range(0,self.items.length()) {
+            let child=self.at(i);
+            let value=child.take();
+            if !value.is_zero() {return false;}
+        }
+        return true;
+    }
+    public function repr():String {
+        let out=String();
+        if self.kind==0 {
+            if self.bool_value {out.append("b1");}
+            else {out.append("b0");}
+            return move out;
+        }
+        if self.kind==1 {
+            out.append("i");
+            out.append_owned(pyi_i64_text(self.int_value));
+            out.append(";");
+            return move out;
+        }
+        if self.kind==2 {
+            out.append("u");
+            out.append_owned(pyi_u64_text(self.uint_value));
+            out.append(";");
+            return move out;
+        }
+        if self.kind==3 {
+            out.append("f");
+            out.append_owned(pyi_hex_text(
+                pyi_double_bits(self.double_value),16));
+            out.append(";");
+            return move out;
+        }
+        if self.kind==4 || self.kind==5 {
+            if self.kind==4 {out.append("s");}
+            else {out.append("y");}
+            out.append_owned(pyi_i64_text(self.text.length()));
+            out.append(":");
+            out.append_owned(self.text.clone());
+            return move out;
+        }
+        if self.kind==6 {
+            out.append("a");
+            out.append_owned(pyi_i64_text(self.hint1.length()));
+            out.append(":");
+            out.append_owned(self.hint1.clone());
+            out.append_owned(pyi_i64_text(self.items.length()));
+            out.append(";");
+            for i in range(0,self.items.length()) {
+                out.append_owned(self.item_clone_at(i));
+            }
+            return move out;
+        }
+        if self.kind==7 {
+            out.append("m");
+            out.append_owned(pyi_i64_text(self.hint1.length()));
+            out.append(":");
+            out.append_owned(self.hint1.clone());
+            out.append_owned(pyi_i64_text(self.hint2.length()));
+            out.append(":");
+            out.append_owned(self.hint2.clone());
+            out.append_owned(pyi_i64_text(self.items.length()));
+            out.append(";");
+            for i in range(0,self.items.length()) {
+                let key=self.key_clone_at(i);
+                out.append_owned(pyi_i64_text(key.length()));
+                out.append(":");
+                out.append_owned(key.clone());
+                out.append_owned(self.item_clone_at(i));
+            }
+            return move out;
+        }
+        out.append("t");
+        out.append_owned(pyi_i64_text(self.name.length()));
+        out.append(":");
+        out.append_owned(self.name.clone());
+        out.append_owned(pyi_i64_text(self.items.length()));
+        out.append(";");
+        for i in range(0,self.items.length()) {
+            let key=self.key_clone_at(i);
+            out.append_owned(pyi_i64_text(key.length()));
+            out.append(":");
+            out.append_owned(key.clone());
+            out.append_owned(self.item_clone_at(i));
+        }
+        return move out;
+    }
+}
+function gob_bool(value:bool):GobValue {
+    let out=GobValue(0);
+    out.bool_value=value;
+    return move out;
+}
+function gob_int(value:long long):GobValue {
+    let out=GobValue(1);
+    out.int_value=value;
+    return move out;
+}
+function gob_uint(value:unsigned long long):GobValue {
+    let out=GobValue(2);
+    out.uint_value=value;
+    return move out;
+}
+function gob_float(value:double):GobValue {
+    let out=GobValue(3);
+    out.double_value=value;
+    return move out;
+}
+function gob_string(value:string):GobValue {
+    let out=GobValue(4);
+    out.set_text(String.from(value));
+    return move out;
+}
+function gob_bytes(value:String):GobValue {
+    let out=GobValue(5);
+    out.set_text(move value);
+    return move out;
+}
+function gob_slice():GobValue {return GobValue(6);}
+function gob_slice_of(exemplar:GobValue):GobValue {
+    let out=GobValue(6);
+    out.set_hints(exemplar.repr(),String());
+    return move out;
+}
+function gob_map():GobValue {
+    let out=GobValue(7);
+    let key_ex=gob_string("");
+    out.set_hints(key_ex.repr(),String());
+    return move out;
+}
+function gob_map_of(key_exemplar:GobValue,
+                    value_exemplar:GobValue):GobValue {
+    let out=GobValue(7);
+    out.set_hints(key_exemplar.repr(),value_exemplar.repr());
+    return move out;
+}
+function gob_struct(name:string):GobValue {
+    let out=GobValue(8);
+    out.set_name(String.from(name));
+    return move out;
+}
+
+class GobReprParser {
+    private let text:String;
+    private let pos:long long;
+    public constructor(text:String) {
+        self.text=move text;
+        self.pos=0;
+    }
+    private function read_number():long long {
+        let negative=false;
+        if self.pos<self.text.length()
+            && self.text.byte_at(self.pos)==45 {
+            negative=true;
+            self.pos=self.pos+1;
+        }
+        let value:long long=0;
+        while self.pos<self.text.length() {
+            let b=self.text.byte_at(self.pos);
+            if b<48 || b>57 {break;}
+            value=value*10+((long long)b-48);
+            self.pos=self.pos+1;
+        }
+        if self.pos<self.text.length()
+            && (self.text.byte_at(self.pos)==59
+                || self.text.byte_at(self.pos)==58) {
+            self.pos=self.pos+1;
+        }
+        if negative {return -value;}
+        return value;
+    }
+    private function read_bytes(count:long long):String {
+        let out=self.text.substring(self.pos,self.pos+count);
+        self.pos=self.pos+count;
+        return move out;
+    }
+    public function parse():GobValue {
+        let tag=self.text.byte_at(self.pos);
+        self.pos=self.pos+1;
+        if tag==98 {
+            let digit=self.text.byte_at(self.pos);
+            self.pos=self.pos+1;
+            return gob_bool(digit==49);
+        }
+        if tag==105 {return gob_int(self.read_number());}
+        if tag==117 {
+            // u64 may exceed i64: parse digits unsigned.
+            let value:unsigned long long=0;
+            while self.pos<self.text.length() {
+                let b=self.text.byte_at(self.pos);
+                if b<48 || b>57 {break;}
+                value=value*10+(unsigned long long)(b-48);
+                self.pos=self.pos+1;
+            }
+            self.pos=self.pos+1;
+            return gob_uint(value);
+        }
+        if tag==102 {
+            let acc:unsigned long long=0;
+            for i in range(0,16) {
+                let digit=pyi_hex_value(
+                    self.text.byte_at(self.pos+i));
+                let du:unsigned long long=0;
+                while digit>0 {du=du+1;digit=digit-1;}
+                acc=acc*16+du;
+            }
+            self.pos=self.pos+17;
+            return gob_float(pyi_bits_double(acc));
+        }
+        if tag==115 || tag==121 {
+            let count=self.read_number();
+            let bytes=self.read_bytes(count);
+            if tag==115 {
+                let out=GobValue(4);
+                out.set_text(move bytes);
+                return move out;
+            }
+            return gob_bytes(move bytes);
+        }
+        if tag==97 {
+            let hint_len=self.read_number();
+            let hint=self.read_bytes(hint_len);
+            let count=self.read_number();
+            let out=GobValue(6);
+            out.set_hints(hint.clone(),String());
+            for i in range(0,count) {
+                out.append(self.parse());
+            }
+            return move out;
+        }
+        if tag==109 {
+            let kh_len=self.read_number();
+            let khint=self.read_bytes(kh_len);
+            let vh_len=self.read_number();
+            let vhint=self.read_bytes(vh_len);
+            let count=self.read_number();
+            let out=GobValue(7);
+            out.set_hints(khint.clone(),vhint.clone());
+            for i in range(0,count) {
+                let key_len=self.read_number();
+                let key=self.read_bytes(key_len);
+                let value=self.parse();
+                out.put(key.to_string(),move value);
+            }
+            return move out;
+        }
+        let name_len=self.read_number();
+        let name=self.read_bytes(name_len);
+        let count=self.read_number();
+        let out=gob_struct(name.to_string());
+        for i in range(0,count) {
+            let field_len=self.read_number();
+            let field_name=self.read_bytes(field_len);
+            let value=self.parse();
+            out.field(field_name.to_string(),move value);
+        }
+        return move out;
+    }
+}
+function gob_parse_repr(text:String):Result<GobValue,int> {
+    if text.length()==0 {
+        return Result<GobValue,int>.err(3101);
+    }
+    let parser=GobReprParser(move text);
+    return Result<GobValue,int>.ok(parser.parse());
+}
+
+// Go type name for a value's type (map names, type identity).
+function gob_type_key(value:GobValue):String {
+    if value.kind==0 {return String.from("bool");}
+    if value.kind==1 {return String.from("int");}
+    if value.kind==2 {return String.from("uint64");}
+    if value.kind==3 {return String.from("float64");}
+    if value.kind==4 {return String.from("string");}
+    if value.kind==5 {return String.from("[]byte");}
+    if value.kind==6 {
+        let out=String.from("[]");
+        let exemplar=gob_exemplar(value.clone(),true);
+        out.append_owned(gob_type_key(move exemplar));
+        return move out;
+    }
+    if value.kind==7 {
+        let out=String.from("map[");
+        let key_ex=gob_exemplar(value.clone(),true);
+        out.append_owned(gob_type_key(move key_ex));
+        out.append("]");
+        let value_ex=gob_exemplar(value.clone(),false);
+        out.append_owned(gob_type_key(move value_ex));
+        return move out;
+    }
+    let out=String.from("struct:");
+    let name=value.struct_name();
+    out.append_owned(name.clone());
+    out.append("{");
+    let keys=value.keys_clone();
+    for i in range(0,keys.length()) {
+        if i>0 {out.append(",");}
+        let key=value.key_at(i);
+        out.append_owned(key.clone());
+        out.append(":");
+        let child=value.at(i);
+        out.append_owned(gob_type_key(child.take()));
+    }
+    out.append("}");
+    return move out;
+}
+function gob_exemplar(value:GobValue,first:bool):GobValue {
+    let hint_box=some<String>(value.hint_first());
+    if !first {hint_box.replace(value.hint_second());}
+    let hint=hint_box.take();
+    if hint.length()>0 {
+        let parsed=gob_parse_repr(hint.clone());
+        return parsed.take();
+    }
+    if value.length()>0 {
+        let child=value.at(0);
+        return child.take();
+    }
+    return gob_int(0);
+}
+function gob_predefined_id(kind:long long):long long {
+    // bool 1, int 2, uint 3, float 4, bytes 5, string 6.
+    if kind==0 {return 1;}
+    if kind==1 {return 2;}
+    if kind==2 {return 3;}
+    if kind==3 {return 4;}
+    if kind==5 {return 5;}
+    if kind==4 {return 6;}
+    return -1;
+}
+
+// Gob unsigned varint: <128 one byte, else a 256-count
+// prefix byte then big-endian bytes (not LEB128).
+function enc_gob_uint_bytes(value:unsigned long long):String {
+    let out=String();
+    if value<128 {
+        out.append_byte((unsigned char)value);
+        return move out;
+    }
+    let bytes=String();
+    let v=value;
+    while v>0 {
+        bytes.append_byte((unsigned char)(v%256));
+        v=v/256;
+    }
+    out.append_byte((unsigned char)(256-bytes.length()));
+    let i=bytes.length()-1;
+    while i>=0 {
+        out.append_byte(bytes.byte_at(i));
+        i=i-1;
+    }
+    return move out;
+}
+function enc_gob_int_bytes(value:long long):String {
+    let ux:unsigned long long=0;
+    if value>=0 {ux=(unsigned long long)(value)*2;}
+    else {
+        let mag=(unsigned long long)(-(value+1))+1;
+        ux=mag*2-1;
+    }
+    return enc_gob_uint_bytes(ux);
+}
+function enc_gob_framed_bytes(data:String):String {
+    let out=enc_gob_uint_bytes((unsigned long long)(data.length()));
+    out.append_owned(data.clone());
+    return move out;
+}
+function enc_gob_float_wire(value:double):unsigned long long {
+    let acc=pyi_double_bits(value);
+    let reversed:unsigned long long=0;
+    for i in range(0,8) {
+        let byte=(acc>>(unsigned long long)(i*8))%256;
+        reversed=reversed*256+byte;
+    }
+    return reversed;
+}
+function enc_gob_float_from_wire(wire:unsigned long long):double {
+    let acc:unsigned long long=0;
+    let v=wire;
+    for i in range(0,8) {
+        acc=acc*256+v%256;
+        v=v/256;
+    }
+    return pyi_bits_double(acc);
+}
+
+class GobEncoder {
+    private let buf:String;
+    private let type_keys:Vector<String>;
+    private let type_ids:Vector<long long>;
+    private let sent_ids:Vector<long long>;
+    private let pending:Vector<String>;
+    private let pending_named:Vector<long long>;
+    private let next_id:long long;
+    public constructor() {
+        self.buf=String();
+        self.type_keys=Vector<String>();
+        self.type_ids=Vector<long long>();
+        self.sent_ids=Vector<long long>();
+        self.pending=Vector<String>();
+        self.pending_named=Vector<long long>();
+        self.next_id=64;
+    }
+    public function take_output():String {
+        let out=self.buf.clone();
+        self.buf.clear();
+        return move out;
+    }
+    private function lookup(key:String):long long {
+        let drained=Vector<String>();
+        while self.type_keys.length()>0 {
+            drained.push(self.type_keys.remove(0));
+        }
+        let found:long long=-1;
+        let idx:long long=0;
+        while drained.length()>0 {
+            let item=drained.remove(0);
+            if item.equals_owned(key.clone()) {
+                found=self.type_ids.at(idx);
+            }
+            self.type_keys.push(move item);
+            idx=idx+1;
+        }
+        return found;
+    }
+    private function is_sent(id:long long):bool {
+        for i in range(0,self.sent_ids.length()) {
+            if self.sent_ids.at(i)==id {return true;}
+        }
+        return false;
+    }
+    private function register(value:GobValue):long long {
+        let predefined=gob_predefined_id(value.kind);
+        if predefined>0 {return predefined;}
+        let key=gob_type_key(value.clone());
+        let existing=self.lookup(key.clone());
+        if existing>0 {return existing;}
+        let id=self.next_id;
+        self.next_id=self.next_id+1;
+        self.type_keys.push(key.clone());
+        self.type_ids.push(id);
+        if value.kind==6 {
+            let exemplar=gob_exemplar(value.clone(),true);
+            let ignored=self.register(move exemplar);
+            if ignored<0 {return -1;}
+        }
+        if value.kind==7 {
+            let key_ex=gob_exemplar(value.clone(),true);
+            let ignored=self.register(move key_ex);
+            let value_ex=gob_exemplar(value.clone(),false);
+            ignored=self.register(move value_ex);
+            if ignored<0 {return -1;}
+        }
+        if value.kind==8 {
+            for i in range(0,value.length()) {
+                let child=value.at(i);
+                let ignored=self.register(child.take());
+                if ignored<0 {return -1;}
+            }
+        }
+        return id;
+    }
+    private function type_id_of(value:GobValue):long long {
+        let predefined=gob_predefined_id(value.kind);
+        if predefined>0 {return predefined;}
+        let key=gob_type_key(value.clone());
+        return self.lookup(key.clone());
+    }
+    private function common_bytes(name:String,id:long long):String {
+        let out=String();
+        if name.length()>0 {
+            out.append_owned(enc_gob_uint_bytes(1));
+            out.append_owned(enc_gob_framed_bytes(name.clone()));
+            out.append_owned(enc_gob_uint_bytes(1));
+            out.append_owned(enc_gob_int_bytes(id));
+        }else {
+            out.append_owned(enc_gob_uint_bytes(2));
+            out.append_owned(enc_gob_int_bytes(id));
+        }
+        out.append_owned(enc_gob_uint_bytes(0));
+        return move out;
+    }
+    private function describe(value:GobValue,id:long long,
+                              named:bool):String {
+        let out=String();
+        if value.kind==6 {
+            out.append_owned(enc_gob_uint_bytes(2));
+            out.append_owned(enc_gob_uint_bytes(1));
+            let slice_name=String();
+            if named {
+                slice_name.append_owned(gob_type_key(value.clone()));
+            }
+            out.append_owned(self.common_bytes(slice_name.clone(),
+                                               id));
+            let exemplar=gob_exemplar(value.clone(),true);
+            out.append_owned(enc_gob_uint_bytes(1));
+            out.append_owned(enc_gob_int_bytes(
+                self.type_id_of(move exemplar)));
+            out.append_owned(enc_gob_uint_bytes(0));
+            out.append_owned(enc_gob_uint_bytes(0));
+            return move out;
+        }
+        if value.kind==7 {
+            out.append_owned(enc_gob_uint_bytes(4));
+            out.append_owned(enc_gob_uint_bytes(1));
+            let type_name=String();
+            if named {
+                type_name.append_owned(gob_type_key(value.clone()));
+            }
+            out.append_owned(self.common_bytes(type_name.clone(),
+                                               id));
+            let key_ex=gob_exemplar(value.clone(),true);
+            out.append_owned(enc_gob_uint_bytes(1));
+            out.append_owned(enc_gob_int_bytes(
+                self.type_id_of(move key_ex)));
+            let value_ex=gob_exemplar(value.clone(),false);
+            out.append_owned(enc_gob_uint_bytes(1));
+            out.append_owned(enc_gob_int_bytes(
+                self.type_id_of(move value_ex)));
+            out.append_owned(enc_gob_uint_bytes(0));
+            out.append_owned(enc_gob_uint_bytes(0));
+            return move out;
+        }
+        out.append_owned(enc_gob_uint_bytes(3));
+        out.append_owned(enc_gob_uint_bytes(1));
+        let name=value.struct_name();
+        out.append_owned(enc_gob_uint_bytes(1));
+        out.append_owned(enc_gob_framed_bytes(name.clone()));
+        out.append_owned(enc_gob_uint_bytes(1));
+        out.append_owned(enc_gob_int_bytes(id));
+        out.append_owned(enc_gob_uint_bytes(0));
+        out.append_owned(enc_gob_uint_bytes(1));
+        out.append_owned(enc_gob_uint_bytes(
+            (unsigned long long)(value.length())));
+        for i in range(0,value.length()) {
+            let field_name=value.key_at(i);
+            out.append_owned(enc_gob_uint_bytes(1));
+            out.append_owned(enc_gob_framed_bytes(
+                field_name.clone()));
+            let child=value.at(i);
+            out.append_owned(enc_gob_uint_bytes(1));
+            out.append_owned(enc_gob_int_bytes(
+                self.type_id_of(child.take())));
+            out.append_owned(enc_gob_uint_bytes(0));
+        }
+        out.append_owned(enc_gob_uint_bytes(0));
+        out.append_owned(enc_gob_uint_bytes(0));
+        return move out;
+    }
+    private function collect(value:GobValue,named:bool):void {
+        if value.kind<6 {return;}
+        let id=self.type_id_of(value.clone());
+        if !self.is_sent(id) {
+            let already=false;
+            let drained=Vector<String>();
+            while self.pending.length()>0 {
+                drained.push(self.pending.remove(0));
+            }
+            while drained.length()>0 {
+                let item=drained.remove(0);
+                let parsed=gob_parse_repr(item.clone());
+                let other=parsed.take();
+                if self.type_id_of(move other)==id {
+                    already=true;
+                }
+                self.pending.push(move item);
+            }
+            if !already {
+                self.pending.push(value.repr());
+                if named {self.pending_named.push(1);}
+                else {self.pending_named.push(0);}
+            }
+        }
+        if value.kind==6 {
+            let exemplar=gob_exemplar(value.clone(),true);
+            self.collect(move exemplar,named);
+        }
+        if value.kind==7 {
+            let key_ex=gob_exemplar(value.clone(),true);
+            self.collect(move key_ex,named);
+            let value_ex=gob_exemplar(value.clone(),false);
+            self.collect(move value_ex,named);
+        }
+        if value.kind==8 {
+            for i in range(0,value.length()) {
+                let child=value.at(i);
+                self.collect(child.take(),true);
+            }
+        }
+    }
+    private function payload(value:GobValue):String {
+        let out=String();
+        if value.kind==0 {
+            if value.bool_value {
+                out.append_owned(enc_gob_uint_bytes(1));
+            }else {out.append_owned(enc_gob_uint_bytes(0));}
+            return move out;
+        }
+        if value.kind==1 {
+            out.append_owned(enc_gob_int_bytes(value.int_value));
+            return move out;
+        }
+        if value.kind==2 {
+            out.append_owned(enc_gob_uint_bytes(value.uint_value));
+            return move out;
+        }
+        if value.kind==3 {
+            out.append_owned(enc_gob_uint_bytes(
+                enc_gob_float_wire(value.double_value)));
+            return move out;
+        }
+        if value.kind==4 || value.kind==5 {
+            let text=value.as_string();
+            out.append_owned(enc_gob_framed_bytes(text.clone()));
+            return move out;
+        }
+        if value.kind==6 {
+            out.append_owned(enc_gob_uint_bytes(
+                (unsigned long long)(value.length())));
+            for i in range(0,value.length()) {
+                let child=value.at(i);
+                out.append_owned(self.payload(child.take()));
+            }
+            return move out;
+        }
+        if value.kind==7 {
+            out.append_owned(enc_gob_uint_bytes(
+                (unsigned long long)(value.length())));
+            let keys=value.keys_clone();
+            let sorted=enc_gob_sorted(move keys);
+            while sorted.length()>0 {
+                let key=sorted.remove(0);
+                let key_ex=gob_exemplar(value.clone(),true);
+                out.append_owned(self.map_key(move key_ex,
+                                              key.clone()));
+                let child=value.get(key.to_string());
+                out.append_owned(self.payload(child.take()));
+            }
+            return move out;
+        }
+        let previous:long long=-1;
+        for i in range(0,value.length()) {
+            let child=value.at(i);
+            let field_value=child.take();
+            if field_value.is_zero() {continue;}
+            out.append_owned(enc_gob_uint_bytes(
+                (unsigned long long)(i-previous)));
+            previous=i;
+            out.append_owned(self.payload(move field_value));
+        }
+        out.append_owned(enc_gob_uint_bytes(0));
+        return move out;
+    }
+    private function map_key(exemplar:GobValue,
+                             key:String):String {
+        if exemplar.kind==1 {
+            let parsed=pyi_parse_i64(key.to_string());
+            return enc_gob_int_bytes(parsed.unwrap());
+        }
+        if exemplar.kind==2 {
+            let parsed=pyi_parse_i64(key.to_string());
+            return enc_gob_uint_bytes(
+                (unsigned long long)(parsed.unwrap()));
+        }
+        if exemplar.kind==0 {
+            if key.equals_text("true") {
+                return enc_gob_uint_bytes(1);
+            }
+            return enc_gob_uint_bytes(0);
+        }
+        return enc_gob_framed_bytes(key.clone());
+    }
+    public function encode(value:GobValue):Result<long long,int> {
+        let id=self.register(value.clone());
+        if id<0 {return Result<long long,int>.err(3102);}
+        self.pending.clear();
+        self.pending_named.clear();
+        self.collect(value.clone(),false);
+        let start=self.buf.length();
+        while self.pending.length()>0 {
+            let item=self.pending.remove(0);
+            let named_flag=self.pending_named.remove(0);
+            let parsed=gob_parse_repr(item.clone());
+            let described=parsed.take();
+            let described_id=self.type_id_of(described.clone());
+            if self.is_sent(described_id) {continue;}
+            let description=self.describe(described.clone(),
+                                          described_id,
+                                          named_flag==1);
+            let message=enc_gob_int_bytes(-described_id);
+            message.append_owned(description.clone());
+            self.buf.append_owned(enc_gob_uint_bytes(
+                (unsigned long long)(message.length())));
+            self.buf.append_owned(message.clone());
+            self.sent_ids.push(described_id);
+        }
+        let body=self.payload(value.clone());
+        let message=enc_gob_int_bytes(id);
+        // Non-struct top-level values carry a zero byte
+        // between the type id and the value (gob wire rule).
+        if value.kind!=8 {message.append_byte(0);}
+        message.append_owned(body.clone());
+        self.buf.append_owned(enc_gob_uint_bytes(
+            (unsigned long long)(message.length())));
+        self.buf.append_owned(message.clone());
+        return Result<long long,int>.ok(self.buf.length()-start);
+    }
+}
+function enc_gob_sorted(keys:Vector<String>):Vector<String> {
+    let out=Vector<String>();
+    while keys.length()>0 {
+        let item=keys.remove(0);
+        let placed=false;
+        let rebuilt=Vector<String>();
+        while out.length()>0 {
+            let existing=out.remove(0);
+            if !placed
+                && pyi_str_cmp(item.to_string(),
+                               existing.to_string())<0 {
+                rebuilt.push(item.clone());
+                placed=true;
+            }
+            rebuilt.push(move existing);
+        }
+        if !placed {rebuilt.push(item.clone());}
+        while rebuilt.length()>0 {out.push(rebuilt.remove(0));}
+    }
+    return move out;
+}
+function gob_encode(value:GobValue):Result<String,int> {
+    let encoder=GobEncoder();
+    let written=encoder.encode(move value);
+    if written.is_err() {
+        return Result<String,int>.err(written.unwrap_err());
+    }
+    return Result<String,int>.ok(encoder.take_output());
+}

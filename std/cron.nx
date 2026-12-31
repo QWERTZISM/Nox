@@ -1,0 +1,1131 @@
+// SPDX-License-Identifier: MIT
+// Cron schedules (item 13 tranche B, Blood cron row;
+// clean-room Nox design, Blood not executed or copied).
+//
+// Grammar: five fields "minute hour day-of-month month
+// day-of-week", or six fields with a leading seconds
+// field ("second minute hour day-of-month month
+// day-of-week"); the field count selects the form, and
+// has_seconds records which was parsed. A five-field
+// schedule fires only at second 0. Aliases @yearly,
+// @annually, @monthly, @weekly, @daily, @midnight and
+// @hourly expand to the usual five-field forms.
+// Each field is a comma list of elements; an element is
+// "*", "?", a value, "lo-hi", any of those with a "/step"
+// suffix, or (day fields only) the L/# forms below.
+// "a/step" means "a-max/step". Steps are >= 1; a step
+// larger than the range still yields the first value.
+// Month names JAN..DEC and weekday names SUN..SAT are
+// accepted (three letters, case-insensitive) as values
+// and range ends. Weekday 0 and 7 are both Sunday.
+// "?" is accepted only as the whole day-of-month or
+// day-of-week field and means "*".
+// L and # are implemented: day-of-month "L" (alone or in
+// a list, e.g. "15,L") is the last day of the month;
+// day-of-week "xL" (x a value or name) is the last x of
+// the month, bare "L" there is Saturday, and "x#n"
+// (n 1..5) is the nth x of the month (months without a
+// fifth x simply do not fire). W (nearest weekday),
+// "L-n" offsets, a seventh (year) field, @reboot and
+// @every are explicitly rejected as unsupported, never
+// silently reinterpreted.
+//
+// Day matching is the Vixie rule, including its star
+// flag: a day field is "star" when it is "?", "*", or
+// begins with "*" (so "*/2" is star-flagged). When
+// either day field is star, a day must match BOTH day
+// fields; when neither is star, matching EITHER the
+// day-of-month or the day-of-week is enough. So
+// "0 0 13 * FRI" fires on the 13th and on every Friday,
+// while "0 0 */2 * FRI" fires only on Fridays whose
+// day-of-month is odd. Month lengths and leap years are
+// proleptic Gregorian (Feb 29 fires only in leap years;
+// "0 0 31 4 *" parses but never fires).
+//
+// Instants are POSIX epoch seconds. The plain methods
+// evaluate fields in a fixed offset from UTC supplied by
+// the caller (offset seconds, |offset| < 86400; 0 is
+// UTC): next_after(epoch, offset) is the smallest firing
+// instant strictly after epoch, prev_before the largest
+// strictly before it, matches(epoch, offset) tests one
+// instant, next_n/prev_n collect successive firings and
+// CronIterator walks them one at a time. The *_tz
+// methods take a TzZone from std/tz.nx (consumed, per
+// the Nox ownership idiom; reload or use next_n_tz to
+// walk several firings with one zone) and evaluate
+// fields in that zone's local time. DST policy, by
+// construction: next_after_tz returns the smallest epoch
+// strictly after the argument whose local fields match,
+// so a wall time inside a spring-forward gap never
+// occurs and is skipped, and a wall time inside a
+// fall-back overlap occurs twice and fires at both
+// folds when iterated. matches_tz is the same field
+// test, so every returned instant satisfies it.
+//
+// Bounds, labelled: epochs must lie in years 1..9999
+// (cron_min_epoch()..cron_max_epoch(), matching
+// std/nx/datetime.nx and std/tz.nx); matches outside
+// that range or with a bad offset is false. Search is
+// capped at cron_search_days() days (4400, about twelve
+// years, so the eight-year Feb-29 gap across a non-leap
+// century is found); a schedule with no firing inside
+// the cap (Feb 30, Apr 31) is Result err 1, never an
+// infinite loop. Bad offset or count is err 22.
+// Expressions are capped at 1024 bytes. All fallible
+// operations return must-use Result; cron_parse errors
+// carry a code (1 syntax, 2 value out of range,
+// 3 unsupported construct, 4 cap exceeded), the byte
+// position of the offending element, and a message.
+//
+// Remainder, labelled: no W, no year field, no @reboot
+// or @every, no full month/weekday names, no reversed
+// ranges (FRI-MON is err 2, write MON-FRI plus SUN or a
+// list), no leap-second firing (second 60 is err 2),
+// and for a zone whose local time is three-way ambiguous
+// (count >= 3 in TzZone.local_candidates; no current
+// zone) only the earliest and latest folds are
+// considered. Not thread-safe to share one iterator;
+// schedules themselves are immutable after parsing.
+import "string.nx";
+import "outcome.nx";
+import "vector.nx";
+import "tz.nx";
+import "nx/time.nx";
+
+function cron_max_expr_len():long long {return 1024;}
+function cron_search_days():long long {return 4400;}
+function cron_max_next_n():long long {return 10000;}
+// 0001-01-01T00:00:00Z and 9999-12-31T23:59:59Z.
+function cron_min_epoch():long long {return 0-62135596800;}
+function cron_max_epoch():long long {return 253402300799;}
+
+class CronError {
+    public let code:long long;
+    public let pos:long long;
+    public let message:String;
+    public constructor(code:long long,pos:long long,
+            message:String) {
+        self.code=code;self.pos=pos;
+        self.message=move message;
+    }
+}
+
+function cron_zero_masks(n:long long):Vector<long long> {
+    let out=Vector<long long>();
+    for i in range(0,n) {out.push(0);}
+    return move out;
+}
+
+class CronSchedule {
+    public let source:String;
+    public let has_seconds:bool;
+    public let sec_mask:long long;
+    public let min_mask:long long;
+    public let hour_mask:long long;
+    public let dom_mask:long long;
+    public let month_mask:long long;
+    public let dow_mask:long long;
+    public let dom_star:bool;
+    public let dow_star:bool;
+    public let dom_last:bool;
+    // Weekday bits (0=Sunday) for "xL" elements.
+    public let dow_last_mask:long long;
+    // dow_nth_mask[n], n 1..5: weekday bits for "x#n".
+    // Index 0 is unused and always 0.
+    public let dow_nth_mask:Vector<long long>;
+    public constructor(source:String) {
+        self.source=move source;
+        self.has_seconds=false;
+        self.sec_mask=1;
+        self.min_mask=0;self.hour_mask=0;
+        self.dom_mask=0;self.month_mask=0;self.dow_mask=0;
+        self.dom_star=true;self.dow_star=true;
+        self.dom_last=false;self.dow_last_mask=0;
+        self.dow_nth_mask=cron_zero_masks(6);
+    }
+    public const function clone():CronSchedule {
+        let out=CronSchedule(self.source.clone());
+        out.has_seconds=self.has_seconds;
+        out.sec_mask=self.sec_mask;
+        out.min_mask=self.min_mask;
+        out.hour_mask=self.hour_mask;
+        out.dom_mask=self.dom_mask;
+        out.month_mask=self.month_mask;
+        out.dow_mask=self.dow_mask;
+        out.dom_star=self.dom_star;
+        out.dow_star=self.dow_star;
+        out.dom_last=self.dom_last;
+        out.dow_last_mask=self.dow_last_mask;
+        for i in range(0,6) {
+            out.dow_nth_mask.set(i,self.dow_nth_mask.at(i));
+        }
+        return move out;
+    }
+    // Field test on broken-down local time; dow 0=Sunday.
+    public const function matches_fields(year:long long,
+            month:long long,day:long long,hour:long long,
+            minute:long long,second:long long,
+            dow:long long):bool {
+        if month<1 || month>12 || day<1 || day>31
+                || hour<0 || hour>23 || minute<0
+                || minute>59 || second<0 || second>59
+                || dow<0 || dow>6 {return false;}
+        if ((self.sec_mask>>second)&1)==0 {return false;}
+        if ((self.min_mask>>minute)&1)==0 {return false;}
+        if ((self.hour_mask>>hour)&1)==0 {return false;}
+        return self.day_matches(year,month,day,dow);
+    }
+    public const function day_matches(year:long long,
+            month:long long,day:long long,
+            dow:long long):bool {
+        if month<1 || month>12 || day<1 || day>31
+                || dow<0 || dow>6 {return false;}
+        if ((self.month_mask>>month)&1)==0 {return false;}
+        let dim=pyi_days_in_month(year,month);
+        let dom_ok=((self.dom_mask>>day)&1)!=0;
+        if self.dom_last && day==dim {dom_ok=true;}
+        let dow_ok=((self.dow_mask>>dow)&1)!=0;
+        if ((self.dow_last_mask>>dow)&1)!=0
+                && day+7>dim {dow_ok=true;}
+        let ord=(day-1)/7+1;
+        if ((self.dow_nth_mask.at(ord)>>dow)&1)!=0 {
+            dow_ok=true;
+        }
+        if self.dom_star || self.dow_star {
+            return dom_ok && dow_ok;
+        }
+        return dom_ok || dow_ok;
+    }
+    public const function matches(epoch:long long,
+            offset:long long):bool {
+        if !cron_epoch_ok(epoch) {return false;}
+        if !cron_offset_ok(offset) {return false;}
+        let local=epoch+offset;
+        let days=cron_floor_div(local,86400);
+        let tod=local-days*86400;
+        let civil=pyi_civil_from_days(days);
+        let dow=cron_dow_of_days(days);
+        return self.matches_fields(civil.year,civil.month,
+            civil.day,tod/3600,(tod%3600)/60,tod%60,dow);
+    }
+    public const function matches_utc(epoch:long long):bool {
+        return self.matches(epoch,0);
+    }
+    // Smallest firing strictly after epoch, fields in
+    // UTC+offset. err 1 none within the search cap,
+    // err 22 epoch/offset out of range.
+    public const function next_after(epoch:long long,
+            offset:long long):Result<long long,int> {
+        if !cron_epoch_ok(epoch) || !cron_offset_ok(offset) {
+            return Result<long long,int>.err(22);
+        }
+        let local=self.search_local(epoch+offset+1,1);
+        if local.is_err() {return move local;}
+        let result=local.unwrap()-offset;
+        if result>cron_max_epoch() {
+            return Result<long long,int>.err(1);
+        }
+        return Result<long long,int>.ok(result);
+    }
+    public const function next_after_utc(epoch:long long)
+            :Result<long long,int> {
+        return self.next_after(epoch,0);
+    }
+    public const function prev_before(epoch:long long,
+            offset:long long):Result<long long,int> {
+        if !cron_epoch_ok(epoch) || !cron_offset_ok(offset) {
+            return Result<long long,int>.err(22);
+        }
+        let local=self.search_local(epoch+offset-1,-1);
+        if local.is_err() {return move local;}
+        let result=local.unwrap()-offset;
+        if result<cron_min_epoch() {
+            return Result<long long,int>.err(1);
+        }
+        return Result<long long,int>.ok(result);
+    }
+    public const function prev_before_utc(epoch:long long)
+            :Result<long long,int> {
+        return self.prev_before(epoch,0);
+    }
+    // The next n firings strictly after epoch. n must be
+    // 0..cron_max_next_n(); any failure fails the whole
+    // call with that error.
+    public const function next_n(epoch:long long,
+            n:long long,offset:long long)
+            :Result<Vector<long long>,int> {
+        if n<0 || n>cron_max_next_n() {
+            return Result<Vector<long long>,int>.err(22);
+        }
+        let out=Vector<long long>();
+        let cursor=epoch;
+        for i in range(0,n) {
+            let step=self.next_after(cursor,offset);
+            if step.is_err() {
+                return Result<Vector<long long>,int>.err(
+                    step.unwrap_err());
+            }
+            cursor=step.unwrap();
+            out.push(cursor);
+        }
+        return Result<Vector<long long>,int>.ok(move out);
+    }
+    public const function prev_n(epoch:long long,
+            n:long long,offset:long long)
+            :Result<Vector<long long>,int> {
+        if n<0 || n>cron_max_next_n() {
+            return Result<Vector<long long>,int>.err(22);
+        }
+        let out=Vector<long long>();
+        let cursor=epoch;
+        for i in range(0,n) {
+            let step=self.prev_before(cursor,offset);
+            if step.is_err() {
+                return Result<Vector<long long>,int>.err(
+                    step.unwrap_err());
+            }
+            cursor=step.unwrap();
+            out.push(cursor);
+        }
+        return Result<Vector<long long>,int>.ok(move out);
+    }
+    // ---- zone-aware forms (zone consumed) ----
+    public const function matches_tz(epoch:long long,
+            zone:TzZone):bool {
+        if !cron_epoch_ok(epoch) {return false;}
+        let local=zone.utc_to_local(epoch);
+        // TzLocal.weekday is Monday=0; cron is Sunday=0.
+        let dow=(local.weekday+1)%7;
+        return self.matches_fields(local.year,local.month,
+            local.day,local.hour,local.minute,local.second,
+            dow);
+    }
+    public const function next_after_tz(epoch:long long,
+            zone:TzZone):Result<long long,int> {
+        if !cron_epoch_ok(epoch) {
+            return Result<long long,int>.err(22);
+        }
+        return self.search_tz(epoch,move zone,1);
+    }
+    public const function prev_before_tz(epoch:long long,
+            zone:TzZone):Result<long long,int> {
+        if !cron_epoch_ok(epoch) {
+            return Result<long long,int>.err(22);
+        }
+        return self.search_tz(epoch,move zone,-1);
+    }
+    public const function next_n_tz(epoch:long long,
+            n:long long,zone:TzZone)
+            :Result<Vector<long long>,int> {
+        if n<0 || n>cron_max_next_n() {
+            return Result<Vector<long long>,int>.err(22);
+        }
+        if !cron_epoch_ok(epoch) {
+            return Result<Vector<long long>,int>.err(22);
+        }
+        return cron_search_tz_many(self.clone(),epoch,n,
+            move zone,1);
+    }
+    // Walk wall-clock candidates in direction dir (+1
+    // next, -1 prev) and map each through the zone;
+    // the implementation is cron_search_tz_many below,
+    // which owns the zone for the whole walk. See the
+    // header for the DST policy.
+    public const function search_tz(epoch:long long,
+            zone:TzZone,dir:long long)
+            :Result<long long,int> {
+        let one=cron_search_tz_many(self.clone(),epoch,1,
+            move zone,dir);
+        if one.is_err() {
+            return Result<long long,int>.err(
+                one.unwrap_err());
+        }
+        let values=one.take();
+        return Result<long long,int>.ok(values.at(0));
+    }
+    // Core day-stepping search in naive local seconds:
+    // smallest (dir=1) or largest (dir=-1) firing at or
+    // after/before start, within cron_search_days().
+    public const function search_local(start:long long,
+            dir:long long):Result<long long,int> {
+        let day=cron_floor_div(start,86400);
+        let tod=start-day*86400;
+        let i:long long=0;
+        while i<=cron_search_days() {
+            let d=day+dir*i;
+            let civil=pyi_civil_from_days(d);
+            let dow=cron_dow_of_days(d);
+            if self.day_matches(civil.year,civil.month,
+                    civil.day,dow) {
+                let bound:long long=0;
+                if i==0 {bound=tod;}
+                else {
+                    if dir>0 {bound=0;}else {bound=86399;}
+                }
+                let t=self.tod_search(bound,dir);
+                if t>=0 {
+                    return Result<long long,int>.ok(
+                        d*86400+t);
+                }
+            }
+            i=i+1;
+        }
+        return Result<long long,int>.err(1);
+    }
+    // Smallest (dir=1) time-of-day >= bound, or largest
+    // (dir=-1) <= bound, from the masks; -1 when none.
+    public const function tod_search(bound:long long,
+            dir:long long):long long {
+        let h:long long=0;
+        while h<24 {
+            let hour=h;
+            if dir<0 {hour=23-h;}
+            if ((self.hour_mask>>hour)&1)!=0 {
+                let m:long long=0;
+                while m<60 {
+                    let minute=m;
+                    if dir<0 {minute=59-m;}
+                    if ((self.min_mask>>minute)&1)!=0 {
+                        let s:long long=0;
+                        while s<60 {
+                            let second=s;
+                            if dir<0 {second=59-s;}
+                            if ((self.sec_mask>>second)
+                                    &1)!=0 {
+                                let tod=hour*3600
+                                    +minute*60+second;
+                                if dir>0 && tod>=bound {
+                                    return tod;
+                                }
+                                if dir<0 && tod<=bound {
+                                    return tod;
+                                }
+                            }
+                            s=s+1;
+                        }
+                    }
+                    m=m+1;
+                }
+            }
+            h=h+1;
+        }
+        return -1;
+    }
+}
+
+class CronIterator {
+    public let schedule:CronSchedule;
+    public let cursor:long long;
+    public let offset:long long;
+    public constructor(schedule:CronSchedule,
+            start_epoch:long long,offset:long long) {
+        self.schedule=move schedule;
+        self.cursor=start_epoch;
+        self.offset=offset;
+    }
+    // Next firing strictly after the cursor; the cursor
+    // advances only on success.
+    public function next():Result<long long,int> {
+        let step=self.schedule.next_after(self.cursor,
+            self.offset);
+        if step.is_ok() {self.cursor=step.unwrap();}
+        return move step;
+    }
+    public function take(n:long long)
+            :Result<Vector<long long>,int> {
+        if n<0 || n>cron_max_next_n() {
+            return Result<Vector<long long>,int>.err(22);
+        }
+        let out=Vector<long long>();
+        for i in range(0,n) {
+            let step=self.next();
+            if step.is_err() {
+                return Result<Vector<long long>,int>.err(
+                    step.unwrap_err());
+            }
+            out.push(step.unwrap());
+        }
+        return Result<Vector<long long>,int>.ok(move out);
+    }
+}
+
+// Iterator over firings strictly after start_epoch in
+// UTC+offset; consumes the schedule (clone it first to
+// keep the original).
+function cron_iterator(schedule:CronSchedule,
+        start_epoch:long long,offset:long long)
+        :CronIterator {
+    return CronIterator(move schedule,start_epoch,offset);
+}
+
+function cron_epoch_ok(epoch:long long):bool {
+    return epoch>=cron_min_epoch()
+        && epoch<=cron_max_epoch();
+}
+function cron_offset_ok(offset:long long):bool {
+    return offset>-86400 && offset<86400;
+}
+function cron_floor_div(a:long long,b:long long):long long {
+    let q=a/b;
+    if a%b!=0 && ((a<0)!=(b<0)) {q=q-1;}
+    return q;
+}
+// Weekday of a days-since-epoch count, Sunday=0
+// (1970-01-01 was a Thursday).
+function cron_dow_of_days(days:long long):long long {
+    let dow=(days+4)%7;
+    if dow<0 {dow=dow+7;}
+    return dow;
+}
+
+// Zone walk: owns the zone and a schedule clone for
+// the whole walk, so successive firings reuse both.
+function cron_search_tz_many(schedule:CronSchedule,
+        epoch:long long,n:long long,zone:TzZone,
+        dir:long long):Result<Vector<long long>,int> {
+    // Offset extremes the zone can take, for the
+    // overlap look-behind and the stop rule.
+    let min_off=zone.offset_at(epoch);
+    let max_off=min_off;
+    for i in range(0,zone.type_offset.length()) {
+        let off=zone.type_offset.at(i);
+        if off<min_off {min_off=off;}
+        if off>max_off {max_off=off;}
+    }
+    if zone.has_footer {
+        if zone.footer_std_offset<min_off {
+            min_off=zone.footer_std_offset;
+        }
+        if zone.footer_std_offset>max_off {
+            max_off=zone.footer_std_offset;
+        }
+        if zone.footer_has_dst {
+            if zone.footer_dst_offset<min_off {
+                min_off=zone.footer_dst_offset;
+            }
+            if zone.footer_dst_offset>max_off {
+                max_off=zone.footer_dst_offset;
+            }
+        }
+    }
+    let out=Vector<long long>();
+    let cursor=epoch;
+    for step_i in range(0,n) {
+        let naive=cursor+zone.offset_at(cursor);
+        // First wall candidate to examine: far enough
+        // back (dir=1) that a second fold still ahead
+        // of cursor is seen.
+        let wall:long long=0;
+        if dir>0 {
+            let start=naive-(zone.offset_at(cursor)-min_off);
+            let found=schedule.search_local(start,1);
+            if found.is_err() {
+                return Result<Vector<long long>,int>.err(1);
+            }
+            wall=found.unwrap();
+        }else {
+            let start=naive+(max_off-zone.offset_at(cursor));
+            let found=schedule.search_local(start,-1);
+            if found.is_err() {
+                return Result<Vector<long long>,int>.err(1);
+            }
+            wall=found.unwrap();
+        }
+        let have_best=false;
+        let best:long long=0;
+        let wall_limit=naive+dir*(cron_search_days()*86400
+            +172800);
+        let examined:long long=0;
+        while true {
+            examined=examined+1;
+            if examined>1000000 {
+                return Result<Vector<long long>,int>.err(1);
+            }
+            if dir>0 && wall>wall_limit {break;}
+            if dir<0 && wall<wall_limit {break;}
+            if have_best {
+                // No later wall candidate can beat best:
+                // its instant is >= wall-max_off (dir=1)
+                // or <= wall-min_off (dir=-1).
+                if dir>0 && wall-max_off>best {break;}
+                if dir<0 && wall-min_off<best {break;}
+            }
+            let cand=zone.local_candidates(wall);
+            if cand.count>=1 {
+                for k in range(0,2) {
+                    let utc=cand.min_utc;
+                    if k==1 {utc=cand.max_utc;}
+                    if k==0 || cand.max_utc!=cand.min_utc {
+                        let usable=false;
+                        if dir>0 && utc>cursor {usable=true;}
+                        if dir<0 && utc<cursor {usable=true;}
+                        if usable && cron_epoch_ok(utc) {
+                            let local=zone.utc_to_local(utc);
+                            let dow=(local.weekday+1)%7;
+                            if schedule.matches_fields(
+                                    local.year,local.month,
+                                    local.day,local.hour,
+                                    local.minute,
+                                    local.second,dow) {
+                                if !have_best
+                                        || (dir>0
+                                            && utc<best)
+                                        || (dir<0
+                                            && utc>best) {
+                                    have_best=true;
+                                    best=utc;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let next_wall=schedule.search_local(
+                wall+dir,dir);
+            if next_wall.is_err() {break;}
+            wall=next_wall.unwrap();
+        }
+        if !have_best {
+            return Result<Vector<long long>,int>.err(1);
+        }
+        cursor=best;
+        out.push(best);
+    }
+    return Result<Vector<long long>,int>.ok(move out);
+}
+
+// ---- parsing -------------------------------------------------
+// Field kinds: 0 second, 1 minute, 2 hour, 3 day of
+// month, 4 month, 5 day of week.
+function cron_field_min(kind:long long):long long {
+    if kind==3 || kind==4 {return 1;}
+    return 0;
+}
+function cron_field_max(kind:long long):long long {
+    if kind==0 || kind==1 {return 59;}
+    if kind==2 {return 23;}
+    if kind==3 {return 31;}
+    if kind==4 {return 12;}
+    return 7;
+}
+function cron_upper(b:long long):long long {
+    if b>=97 && b<=122 {return b-32;}
+    return b;
+}
+function cron_month_name(i:long long):string {
+    if i==0 {return "JAN";}
+    if i==1 {return "FEB";}
+    if i==2 {return "MAR";}
+    if i==3 {return "APR";}
+    if i==4 {return "MAY";}
+    if i==5 {return "JUN";}
+    if i==6 {return "JUL";}
+    if i==7 {return "AUG";}
+    if i==8 {return "SEP";}
+    if i==9 {return "OCT";}
+    if i==10 {return "NOV";}
+    return "DEC";
+}
+function cron_dow_name(i:long long):string {
+    if i==0 {return "SUN";}
+    if i==1 {return "MON";}
+    if i==2 {return "TUE";}
+    if i==3 {return "WED";}
+    if i==4 {return "THU";}
+    if i==5 {return "FRI";}
+    return "SAT";
+}
+class CronParser {
+    public let expr:String;
+    // Side results of the last parse_field call: the
+    // star flag and the L/# state (a class field cannot
+    // be moved out of the parser, so the schedule under
+    // construction lives in cron_parse and these are
+    // copied into it field by field).
+    public let field_star:bool;
+    public let dom_last:bool;
+    public let dow_last_mask:long long;
+    public let dow_nth_mask:Vector<long long>;
+    public let err_code:long long;
+    public let err_pos:long long;
+    public let err_message:String;
+    public constructor(expr:String) {
+        self.expr=move expr;
+        self.field_star=false;
+        self.dom_last=false;
+        self.dow_last_mask=0;
+        self.dow_nth_mask=cron_zero_masks(6);
+        self.err_code=0;self.err_pos=0;
+        self.err_message=String();
+    }
+    public function fail(code:long long,pos:long long,
+            message:string):bool {
+        self.err_code=code;self.err_pos=pos;
+        self.err_message.clear();
+        self.err_message.append(message);
+        return false;
+    }
+    public const function byte(i:long long):long long {
+        return (long long)self.expr.byte_at(i);
+    }
+    // Case-insensitive equality of expr[lo..hi) with
+    // a three-letter name.
+    public const function name_eq(lo:long long,
+            hi:long long,name:string):bool {
+        if hi-lo!=3 {return false;}
+        for i in range(0,3) {
+            let b=cron_upper(self.byte(lo+i));
+            if b!=(long long)name[i] {return false;}
+        }
+        return true;
+    }
+    public const function name_value(kind:long long,
+            lo:long long,hi:long long):long long {
+        if kind==4 {
+            for i in range(0,12) {
+                if self.name_eq(lo,hi,
+                        cron_month_name(i)) {
+                    return i+1;
+                }
+            }
+            return -1;
+        }
+        if kind==5 {
+            for i in range(0,7) {
+                if self.name_eq(lo,hi,cron_dow_name(i)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+        return -1;
+    }
+    // Parse one value (digits or a name) in [lo,hi).
+    // Returns the value, or -1 with the error set.
+    // Digits are capped so checked arithmetic cannot
+    // trap: more than six digits is err 2.
+    public function parse_value(kind:long long,
+            lo:long long,hi:long long):long long {
+        if lo>=hi {
+            let _f=self.fail(1,lo,"missing value");
+            return -1;
+        }
+        let first=self.byte(lo);
+        if first>=48 && first<=57 {
+            let value:long long=0;
+            let i=lo;
+            while i<hi {
+                let b=self.byte(i);
+                if b<48 || b>57 {
+                    let _f=self.fail(1,i,
+                        "unexpected character in value");
+                    return -1;
+                }
+                if i-lo>=6 {
+                    let _f=self.fail(2,lo,
+                        "value too large");
+                    return -1;
+                }
+                value=value*10+(b-48);
+                i=i+1;
+            }
+            return value;
+        }
+        let named=self.name_value(kind,lo,hi);
+        if named>=0 {return named;}
+        let _f=self.fail(1,lo,"unknown value or name");
+        return -1;
+    }
+    // Digits only (steps, # ordinals): names are not
+    // numbers here. -1 with the error set on failure.
+    public function parse_number(lo:long long,
+            hi:long long):long long {
+        if lo>=hi || self.byte(lo)<48
+                || self.byte(lo)>57 {
+            let _f=self.fail(1,lo,"expected a number");
+            return -1;
+        }
+        return self.parse_value(0,lo,hi);
+    }
+    // Parse one field [lo,hi) of the given kind.
+    // Returns the field mask (0 for an L/#-only day
+    // field), or -1 with the error set. field_star and
+    // the L/# side fields describe the field parsed.
+    public function parse_field(kind:long long,
+            lo:long long,
+            hi:long long):long long {
+        let fmin=cron_field_min(kind);
+        let fmax=cron_field_max(kind);
+        // Star flag: "?", "*", or beginning with "*".
+        let star=false;
+        if lo<hi && self.byte(lo)==42 {star=true;}
+        if hi-lo==1 && self.byte(lo)==63 {
+            if kind!=3 && kind!=5 {
+                let _f=self.fail(1,lo,
+                    "? is only allowed in day fields");
+                return -1;
+            }
+            star=true;
+            let mask:long long=0;
+            let v=fmin;
+            while v<=fmax {
+                if kind==5 {mask=mask|(1<<(v%7));}
+                else {mask=mask|(1<<v);}
+                v=v+1;
+            }
+            self.field_star=star;
+            return mask;
+        }
+        self.field_star=star;
+        let mask:long long=0;
+        let elem_lo=lo;
+        while true {
+            let elem_hi=elem_lo;
+            while elem_hi<hi && self.byte(elem_hi)!=44 {
+                elem_hi=elem_hi+1;
+            }
+            if elem_hi==elem_lo {
+                let _f=self.fail(1,elem_lo,
+                    "empty list element");
+                return -1;
+            }
+            let added=self.parse_element(kind,
+                elem_lo,elem_hi,fmin,fmax);
+            if added<0 {return -1;}
+            mask=mask|added;
+            if elem_hi>=hi {break;}
+            elem_lo=elem_hi+1;
+            if elem_lo>=hi {
+                let _f=self.fail(1,elem_lo,
+                    "trailing comma");
+                return -1;
+            }
+        }
+        return mask;
+    }
+    // One list element; returns its mask bits, or -1
+    // with the error set. L/# elements return 0 and set
+    // their side fields on the schedule.
+    public function parse_element(kind:long long,
+            lo:long long,hi:long long,
+            fmin:long long,fmax:long long):long long {
+        // W (nearest weekday) is explicitly unsupported.
+        // Detect "nW" / "LW" without catching WED.
+        let last=self.byte(hi-1);
+        if (kind==3 || kind==5)
+                && (last==87 || last==119) && hi-lo>=2 {
+            let before=self.byte(hi-2);
+            if (before>=48 && before<=57)
+                    || before==76 || before==108 {
+                let _f=self.fail(3,hi-1,
+                    "W (nearest weekday) is not supported");
+                return -1;
+            }
+        }
+        if kind==3 && hi-lo==1
+                && (self.byte(lo)==76
+                    || self.byte(lo)==108) {
+            self.dom_last=true;
+            return 0;
+        }
+        if kind==3 && hi-lo>=2
+                && (self.byte(lo)==76
+                    || self.byte(lo)==108)
+                && self.byte(lo+1)==45 {
+            let _f=self.fail(3,lo,
+                "L-n offsets are not supported");
+            return -1;
+        }
+        if kind==5 {
+            let special=self.parse_dow_special(lo,hi);
+            if special<0 {return -1;}
+            if special>0 {return 0;}
+        }
+        if hi-lo==1 && self.byte(lo)==63 {
+            let _f=self.fail(1,lo,
+                "? must be the whole day field");
+            return -1;
+        }
+        // Split off "/step".
+        let slash=-1;
+        let i=lo;
+        while i<hi {
+            if self.byte(i)==47 {
+                if slash>=0 {
+                    let _f=self.fail(1,i,
+                        "second slash in element");
+                    return -1;
+                }
+                slash=i;
+            }
+            i=i+1;
+        }
+        let base_hi=hi;
+        let step:long long=1;
+        if slash>=0 {
+            base_hi=slash;
+            if slash+1>=hi {
+                let _f=self.fail(1,slash,
+                    "missing step after slash");
+                return -1;
+            }
+            step=self.parse_number(slash+1,hi);
+            if step<0 {return -1;}
+            if step==0 {
+                let _f=self.fail(2,slash+1,
+                    "step must be at least 1");
+                return -1;
+            }
+        }
+        if base_hi==lo {
+            let _f=self.fail(1,lo,"missing element base");
+            return -1;
+        }
+        let range_lo:long long=0;
+        let range_hi:long long=0;
+        if base_hi-lo==1 && self.byte(lo)==42 {
+            range_lo=fmin;range_hi=fmax;
+        }else {
+            // Find a range dash that is not at the start.
+            let dash=-1;
+            let j=lo+1;
+            while j<base_hi {
+                if self.byte(j)==45 {dash=j;}
+                j=j+1;
+            }
+            if dash>=0 {
+                range_lo=self.parse_value(kind,lo,dash);
+                if range_lo<0 {return -1;}
+                range_hi=self.parse_value(kind,dash+1,
+                    base_hi);
+                if range_hi<0 {return -1;}
+                if range_lo<fmin || range_lo>fmax {
+                    let _f=self.fail(2,lo,
+                        "range start out of range");
+                    return -1;
+                }
+                if range_hi<fmin || range_hi>fmax {
+                    let _f=self.fail(2,dash+1,
+                        "range end out of range");
+                    return -1;
+                }
+                if range_hi<range_lo {
+                    let _f=self.fail(2,dash+1,
+                        "reversed range");
+                    return -1;
+                }
+            }else {
+                let value=self.parse_value(kind,lo,base_hi);
+                if value<0 {return -1;}
+                if value<fmin || value>fmax {
+                    let _f=self.fail(2,lo,
+                        "value out of range");
+                    return -1;
+                }
+                range_lo=value;
+                if slash>=0 {range_hi=fmax;}
+                else {range_hi=value;}
+            }
+        }
+        let mask:long long=0;
+        let v=range_lo;
+        while v<=range_hi {
+            if kind==5 {mask=mask|(1<<(v%7));}
+            else {mask=mask|(1<<v);}
+            // step <= 999999 and v <= 59 here, so this
+            // addition cannot overflow.
+            v=v+step;
+        }
+        return mask;
+    }
+    // Day-of-week L/# elements. Returns 1 when handled,
+    // 0 when the element is not of this form, -1 on
+    // error (error fields set).
+    public function parse_dow_special(lo:long long,
+            hi:long long):long long {
+        if hi-lo==1 && (self.byte(lo)==76
+                || self.byte(lo)==108) {
+            self.dow_last_mask=
+                self.dow_last_mask|(1<<6);
+            return 1;
+        }
+        // "xL"
+        if hi-lo>=2 && (self.byte(hi-1)==76
+                || self.byte(hi-1)==108) {
+            let value=self.parse_value(5,lo,hi-1);
+            if value<0 {return -1;}
+            if value>7 {
+                let _f=self.fail(2,lo,
+                    "weekday out of range");
+                return -1;
+            }
+            self.dow_last_mask=
+                self.dow_last_mask
+                |(1<<(value%7));
+            return 1;
+        }
+        // "x#n"
+        let hash=-1;
+        let i=lo;
+        while i<hi {
+            if self.byte(i)==35 {hash=i;}
+            i=i+1;
+        }
+        if hash>=0 {
+            let value=self.parse_value(5,lo,hash);
+            if value<0 {return -1;}
+            if value>7 {
+                let _f=self.fail(2,lo,
+                    "weekday out of range");
+                return -1;
+            }
+            let ord=self.parse_number(hash+1,hi);
+            if ord<0 {return -1;}
+            if ord<1 || ord>5 {
+                let _f=self.fail(2,hash+1,
+                    "# ordinal must be 1..5");
+                return -1;
+            }
+            let mask_bits=self.dow_nth_mask.at(ord)
+                |(1<<(value%7));
+            self.dow_nth_mask.set(ord,mask_bits);
+            return 1;
+        }
+        return 0;
+    }
+}
+
+function cron_alias_expansion(expr:String):String {
+    let out=String();
+    if expr.equals_text("@yearly")
+            || expr.equals_text("@annually") {
+        out.append("0 0 1 1 *");
+    }else {
+        if expr.equals_text("@monthly") {
+            out.append("0 0 1 * *");
+        }else {
+            if expr.equals_text("@weekly") {
+                out.append("0 0 * * 0");
+            }else {
+                if expr.equals_text("@daily")
+                        || expr.equals_text("@midnight") {
+                    out.append("0 0 * * *");
+                }else {
+                    if expr.equals_text("@hourly") {
+                        out.append("0 * * * *");
+                    }
+                }
+            }
+        }
+    }
+    return move out;
+}
+
+function cron_parse(expr:string)
+        :Result<CronSchedule,CronError> {
+    let text=String.from(expr);
+    if text.length()>cron_max_expr_len() {
+        return Result<CronSchedule,CronError>.err(
+            CronError(4,cron_max_expr_len(),
+                String.from("expression too long")));
+    }
+    // Trim surrounding spaces and tabs.
+    let lo:long long=0;
+    let hi=text.length();
+    while lo<hi && (text.byte_at(lo)==32
+            || text.byte_at(lo)==9) {lo=lo+1;}
+    while hi>lo && (text.byte_at(hi-1)==32
+            || text.byte_at(hi-1)==9) {hi=hi-1;}
+    if lo>=hi {
+        return Result<CronSchedule,CronError>.err(
+            CronError(1,0,String.from("empty expression")));
+    }
+    let trimmed=text.substring(lo,hi);
+    if trimmed.byte_at(0)==64 {
+        if trimmed.equals_text("@reboot")
+                || trimmed.equals_text("@every") {
+            return Result<CronSchedule,CronError>.err(
+                CronError(3,lo,String.from(
+                    "alias is not supported")));
+        }
+        let expanded=cron_alias_expansion(
+            trimmed.clone());
+        if expanded.is_empty() {
+            return Result<CronSchedule,CronError>.err(
+                CronError(1,lo,String.from(
+                    "unknown alias")));
+        }
+        let parsed=cron_parse(expanded.to_string());
+        if parsed.is_err() {return move parsed;}
+        let schedule=parsed.take();
+        schedule.source.clear();
+        schedule.source.append_owned(move trimmed);
+        return Result<CronSchedule,CronError>.ok(
+            move schedule);
+    }
+    // Split into fields on runs of space/tab, keeping
+    // byte positions for error reporting.
+    let field_lo=Vector<long long>();
+    let field_hi=Vector<long long>();
+    let i=lo;
+    while i<hi {
+        while i<hi && (text.byte_at(i)==32
+                || text.byte_at(i)==9) {i=i+1;}
+        if i>=hi {break;}
+        let start=i;
+        while i<hi && text.byte_at(i)!=32
+                && text.byte_at(i)!=9 {i=i+1;}
+        field_lo.push(start);
+        field_hi.push(i);
+    }
+    let count=field_lo.length();
+    if count!=5 && count!=6 {
+        if count==7 {
+            return Result<CronSchedule,CronError>.err(
+                CronError(3,field_lo.at(6),String.from(
+                    "a year field is not supported")));
+        }
+        let pos=hi;
+        if count>6 {pos=field_lo.at(6);}
+        return Result<CronSchedule,CronError>.err(
+            CronError(1,pos,String.from(
+                "expected 5 or 6 fields")));
+    }
+    let schedule=CronSchedule(text.clone());
+    schedule.has_seconds=count==6;
+    let parser=CronParser(move text);
+    let first_kind:long long=1;
+    if count==6 {first_kind=0;}
+    let f:long long=0;
+    while f<count {
+        let kind=first_kind+f;
+        let mask=parser.parse_field(kind,
+            field_lo.at(f),field_hi.at(f));
+        if mask<0 {
+            return Result<CronSchedule,CronError>.err(
+                CronError(parser.err_code,parser.err_pos,
+                    parser.err_message.clone()));
+        }
+        if kind==0 {schedule.sec_mask=mask;}
+        if kind==1 {schedule.min_mask=mask;}
+        if kind==2 {schedule.hour_mask=mask;}
+        if kind==3 {
+            schedule.dom_mask=mask;
+            schedule.dom_star=parser.field_star;
+            schedule.dom_last=parser.dom_last;
+        }
+        if kind==4 {schedule.month_mask=mask;}
+        if kind==5 {
+            schedule.dow_mask=mask;
+            schedule.dow_star=parser.field_star;
+            schedule.dow_last_mask=parser.dow_last_mask;
+            for ord in range(0,6) {
+                schedule.dow_nth_mask.set(ord,
+                    parser.dow_nth_mask.at(ord));
+            }
+        }
+        f=f+1;
+    }
+    return Result<CronSchedule,CronError>.ok(
+        move schedule);
+}

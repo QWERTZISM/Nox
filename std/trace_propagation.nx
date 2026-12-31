@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: MIT
+// Trace attributes and W3C propagation (0.96): TraceAttr,
+// TraceSpanContext, traceparent/tracestate validation, W3C
+// Baggage and the header carrier. Span/provider machinery is
+// std/trace.nx, which imports this module; import
+// "std/trace.nx" for the full surface.
+import "slog_attr.nx";
+
+// ---- attributes (scalar + string array) ----
+// Kinds match slog_attr kinds 0..3; 7 is string array with
+// values unit-separator joined in text.
+class TraceAttr {
+    public let key:string;
+    public let kind:long long;
+    public let text:string;
+    public let num:long long;
+    public let fnum:double;
+    public let flag:bool;
+    public constructor(key:string,kind:long long) {
+        self.key=key;
+        self.kind=kind;
+        self.text="";
+        self.num=0;
+        self.fnum=0.0;
+        self.flag=false;
+    }
+    public const function clone():TraceAttr {
+        let copy=TraceAttr(self.key,self.kind);
+        copy.text=self.text;
+        copy.num=self.num;
+        copy.fnum=self.fnum;
+        copy.flag=self.flag;
+        return move copy;
+    }
+}
+function trace_string(key:string,value:string):TraceAttr {
+    let attr=TraceAttr(key,0);
+    attr.text=value;
+    return move attr;
+}
+function trace_int(key:string,value:long long):TraceAttr {
+    let attr=TraceAttr(key,1);
+    attr.num=value;
+    return move attr;
+}
+function trace_float(key:string,value:double):TraceAttr {
+    let attr=TraceAttr(key,2);
+    attr.fnum=value;
+    return move attr;
+}
+function trace_bool(key:string,value:bool):TraceAttr {
+    let attr=TraceAttr(key,3);
+    attr.flag=value;
+    return move attr;
+}
+function trace_string_array(key:string,
+        values:Vector<string>):TraceAttr {
+    let attr=TraceAttr(key,7);
+    let out=String();
+    for i in range(0,values.length()) {
+        if i>0 {out.append_byte(31);}
+        out.append(values.at(i));
+    }
+    attr.text=out.to_string();
+    return move attr;
+}
+function trace_no_attrs():Vector<TraceAttr> {
+    return Vector<TraceAttr>();
+}
+function tracei_attrs_encode(attrs:Vector<TraceAttr>):string {
+    let converted=Vector<SlogAttr>();
+    for i in range(0,attrs.length()) {
+        let attr=attrs.at(i);
+        let slog_attr=SlogAttr(attr.key,attr.kind);
+        slog_attr.text=attr.text;
+        slog_attr.num=attr.num;
+        slog_attr.fnum=attr.fnum;
+        slog_attr.flag=attr.flag;
+        converted.push(move slog_attr);
+    }
+    let encoded=slogi_attrs_encode(move converted);
+    return encoded.to_string();
+}
+function tracei_attrs_decode(encoded:string):Vector<TraceAttr> {
+    let decoded=slogi_attrs_decode(encoded);
+    let out=Vector<TraceAttr>();
+    for i in range(0,decoded.length()) {
+        let slog_attr=decoded.at(i);
+        let attr=TraceAttr(slog_attr.key,slog_attr.kind);
+        attr.text=slog_attr.text;
+        attr.num=slog_attr.num;
+        attr.fnum=slog_attr.fnum;
+        attr.flag=slog_attr.flag;
+        out.push(move attr);
+    }
+    return move out;
+}
+// Set (replace by key) respecting a limit; returns the new
+// encoded set and whether the attr was dropped by the limit.
+class TraceiAttrResult {
+    public let encoded:string;
+    public let dropped:bool;
+    public constructor(encoded:string,dropped:bool) {
+        self.encoded=encoded;
+        self.dropped=dropped;
+    }
+}
+function tracei_attrs_set(encoded:string,attr:TraceAttr,
+                          limit:long long):TraceiAttrResult {
+    let attrs=tracei_attrs_decode(encoded);
+    for i in range(0,attrs.length()) {
+        let existing=attrs.at(i);
+        if existing.key==attr.key {
+            attrs.set(i,attr.clone());
+            return TraceiAttrResult(
+                tracei_attrs_encode(move attrs),false);
+        }
+    }
+    if limit>0 && attrs.length()>=limit {
+        return TraceiAttrResult(encoded,true);
+    }
+    attrs.push(attr.clone());
+    return TraceiAttrResult(
+        tracei_attrs_encode(move attrs),false);
+}
+
+// ---- span context + W3C propagation ----
+class TraceSpanContext {
+    public let trace_id:string;
+    public let span_id:string;
+    public let flags:long long;
+    public let trace_state:string;
+    public let remote:bool;
+    public constructor(trace_id:string,span_id:string,
+                       flags:long long) {
+        self.trace_id=trace_id;
+        self.span_id=span_id;
+        self.flags=flags;
+        self.trace_state="";
+        self.remote=false;
+    }
+    public const function clone():TraceSpanContext {
+        let copy=TraceSpanContext(self.trace_id,self.span_id,
+                                  self.flags);
+        copy.trace_state=self.trace_state;
+        copy.remote=self.remote;
+        return move copy;
+    }
+    public const function is_valid():bool {
+        return trace_valid_id(self.trace_id,32)
+            && trace_valid_id(self.span_id,16);
+    }
+    public const function sampled():bool {
+        return self.flags%2==1;
+    }
+    public const function traceparent():String {
+        return trace_format_traceparent(self.clone());
+    }
+}
+function trace_invalid_context():TraceSpanContext {
+    return TraceSpanContext("","",0);
+}
+function trace_valid_id(text:string,
+                        expected:long long):bool {
+    if (long long)len(text)!=expected {return false;}
+    let all_zero=true;
+    for i in range(0,expected) {
+        let b=text[i];
+        let hex=pyi_is_digit(b) || (b>=97 && b<=102);
+        if !hex {return false;}
+        if b!=48 {all_zero=false;}
+    }
+    return !all_zero;
+}
+function trace_format_traceparent(
+        context:TraceSpanContext):String {
+    let out=String.from("00-");
+    out.append(context.trace_id);
+    out.append("-");
+    out.append(context.span_id);
+    out.append("-");
+    out.append_owned(pyi_hex_text(
+        (unsigned long long)context.flags,2));
+    return move out;
+}
+// W3C traceparent: version-traceid-spanid-flags, lowercase
+// hex, version ff and all-zero ids invalid. Future versions
+// with extra fields are accepted per spec (first four fields
+// read). Err 4001.
+function trace_parse_traceparent(
+        text:string):Result<TraceSpanContext,int> {
+    let trimmed=pyi_trim(text);
+    let parts=Vector<string>();
+    let start:long long=0;
+    let n=(long long)len(trimmed);
+    for i in range(0,n+1) {
+        if i==n || trimmed[i]==45 {
+            parts.push(substr(trimmed,start,i));
+            start=i+1;
+        }
+    }
+    if parts.length()<4 {
+        return Result<TraceSpanContext,int>.err(4001);
+    }
+    let version=parts.at(0);
+    if len(version)!=2 || version=="ff" {
+        return Result<TraceSpanContext,int>.err(4001);
+    }
+    for i in range(0,2) {
+        let b=version[i];
+        if !pyi_is_digit(b) && !(b>=97 && b<=102) {
+            return Result<TraceSpanContext,int>.err(4001);
+        }
+    }
+    if version=="00" && parts.length()!=4 {
+        return Result<TraceSpanContext,int>.err(4001);
+    }
+    let trace_id=parts.at(1);
+    let span_id=parts.at(2);
+    if !trace_valid_id(trace_id,32)
+            || !trace_valid_id(span_id,16) {
+        return Result<TraceSpanContext,int>.err(4001);
+    }
+    let flags_text=parts.at(3);
+    if len(flags_text)!=2 {
+        return Result<TraceSpanContext,int>.err(4001);
+    }
+    let hi=pyi_hex_value(flags_text[0]);
+    let lo=pyi_hex_value(flags_text[1]);
+    if hi<0 || lo<0
+            || (flags_text[0]>=65 && flags_text[0]<=70)
+            || (flags_text[1]>=65 && flags_text[1]<=70) {
+        return Result<TraceSpanContext,int>.err(4001);
+    }
+    let context=TraceSpanContext(trace_id,span_id,hi*16+lo);
+    context.remote=true;
+    return Result<TraceSpanContext,int>.ok(move context);
+}
+// tracestate: comma list of key=value, keys lowercase
+// alnum/_-*/ with optional tenant@system form, values
+// printable without comma/equals, max 32 members.
+function trace_valid_tracestate(text:string):bool {
+    if len(text)==0 {return true;}
+    if len(text)>512 {return false;}
+    let members:long long=0;
+    let start:long long=0;
+    let n=(long long)len(text);
+    for i in range(0,n+1) {
+        if i==n || text[i]==44 {
+            let member=pyi_trim(substr(text,start,i));
+            members=members+1;
+            if members>32 || len(member)==0 {return false;}
+            let eq=pyi_find(member,"=",0);
+            if eq<=0 || eq>=(long long)len(member)-1 {
+                return false;
+            }
+            let key=substr(member,0,eq);
+            if len(key)>256 {return false;}
+            for j in range(0,(long long)len(key)) {
+                let b=key[j];
+                let ok=(b>=97 && b<=122) || pyi_is_digit(b)
+                    || b==95 || b==45 || b==42 || b==47
+                    || b==64;
+                if !ok {return false;}
+            }
+            let value=substr(member,eq+1,
+                             (long long)len(member));
+            if len(value)>256 {return false;}
+            for j in range(0,(long long)len(value)) {
+                let b=value[j];
+                if b<32 || b>126 || b==44 || b==61 {
+                    return false;
+                }
+            }
+            start=i+1;
+        }
+    }
+    return true;
+}
+// W3C Baggage: key=value pairs, percent-encoded values on the
+// wire; stored decoded. Properties (;...) are dropped on
+// parse, documented.
+class TraceBaggage {
+    public let encoded:string;
+    public constructor() {self.encoded="";}
+    public const function clone():TraceBaggage {
+        let copy=TraceBaggage();
+        copy.encoded=self.encoded;
+        return move copy;
+    }
+    public const function get(key:string):Option<String> {
+        let pairs=tracei_baggage_pairs(self.encoded);
+        for i in range(0,pairs.length()) {
+            let pair=pairs.at(i);
+            let eq=pyi_find(pair,slogi_sep(31),0);
+            if eq>0 && substr(pair,0,eq)==key {
+                return some<String>(String.from(
+                    substr(pair,eq+1,(long long)len(pair))));
+            }
+        }
+        return none<String>();
+    }
+    public const function set(key:string,
+            value:string):TraceBaggage {
+        let pairs=tracei_baggage_pairs(self.encoded);
+        let out=Vector<string>();
+        let replaced=false;
+        for i in range(0,pairs.length()) {
+            let pair=pairs.at(i);
+            let eq=pyi_find(pair,slogi_sep(31),0);
+            if eq>0 && substr(pair,0,eq)==key {
+                out.push(concat(key,
+                    concat(slogi_sep(31),value)));
+                replaced=true;
+            }else {
+                out.push(pair);
+            }
+        }
+        if !replaced {
+            out.push(concat(key,concat(slogi_sep(31),value)));
+        }
+        let copy=TraceBaggage();
+        copy.encoded=tracei_baggage_join(move out);
+        return move copy;
+    }
+    public const function remove(key:string):TraceBaggage {
+        let pairs=tracei_baggage_pairs(self.encoded);
+        let out=Vector<string>();
+        for i in range(0,pairs.length()) {
+            let pair=pairs.at(i);
+            let eq=pyi_find(pair,slogi_sep(31),0);
+            if eq>0 && substr(pair,0,eq)==key {continue;}
+            out.push(pair);
+        }
+        let copy=TraceBaggage();
+        copy.encoded=tracei_baggage_join(move out);
+        return move copy;
+    }
+    public const function header_text():String {
+        let pairs=tracei_baggage_pairs(self.encoded);
+        let out=String();
+        for i in range(0,pairs.length()) {
+            if i>0 {out.append(",");}
+            let pair=pairs.at(i);
+            let eq=pyi_find(pair,slogi_sep(31),0);
+            out.append(substr(pair,0,eq));
+            out.append("=");
+            out.append_owned(tracei_percent_encode(
+                substr(pair,eq+1,(long long)len(pair))));
+        }
+        return move out;
+    }
+}
+function tracei_baggage_pairs(encoded:string):Vector<string> {
+    let out=Vector<string>();
+    if len(encoded)==0 {return move out;}
+    let start:long long=0;
+    let n=(long long)len(encoded);
+    for i in range(0,n+1) {
+        if i==n || encoded[i]==30 {
+            if i>start {out.push(substr(encoded,start,i));}
+            start=i+1;
+        }
+    }
+    return move out;
+}
+function tracei_baggage_join(pairs:Vector<string>):string {
+    let out=String();
+    for i in range(0,pairs.length()) {
+        if i>0 {out.append_byte(30);}
+        out.append(pairs.at(i));
+    }
+    return out.to_string();
+}
+function tracei_percent_encode(text:string):String {
+    let out=String();
+    let hex="0123456789ABCDEF";
+    for i in range(0,(long long)len(text)) {
+        let b=text[i];
+        let safe=pyi_is_alnum(b) || b==45 || b==95 || b==46
+            || b==126 || b==33 || b==35 || b==36 || b==38
+            || b==39 || b==40 || b==41 || b==42 || b==43
+            || b==47 || b==58 || b==60 || b==62 || b==63
+            || b==64 || b==91 || b==93 || b==94 || b==96
+            || b==123 || b==124 || b==125;
+        if safe {
+            out.append_byte(b);
+        }else {
+            out.append_byte(37);
+            out.append_byte(hex[(long long)b/16]);
+            out.append_byte(hex[(long long)b%16]);
+        }
+    }
+    return move out;
+}
+function tracei_percent_decode(text:string):String {
+    let out=String();
+    let n=(long long)len(text);
+    let i:long long=0;
+    while i<n {
+        if text[i]==37 && i+2<n {
+            let hi=pyi_hex_value(text[i+1]);
+            let lo=pyi_hex_value(text[i+2]);
+            if hi>=0 && lo>=0 {
+                out.append_byte(
+                    (unsigned char)(hi*16+lo));
+                i=i+3;
+                continue;
+            }
+        }
+        out.append_byte(text[i]);
+        i=i+1;
+    }
+    return move out;
+}
+function trace_parse_baggage(
+        text:string):Result<TraceBaggage,int> {
+    let baggage=TraceBaggage();
+    if len(pyi_trim(text))==0 {
+        return Result<TraceBaggage,int>.ok(move baggage);
+    }
+    let start:long long=0;
+    let n=(long long)len(text);
+    for i in range(0,n+1) {
+        if i==n || text[i]==44 {
+            let member=pyi_trim(substr(text,start,i));
+            start=i+1;
+            if len(member)==0 {continue;}
+            let semi=pyi_find(member,";",0);
+            if semi>=0 {
+                member=pyi_trim(substr(member,0,semi));
+            }
+            let eq=pyi_find(member,"=",0);
+            if eq<=0 {
+                return Result<TraceBaggage,int>.err(4001);
+            }
+            let key=pyi_trim(substr(member,0,eq));
+            let raw=pyi_trim(substr(member,eq+1,
+                                    (long long)len(member)));
+            let decoded=tracei_percent_decode(raw);
+            baggage=baggage.set(key,decoded.to_string());
+        }
+    }
+    return Result<TraceBaggage,int>.ok(move baggage);
+}
+// Header carrier: the three propagation headers as strings.
+// The web layer maps these to/from PyHeaders; HTTP clients
+// set them explicitly.
+class TraceCarrier {
+    public let traceparent:string;
+    public let tracestate:string;
+    public let baggage:string;
+    public constructor() {
+        self.traceparent="";
+        self.tracestate="";
+        self.baggage="";
+    }
+    public const function clone():TraceCarrier {
+        let copy=TraceCarrier();
+        copy.traceparent=self.traceparent;
+        copy.tracestate=self.tracestate;
+        copy.baggage=self.baggage;
+        return move copy;
+    }
+}
+class TraceExtracted {
+    public let context:TraceSpanContext;
+    public let baggage:TraceBaggage;
+    public constructor(context:TraceSpanContext,
+                       baggage:TraceBaggage) {
+        self.context=move context;
+        self.baggage=move baggage;
+    }
+}
+function trace_inject(context:TraceSpanContext,
+        baggage:TraceBaggage):TraceCarrier {
+    let carrier=TraceCarrier();
+    if context.is_valid() {
+        let parent=trace_format_traceparent(context.clone());
+        carrier.traceparent=parent.to_string();
+        carrier.tracestate=context.trace_state;
+    }
+    let baggage_text=baggage.header_text();
+    carrier.baggage=baggage_text.to_string();
+    return move carrier;
+}
+function trace_extract(
+        carrier:TraceCarrier):Result<TraceExtracted,int> {
+    let baggage_r=trace_parse_baggage(carrier.baggage);
+    if baggage_r.is_err() {
+        return Result<TraceExtracted,int>.err(4001);
+    }
+    let baggage=baggage_r.take();
+    if len(pyi_trim(carrier.traceparent))==0 {
+        return Result<TraceExtracted,int>.ok(TraceExtracted(
+            trace_invalid_context(),move baggage));
+    }
+    let context_r=trace_parse_traceparent(carrier.traceparent);
+    if context_r.is_err() {
+        return Result<TraceExtracted,int>.err(4001);
+    }
+    let context=context_r.take();
+    if trace_valid_tracestate(carrier.tracestate) {
+        context.trace_state=carrier.tracestate;
+    }
+    return Result<TraceExtracted,int>.ok(
+        TraceExtracted(move context,move baggage));
+}
+

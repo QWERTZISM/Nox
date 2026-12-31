@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+// Radix-2 iterative complex FFT (P6 tranche G, item 5.13).
+//
+// Shape: an owning ComplexArena holds parallel real/imaginary Vector<double> storage; alloc(n)
+// appends n zeroed complex slots and returns a BorrowedView naming them. The receiver is borrowed
+// for every operation, so a view can be transformed in place repeatedly with no clone-to-pass and
+// no consumption of the owner (a free function taking Vector<double> would consume it; see the
+// Vector<i32> audit in std/numeric.nx). Views are live index ranges re-validated against the owner
+// on every access (std/vector.nx BorrowedView contract): shrinking the arena below a view makes
+// the next access trap, and the shape checks below return an error code instead of trapping when
+// the view is merely the wrong length.
+//
+// Convention matches numpy.fft: fft is the unscaled forward transform X[k] = sum_n x[n] *
+// exp(-2*pi*i*k*n/N); ifft uses the conjugate sign and scales by 1/N, so ifft(fft(x)) == x up to
+// rounding. Length must be a power of two; length 1 is the identity. Other lengths (including 0
+// and non-powers of two) return error 1 and leave the data untouched -- there is no
+// Bluestein/mixed-radix fallback and no silent zero-padding, either would change the meaning of
+// the caller's buffer. Remainder, labelled: real-input rfft/irfft, multi-dimensional transforms,
+// and plan/twiddle caching across calls are not provided; twiddles are recomputed per stage by
+// recurrence (w *= wlen), whose rounding drift is O(N) ulps worst case and measured against numpy
+// in tests/p6_numeric.py.
+import "vector.nx";import "nx/math.nx";
+class ComplexArena {
+    private let re:Vector<double>;
+    private let im:Vector<double>;
+    public constructor() {
+        self.re=Vector<double>();
+        self.im=Vector<double>();
+    }
+    public const function length():long long { return self.re.length(); }
+    public function reserve(total:long long):void {
+        self.re.reserve(total);
+        self.im.reserve(total);
+    }
+    // Append n zeroed complex slots; the returned view is the only handle needed for set/get/fft
+    // on those slots.
+    public function alloc(n:long long):BorrowedView {
+        let lo=self.re.length();
+        self.reserve(lo+n);
+        for i in range(0,n) {
+            self.re.push(0.0);
+            self.im.push(0.0);
+        }
+        return BorrowedView(lo,lo+n,0);
+    }
+    public const function view(lo:long long,hi:long long)
+            :BorrowedView { return self.re.view(lo,hi); }
+    public const function view_all():BorrowedView { return self.re.view_all(); }
+    public function set(view:BorrowedView,i:long long, real:double,imag:double):void {
+        self.re.view_set(view,i,real);
+        self.im.view_set(view,i,imag);
+    }
+    public const function get_re(view:BorrowedView,
+            i:long long):double { return self.re.at(view,i); }
+    public const function get_im(view:BorrowedView,
+            i:long long):double { return self.im.at(view,i); }
+    public const function magnitude(view:BorrowedView, i:long long):double {
+        let a=self.get_re(view,i);
+        let b=self.get_im(view,i);
+        return math_sqrt(a*a+b*b);
+    }
+    public const function power(view:BorrowedView, i:long long):double {
+        let a=self.get_re(view,i);
+        let b=self.get_im(view,i);
+        return a*a+b*b;
+    }
+    private const function view_ok(view:BorrowedView):bool {
+        return view.lo>=0 && view.hi>=view.lo
+            && view.hi<=self.re.length();
+    }
+    // In-place iterative radix-2 Cooley-Tukey, decimation in time: bit-reversal permutation, then
+    // log2(N) butterfly stages of doubling width. Returns 0 on success, 1 if the view length is
+    // not a power of two >= 1, 2 if the view is outside the arena. On error the data is untouched.
+    public function fft(view:BorrowedView,inverse:bool)
+            :long long {
+        if !self.view_ok(view) {return 2;}
+        let n=view.hi-view.lo;
+        if n<1 {return 1;}
+        let probe=n;
+        while probe>1 {
+            if probe%2!=0 {return 1;}
+            probe=probe/2;
+        }
+        if n==1 {return 0;}
+        // Bit-reversal permutation (in place, each pair once).
+        let j:long long=0;
+        for i in range(1,n) {
+            let bit=n/2;
+            while (j&bit)!=0 {
+                j=j^bit;
+                bit=bit/2;
+            }
+            j=j|bit;
+            if i<j {
+                let tr=self.re.at(view,i);
+                let ti=self.im.at(view,i);
+                self.re.view_set(view,i,self.re.at(view,j));
+                self.im.view_set(view,i,self.im.at(view,j));
+                self.re.view_set(view,j,tr);
+                self.im.view_set(view,j,ti);
+            }
+        }
+        // Butterfly stages: width = sub-transform length.
+        let sign=-1.0;
+        if inverse {sign=1.0;}
+        let width:long long=2;
+        while width<=n {
+            let half=width/2;
+            let angle=sign*2.0*math_pi()/(double)width;
+            let wlen_re=math_cos(angle);
+            let wlen_im=math_sin(angle);
+            let base:long long=0;
+            while base<n {
+                let w_re=1.0;
+                let w_im=0.0;
+                for k in range(0,half) {
+                    let u=base+k;
+                    let v=u+half;
+                    let ur=self.re.at(view,u);
+                    let ui=self.im.at(view,u);
+                    let vr=self.re.at(view,v);
+                    let vi=self.im.at(view,v);
+                    let tr=vr*w_re-vi*w_im;
+                    let ti=vr*w_im+vi*w_re;
+                    self.re.view_set(view,u,ur+tr);
+                    self.im.view_set(view,u,ui+ti);
+                    self.re.view_set(view,v,ur-tr);
+                    self.im.view_set(view,v,ui-ti);
+                    let next_re=w_re*wlen_re-w_im*wlen_im;
+                    w_im=w_re*wlen_im+w_im*wlen_re;
+                    w_re=next_re;
+                }
+                base=base+width;
+            }
+            width=width*2;
+        }
+        if inverse {
+            let scale=1.0/(double)n;
+            for i in range(0,n) {
+                self.re.view_set(view,i, self.re.at(view,i)*scale);
+                self.im.view_set(view,i, self.im.at(view,i)*scale);
+            }
+        }
+        return 0;
+    }
+    public function fft_forward(view:BorrowedView):long long { return self.fft(view,false); }
+    public function ifft(view:BorrowedView):long long { return self.fft(view,true); }
+}

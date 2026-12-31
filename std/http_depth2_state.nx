@@ -1,0 +1,1036 @@
+// SPDX-License-Identifier: MIT
+import "http_depth2_core.nx";
+import "nx/gzip.nx";
+
+// HttpDepth2 client state: cookies, content-encoding,
+// ranges and ETag conditionals. Split from
+// std/http_depth2.nx for the 1,200-line file cap;
+// import "std/http_depth2.nx" for the full surface
+// (this file is not a standalone entry point, though
+// importing it directly also works).
+
+// ---- cookies (RFC 6265/6265bis subset) ----
+
+class HttpCookie {
+    public let name:String;
+    public let value:String;
+    public let domain:String;
+    public let path:String;
+    public let host_only:bool;
+    public let secure:bool;
+    public let http_only:bool;
+    public let same_site:String;  // ""|"Strict"|"Lax"|"None"
+    public let has_expiry:bool;
+    public let expires_at:long long;  // epoch seconds
+    public constructor(name:String,value:String,
+            domain:String,path:String,host_only:bool,
+            secure:bool,http_only:bool,
+            same_site:String,has_expiry:bool,
+            expires_at:long long) {
+        self.name=move name;
+        self.value=move value;
+        self.domain=move domain;
+        self.path=move path;
+        self.host_only=host_only;
+        self.secure=secure;
+        self.http_only=http_only;
+        self.same_site=move same_site;
+        self.has_expiry=has_expiry;
+        self.expires_at=expires_at;
+    }
+    public const function clone():HttpCookie {
+        return HttpCookie(self.name.clone(),
+            self.value.clone(),self.domain.clone(),
+            self.path.clone(),self.host_only,self.secure,
+            self.http_only,self.same_site.clone(),
+            self.has_expiry,self.expires_at);
+    }
+    public const function is_expired(now:long long):bool {
+        return self.has_expiry && self.expires_at<=now;
+    }
+    // "name=value" for a Cookie request header.
+    public const function pair_text():String {
+        let out=self.name.clone();
+        out.append("=");
+        out.append_owned(self.value.clone());
+        return move out;
+    }
+}
+
+function hdi_days_from_civil(y:long long,m:long long,
+        d:long long):long long {
+    let yy=y;
+    if m<=2 {yy=yy-1;}
+    let era:long long=0;
+    if yy>=0 {era=yy/400;}else {era=(yy-399)/400;}
+    let yoe=yy-era*400;
+    let mp=m;
+    if mp>2 {mp=mp-3;}else {mp=mp+9;}
+    let doy=(153*mp+2)/5+d-1;
+    let doe=yoe*365+yoe/4-yoe/100+doy;
+    return era*146097+doe-719468;
+}
+// HTTP-date to epoch seconds; -1 invalid. Accepts
+// IMF-fixdate, RFC 850 and asctime forms (the three
+// RFC 9110 recipients must parse). Weekday name is
+// not cross-checked against the date (recipients in
+// practice ignore it; labelled).
+function hd_parse_http_date(text:string):long long {
+    let value=String.from(text);
+    let lower=hdi_lower(value.clone());
+    let month:long long=0;
+    if lower.find("jan")>=0 {month=1;}
+    if lower.find("feb")>=0 {month=2;}
+    if lower.find("mar")>=0 {month=3;}
+    if lower.find("apr")>=0 {month=4;}
+    if lower.find("may")>=0 {month=5;}
+    if lower.find("jun")>=0 {month=6;}
+    if lower.find("jul")>=0 {month=7;}
+    if lower.find("aug")>=0 {month=8;}
+    if lower.find("sep")>=0 {month=9;}
+    if lower.find("oct")>=0 {month=10;}
+    if lower.find("nov")>=0 {month=11;}
+    if lower.find("dec")>=0 {month=12;}
+    if month==0 {return -1;}
+    let numbers=Vector<long long>();
+    let pos:long long=0;
+    while pos<value.length() {
+        let b=value.byte_at(pos);
+        if b>=48 && b<=57 {
+            let n:long long=0;
+            while pos<value.length()
+                    && value.byte_at(pos)>=48
+                    && value.byte_at(pos)<=57 {
+                n=n*10+((long long)value.byte_at(pos)-48);
+                if n>100000 {return -1;}
+                pos=pos+1;
+            }
+            numbers.push(n);
+        }else {
+            pos=pos+1;
+        }
+    }
+    if numbers.length()!=5 {return -1;}
+    let day:long long=0;
+    let year:long long=0;
+    let hour:long long=0;
+    let minute:long long=0;
+    let second:long long=0;
+    if numbers.at(1)>31 {
+        // IMF-fixdate or RFC 850: d y h m s
+        day=numbers.at(0);
+        year=numbers.at(1);
+        hour=numbers.at(2);
+        minute=numbers.at(3);
+        second=numbers.at(4);
+        if year<100 {
+            if year>=70 {year=year+1900;}
+            else {year=year+2000;}
+        }
+    }else {
+        // asctime: d h m s y
+        if numbers.at(4)<=31 {return -1;}
+        day=numbers.at(0);
+        hour=numbers.at(1);
+        minute=numbers.at(2);
+        second=numbers.at(3);
+        year=numbers.at(4);
+    }
+    if day<1 || day>31 || hour>23 || minute>59
+            || second>60 || year<1970 || year>9999 {
+        return -1;
+    }
+    if second==60 {second=59;}
+    let days=hdi_days_from_civil(year,month,day);
+    return days*86400+hour*3600+minute*60+second;
+}
+
+function hdi_cookie_default_path(request_path:string)
+        :String {
+    // RFC 6265 5.1.4.
+    let path=String.from(request_path);
+    if path.length()==0 || path.byte_at(0)!=47 {
+        return String.from("/");
+    }
+    let last_slash:long long=-1;
+    for i in range(0,path.length()) {
+        if path.byte_at(i)==47 {last_slash=i;}
+    }
+    if last_slash<=0 {return String.from("/");}
+    return path.substring(0,last_slash);
+}
+function hd_cookie_domain_matches(host:string,
+        domain:string):bool {
+    let h=hdi_lower(String.from(host));
+    let d=hdi_lower(String.from(domain));
+    if h.equals_owned(d.clone()) {return true;}
+    if d.length()==0 || h.length()<=d.length() {
+        return false;
+    }
+    let suffix=h.substring(h.length()-d.length(),
+                           h.length());
+    let dot_at=h.length()-d.length()-1;
+    if !suffix.equals_owned(move d) {return false;}
+    return h.byte_at(dot_at)==46;
+}
+function hd_cookie_path_matches(request_path:string,
+        cookie_path:string):bool {
+    let req=String.from(request_path);
+    let cookie=String.from(cookie_path);
+    if req.length()==0 {
+        req.clear();
+        req.append("/");
+    }
+    if req.equals_owned(cookie.clone()) {return true;}
+    if cookie.length()>req.length() {return false;}
+    let prefix=req.substring(0,cookie.length());
+    if !prefix.equals_owned(cookie.clone()) {
+        return false;
+    }
+    if cookie.byte_at(cookie.length()-1)==47 {
+        return true;
+    }
+    return req.byte_at(cookie.length())==47;
+}
+function hdi_cookie_value_ok(value:String):bool {
+    // cookie-octet: %x21 / %x23-2B / %x2D-3A /
+    // %x3C-5B / %x5D-7E (no DQUOTE, comma, semicolon,
+    // backslash, controls, space or obs-text).
+    for i in range(0,value.length()) {
+        let b=value.byte_at(i);
+        let ok=b==33 || (b>=35 && b<=43)
+            || (b>=45 && b<=58) || (b>=60 && b<=91)
+            || (b>=93 && b<=126);
+        if !ok {return false;}
+    }
+    return true;
+}
+
+// Parse one Set-Cookie header value in the context of
+// the request that produced it. now is epoch seconds
+// (for Max-Age). Rejections (err 22): bad name/value,
+// Domain that does not domain-match the request host,
+// SameSite=None without Secure, __Secure-/__Host-
+// prefix violations, bad Max-Age/Expires syntax is
+// NOT a rejection -- RFC 6265 says ignore an
+// unparseable attribute, so those attributes are
+// dropped and the cookie becomes a session cookie
+// (labelled, matches browsers).
+function hd_cookie_parse_set_cookie(value:string,
+        request_host:string,request_path:string,
+        now:long long):Result<HttpCookie,int> {
+    let text=String.from(value);
+    let parts=hdi_split(move text,59);
+    if parts.length()==0 {
+        return Result<HttpCookie,int>.err(22);
+    }
+    let first=hdi_trim_ows(parts.remove(0));
+    let eq=first.find_byte(61);
+    if eq<=0 {
+        return Result<HttpCookie,int>.err(22);
+    }
+    let name=hdi_trim_ows(first.substring(0,eq));
+    let cookie_value=hdi_trim_ows(
+        first.substring(eq+1,first.length()));
+    if !hdi_is_token(name.clone()) {
+        return Result<HttpCookie,int>.err(22);
+    }
+    if cookie_value.length()>=2
+            && cookie_value.byte_at(0)==34
+            && cookie_value.byte_at(
+                cookie_value.length()-1)==34 {
+        let inner=cookie_value.substring(
+            1,cookie_value.length()-1);
+        cookie_value.clear();
+        cookie_value.append_owned(move inner);
+    }
+    if !hdi_cookie_value_ok(cookie_value.clone()) {
+        return Result<HttpCookie,int>.err(22);
+    }
+    let domain=hdi_lower(String.from(request_host));
+    let host_only=true;
+    let path=hdi_cookie_default_path(request_path);
+    let secure=false;
+    let http_only=false;
+    let same_site=String();
+    let has_expiry=false;
+    let expires_at:long long=0;
+    let has_max_age=false;
+    let max_age:long long=0;
+    let seen_domain=false;
+    let seen_path=false;
+    let seen_expires=false;
+    let seen_max_age=false;
+    let seen_same_site=false;
+    while parts.length()>0 {
+        let attr=hdi_trim_ows(parts.remove(0));
+        if attr.length()==0 {continue;}
+        let aeq=attr.find_byte(61);
+        let attr_name=attr.clone();
+        let attr_value=String();
+        if aeq>=0 {
+            attr_name.clear();
+            attr_name.append_owned(hdi_trim_ows(
+                attr.substring(0,aeq)));
+            attr_value.append_owned(hdi_trim_ows(
+                attr.substring(aeq+1,attr.length())));
+        }
+        let key=hdi_lower(attr_name.clone());
+        if key.equals_text("domain") && !seen_domain {
+            seen_domain=true;
+            let dom=hdi_lower(attr_value.clone());
+            if dom.length()>0 && dom.byte_at(0)==46 {
+                let stripped=dom.substring(
+                    1,dom.length());
+                dom.clear();
+                dom.append_owned(move stripped);
+            }
+            if dom.length()==0
+                    || !hd_cookie_domain_matches(
+                        request_host,dom.to_string()) {
+                return Result<HttpCookie,int>.err(22);
+            }
+            domain.clear();
+            domain.append_owned(move dom);
+            host_only=false;
+        }
+        if key.equals_text("path") && !seen_path {
+            seen_path=true;
+            if attr_value.length()>0
+                    && attr_value.byte_at(0)==47 {
+                path.clear();
+                path.append_owned(attr_value.clone());
+            }
+        }
+        if key.equals_text("expires") && !seen_expires {
+            seen_expires=true;
+            let parsed=hd_parse_http_date(
+                attr_value.to_string());
+            if parsed>=0 {
+                has_expiry=true;
+                expires_at=parsed;
+            }
+        }
+        if key.equals_text("max-age") && !seen_max_age {
+            seen_max_age=true;
+            let text2=attr_value.clone();
+            let negative=false;
+            let digits=text2.clone();
+            if text2.length()>0
+                    && text2.byte_at(0)==45 {
+                negative=true;
+                digits.clear();
+                digits.append_owned(text2.substring(
+                    1,text2.length()));
+            }
+            let parsed=hdi_parse_uint(digits.clone());
+            if parsed>=0 {
+                has_max_age=true;
+                if negative {max_age=-parsed;}
+                else {max_age=parsed;}
+            }
+        }
+        if key.equals_text("secure") {secure=true;}
+        if key.equals_text("httponly") {
+            http_only=true;
+        }
+        if key.equals_text("samesite")
+                && !seen_same_site {
+            seen_same_site=true;
+            let v=hdi_lower(attr_value.clone());
+            if v.equals_text("strict") {
+                same_site.clear();
+                same_site.append("Strict");
+            }
+            if v.equals_text("lax") {
+                same_site.clear();
+                same_site.append("Lax");
+            }
+            if v.equals_text("none") {
+                same_site.clear();
+                same_site.append("None");
+            }
+        }
+    }
+    if has_max_age {
+        // Max-Age wins over Expires, including <=0
+        // (expire immediately).
+        has_expiry=true;
+        if max_age>315360000 {max_age=315360000;}
+        expires_at=now+max_age;
+    }
+    if same_site.equals_text("None") && !secure {
+        return Result<HttpCookie,int>.err(22);
+    }
+    let lower_name=hdi_lower(name.clone());
+    if lower_name.starts_with_text("__secure-")
+            && !secure {
+        return Result<HttpCookie,int>.err(22);
+    }
+    if lower_name.starts_with_text("__host-") {
+        if !secure || !path.equals_text("/")
+                || !host_only {
+            return Result<HttpCookie,int>.err(22);
+        }
+    }
+    return Result<HttpCookie,int>.ok(HttpCookie(
+        move name,move cookie_value,move domain,
+        move path,host_only,secure,http_only,
+        move same_site,has_expiry,expires_at));
+}
+
+function hdi_drop_cookie(cookie:HttpCookie):void {
+    cookie.name.clear();
+}
+class HttpCookieJar {
+    private let cookies:Vector<HttpCookie>;
+    public constructor() {
+        self.cookies=Vector<HttpCookie>();
+    }
+    public const function length():long long {
+        return self.cookies.length();
+    }
+    // Store (or replace same name/domain/path). An
+    // already-expired cookie deletes any existing
+    // entry and is not stored. Returns true if stored.
+    public function store(cookie:HttpCookie,
+            now:long long):bool {
+        let kept=Vector<HttpCookie>();
+        while self.cookies.length()>0 {
+            let existing=self.cookies.remove(0);
+            let same=existing.name.equals_owned(
+                    cookie.name.clone())
+                && existing.domain.equals_owned(
+                    cookie.domain.clone())
+                && existing.path.equals_owned(
+                    cookie.path.clone());
+            if !same && !existing.is_expired(now) {
+                kept.push(move existing);
+            }else {
+                hdi_drop_cookie(move existing);
+            }
+        }
+        let stored=false;
+        if !cookie.is_expired(now) {
+            kept.push(cookie.clone());
+            stored=true;
+        }
+        while kept.length()>0 {
+            self.cookies.push(kept.remove(0));
+        }
+        return stored;
+    }
+    // Store every Set-Cookie in headers for a request
+    // to host/path. Returns how many were stored;
+    // rejected Set-Cookie values are skipped (browser
+    // behaviour), not an error for the whole response.
+    public function store_from_headers(
+            headers:PyHeaders,host:string,path:string,
+            now:long long):long long {
+        let values=headers.get_all("Set-Cookie");
+        let stored:long long=0;
+        while values.length()>0 {
+            let value=values.remove(0);
+            let parsed=hd_cookie_parse_set_cookie(
+                value.to_string(),host,path,now);
+            if parsed.is_ok() {
+                if self.store(parsed.take(),now) {
+                    stored=stored+1;
+                }
+            }
+        }
+        return stored;
+    }
+    public function purge_expired(now:long long)
+            :long long {
+        let before=self.cookies.length();
+        let kept=Vector<HttpCookie>();
+        while self.cookies.length()>0 {
+            let existing=self.cookies.remove(0);
+            if !existing.is_expired(now) {
+                kept.push(move existing);
+            }else {
+                hdi_drop_cookie(move existing);
+            }
+        }
+        while kept.length()>0 {
+            self.cookies.push(kept.remove(0));
+        }
+        return before-self.cookies.length();
+    }
+    // Cookie header value for a request, or "" when
+    // nothing matches. Longer paths sort first (RFC
+    // 6265 5.4); equal lengths keep insertion order.
+    // Expired cookies are purged as a side effect.
+    public function cookie_header(host:string,
+            path:string,secure:bool,now:long long)
+            :String {
+        let purged=self.purge_expired(now);
+        let matched=Vector<HttpCookie>();
+        let rest=Vector<HttpCookie>();
+        while self.cookies.length()>0 {
+            let cookie=self.cookies.remove(0);
+            let domain_ok=false;
+            if cookie.host_only {
+                domain_ok=hdi_eq_ci(
+                    String.from(host),
+                    cookie.domain.to_string());
+            }else {
+                domain_ok=hd_cookie_domain_matches(
+                    host,cookie.domain.to_string());
+            }
+            let send=domain_ok
+                && hd_cookie_path_matches(
+                    path,cookie.path.to_string())
+                && (!cookie.secure || secure);
+            if send {
+                matched.push(cookie.clone());
+            }
+            rest.push(move cookie);
+        }
+        while rest.length()>0 {
+            self.cookies.push(rest.remove(0));
+        }
+        // Stable insertion sort by path length desc.
+        let sorted=Vector<HttpCookie>();
+        while matched.length()>0 {
+            let cookie=matched.remove(0);
+            let placed=false;
+            let rebuilt=Vector<HttpCookie>();
+            while sorted.length()>0 {
+                let existing=sorted.remove(0);
+                if !placed && cookie.path.length()
+                        >existing.path.length() {
+                    rebuilt.push(cookie.clone());
+                    placed=true;
+                }
+                rebuilt.push(move existing);
+            }
+            if !placed {rebuilt.push(cookie.clone());}
+            while rebuilt.length()>0 {
+                sorted.push(rebuilt.remove(0));
+            }
+        }
+        let out=String();
+        let first=true;
+        while sorted.length()>0 {
+            let cookie=sorted.remove(0);
+            if !first {out.append("; ");}
+            first=false;
+            out.append_owned(cookie.pair_text());
+        }
+        return move out;
+    }
+}
+
+// Parse a Cookie request header into name/value
+// pairs (domain/path empty, session). Invalid pairs
+// are skipped; a value may be DQUOTE-wrapped.
+function hd_cookie_parse_header(value:string)
+        :Vector<HttpCookie> {
+    let out=Vector<HttpCookie>();
+    let parts=hdi_split(String.from(value),59);
+    while parts.length()>0 {
+        let part=hdi_trim_ows(parts.remove(0));
+        let eq=part.find_byte(61);
+        if eq<=0 {continue;}
+        let name=hdi_trim_ows(part.substring(0,eq));
+        let cookie_value=hdi_trim_ows(
+            part.substring(eq+1,part.length()));
+        if !hdi_is_token(name.clone()) {continue;}
+        if cookie_value.length()>=2
+                && cookie_value.byte_at(0)==34
+                && cookie_value.byte_at(
+                    cookie_value.length()-1)==34 {
+            let inner=cookie_value.substring(
+                1,cookie_value.length()-1);
+            cookie_value.clear();
+            cookie_value.append_owned(move inner);
+        }
+        if !hdi_cookie_value_ok(cookie_value.clone()) {
+            continue;
+        }
+        out.push(HttpCookie(move name,move cookie_value,
+            String(),String.from("/"),true,false,false,
+            String(),false,0));
+    }
+    return move out;
+}
+
+// ---- content-encoding ----
+
+// gzip via std/nx/gzip.nx (pure-Nox framing, CRC and
+// ISIZE verified, over the labelled zlib host seam);
+// deflate is the zlib format (RFC 9110) via
+// std/nx/zlib.nx seam; x-gzip is the historical gzip
+// alias. Identity passes through. Anything else
+// (br, zstd, compress) is err 22 here even though
+// std/compress.nx can code br/zstd: negotiation in
+// this module only offers what it can also decode
+// with a cap, labelled remainder.
+function hd_content_encode(body:String,encoding:string)
+        :Result<String,int> {
+    let enc=hdi_lower(String.from(encoding));
+    if enc.equals_text("identity") || enc.length()==0 {
+        return Result<String,int>.ok(move body);
+    }
+    if enc.equals_text("gzip")
+            || enc.equals_text("x-gzip") {
+        return gzip_compress(move body,6,0);
+    }
+    if enc.equals_text("deflate") {
+        return zlib_compress_level(move body,6);
+    }
+    return Result<String,int>.err(22);
+}
+function hd_content_decode(body:String,encoding:string,
+        max_out:long long):Result<String,int> {
+    if max_out<0 {return Result<String,int>.err(22);}
+    let enc=hdi_lower(String.from(encoding));
+    if enc.equals_text("identity") || enc.length()==0 {
+        if body.length()>max_out {
+            return Result<String,int>.err(2);
+        }
+        return Result<String,int>.ok(move body);
+    }
+    if enc.equals_text("gzip")
+            || enc.equals_text("x-gzip") {
+        return gzip_decompress_capped(move body,max_out);
+    }
+    if enc.equals_text("deflate") {
+        return zlib_decompress_capped(move body,max_out);
+    }
+    return Result<String,int>.err(22);
+}
+// Decode a possibly stacked Content-Encoding value
+// ("gzip, deflate" means gzip applied first, so
+// decode in reverse). Unknown codings err 22.
+function hd_content_decode_all(body:String,
+        header_value:string,max_out:long long)
+        :Result<String,int> {
+    let parts=hdi_split(String.from(header_value),44);
+    let codings=Vector<String>();
+    while parts.length()>0 {
+        let part=hdi_trim_ows(parts.remove(0));
+        if part.length()>0 {codings.push(move part);}
+        else {hdi_drop_string(move part);}
+    }
+    let current=body.clone();
+    hdi_drop_string(move body);
+    while codings.length()>0 {
+        let coding=codings.remove(codings.length()-1);
+        let decoded=hd_content_decode(current.clone(),
+            coding.to_string(),max_out);
+        if decoded.is_err() {return move decoded;}
+        current.clear();
+        current.append_owned(decoded.take());
+    }
+    return Result<String,int>.ok(move current);
+}
+
+// Pick a content-encoding from an Accept-Encoding
+// value: gzip preferred over deflate over identity,
+// q=0 forbids, "*" covers unlisted codings, and
+// identity is acceptable unless forbidden directly
+// or via "*;q=0" with no explicit identity entry
+// (RFC 9110 12.5.3). Err 1007 when nothing offered
+// here is acceptable. Malformed qvalues are treated
+// as q=0 for that entry (never as permission).
+function hd_negotiate_content_encoding(
+        accept_encoding:string):Result<String,int> {
+    if len(accept_encoding)==0 {
+        return Result<String,int>.ok(
+            String.from("identity"));
+    }
+    let gzip_q:long long=-1;
+    let deflate_q:long long=-1;
+    let identity_q:long long=-1;
+    let star_q:long long=-1;
+    let parts=hdi_split(String.from(accept_encoding),
+                        44);
+    while parts.length()>0 {
+        let part=hdi_trim_ows(parts.remove(0));
+        if part.length()==0 {continue;}
+        let semi=part.find_byte(59);
+        let name=part.clone();
+        let q:long long=1000;
+        if semi>=0 {
+            name.clear();
+            name.append_owned(hdi_trim_ows(
+                part.substring(0,semi)));
+            let params=part.substring(semi+1,
+                                      part.length());
+            q=hdi_parse_qvalue(params.clone());
+        }
+        let key=hdi_lower(name.clone());
+        if key.equals_text("gzip")
+                || key.equals_text("x-gzip") {
+            gzip_q=q;
+        }
+        if key.equals_text("deflate") {deflate_q=q;}
+        if key.equals_text("identity") {identity_q=q;}
+        if key.equals_text("*") {star_q=q;}
+    }
+    if gzip_q<0 {gzip_q=star_q;}
+    if deflate_q<0 {deflate_q=star_q;}
+    if gzip_q>0 {
+        return Result<String,int>.ok(String.from("gzip"));
+    }
+    if deflate_q>0 {
+        return Result<String,int>.ok(
+            String.from("deflate"));
+    }
+    if identity_q>0 {
+        return Result<String,int>.ok(
+            String.from("identity"));
+    }
+    if identity_q<0 && star_q!=0 {
+        return Result<String,int>.ok(
+            String.from("identity"));
+    }
+    return Result<String,int>.err(1007);
+}
+// qvalue in thousandths from a parameter list like
+// "q=0.5" (other parameters ignored); -0 on malformed
+// is returned as 0.
+function hdi_parse_qvalue(params:String):long long {
+    let parts=hdi_split(move params,59);
+    while parts.length()>0 {
+        let part=hdi_trim_ows(parts.remove(0));
+        let eq=part.find_byte(61);
+        if eq<=0 {continue;}
+        let name=hdi_lower(hdi_trim_ows(
+            part.substring(0,eq)));
+        if !name.equals_text("q") {continue;}
+        let value=hdi_trim_ows(
+            part.substring(eq+1,part.length()));
+        if value.equals_text("0") {return 0;}
+        if value.equals_text("1") {return 1000;}
+        if value.length()>=2
+                && (value.byte_at(0)==48
+                    || value.byte_at(0)==49)
+                && value.byte_at(1)==46 {
+            let whole:long long=0;
+            if value.byte_at(0)==49 {whole=1000;}
+            let frac:long long=0;
+            let scale:long long=100;
+            let digits:long long=0;
+            for i in range(2,value.length()) {
+                let b=value.byte_at(i);
+                if b<48 || b>57 {return 0;}
+                if digits>=3 {return 0;}
+                frac=frac+((long long)b-48)*scale;
+                scale=scale/10;
+                digits=digits+1;
+            }
+            if digits==0 {return 0;}
+            if whole==1000 && frac>0 {return 0;}
+            return whole+frac;
+        }
+        return 0;
+    }
+    return 1000;
+}
+
+// ---- ranges ----
+
+class HttpRange {
+    public let start:long long;  // inclusive, resolved
+    public let end:long long;    // inclusive, resolved
+    public constructor(start:long long,end:long long) {
+        self.start=start;
+        self.end=end;
+    }
+    public const function length():long long {
+        return self.end-self.start+1;
+    }
+}
+// Parse a Range header value against a known total
+// length, resolving suffix and open-ended forms and
+// clamping ends to the representation. Only the
+// "bytes" unit is supported (other units err 22;
+// RFC 9110 says a recipient may ignore an unknown
+// unit -- ignoring is the caller's choice, this
+// parser refuses to guess). Syntactically valid but
+// wholly unsatisfiable ranges err 416; when some
+// ranges in a set are satisfiable the unsatisfiable
+// ones are dropped (RFC 9110 14.1.2). Overlapping
+// ranges are returned as written, not coalesced
+// (labelled; multipart/byteranges assembly is the
+// caller's job, hd_range_content_range helps).
+function hd_parse_range(value:string,total:long long)
+        :Result<Vector<HttpRange>,int> {
+    if total<0 {
+        return Result<Vector<HttpRange>,int>.err(22);
+    }
+    let text=hdi_trim_ows(String.from(value));
+    let eq=text.find_byte(61);
+    if eq<=0 {
+        return Result<Vector<HttpRange>,int>.err(22);
+    }
+    let unit=hdi_lower(hdi_trim_ows(
+        text.substring(0,eq)));
+    if !unit.equals_text("bytes") {
+        return Result<Vector<HttpRange>,int>.err(22);
+    }
+    let rest=text.substring(eq+1,text.length());
+    let parts=hdi_split(move rest,44);
+    let out=Vector<HttpRange>();
+    let saw_any=false;
+    while parts.length()>0 {
+        let part=hdi_trim_ows(parts.remove(0));
+        if part.length()==0 {
+            return Result<Vector<HttpRange>,int>.err(22);
+        }
+        saw_any=true;
+        let dash=part.find_byte(45);
+        if dash<0 {
+            return Result<Vector<HttpRange>,int>.err(22);
+        }
+        let first=hdi_trim_ows(part.substring(0,dash));
+        let last=hdi_trim_ows(
+            part.substring(dash+1,part.length()));
+        if first.length()==0 && last.length()==0 {
+            return Result<Vector<HttpRange>,int>.err(22);
+        }
+        if first.length()==0 {
+            // Suffix: last N bytes.
+            let suffix=hdi_parse_uint(last.clone());
+            if suffix<=0 {
+                return Result<Vector<HttpRange>,int>
+                    .err(22);
+            }
+            if total==0 {continue;}
+            let start=total-suffix;
+            if start<0 {start=0;}
+            out.push(HttpRange(start,total-1));
+        }else {
+            let start=hdi_parse_uint(first.clone());
+            if start<0 {
+                return Result<Vector<HttpRange>,int>
+                    .err(22);
+            }
+            let end=total-1;
+            if last.length()>0 {
+                end=hdi_parse_uint(last.clone());
+                if end<0 {
+                    return Result<Vector<HttpRange>,int>
+                        .err(22);
+                }
+                if end<start {
+                    return Result<Vector<HttpRange>,int>
+                        .err(22);
+                }
+                if end>total-1 {end=total-1;}
+            }
+            if start>=total {continue;}
+            out.push(HttpRange(start,end));
+        }
+    }
+    if !saw_any {
+        return Result<Vector<HttpRange>,int>.err(22);
+    }
+    if out.length()==0 {
+        return Result<Vector<HttpRange>,int>.err(416);
+    }
+    return Result<Vector<HttpRange>,int>.ok(move out);
+}
+function hd_range_content_range(range:HttpRange,
+        total:long long):String {
+    let out=String.from("bytes ");
+    out.append_i64(range.start);
+    out.append("-");
+    out.append_i64(range.end);
+    out.append("/");
+    out.append_i64(total);
+    return move out;
+}
+function hd_range_unsatisfiable_content_range(
+        total:long long):String {
+    let out=String.from("bytes */");
+    out.append_i64(total);
+    return move out;
+}
+// Slice body by a resolved range; err 22 when the
+// range does not fit this body (caller passed a
+// range resolved against a different total).
+function hd_apply_range(body:String,range:HttpRange)
+        :Result<String,int> {
+    if range.start<0 || range.end<range.start
+            || range.end>=body.length() {
+        return Result<String,int>.err(22);
+    }
+    return Result<String,int>.ok(
+        body.substring(range.start,range.end+1));
+}
+
+// ---- ETags and conditional requests ----
+
+// Strong ETag from body bytes: FNV-1a 64 plus length,
+// hex. Deterministic and collision-resistant enough
+// for cache validation; NOT cryptographic and not a
+// content hash for integrity (labelled).
+function hd_etag_strong(body:String):String {
+    // FNV-1a 64 offset basis / prime; wrapping_mul
+    // because checked arithmetic traps on overflow
+    // and the algorithm is defined modulo 2^64.
+    let hash:unsigned long long=14695981039346656037;
+    for i in range(0,body.length()) {
+        hash=hash ^ (unsigned long long)body.byte_at(i);
+        hash=wrapping_mul(hash,1099511628211);
+    }
+    let out=String.from("\"");
+    out.append_owned(hdi_hex_lower(hash,16));
+    out.append("-");
+    out.append_i64(body.length());
+    out.append("\"");
+    return move out;
+}
+function hd_etag_weak(body:String):String {
+    let out=String.from("W/");
+    out.append_owned(hd_etag_strong(move body));
+    return move out;
+}
+// Validate an entity-tag: [W/]"..." with etagc bytes
+// (visible ASCII except DQUOTE, plus obs-text).
+function hd_etag_valid(value:string):bool {
+    let text=String.from(value);
+    let pos:long long=0;
+    if text.length()>=2 && text.byte_at(0)==87
+            && text.byte_at(1)==47 {
+        pos=2;
+    }
+    if text.length()<pos+2 {return false;}
+    if text.byte_at(pos)!=34 {return false;}
+    if text.byte_at(text.length()-1)!=34 {return false;}
+    for i in range(pos+1,text.length()-1) {
+        let b=text.byte_at(i);
+        if b==34 || b<33 || b==127 {return false;}
+    }
+    return true;
+}
+function hdi_etag_opaque(value:String):String {
+    let pos:long long=0;
+    if value.length()>=2 && value.byte_at(0)==87
+            && value.byte_at(1)==47 {
+        pos=2;
+    }
+    if value.length()<pos+2 {return String();}
+    return value.substring(pos+1,value.length()-1);
+}
+function hdi_etag_is_weak(value:String):bool {
+    return value.length()>=2 && value.byte_at(0)==87
+        && value.byte_at(1)==47;
+}
+// Weak comparison (If-None-Match): opaque tags equal,
+// weakness ignored. Strong comparison (If-Match,
+// If-Range): both strong and opaque tags equal.
+function hd_etag_weak_equals(a:string,b:string):bool {
+    if !hd_etag_valid(a) || !hd_etag_valid(b) {
+        return false;
+    }
+    let oa=hdi_etag_opaque(String.from(a));
+    let ob=hdi_etag_opaque(String.from(b));
+    return oa.equals_owned(move ob);
+}
+function hd_etag_strong_equals(a:string,b:string)
+        :bool {
+    if !hd_etag_valid(a) || !hd_etag_valid(b) {
+        return false;
+    }
+    if hdi_etag_is_weak(String.from(a))
+            || hdi_etag_is_weak(String.from(b)) {
+        return false;
+    }
+    let oa=hdi_etag_opaque(String.from(a));
+    let ob=hdi_etag_opaque(String.from(b));
+    return oa.equals_owned(move ob);
+}
+
+class HttpConditional {
+    // 0 proceed, 304 not modified, 412 precondition
+    // failed.
+    public let status:long long;
+    public constructor(status:long long) {
+        self.status=status;
+    }
+    public const function proceed():bool {
+        return self.status==0;
+    }
+}
+// Evaluate If-Match / If-None-Match against the
+// current ETag ("" when the resource has none).
+// Precedence (RFC 9110 13.2.2): If-Match first; a
+// failed If-Match is 412 whatever If-None-Match
+// says. If-None-Match match is 304 for GET/HEAD and
+// 412 for other methods. "*" matches any current
+// representation (etag non-empty). Date conditionals
+// (If-Modified-Since etc.) are not evaluated here
+// (labelled remainder; hd_parse_http_date is the
+// building block).
+function hd_conditional_status(headers:PyHeaders,
+        etag:string,method:string):HttpConditional {
+    let if_match=headers.get("If-Match");
+    if if_match.is_some() {
+        let value=if_match.take();
+        if !hdi_etag_list_matches(value.clone(),etag,
+                true) {
+            return HttpConditional(412);
+        }
+    }
+    let if_none=headers.get("If-None-Match");
+    if if_none.is_some() {
+        let value=if_none.take();
+        if hdi_etag_list_matches(value.clone(),etag,
+                false) {
+            if method=="GET" || method=="HEAD" {
+                return HttpConditional(304);
+            }
+            return HttpConditional(412);
+        }
+    }
+    return HttpConditional(0);
+}
+function hdi_etag_list_matches(value:String,
+        etag:string,strong:bool):bool {
+    let parts=hdi_split(move value,44);
+    while parts.length()>0 {
+        let part=hdi_trim_ows(parts.remove(0));
+        if part.equals_text("*") {
+            if len(etag)>0 {return true;}
+            continue;
+        }
+        if len(etag)==0 {continue;}
+        if strong {
+            if hd_etag_strong_equals(
+                    part.to_string(),etag) {
+                return true;
+            }
+        }else {
+            if hd_etag_weak_equals(
+                    part.to_string(),etag) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+// If-Range: true when the range may be applied --
+// strong ETag match, or exact Last-Modified string
+// match (date comparison is string equality here,
+// labelled; a semantically equal date in another
+// format will not match and the full body is sent,
+// which is always safe).
+function hd_if_range_matches(value:string,etag:string,
+        last_modified:string):bool {
+    let text=hdi_trim_ows(String.from(value));
+    if text.length()>0 && (text.byte_at(0)==34
+            || (text.length()>=2
+                && text.byte_at(0)==87
+                && text.byte_at(1)==47)) {
+        return hd_etag_strong_equals(
+            text.to_string(),etag);
+    }
+    return len(last_modified)>0
+        && text.equals_text(last_modified);
+}

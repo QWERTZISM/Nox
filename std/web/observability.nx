@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: MIT
+// Web observability integration (0.96): /metrics and health
+// probe endpoints, per-request server spans with W3C
+// propagation, HTTP auto-metrics and the slog access log.
+// Opt-in via WebApp flags (metrics_enabled, health_enabled,
+// tracing_enabled, slog_access_log); the server dispatch in
+// std/web/server.nx calls web_obs_start/web_obs_finish around
+// the middleware chain. Probe/scrape traffic is not traced
+// or access-logged. See OBSERVABILITY.md.
+import "router.nx";
+import "../slog.nx";
+import "../metrics.nx";
+import "../trace.nx";
+import "../health.nx";
+
+function web_is_health_path(path:string):bool {
+    return path=="/healthz" || path=="/readyz"
+        || path=="/livez" || path=="/startupz";
+}
+function web_obs_health(ctx:WebContext):WebContext {
+    if !ctx.method.equals_text("GET")
+            && !ctx.method.equals_text("HEAD") {
+        ctx.json_error(405,"method not allowed");
+        return move ctx;
+    }
+    let kind=health_READY();
+    if ctx.path.equals_text("/livez") {kind=health_LIVE();}
+    if ctx.path.equals_text("/startupz") {
+        kind=health_STARTUP();
+    }
+    let report=health_default_evaluate(kind);
+    ctx.respond(report.http_code,"application/json",
+                report.body.clone());
+    return move ctx;
+}
+function web_obs_metrics(ctx:WebContext):WebContext {
+    if !ctx.method.equals_text("GET")
+            && !ctx.method.equals_text("HEAD") {
+        ctx.json_error(405,"method not allowed");
+        return move ctx;
+    }
+    let body=metrics_default_render();
+    ctx.respond(200,metrics_CONTENT_TYPE(),move body);
+    return move ctx;
+}
+
+// Snapshot of the WebApp observability flags (the app value
+// itself is move-only and stays with the server).
+class WebObsConfig {
+    public let metrics_enabled:bool;
+    public let health_enabled:bool;
+    public let tracing_enabled:bool;
+    public let slog_access_log:bool;
+    public let service_name:string;
+    public constructor() {
+        self.metrics_enabled=false;
+        self.health_enabled=false;
+        self.tracing_enabled=false;
+        self.slog_access_log=false;
+        self.service_name="";
+    }
+    public const function clone():WebObsConfig {
+        let copy=WebObsConfig();
+        copy.metrics_enabled=self.metrics_enabled;
+        copy.health_enabled=self.health_enabled;
+        copy.tracing_enabled=self.tracing_enabled;
+        copy.slog_access_log=self.slog_access_log;
+        copy.service_name=self.service_name;
+        return move copy;
+    }
+}
+class WebObsStart {
+    public let ctx:Option<WebContext>;
+    public let span:TraceSpan;
+    public let tracing:bool;
+    public let obs_endpoint:bool;
+    public let request_ctx:Context;
+    public constructor(ctx:WebContext,span:TraceSpan,
+                       tracing:bool,obs_endpoint:bool,
+                       request_ctx:Context) {
+        self.ctx=some<WebContext>(move ctx);
+        self.span=move span;
+        self.tracing=tracing;
+        self.obs_endpoint=obs_endpoint;
+        self.request_ctx=move request_ctx;
+    }
+    public function take_ctx():WebContext {
+        return self.ctx.take();
+    }
+}
+// Start the server span (when enabled) and carry it in the
+// request context so handlers/clients/slog correlate. Span
+// name is the method only; the route is an attribute,
+// avoiding high-cardinality span names.
+function web_obs_start(app:WebObsConfig,ctx:WebContext,
+        request_ctx:Context):WebObsStart {
+    let span=TraceSpan();
+    let obs_endpoint=(app.health_enabled
+            && web_is_health_path(ctx.path.to_string()))
+        || (app.metrics_enabled
+            && ctx.path.equals_text("/metrics"));
+    let tracing=app.tracing_enabled && !obs_endpoint;
+    if tracing {
+        let carrier=TraceCarrier();
+        let incoming=ctx.headers.get_or("traceparent","");
+        carrier.traceparent=incoming.to_string();
+        let state=ctx.headers.get_or("tracestate","");
+        carrier.tracestate=state.to_string();
+        let baggage=ctx.headers.get_or("baggage","");
+        carrier.baggage=baggage.to_string();
+        let extracted_r=trace_extract(move carrier);
+        let service=app.service_name;
+        if len(service)==0 {service="nix-web";}
+        let provider=trace_default_provider();
+        let tracer=provider.tracer(service,"0.96.0");
+        if extracted_r.is_ok() {
+            let extracted=extracted_r.take();
+            span=tracer.start_extracted(
+                ctx.method.to_string(),
+                trace_KIND_SERVER(),move extracted);
+        }else {
+            span=tracer.start_kind(ctx.method.to_string(),
+                                   trace_KIND_SERVER());
+        }
+        ctx.set_item("trace_id",span.trace_id);
+        ctx.set_item("span_id",span.span_id);
+        let child=trace_context_with_span(
+            request_ctx.clone(),span.clone());
+        ctx.request_ctx.assign(child.clone());
+    }
+    let held_ctx=ctx.request_ctx.clone();
+    return WebObsStart(move ctx,move span,tracing,
+                       obs_endpoint,move held_ctx);
+}
+// End the server span, record HTTP auto-metrics (never for
+// the scrape itself) and emit the structured access log.
+function web_obs_finish(app:WebObsConfig,ctx:WebContext,
+        span:TraceSpan,tracing:bool,obs_endpoint:bool,
+        elapsed_ms:long long):WebContext {
+    if tracing {
+        span.set_attribute(trace_string(
+            "http.request.method",ctx.method.to_string()));
+        span.set_attribute(trace_string(
+            "url.path",ctx.path.to_string()));
+        span.set_attribute(trace_int(
+            "http.response.status_code",ctx.status));
+        span.set_attribute(trace_int(
+            "http.route_id",ctx.route_id));
+        if ctx.status>=500 {
+            span.set_status(trace_STATUS_ERROR(),"http 5xx");
+        }
+        let ended=span.end();
+        let parent=trace_format_traceparent(span.context());
+        ctx.response_headers.set("traceparent",
+                                 parent.to_string());
+    }
+    if app.metrics_enabled
+            && !ctx.path.equals_text("/metrics") {
+        metrics_record_http(ctx.method.to_string(),
+            ctx.status,(double)elapsed_ms/1000.0);
+    }
+    if app.slog_access_log && !obs_endpoint {
+        let attrs=Vector<SlogAttr>();
+        attrs.push(slog_string("method",
+                               ctx.method.to_string()));
+        attrs.push(slog_string("path",ctx.path.to_string()));
+        attrs.push(slog_int("status",ctx.status));
+        attrs.push(slog_duration_ms("duration",elapsed_ms));
+        if tracing {
+            attrs.push(slog_string("trace_id",span.trace_id));
+            attrs.push(slog_string("span_id",span.span_id));
+        }
+        slog_info_attrs("http request",move attrs);
+    }
+    return move ctx;
+}

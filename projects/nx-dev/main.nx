@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: MIT
+// nx-dev: unified dev utility dogfooding
+// std/nx/subprocess.nx (argv-only spawn, never a
+// shell) over the existing nx verbs.
+//
+//   nx-dev check [nx-check-args...]
+//   nx-dev test  [nx-test-args...]
+//   nx-dev fmt   [nx-fmt-args...]   (default: ./...)
+//   nx-dev build [nx-build-args...]
+//   nx-dev run   [args...]
+//   nx-dev bench [--runs N] [--warmup N] [FILE]
+//                [-- program-args...]
+//   nx-dev version
+//   nx-dev --help
+//
+// check/test/fmt/build/run delegate verbatim to ./nx
+// in the current directory (NX_DEV_NX overrides the
+// path). When ./nx is absent, check falls back to
+// ./nxc-self check FILE (FILE = first non-flag
+// argument, else main.nx; nx-specific flags are
+// dropped, labelled), and test/fmt/build/run report
+// that they need ./nx (nxc-self has no such verbs).
+// bench builds FILE (default main.nx) with
+// ./nxc-self -O2 (NX_DEV_NXC overrides) into
+// build/nx-dev-bench, then times warmup+measured
+// runs of the binary with a monotonic clock and
+// reports build time and min/median/mean run time;
+// program output is captured and discarded (its byte
+// count is reported), and a non-zero program exit
+// fails the bench. FILE's imports must resolve from
+// its own directory, as with a direct nxc-self build.
+// version prints the nx-dev version plus the
+// delegated nxc-self --version when available.
+// Child stdout/stderr are captured and replayed to
+// the matching stream (interleaving between the two
+// is not preserved, labelled); child stdin is empty,
+// so e.g. "nx-dev fmt -" cannot read a pipe
+// (labelled remainder). Exit codes: the child's code
+// for delegated verbs, 127 when the tool cannot be
+// spawned, 2 for usage errors and missing tools,
+// 1 for a failed bench run.
+// Import note: subprocess+sys+os+time compose (all
+// std:nx); std/walk.nx would not (item 13c).
+import "std:nx/subprocess";
+import "std:nx/sys";
+import "std:nx/os";
+import "std:nx/time";
+
+function dev_out(text:string):void {
+    let _n=sys_stdout_write(text);
+}
+function dev_err(text:string):void {
+    let _n=sys_stderr_write(text);
+}
+
+function dev_help():void {
+    dev_out("usage: nx-dev <command> [args...]\n");
+    dev_out("  check [args...]  delegate to ./nx check\n");
+    dev_out("  test [args...]   delegate to ./nx test\n");
+    dev_out("  fmt [args...]    delegate to ./nx fmt (default ./...)\n");
+    dev_out("  build [args...]  delegate to ./nx build\n");
+    dev_out("  run [args...]    delegate to ./nx run\n");
+    dev_out("  bench [--runs N] [--warmup N] [FILE] [-- args...]\n");
+    dev_out("  version          nx-dev and nxc-self versions\n");
+    dev_out("  --help           this text\n");
+    dev_out("Tools: ./nx and ./nxc-self in cwd (NX_DEV_NX/NX_DEV_NXC override).\n");
+}
+
+// Tool path from the environment override when set,
+// else ./NAME when it exists, else "".
+function dev_tool(env_name:string,name:string):String {
+    let override=os_getenv(env_name);
+    if override.is_some() {
+        let value=override.take();
+        if value.length()>0 {return move value;}
+    }
+    let local=String.from("./");
+    local.append(name);
+    if os_path_exists(local.to_string()) {
+        return move local;
+    }
+    return String();
+}
+
+// Spawn argv (no shell), replay captured output, and
+// return the child's exit code (127 on spawn error).
+function dev_spawn(argv:Vector<String>):int {
+    let result=subprocess_run(move argv,String(),-1,"",
+        Vector<Vector<String>>());
+    if result.is_err() {
+        let code=result.unwrap_err();
+        let msg=String.from(
+            "error: cannot spawn tool (errno ");
+        msg.append_i64((long long)code);
+        msg.append(")\n");
+        dev_err(msg.to_string());
+        return 127;
+    }
+    let completed=result.take();
+    if completed.stdout.length()>0 {
+        dev_out(completed.stdout.to_string());
+    }
+    if completed.stderr.length()>0 {
+        dev_err(completed.stderr.to_string());
+    }
+    let code=completed.returncode;
+    if code<0 {return (int)(128-code);}
+    if code>255 {return 255;}
+    return (int)code;
+}
+
+function dev_argv(tool:String,verb:string,
+        rest:Vector<string>):Vector<String> {
+    let argv=Vector<String>();
+    argv.push(move tool);
+    if len(verb)>0 {
+        argv.push(String.from(verb));
+    }
+    while rest.length()>0 {
+        argv.push(String.from(rest.remove(0)));
+    }
+    return move argv;
+}
+
+// Delegate one verb to ./nx; check has the nxc-self
+// fallback described in the header.
+function dev_delegate(verb:string,
+        rest:Vector<string>):int {
+    let nx=dev_tool("NX_DEV_NX","nx");
+    if nx.length()>0 {
+        return dev_spawn(dev_argv(move nx,verb,move rest));
+    }
+    if verb=="check" {
+        let nxc=dev_tool("NX_DEV_NXC","nxc-self");
+        if nxc.length()>0 {
+            let file="main.nx";
+            for i in range(0,rest.length()) {
+                let candidate=rest.at(i);
+                if len(candidate)==0
+                    || candidate[0]!=45 {
+                    file=candidate;
+                    break;
+                }
+            }
+            let args=Vector<string>();
+            args.push(file);
+            dev_err("note: ./nx not found; using nxc-self check (nx flags dropped)\n");
+            return dev_spawn(dev_argv(move nxc,"check",
+                move args));
+        }
+    }
+    let msg=String.from("error: ./nx not found in cwd; nx-dev ");
+    msg.append(verb);
+    msg.append(" needs it (or set NX_DEV_NX)\n");
+    dev_err(msg.to_string());
+    return 2;
+}
+
+function dev_parse_count(text:string):long long {
+    if len(text)==0 {return -1;}
+    let value:long long=0;
+    for i in range(0,(long long)len(text)) {
+        let b=text[i];
+        if b<48 || b>57 {return -1;}
+        value=value*10+((long long)b-48);
+        if value>1000000 {return -1;}
+    }
+    return value;
+}
+
+// Milliseconds with one decimal, from nanoseconds.
+function dev_ms_text(ns:long long):String {
+    let tenths=ns/100000;
+    let out=String();
+    out.append_i64(tenths/10);
+    out.append(".");
+    out.append_i64(tenths%10);
+    return move out;
+}
+
+function dev_bench(rest:Vector<string>):int {
+    let runs:long long=5;
+    let warmup:long long=1;
+    let file="main.nx";
+    let have_file=false;
+    let program_args=Vector<string>();
+    let only_program=false;
+    let i:long long=0;
+    while i<rest.length() {
+        let arg_text=rest.at(i);
+        i=i+1;
+        if only_program {
+            program_args.push(arg_text);
+            continue;
+        }
+        if arg_text=="--" {
+            only_program=true;
+            continue;
+        }
+        if arg_text=="--runs" || arg_text=="--warmup" {
+            if i>=rest.length() {
+                dev_err("error: flag needs a value\n");
+                return 2;
+            }
+            let value=dev_parse_count(rest.at(i));
+            i=i+1;
+            if value<0 {
+                dev_err("error: bad count value\n");
+                return 2;
+            }
+            if arg_text=="--runs" {runs=value;}
+            else {warmup=value;}
+            continue;
+        }
+        if len(arg_text)>7
+            && substr(arg_text,0,7)=="--runs=" {
+            let value=dev_parse_count(
+                substr(arg_text,7,len(arg_text)));
+            if value<0 {
+                dev_err("error: bad --runs value\n");
+                return 2;
+            }
+            runs=value;
+            continue;
+        }
+        if len(arg_text)>9
+            && substr(arg_text,0,9)=="--warmup=" {
+            let value=dev_parse_count(
+                substr(arg_text,9,len(arg_text)));
+            if value<0 {
+                dev_err("error: bad --warmup value\n");
+                return 2;
+            }
+            warmup=value;
+            continue;
+        }
+        if len(arg_text)>1 && arg_text[0]==45 {
+            let msg=String.from("error: unknown flag ");
+            msg.append(arg_text);
+            msg.append("\n");
+            dev_err(msg.to_string());
+            return 2;
+        }
+        if have_file {
+            dev_err("error: bench takes one FILE\n");
+            return 2;
+        }
+        file=arg_text;
+        have_file=true;
+    }
+    if runs<1 || runs>1000 || warmup>100 {
+        dev_err("error: --runs must be 1..1000, --warmup 0..100\n");
+        return 2;
+    }
+    if !os_path_exists(file) {
+        let msg=String.from("error: no such file: ");
+        msg.append(file);
+        msg.append("\n");
+        dev_err(msg.to_string());
+        return 2;
+    }
+    let nxc=dev_tool("NX_DEV_NXC","nxc-self");
+    if nxc.length()==0 {
+        dev_err("error: ./nxc-self not found in cwd; bench needs it (or set NX_DEV_NXC)\n");
+        return 2;
+    }
+    let made=os_mkdir("build");
+    if made.is_err() {
+        let _c=made.unwrap_err();  // exists is fine
+    }
+    // nxc-self refuses to overwrite an existing -o.
+    let removed=os_remove("build/nx-dev-bench");
+    if removed.is_err() {
+        let _c=removed.unwrap_err();  // absent is fine
+    }
+    let build_args=Vector<string>();
+    build_args.push("build");
+    build_args.push(file);
+    build_args.push("-O2");
+    build_args.push("-o");
+    build_args.push("build/nx-dev-bench");
+    let build_start=time_monotonic_ns();
+    let build_code=dev_spawn(dev_argv(nxc.clone(),"",
+        move build_args));
+    let build_ns=time_monotonic_ns()-build_start;
+    if build_code!=0 {
+        dev_err("error: bench build failed\n");
+        return build_code;
+    }
+    let times=Vector<long long>();
+    let output_bytes:long long=0;
+    let total=warmup+runs;
+    for run_index in range(0,total) {
+        let argv=Vector<String>();
+        argv.push(String.from("./build/nx-dev-bench"));
+        for a in range(0,program_args.length()) {
+            argv.push(String.from(program_args.at(a)));
+        }
+        let start=time_monotonic_ns();
+        let result=subprocess_run(move argv,String(),-1,
+            "",Vector<Vector<String>>());
+        let elapsed=time_monotonic_ns()-start;
+        if result.is_err() {
+            let code=result.unwrap_err();
+            let msg=String.from(
+                "error: cannot spawn bench binary (errno ");
+            msg.append_i64((long long)code);
+            msg.append(")\n");
+            dev_err(msg.to_string());
+            return 127;
+        }
+        let completed=result.take();
+        output_bytes=completed.stdout.length()
+            +completed.stderr.length();
+        if completed.returncode!=0 {
+            let msg=String.from(
+                "error: bench program exited ");
+            msg.append_i64(completed.returncode);
+            msg.append("\n");
+            dev_err(msg.to_string());
+            if completed.stdout.length()>0 {
+                dev_out(completed.stdout.to_string());
+            }
+            if completed.stderr.length()>0 {
+                dev_err(completed.stderr.to_string());
+            }
+            return 1;
+        }
+        if run_index>=warmup {
+            times.push(elapsed);
+        }
+    }
+    // Insertion sort (runs <= 1000).
+    for a in range(1,times.length()) {
+        let value=times.at(a);
+        let b=a-1;
+        while b>=0 && times.at(b)>value {
+            times.set(b+1,times.at(b));
+            b=b-1;
+        }
+        times.set(b+1,value);
+    }
+    let sum:long long=0;
+    for a in range(0,times.length()) {
+        sum=sum+times.at(a);
+    }
+    let median=times.at(times.length()/2);
+    if times.length()%2==0 {
+        median=(times.at(times.length()/2-1)
+            +times.at(times.length()/2))/2;
+    }
+    let out=String.from("bench ");
+    out.append(file);
+    out.append(": build ");
+    let build_ms=dev_ms_text(build_ns);
+    out.append_owned(move build_ms);
+    out.append(" ms, runs ");
+    out.append_i64(runs);
+    out.append(" (warmup ");
+    out.append_i64(warmup);
+    out.append("), min ");
+    let min_ms=dev_ms_text(times.at(0));
+    out.append_owned(move min_ms);
+    out.append(" ms, median ");
+    let median_ms=dev_ms_text(median);
+    out.append_owned(move median_ms);
+    out.append(" ms, mean ");
+    let mean_ms=dev_ms_text(sum/times.length());
+    out.append_owned(move mean_ms);
+    out.append(" ms, output ");
+    out.append_i64(output_bytes);
+    out.append(" bytes/run\n");
+    dev_out(out.to_string());
+    return 0;
+}
+
+function dev_version():int {
+    dev_out("nx-dev 0.1.0\n");
+    let nxc=dev_tool("NX_DEV_NXC","nxc-self");
+    if nxc.length()==0 {
+        dev_err("note: ./nxc-self not found in cwd\n");
+        return 0;
+    }
+    let args=Vector<string>();
+    args.push("--version");
+    return dev_spawn(dev_argv(move nxc,"",move args));
+}
+
+function dev_run():int {
+    if argc()<2 {
+        dev_help();
+        return 2;
+    }
+    let command=arg(1);
+    if command=="--help" || command=="-h"
+        || command=="help" {
+        dev_help();
+        return 0;
+    }
+    if command=="--version" || command=="version" {
+        return dev_version();
+    }
+    let rest=Vector<string>();
+    for i in range(2,(long long)argc()) {
+        rest.push(arg((int)i));
+    }
+    if command=="check" || command=="test"
+        || command=="build" || command=="run" {
+        return dev_delegate(command,move rest);
+    }
+    if command=="fmt" {
+        if rest.length()==0 {
+            rest.push("./...");
+        }
+        return dev_delegate(command,move rest);
+    }
+    if command=="bench" {
+        return dev_bench(move rest);
+    }
+    let msg=String.from("error: unknown command ");
+    msg.append(command);
+    msg.append("\n");
+    dev_err(msg.to_string());
+    dev_help();
+    return 2;
+}
+
+set_exit_code(dev_run());

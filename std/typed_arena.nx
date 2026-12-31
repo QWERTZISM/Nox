@@ -1,0 +1,495 @@
+// SPDX-License-Identifier: MIT
+// TypedArena<T> (item 13 tranche B; clean-room Nox design,
+// Blood not executed or copied): bump allocation of T
+// values in a chunk-grown slab, addressed by generational
+// ArenaHandles instead of pointers. This complements
+// std/arena.nx TempArena (text views with checkpoint/
+// rewind); it does not replace it and shares no state.
+//
+// Allocation model: alloc() bumps a fresh slot at the end
+// of the slab, growing slab capacity in fixed chunks
+// (chunk_size slots, default 64) when the bump cursor
+// reaches capacity, so capacity() is always a chunk
+// multiple and growth is observable and amortized O(1).
+// A slot freed by take()/erase() joins a free list and is
+// recycled LIFO by later alloc() calls before bumping
+// further; recycling is safe because removal bumps the
+// slot generation before the slot can be reused, so a
+// stale handle is rejected by every operation even after
+// its slot holds a new value (ABA-safe, the SlotMap
+// pattern from std/slotmap.nx). Generations start at 1;
+// generation 0 and negative indices are never issued, so
+// arena_handle_null() matches nothing. A slot whose
+// generation would pass typed_arena_generation_max() is
+// retired permanently (generation 0, never recycled)
+// instead of wrapping, so no handle can alias a later
+// occupant. reset() destroys every live value exactly
+// once, bumps every non-retired slot generation (every
+// pre-reset handle is stale afterwards, including handles
+// to slots that were already vacant), keeps slab capacity
+// for reuse, and restarts allocation from slot 0 upward.
+//
+// There is no raw pointer escape: a handle is two i64s
+// (slot index + generation), holds no address, and every
+// access revalidates it against the live arena, so forged
+// or stale handles get none/false/Err, never UB. Slab
+// reallocation on growth is invisible for the same reason;
+// no address stability is promised or observable. Size and
+// alignment are labelled, not configurable: elements are
+// Vector slab elements, so element_size() is sizeof(T)
+// and alignment is whatever the compiler/allocator gives
+// T in a Vector; there is no align parameter and no
+// over-aligned allocation (remainder). capacity() counts
+// value-slab slots only, not the generation/free tables.
+//
+// Values may be move-only: alloc/replace transfer in,
+// take transfers out, erase/reset/destruction destroy
+// each live value exactly once. get()/get_or() copy out
+// and are copyable-T only (the frontend copy-out guard
+// rejects them for move-only T, like SlotMap.get); they
+// are non-const for the SlotMap reason (no borrowed
+// element access in Nox, copy-out swaps the boxed entry
+// out and restores the exact slot order in O(1)). There
+// is no borrowed get_mut, so replace(handle,value)
+// returning the old value under the same handle is the
+// mutation primitive. Checked transfer forms
+// (take_checked/replace_checked) return must-use Result
+// with arena_err_* codes instead of Option. There is
+// deliberately no get_checked copy-out Result form: the
+// frontend copy-out guard only covers the get/get_or
+// names, so a new checked name would compile for
+// move-only T and duplicate its descriptor (verified);
+// use get() plus validate_handle() for the error code. Not thread-safe: TypedArena is
+// Send when T is (move it to another thread) but !Sync,
+// so sharing it across threads is a compile error; share
+// via std/sync.nx Mutex<TypedArena<T>> if needed.
+import "vector.nx";
+import "outcome.nx";
+
+function typed_arena_generation_max():long long {
+    return 4611686018427387903;
+}
+function arena_err_stale():long long {return 1;}
+function arena_err_invalid():long long {return 2;}
+
+struct ArenaHandle {
+    index:long long;
+    generation:long long;
+    const function is_null():bool {
+        return self.index<0 || self.generation<=0;
+    }
+    const function equals(other:ArenaHandle):bool {
+        return self.index==other.index &&
+            self.generation==other.generation;
+    }
+}
+
+function arena_handle_null():ArenaHandle {
+    return ArenaHandle(-1,0);
+}
+function arena_handle_size():long long {
+    return (long long)sizeof(ArenaHandle);
+}
+
+// Internal boxed value; peek() copies out through
+// Option.get_or_insert and is only sound for copyable T,
+// called solely from the guarded copy-out methods below
+// (the phantom Vector<T> field in TypedArena keeps the
+// frontend guard's field-position heuristic aligned,
+// exactly as in std/slotmap.nx).
+class TypedArenaValue<T> {
+    private let boxed:Option<T>;
+    public constructor() {self.boxed=Option<T>();}
+    public static function of(value:T):TypedArenaValue<T> {
+        let entry=TypedArenaValue<T>();
+        entry.boxed.replace(move value);
+        return move entry;
+    }
+    public const function is_live():bool {
+        return self.boxed.is_some();
+    }
+    public function peek():T {
+        let value=self.boxed.take();
+        return self.boxed.get_or_insert(move value);
+    }
+    public function take_value():T {return self.boxed.take();}
+}
+
+class TypedArena<T> {
+    private let generations:Vector<long long>;
+    // Always empty; see TypedArenaValue comment. This
+    // must stay field 1 for the copy-out guard heuristic.
+    private let phantom:Vector<T>;
+    private let alive:Vector<bool>;
+    private let values:Vector<TypedArenaValue<T>>;
+    private let free_slots:Vector<long long>;
+    private let chunk:long long;
+    private let live:long long;
+    private let resets:long long;
+    private let allocs:long long;
+
+    public constructor() {
+        self.generations=Vector<long long>();
+        self.phantom=Vector<T>();
+        self.alive=Vector<bool>();
+        self.values=Vector<TypedArenaValue<T>>();
+        self.free_slots=Vector<long long>();
+        self.chunk=64;
+        self.live=0;
+        self.resets=0;
+        self.allocs=0;
+    }
+    public static function try_with_chunk_size(
+            chunk_size:long long)
+            :Result<TypedArena<T>,long long> {
+        if chunk_size<1 {
+            return Result<TypedArena<T>,long long>.err(
+                arena_err_invalid());
+        }
+        let arena=TypedArena<T>();
+        arena.chunk=chunk_size;
+        return Result<TypedArena<T>,long long>.ok(
+            move arena);
+    }
+    // Panics when chunk_size < 1; try_ reports instead.
+    public static function with_chunk_size(
+            chunk_size:long long):TypedArena<T> {
+        let made=TypedArena<T>.try_with_chunk_size(
+            chunk_size);
+        if made.is_err() {
+            panic("TypedArena chunk size must be at least 1");
+        }
+        return made.take();
+    }
+
+    public const function length():long long {
+        return self.live;
+    }
+    public const function is_empty():bool {
+        return self.live==0;
+    }
+    // Total slots ever bumped (live + vacant + retired).
+    public const function slot_count():long long {
+        return self.generations.length();
+    }
+    public const function vacant_count():long long {
+        return self.free_slots.length();
+    }
+    // Value-slab capacity in slots; always a chunk
+    // multiple, retained across reset().
+    public const function capacity():long long {
+        return self.values.capacity();
+    }
+    public const function chunk_size():long long {
+        return self.chunk;
+    }
+    public const function reset_count():long long {
+        return self.resets;
+    }
+    public const function total_allocs():long long {
+        return self.allocs;
+    }
+    public const function element_size():long long {
+        return (long long)sizeof(T);
+    }
+
+    // 0 when the handle names a live value,
+    // arena_err_invalid() for null/negative/out-of-range,
+    // arena_err_stale() for a generation mismatch, a
+    // vacant slot, or a retired slot.
+    public const function validate_handle(
+            handle:ArenaHandle):long long {
+        if handle.is_null() {return arena_err_invalid();}
+        if handle.index>=self.generations.length() {
+            return arena_err_invalid();
+        }
+        if self.generations.at(handle.index)
+                !=handle.generation {
+            return arena_err_stale();
+        }
+        return 0;
+    }
+    public const function contains(handle:ArenaHandle)
+            :bool {
+        if self.validate_handle(handle)!=0 {return false;}
+        return self.slot_live(handle.index);
+    }
+    private const function slot_live(slot:long long):bool {
+        if slot<0 || slot>=self.generations.length() {
+            return false;
+        }
+        return self.alive.at(slot)
+            && self.generations.at(slot)>0;
+    }
+
+    // Grow slab capacity in whole chunks to cover at
+    // least `entries` slots. No-op when already covered
+    // or entries <= 0. Capacity is kept across reset().
+    public function reserve(entries:long long):void {
+        if entries<=0 {return;}
+        let chunks=(entries+self.chunk-1)/self.chunk;
+        let target=chunks*self.chunk;
+        if target>self.values.capacity() {
+            self.values.reserve(target);
+            self.generations.reserve(target);
+        }
+    }
+    private function ensure_bump_capacity():void {
+        if self.values.length()>=self.values.capacity() {
+            self.reserve(self.values.capacity()+self.chunk);
+        }
+    }
+
+    // Swap the entry at `slot` out, leaving an empty
+    // entry there and restoring every other slot exactly.
+    private function extract_entry(slot:long long)
+            :TypedArenaValue<T> {
+        let entry=self.values.swap_remove(slot);
+        self.values.push(TypedArenaValue<T>());
+        let last=self.values.length()-1;
+        if slot!=last {
+            let moved=self.values.swap_remove(slot);
+            self.values.push(move moved);
+        }
+        return move entry;
+    }
+    // Place an entry at a vacant slot, destroying the
+    // empty entry that was there.
+    private function place_entry(slot:long long,
+            entry:TypedArenaValue<T>):void {
+        let empty=self.extract_entry(slot);
+        // The empty entry is destroyed by scope exit; the
+        // extracted entry lands back at the same slot.
+        self.values.set(slot,move entry);
+        if empty.is_live() {
+            panic("TypedArena place into live slot");
+        }
+    }
+    // Copy the value at `slot` out, restoring slot order.
+    // Copyable T only; only called from guarded methods.
+    private function peek_slot(slot:long long):T {
+        let entry=self.values.swap_remove(slot);
+        let copy=entry.peek();
+        self.values.push(move entry);
+        if slot!=self.values.length()-1 {
+            let moved=self.values.swap_remove(slot);
+            self.values.push(move moved);
+        }
+        return move copy;
+    }
+
+    // Bump/recycle a slot for value; the returned handle
+    // is the only way back to it. Allocation failure
+    // traps (checked allocation contract), labelled.
+    public function alloc(value:T):ArenaHandle {
+        self.allocs=self.allocs+1;
+        if !self.free_slots.is_empty() {
+            let slot=self.free_slots.pop();
+            self.place_entry(slot,
+                TypedArenaValue<T>.of(move value));
+            self.alive.set(slot,true);
+            self.live=self.live+1;
+            return ArenaHandle(slot,
+                self.generations.at(slot));
+        }
+        self.ensure_bump_capacity();
+        let slot=self.generations.length();
+        self.generations.push(1);
+        self.alive.push(true);
+        self.values.push(TypedArenaValue<T>.of(move value));
+        self.live=self.live+1;
+        return ArenaHandle(slot,1);
+    }
+
+    // Copy-out access (copyable T only, non-const).
+    public function get(handle:ArenaHandle):Option<T> {
+        if !self.contains(handle) {return none<T>();}
+        return some<T>(self.peek_slot(handle.index));
+    }
+    public function get_or(handle:ArenaHandle,
+            fallback:T):T {
+        if !self.contains(handle) {return move fallback;}
+        let copy=self.peek_slot(handle.index);
+        // fallback destroyed by scope exit, exactly once.
+        return move copy;
+    }
+    // Shared removal tail: the entry is already extracted
+    // (empty entry left in the slot); bump the generation
+    // before recycling, or retire at the ceiling.
+    private function finish_remove(slot:long long):void {
+        self.alive.set(slot,false);
+        self.live=self.live-1;
+        let generation=self.generations.at(slot);
+        if generation>=typed_arena_generation_max() {
+            self.generations.set(slot,0);
+            return;
+        }
+        self.generations.set(slot,generation+1);
+        self.free_slots.push(slot);
+    }
+
+    // Transfer the value out; the handle is stale after.
+    public function take(handle:ArenaHandle):Option<T> {
+        if !self.contains(handle) {return none<T>();}
+        let entry=self.extract_entry(handle.index);
+        self.finish_remove(handle.index);
+        return some<T>(entry.take_value());
+    }
+    public function take_checked(handle:ArenaHandle)
+            :Result<T,long long> {
+        let verdict=self.validate_handle(handle);
+        if verdict!=0 || !self.contains(handle) {
+            if verdict==0 {verdict=arena_err_stale();}
+            return Result<T,long long>.err(verdict);
+        }
+        let entry=self.extract_entry(handle.index);
+        self.finish_remove(handle.index);
+        return Result<T,long long>.ok(entry.take_value());
+    }
+    // Discard the value (destroyed exactly once, move-only
+    // T included). False for stale/forged handles.
+    public function erase(handle:ArenaHandle):bool {
+        if !self.contains(handle) {return false;}
+        let entry=self.extract_entry(handle.index);
+        let value=entry.take_value();
+        // value destroyed by scope exit, exactly once.
+        self.finish_remove(handle.index);
+        if self.live<0 {panic("TypedArena live underflow");}
+        return true;
+    }
+    // SlotMap-shaped spelling of erase; the frontend
+    // copy-out guard rejects remove() on move-only arenas
+    // (like HashMap.remove); use erase()/take() there.
+    public function remove(handle:ArenaHandle):bool {
+        return self.erase(handle);
+    }
+    // get_mut equivalent: swap a new value in under the
+    // same handle, returning the old value. The handle
+    // stays valid. none (and `value` is destroyed) for
+    // stale handles; check contains() first if the value
+    // must survive a miss.
+    public function replace(handle:ArenaHandle,value:T)
+            :Option<T> {
+        if !self.contains(handle) {
+            // `value` destroyed by scope exit, once.
+            return none<T>();
+        }
+        let old_entry=self.extract_entry(handle.index);
+        self.place_entry(handle.index,
+            TypedArenaValue<T>.of(move value));
+        return some<T>(old_entry.take_value());
+    }
+    // Checked replace: Err(stale/invalid), destroying
+    // `value`, instead of none. Move-only T included.
+    public function replace_checked(handle:ArenaHandle,
+            value:T):Result<T,long long> {
+        let verdict=self.validate_handle(handle);
+        if verdict!=0 || !self.contains(handle) {
+            if verdict==0 {verdict=arena_err_stale();}
+            // `value` destroyed by scope exit, once.
+            return Result<T,long long>.err(verdict);
+        }
+        let old_entry=self.extract_entry(handle.index);
+        self.place_entry(handle.index,
+            TypedArenaValue<T>.of(move value));
+        return Result<T,long long>.ok(
+            old_entry.take_value());
+    }
+    // Replace without returning the old value (destroyed
+    // exactly once). False, destroying `value`, if stale.
+    public function update(handle:ArenaHandle,value:T)
+            :bool {
+        let old=self.replace(handle,move value);
+        if old.is_none() {return false;}
+        let discarded=old.take();
+        // discarded destroyed by scope exit, exactly once.
+        return true;
+    }
+
+    // Snapshot of live handles in slot order; later
+    // mutation does not update it, and handles removed
+    // afterwards are rejected as stale when used.
+    public const function keys():Vector<ArenaHandle> {
+        let out=Vector<ArenaHandle>();
+        out.reserve(self.live);
+        for slot in range(0,self.generations.length()) {
+            if self.slot_live(slot) {
+                out.push(ArenaHandle(slot,
+                    self.generations.at(slot)));
+            }
+        }
+        return move out;
+    }
+
+    // Destroy every live value exactly once, invalidate
+    // every issued handle (generation bump per slot, or
+    // retirement at the ceiling), keep slab capacity, and
+    // restart allocation from slot 0 upward. O(slots).
+    public function reset():void {
+        let slots=self.generations.length();
+        self.values.clear();
+        self.alive.clear();
+        for i in range(0,slots) {
+            self.values.push(TypedArenaValue<T>());
+            self.alive.push(false);
+        }
+        self.free_slots.clear();
+        // Push descending so LIFO pops restart at slot 0.
+        let slot=slots-1;
+        while slot>=0 {
+            let generation=self.generations.at(slot);
+            if generation>0 {
+                if generation
+                        >=typed_arena_generation_max() {
+                    self.generations.set(slot,0);
+                }else {
+                    self.generations.set(slot,
+                        generation+1);
+                    self.free_slots.push(slot);
+                }
+            }
+            slot=slot-1;
+        }
+        self.live=0;
+        self.resets=self.resets+1;
+    }
+    // Alias of reset() (arena spelling is reset).
+    public function clear():void {self.reset();}
+
+    // O(slots + vacant^2) structural self-check for
+    // tests/debug: tables agree in length, live count
+    // matches non-vacant non-retired slots, free slots
+    // are vacant, positive-generation and listed once.
+    // Returns false instead of trapping on any violation.
+    public const function validate():bool {
+        if self.values.length()
+                !=self.generations.length() {
+            return false;
+        }
+        if self.alive.length()
+                !=self.generations.length() {
+            return false;
+        }
+        if self.capacity()%self.chunk!=0 {return false;}
+        let live:long long=0;
+        for slot in range(0,self.generations.length()) {
+            if self.slot_live(slot) {live=live+1;}
+        }
+        if live!=self.live {return false;}
+        for i in range(0,self.free_slots.length()) {
+            let slot=self.free_slots.at(i);
+            if slot<0 || slot>=self.generations.length() {
+                return false;
+            }
+            if self.generations.at(slot)<=0 {return false;}
+            if self.alive.at(slot) {return false;}
+            for j in range(i+1,self.free_slots.length()) {
+                if self.free_slots.at(j)==slot {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+}
+impl<T> !Sync for TypedArena<T>;

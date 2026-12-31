@@ -1,0 +1,1196 @@
+// SPDX-License-Identifier: MIT
+// bootstrap/frontend_bounds.nx -- frontend layer: bounds-check elimination proofs (extracted from frontend_vector.nx at P1 integration; sort growth +
+// bounds widening exceeded the 1200-line layer cap). Imported after frontend_vector.nx. Interface: bounds_index_proven, bounds_while_fact,
+// vector_bounds_inline, vector_network_range (small-sort networks, below), bounds_facts/pending state. Bounds-check elimination (0.122, widened):
+// proven forms are range(lo, len(v)-k) / v.length()-k / storage_count()-k / range(lo, N) loops with lo an exact nonneg constant token (range(0-1,...)
+// is NOT proven: the lo token must be digits only, verified by backward scan), while loops whose whole condition is exactly i>=lo && i<len(v)
+// (either order; v.length()/storage_count()/constant likewise), and plain while i<len(v) when a recent statement assigns i a nonneg constant with
+// only pure call-free statements between (bounds_init_nonneg below), for accesses at i+j, -lo<=j<=k (a[i+j] when bound+j fits). The bound must end
+// the range/condition exactly: range(0, len(v)+1) is NOT proven (an earlier version proved it and read out of bounds). A whole-body token prescan
+// must show nothing can shrink the container or move the induction variable on any iteration: no closure/unsafe/asm/defer/function, no
+// shadowing/capture, container mentions only in non-shrinking forms. A while variable may only be assigned i=i+<positive const> as a statement,
+// never inside a nested loop (a nested loop that leaves i alone is fine: i is invariant there and the outer condition proved it), and accesses
+// textually after the first assignment are not proven (the condition re-proves them next iteration). A mutable container must be a live unescaped
+// local/parameter, so other calls cannot reach it; storage (self) bodies may contain no other calls at all. Every other access keeps its guard and
+// panics exit 101. Aliased/global containers are not proven.
+static let bounds_facts:string="";static let bounds_pending:string="";static let bounds_pending_ind:string="";
+static let bounds_inline_handled:bool=false;static let bounds_tok:string="";static let bounds_tok_end:long long=0;
+static let bounds_assign_at:long long=-1;
+static let bounds_fixed_array:bool=false;static let bounds_fact_hi:long long=0;
+function bounds_scan(pos:long long):bool {
+    let begin=scan_space_n(source,pos,source_size);
+    if begin>=source_size {bounds_tok="";bounds_tok_end=begin;return false;}
+    let end=scan_end_n(source,begin,source_size);
+    if end<0 {bounds_tok="";bounds_tok_end=begin;return false;}
+    bounds_tok=text_part(source,begin,end,source_size);bounds_tok_end=end;return true;
+}
+function bounds_const(text:string):long long {
+    if text=="" {return -1;}
+    let value=0;
+    for i in range(0,len(text)) {
+        if !digit(text[i]) {return -1;}
+        value=value*10+((long long)text[i]-'0');if value>100000000 {return -1;}
+    }
+    return value;
+}
+// Current token is the index variable; returns the offset j for exactly i+j<closer> / i-j<closer> (j=0 for plain i), or -100000001 for any other
+// index expression (bounds_const caps |j| at 100000000, so the sentinel cannot collide with a real i-100000001 offset).
+function bounds_index_offset(closer:string):long long {
+    let saved=bounds_tok;let saved_end=bounds_tok_end;let result=-100000001;let pos=cursor;
+    if bounds_scan(pos) {
+        if bounds_tok==closer {result=0;}
+        else {if bounds_tok=="+" || bounds_tok=="-" {
+            let sign=1;if bounds_tok=="-" {sign=-1;}
+            pos=bounds_tok_end;
+            if bounds_scan(pos) {
+                let offset=bounds_const(bounds_tok);pos=bounds_tok_end;
+                if offset>=0 && bounds_scan(pos) && bounds_tok==closer {result=sign*offset;}
+            }
+        }}
+    }
+    bounds_tok=saved;bounds_tok_end=saved_end;return result;
+}
+// Fact entry: ind|cont|kind|hi|off|lo|limit. Proven when -lo<=offset<=off (lo is the proven minimum of the induction variable) and the access
+// starts before limit (first induction assignment, or past the source).
+function bounds_entry_ok(entry:string,prefix:string,offset:long long):bool {
+    if !starts_with(entry,prefix) {return false;}
+    let rest=substr(entry,len(prefix),len(entry));let sep=split_at(rest,'|');
+    rest=substr(rest,sep+1,len(rest));sep=split_at(rest,'|');
+    bounds_fact_hi=bounds_const(substr(rest,0,sep));
+    rest=substr(rest,sep+1,len(rest));sep=split_at(rest,'|');
+    let off=bounds_const(substr(rest,0,sep));
+    rest=substr(rest,sep+1,len(rest));sep=split_at(rest,'|');
+    let lo=bounds_const(substr(rest,0,sep));let limit=bounds_const(substr(rest,sep+1,len(rest)));
+    return lo>=0 && offset<=off && offset>=0-lo && start<limit;
+}
+function bounds_index_proven(cont:string,closer:string):bool {
+    if bounds_facts=="" || token=="" || !alpha(token[0]) {return false;}
+    let offset=bounds_index_offset(closer);if offset<-100000000 {return false;}
+    let ind_at=find_binding(token,false);let cont_at=find_binding(cont,false);
+    if ind_at<0 || cont_at<0 {return false;}
+    let want=join(binding_id_at(ind_at),"|",join(binding_id_at(cont_at),"|",""));
+    let rest=bounds_facts;
+    while rest!="" {
+        let sep=split_at(rest,';');
+        let entry=substr(rest,0,sep);rest=substr(rest,sep+1,len(rest));
+        if bounds_entry_ok(entry,want,offset) {return true;}
+    }
+    return false;
+}
+function bounds_const_proven(count:string):bool {
+    let limit=bounds_const(count);
+    if limit<0 {return false;}
+    if token!="" && digit(token[0]) {
+        let value=bounds_const(token);
+        return value>=0 && value<limit && bounds_index_offset("]")==0;
+    }
+    if bounds_facts=="" || token=="" || !alpha(token[0]) {return false;}
+    let offset=bounds_index_offset("]");if offset<-100000000 {return false;}
+    let ind_at=find_binding(token,false);
+    if ind_at<0 {return false;}
+    let want=join(binding_id_at(ind_at),"||","");
+    let rest=bounds_facts;
+    while rest!="" {
+        let sep=split_at(rest,';');
+        let entry=substr(rest,0,sep);rest=substr(rest,sep+1,len(rest));
+        if bounds_entry_ok(entry,want,offset) && bounds_fact_hi+offset<=limit {return true;}
+    }
+    return false;
+}
+function bounds_fact_activate(ind:string):bool {
+    if bounds_pending=="" {return false;}
+    let at=find_binding(ind,false);
+    if at<0 {bounds_pending="";return false;}
+    bounds_facts=join(bounds_facts,binding_id_at(at),join("|",bounds_pending,";"));
+    bounds_pending="";return true;
+}
+function bounds_fact_pop():void {
+    let n=(long long)len(bounds_facts);let i=n-1;
+    if i>0 {i=i-1;}
+    while i>0 && bounds_facts[i]!=';' {i=i-1;}
+    if bounds_facts[i]==';' {bounds_facts=substr(bounds_facts,0,i+1);}
+    else {bounds_facts="";}
+}
+// Token prescan of the loop body (see header comment). kind: L container length, S storage, C constant bound. allow_assign: while-loop induction
+// assignment rule.
+static let bounds_prescan_step_ok:bool=false;
+static let bounds_prescan_push_ok:bool=false;
+static let bounds_guard_vars:string="";
+static let bounds_step_var:string="";
+function bounds_prescan(ind:string,cont:string,kind:string,fixed_array:bool,body_at:long long,allow_assign:bool):bool {
+    let pos=body_at;let depth=0;let prev="";let prev2="";let cur="";let cur_end=pos;let steps=0;
+    // Brace stack: L marks a nested-loop body brace, B any other. An induction assignment inside a nested loop could repeat an earlier access
+    // after the increment without rechecking the outer guard, so it defeats the proof; a nested loop that never assigns the induction variable
+    // leaves it invariant, and the outer condition already proved it in range, so accesses inside such a loop stay proven.
+    let braces="";let pending_loop=false;let assign_in_loop=false;bounds_assign_at=-1;
+    if !bounds_scan(pos) {return false;}
+    cur=bounds_tok;cur_end=bounds_tok_end;
+    while cur!="" {
+        steps=steps+1;if steps>200000 {return false;}
+        let next="";let next_end=cur_end;
+        if bounds_scan(cur_end) {next=bounds_tok;next_end=bounds_tok_end;}
+        // pending_loop stays set until the next ";" so a struct-literal brace in a nested loop condition cannot consume the loop-body mark;
+        // the cost is only conservative: an if-brace right after a nested loop, before any ";", is also marked L.
+        if cur=="{" {depth=depth+1;
+            if pending_loop {braces=concat(braces,"L");}else {braces=concat(braces,"B");}}
+        if cur==";" {pending_loop=false;}
+        if cur=="}" {
+            depth=depth-1;
+            if len(braces)>0 {braces=substr(braces,0,len(braces)-1);}
+            if depth==0 {return !(allow_assign && assign_in_loop);}
+        }
+        if cur=="while" || cur=="for" {pending_loop=true;}
+        if listed("closure|unsafe|asm|defer|function|",cur) {return false;}
+        if allow_assign && listed("goto|label|",cur) {return false;}
+        if bounds_guard_vars!="" && prev!="." && listed(bounds_guard_vars,cur) &&
+                (next=="=" || listed("let|const|for|",prev)) {return false;}
+        if cur==ind && prev!="." {
+            if listed("let|const|for|case|as|&|borrow|borrow_mut|move|",prev) {return false;}
+            if next=="=" {
+                if !allow_assign {return false;}
+                if !listed(";|{|}|",prev) {return false;}
+                let n2="";let n3="";let n4="";let n5="";let p2=next_end;
+                if bounds_scan(p2) {n2=bounds_tok;p2=bounds_tok_end;}
+                if bounds_scan(p2) {n3=bounds_tok;p2=bounds_tok_end;}
+                if bounds_scan(p2) {n4=bounds_tok;p2=bounds_tok_end;}
+                if bounds_scan(p2) {n5=bounds_tok;p2=bounds_tok_end;}
+                if n2!=ind || n3!="+" || n5!=";" {return false;}
+                if bounds_const(n4)<=0 {
+                    if !bounds_prescan_step_ok || n4=="" ||
+                            !alpha(n4[0]) || n4==ind ||
+                            n4==cont {return false;}
+                    if bounds_step_var=="" {bounds_step_var=n4;}
+                    else {if bounds_step_var!=n4 {return false;}}
+                }
+                if contains_byte(braces,'L') {assign_in_loop=true;}
+                if bounds_assign_at<0 {bounds_assign_at=cur_end-(long long)len(ind);}
+            }
+        }
+        if kind=="S" {
+            if listed("storage_push|storage_pop|storage_clear|storage_remove|storage_shift_remove|storage_swap|storage_reserve|",cur) {
+                return false;
+            }
+            if cur=="self" && !(next==".") {return false;}
+            if prev=="." && next=="(" {
+                if !listed("at|set|length|capacity|is_empty|",cur) ||
+                    prev2!="self" {return false;}
+            }
+            if cur=="(" && prev!="" && alpha(prev[0]) &&
+                !listed("storage_get|storage_count|storage_capacity|storage_set|len|print|",prev) &&
+                !listed("at|set|length|capacity|is_empty|",prev) {
+                return false;
+            }
+            if cur=="(" && listed(">|)|]|",prev) {return false;}
+        }
+        if kind=="L" && cur==cont && prev!="." && !fixed_array {
+            let allowed=next=="[" || next=="." ||
+                (prev=="(" && prev2=="len" && next==")");
+            if !allowed {return false;}
+        }
+        if kind=="L" && prev=="." && prev2==cont && next=="(" &&
+            !listed("at|set|length|capacity|is_empty|",cur) &&
+            !(bounds_prescan_push_ok &&
+                listed("push|append|",cur)) {
+            return false;
+        }
+        if kind=="L" && fixed_array && cur==cont && next=="=" {
+            return false;
+        }
+        prev2=prev;prev=cur;cur=next;cur_end=next_end;
+    }
+    return false;
+}
+// Container eligibility shared by range/while facts: returns the container binding id or "" (no proof).
+function bounds_container_ok(cont:string,kind:string):string {
+    bounds_fixed_array=false;
+    let at=find_binding(cont,false);
+    if at<0 || binding_state(at)!="" {return "";}
+    if at>=binding_local_hi() {return "";}
+    if kind=="S" {
+        if lookup_text(st_bucket(enclosing_type,""),
+            enclosing_type)=="" {return "";}
+        return binding_id_at(at);
+    }
+    let tag=binding_tag_byte(at);
+    let data=binding_payload(at);
+    if contains_byte("aA",tag) {
+        if find(views,binding_id_at(at),false)>=0 {return "";}
+        bounds_fixed_array=true;
+    }else {if contains_byte("xXzsS",tag) {
+        // native vector or string: length fixed by the binding value / unique owner below
+    }else {if contains_byte("rR&^",tag) {
+        let ty=type_name(substr(data,split_at(data,',')+1,
+            len(data)));
+        if !starts_with(ty,"Vector$") {return "";}
+    }else {return "";}}}
+    if !bounds_fixed_array && !contains_byte("sS",tag) {
+        let root=binding_root(at);
+        if listed(exposed_slots,root) ||
+            listed(live_slots,root) || loans>0 {return "";}
+        if closure_borrow_conflict(root,cont,"move") {return "";}
+    }
+    return binding_id_at(at);
+}
+function bounds_record(ind:string,cont:string,kind:string,
+        hi_const:long long,off:long long,lo:long long,
+        body_at:long long,allow_assign:bool):void {
+    let cont_id="";
+    if kind!="C" {
+        cont_id=bounds_container_ok(cont,kind);
+        if cont_id=="" {return;}
+    }
+    if !bounds_prescan(ind,cont,kind,bounds_fixed_array,
+            body_at,allow_assign) {return;}
+    let limit=source_size+1;
+    if bounds_assign_at>=0 {limit=bounds_assign_at;}
+    bounds_pending=join(cont_id,"|",join(kind,"|",
+        join(number(hi_const),"|",join(number(off),"|",
+        join(number(lo),"|",number(limit))))));
+    bounds_pending_ind=ind;
+}
+// Called at the hi bound of range(lo,hi); records a pending fact when the bound form and body prescan prove it. The bound must be exactly len(v)-k /
+// v.length()-k / storage_count()-k / N followed by the closing paren.
+function bounds_range_fact(ind:string,lo_zero:bool):void {
+    bounds_pending="";
+    // lo_zero only says the first lo token was "0" (range(0-1,...) also qualifies), so it is never trusted: bounds_range_lo re-verifies the
+    // exact digits-only lo token by backward scan and returns its value, or -1.
+    let lo=bounds_range_lo();
+    if lo<0 || bad || token=="" {return;}
+    let kind="";let cont="";let hi_const=0;let off=0;
+    let first=token;let pos=cursor;
+    let t1="";let t2="";let t3="";let t4="";let t5="";let t6="";
+    if bounds_scan(pos) {t1=bounds_tok;pos=bounds_tok_end;}
+    if bounds_scan(pos) {t2=bounds_tok;pos=bounds_tok_end;}
+    if bounds_scan(pos) {t3=bounds_tok;pos=bounds_tok_end;}
+    if bounds_scan(pos) {t4=bounds_tok;pos=bounds_tok_end;}
+    if bounds_scan(pos) {t5=bounds_tok;pos=bounds_tok_end;}
+    if bounds_scan(pos) {t6=bounds_tok;pos=bounds_tok_end;}
+    let tail="";
+    if first=="storage_count" && t1=="(" && t2==")" {
+        kind="S";cont="self";tail=t3;
+        if t3=="-" {off=bounds_const(t4);tail=t5;}
+    }else {if first=="len" && t1=="(" && t2!="" &&
+            alpha(t2[0]) && t3==")" {
+        kind="L";cont=t2;tail=t4;
+        if t4=="-" {off=bounds_const(t5);tail=t6;}
+    }else {if alpha(first[0]) && t1=="." && t2=="length" &&
+            t3=="(" && t4==")" {
+        kind="L";cont=first;tail=t5;
+        if t5=="-" {off=bounds_const(t6);tail="";}
+        if cont=="self" {kind="S";}
+    }else {if digit(first[0]) {
+        kind="C";hi_const=bounds_const(first);off=100000000;
+        tail=t1;
+    }}}}
+    if kind=="" || ind==cont || off<0 || hi_const<0 {return;}
+    if tail!=")" {
+        // v.length()-k needs one token past the scan above.
+        if !(kind!="C" && t5=="-" && off>=0) {return;}
+        let p=cursor;
+        for i in range(0,7) {
+            if bounds_scan(p) {p=bounds_tok_end;}
+        }
+        if bounds_tok!=")" {return;}
+    }
+    // Find the body brace: scan from the hi bound with the range parenthesis still open.
+    let scan_at=start;let paren=1;let brace=0;let body_at=-1;
+    let steps=0;
+    while bounds_scan(scan_at) {
+        steps=steps+1;if steps>200000 {return;}
+        let tok=bounds_tok;scan_at=bounds_tok_end;
+        if tok=="(" {paren=paren+1;}
+        if tok==")" {paren=paren-1;}
+        if tok=="{" {
+            if paren==0 && brace==0 {
+                body_at=scan_at-(long long)len(tok);break;
+            }
+            brace=brace+1;
+        }
+        if tok=="}" && brace>0 {brace=brace-1;}
+        if paren<0 {return;}
+    }
+    if body_at<0 {return;}
+    bounds_record(ind,cont,kind,hi_const,off,lo,body_at,false);
+}
+// While-condition fact: condition must be exactly i>=0 && i<bound or i<bound && i>=0 (0<=i likewise), bound = len(v) / v.length() / storage_count() /
+// N, followed immediately by the body brace.
+static let bounds_w_ind:string="";static let bounds_w_cont:string="";
+static let bounds_w_kind:string="";static let bounds_w_hi:long long=0;
+static let bounds_w_end:long long=0;static let bounds_w_lo:long long=0;static let bounds_init_value:long long=0;
+function bounds_wtok(toks:string,idx:long long):string {
+    mark=0;let out="";
+    for i in range(0,idx+1) {
+        out=read_part_n(toks,(long long)len(toks));
+    }
+    return out;
+}
+function bounds_w_bound(toks:string,at:long long):bool {
+    bounds_w_kind="";bounds_w_cont="";bounds_w_hi=0;
+    bounds_w_ind=bounds_wtok(toks,at);
+    if bounds_w_ind=="" || !alpha(bounds_w_ind[0]) {return false;}
+    if bounds_wtok(toks,at+1)!="<" {return false;}
+    let a=bounds_wtok(toks,at+2);
+    if a=="len" && bounds_wtok(toks,at+3)=="(" &&
+            bounds_wtok(toks,at+5)==")" {
+        bounds_w_kind="L";bounds_w_cont=bounds_wtok(toks,at+4);
+        bounds_w_end=at+6;return bounds_w_cont!="";
+    }
+    if a=="storage_count" && bounds_wtok(toks,at+3)=="(" &&
+            bounds_wtok(toks,at+4)==")" {
+        bounds_w_kind="S";bounds_w_cont="self";
+        bounds_w_end=at+5;return true;
+    }
+    if a!="" && alpha(a[0]) && bounds_wtok(toks,at+3)=="." &&
+            bounds_wtok(toks,at+4)=="length" &&
+            bounds_wtok(toks,at+5)=="(" &&
+            bounds_wtok(toks,at+6)==")" {
+        bounds_w_kind="L";bounds_w_cont=a;bounds_w_end=at+7;
+        if a=="self" {bounds_w_kind="S";}
+        return true;
+    }
+    if a!="" && digit(a[0]) {
+        bounds_w_hi=bounds_const(a);
+        if bounds_w_hi<0 {return false;}
+        bounds_w_kind="C";bounds_w_end=at+3;return true;
+    }
+    return false;
+}
+// i>=lo / lo<=i with lo an exact nonneg constant: lo is the proven minimum, so i-lo and shallower negative offsets are in range.
+function bounds_w_nonneg(toks:string,at:long long,
+        ind:string):bool {
+    bounds_w_lo=bounds_const(bounds_wtok(toks,at+2));
+    if bounds_wtok(toks,at)==ind &&
+        bounds_wtok(toks,at+1)==">=" &&
+        bounds_w_lo>=0 {return true;}
+    bounds_w_lo=bounds_const(bounds_wtok(toks,at));
+    return bounds_w_lo>=0 &&
+        bounds_wtok(toks,at+1)=="<=" &&
+        bounds_wtok(toks,at+2)==ind;
+}
+function bounds_while_fact():void {
+    bounds_pending="";
+    if bad || token=="" {return;}
+    let toks="";let ends="";let pos=start;
+    for i in range(0,12) {
+        if !bounds_scan(pos) {return;}
+        toks=concat(toks,record_part(bounds_tok));
+        ends=concat(ends,field(bounds_tok_end));
+        pos=bounds_tok_end;
+    }
+    let body_idx=-1;let lo=0;
+    if bounds_w_bound(toks,4) &&
+            bounds_wtok(toks,3)=="&&" &&
+            bounds_w_nonneg(toks,0,bounds_w_ind) {
+        body_idx=bounds_w_end;
+    }else {if bounds_w_bound(toks,0) &&
+            bounds_wtok(toks,bounds_w_end)=="&&" &&
+            bounds_w_nonneg(toks,bounds_w_end+1,bounds_w_ind) {
+        body_idx=bounds_w_end+4;
+    }else {if bounds_w_bound(toks,0) &&
+            bounds_wtok(toks,bounds_w_end)=="{" &&
+            bounds_init_nonneg(bounds_w_ind) {
+        body_idx=bounds_w_end;
+    }else {return;}}}
+    if bounds_wtok(toks,body_idx)!="{" {return;}
+    lo=bounds_init_value;
+    for i in range(0,body_idx) {
+        if bounds_wtok(toks,i)=="&&" {lo=bounds_w_lo;}
+    }
+    if bounds_w_ind==bounds_w_cont {return;}
+    let ind_at=find_binding(bounds_w_ind,false);
+    if ind_at<0 || ind_at>=binding_local_hi() {return;}
+    if binding_state(ind_at)!="" {return;}
+    if !contains_byte("vclhVCLH",binding_tag_byte(ind_at)) {
+        return;
+    }
+    mark=0;let body_at=0;
+    for i in range(0,body_idx+1) {
+        body_at=read_number_n(ends,(long long)len(ends));
+    }
+    bounds_record(bounds_w_ind,bounds_w_cont,bounds_w_kind,
+        bounds_w_hi,0,lo,body_at-1,true);
+}
+// Width-adaptive integer storage (0.122 tranche D): storage classes with i64 (v) / u64 (q) elements (Vector<long long>, Option<long long>, user
+// storage) start with i32/u32 elements (4 bytes) and promote once to i64/u64 (8 bytes) when a value outside the narrow range is pushed/stored; never
+// demote. Semantics stay exact: loads sign/zero-extend, stores promote instead of truncating, checked arithmetic/bounds panics and capacity() counts
+// are unchanged. Width is the sign of the descriptor capacity word ({ptr,len,cap}: cap<=0 narrow, cap==0 empty, cap>0 wide, capacity=abs(cap)) -- no
+// layout change, so descriptor copies carry it and cleanup just frees the pointer. Growth counts unchanged; only bytes/element differ while narrow.
+// Sort/search branch once on width and run the existing emitters with the narrow tag.
+function adaptive_kind(k:string):bool {return k=="v" || k=="q";}
+function narrow_tag(k:string):string {if k=="v" {return "c";} return "u";}
+function desc_field(desc:string,index:string):string {
+    let p=fresh("%p");
+    line(join(p," = getelementptr inbounds {ptr,i64,i64}, ptr ",
+        join(desc,", i32 0, i32 ",index)));
+    return p;
+}
+function adaptive_is_narrow(cap:string):string {
+    let out=fresh("%t");
+    line(join(out," = icmp sle i64 ",concat(cap,", 0")));
+    return out;
+}
+function adaptive_abs(cap:string):string {
+    let neg=word_op("sub","v","0",cap);
+    let is_neg=fresh("%t");
+    line(join(is_neg," = icmp slt i64 ",concat(cap,", 0")));
+    let out=fresh("%v");
+    line(join(out," = select i1 ",join(is_neg,", i64 ",
+        join(neg,", i64 ",cap))));
+    return out;
+}
+function adaptive_fits(k:string,item:string):string {
+    let out=fresh("%t");
+    if k=="q" {
+        line(join(out," = icmp ule i64 ",
+            concat(item,", 4294967295")));
+        return out;
+    }
+    let small=fresh("%c");
+    line(join(small," = trunc i64 ",concat(item," to i32")));
+    let back=fresh("%v");
+    line(join(back," = sext i32 ",concat(small," to i64")));
+    line(join(out," = icmp eq i64 ",join(back,", ",item)));
+    return out;
+}
+function adaptive_trunc(item:string):string {
+    let out=fresh("%c");
+    line(join(out," = trunc i64 ",concat(item," to i32")));
+    return out;
+}
+function adaptive_widen(k:string,small:string):string {
+    let out=fresh(concat("%",k));let op="sext";
+    if k=="q" {op="zext";}
+    line(join(out," = ",join(op," i32 ",
+        concat(small," to i64"))));
+    return out;
+}
+function adaptive_addr(base:string,tag:string,
+        index:string):string {
+    let p=fresh("%p");
+    line(join(p," = getelementptr inbounds ",
+        join(llvm(tag),", ptr ",join(base,", i64 ",index))));
+    return p;
+}
+// Load element as i64/u64 by width; caller bounds-checked.
+function adaptive_load(desc:string,k:string,
+        index:string):string {
+    let cap=load_slot("v",desc_field(desc,"2"));
+    let narrow=adaptive_is_narrow(cap);
+    let narrow_label=fresh("adnarrow");let wide_label=fresh("adwide");
+    let done_label=fresh("addone");
+    branch(narrow,narrow_label,wide_label);label(narrow_label);
+    let nbase=get_ptr(desc_field(desc,"0"));
+    let nsmall=load_slot(narrow_tag(k),
+        adaptive_addr(nbase,narrow_tag(k),index));
+    let nvalue=adaptive_widen(k,nsmall);
+    jump(done_label);label(wide_label);
+    let wbase=get_ptr(desc_field(desc,"0"));
+    let wvalue=load_slot(k,adaptive_addr(wbase,k,index));
+    jump(done_label);label(done_label);
+    let out=fresh(concat("%",k));
+    line(join(out," = phi i64 [",join(nvalue,", %",
+        join(narrow_label,"], [",join(wvalue,", %",
+        concat(wide_label,"]"))))));
+    return out;
+}
+// Store item; caller promoted if needed (adaptive_set) or the value came from this storage and always fits.
+function adaptive_store(desc:string,k:string,index:string,
+        item:string):void {
+    let cap=load_slot("v",desc_field(desc,"2"));
+    let narrow=adaptive_is_narrow(cap);
+    let narrow_label=fresh("adnarrow");let wide_label=fresh("adwide");
+    let done_label=fresh("addone");
+    branch(narrow,narrow_label,wide_label);label(narrow_label);
+    let nbase=get_ptr(desc_field(desc,"0"));
+    store_value(adaptive_addr(nbase,narrow_tag(k),index),
+        Operand(narrow_tag(k),adaptive_trunc(item)));
+    jump(done_label);label(wide_label);
+    let wbase=get_ptr(desc_field(desc,"0"));
+    store_value(adaptive_addr(wbase,k,index),Operand(k,item));
+    jump(done_label);label(done_label);
+}
+// Promote narrow (or empty) storage to wide, newcap room, widening count live elements.
+function adaptive_promote_to(desc:string,k:string,
+        newcap:string,count:string):void {
+    grow_used=true;
+    let next=fresh("%p");
+    line(join(next,join(" = call ptr @",abi_name("calloc"),
+        "(i64 "),concat(newcap,", i64 8)")));
+    nonnull(next);
+    let old=get_ptr(desc_field(desc,"0"));
+    let slot=allocate("i64");
+    store_value(slot,Operand("v","0"));
+    let loop=fresh("adploop");let body=fresh("adpbody");
+    let done=fresh("adpdone");
+    jump(loop);label(loop);
+    let at=load_slot("v",slot);
+    let more=fresh("%t");
+    line(join(more," = icmp ult i64 ",join(at,", ",count)));
+    branch(more,body,done);label(body);
+    let small=load_slot(narrow_tag(k),
+        adaptive_addr(old,narrow_tag(k),at));
+    store_value(adaptive_addr(next,k,at),
+        Operand(k,adaptive_widen(k,small)));
+    store_value(slot,Operand("v",word_op("add","v",at,"1")));
+    jump(loop);label(done);
+    line(concat(join("call void @",heap_symbol("free"),
+        "(ptr "),concat(old,")")));
+    put_ptr(desc_field(desc,"0"),next);
+    store_value(desc_field(desc,"2"),Operand("v",newcap));
+}
+// Store item, promoting first if narrow storage cannot hold it (capacity kept). One width branch fast path.
+function adaptive_set(desc:string,k:string,index:string,
+        item:string):void {
+    let cap=load_slot("v",desc_field(desc,"2"));
+    let narrow=adaptive_is_narrow(cap);
+    let narrow_label=fresh("adnarrow");let wide_label=fresh("adwide");
+    let done_label=fresh("addone");
+    branch(narrow,narrow_label,wide_label);label(narrow_label);
+    let fits=adaptive_fits(k,item);
+    let store_label=fresh("adstore");let promote_label=fresh("adpromote");
+    branch(fits,store_label,promote_label);label(store_label);
+    let nbase=get_ptr(desc_field(desc,"0"));
+    store_value(adaptive_addr(nbase,narrow_tag(k),index),
+        Operand(narrow_tag(k),adaptive_trunc(item)));
+    jump(done_label);label(promote_label);
+    let abs_cap=adaptive_abs(cap);
+    let empty=fresh("%t");
+    line(join(empty," = icmp eq i64 ",concat(abs_cap,", 0")));
+    let newcap=fresh("%v");
+    line(join(newcap," = select i1 ",join(empty,
+        ", i64 8, i64 ",abs_cap)));
+    let count=load_slot("v",desc_field(desc,"1"));
+    adaptive_promote_to(desc,k,newcap,count);
+    let pbase=get_ptr(desc_field(desc,"0"));
+    store_value(adaptive_addr(pbase,k,index),Operand(k,item));
+    jump(done_label);label(wide_label);
+    let wbase=get_ptr(desc_field(desc,"0"));
+    store_value(adaptive_addr(wbase,k,index),Operand(k,item));
+    jump(done_label);label(done_label);
+}
+// Grown capacity: 8 from tiny, triple, clamp to limit (same counts as wide storage_op growth).
+function adaptive_grown(abs_cap:string,limit:string):string {
+    let tiny=fresh("%t");
+    line(join(tiny," = icmp ult i64 ",concat(abs_cap,", 3")));
+    let tripled=word_op("mul","v",abs_cap,"3");
+    let grown=fresh("%v");
+    line(join(grown," = select i1 ",
+        join(tiny,", i64 8, i64 ",tripled)));
+    let over=fresh("%t");
+    line(join(over," = icmp ugt i64 ",join(grown,", ",limit)));
+    let bigger=fresh("%v");
+    line(join(bigger," = select i1 ",
+        join(over,", i64 ",join(limit,", i64 ",grown))));
+    return bigger;
+}
+// Realloc to newcap at current width; signed capacity.
+function adaptive_realloc(desc:string,newcap:string):void {
+    grow_used=true;
+    let cap=load_slot("v",desc_field(desc,"2"));
+    let narrow=adaptive_is_narrow(cap);
+    let narrow_label=fresh("adnarrow");let wide_label=fresh("adwide");
+    let done_label=fresh("addone");
+    branch(narrow,narrow_label,wide_label);label(narrow_label);
+    let nbytes=word_op("mul","v",newcap,"4");
+    let nold=get_ptr(desc_field(desc,"0"));
+    let nnext=fresh("%p");
+    line(join(nnext,join(" = call ptr @",abi_name("realloc"),
+        "(ptr "),join(nold,", i64 ",concat(nbytes,")"))));
+    nonnull(nnext);put_ptr(desc_field(desc,"0"),nnext);
+    store_value(desc_field(desc,"2"),
+        Operand("v",word_op("sub","v","0",newcap)));
+    jump(done_label);label(wide_label);
+    let wbytes=word_op("mul","v",newcap,"8");
+    let wold=get_ptr(desc_field(desc,"0"));
+    let wnext=fresh("%p");
+    line(join(wnext,join(" = call ptr @",abi_name("realloc"),
+        "(ptr "),join(wold,", i64 ",concat(wbytes,")"))));
+    nonnull(wnext);put_ptr(desc_field(desc,"0"),wnext);
+    store_value(desc_field(desc,"2"),Operand("v",newcap));
+    jump(done_label);label(done_label);
+}
+// storage_op for adaptive kinds (args parsed/checked).
+function adaptive_storage_op(op:string,k:string,index:string,
+        index2:string,item:Operand,proven:bool):string {
+    let desc="%this";
+    let len_ptr=desc_field(desc,"1");
+    let count=load_slot("v",len_ptr);
+    if op=="storage_count" {return count;}
+    if op=="storage_clear" {
+        store_value(len_ptr,Operand("v","0"));return "0";
+    }
+    let cap=load_slot("v",desc_field(desc,"2"));
+    if op=="storage_capacity" {return adaptive_abs(cap);}
+    let limit=word_op("udiv","v","2147483647","8");
+    if op=="storage_reserve" {
+        check_word("ugt","v",index,limit);
+        let short=fresh("%t");
+        line(join(short," = icmp ugt i64 ",
+            join(index,", ",adaptive_abs(cap))));
+        let grow=fresh("adgrow");let ready=fresh("adready");
+        branch(short,grow,ready);label(grow);
+        adaptive_realloc(desc,index);
+        jump(ready);label(ready);return "0";
+    }
+    if op=="storage_push" {
+        // Fast path: room + value fits current width. Empty/full/promotion take the slow path.
+        let abs_cap0=adaptive_abs(cap);
+        let room=fresh("%t");
+        line(join(room," = icmp ult i64 ",
+            join(count,", ",abs_cap0)));
+        let allocated=fresh("%t");
+        line(join(allocated," = icmp ne i64 ",
+            concat(cap,", 0")));
+        let narrow0=adaptive_is_narrow(cap);
+        let fits0=adaptive_fits(k,item.value);
+        let wide_ok=fresh("%t");
+        line(join(wide_ok," = xor i1 ",concat(narrow0,", true")));
+        let value_ok=fresh("%t");
+        line(join(value_ok," = or i1 ",
+            join(wide_ok,", ",fits0)));
+        let fast=fresh("%t");
+        line(join(fast," = and i1 ",join(room,", ",allocated)));
+        let fast2=fresh("%t");
+        line(join(fast2," = and i1 ",join(fast,", ",value_ok)));
+        let fast_label=fresh("adfast");let slow_label=fresh("adslow");
+        let push_done=fresh("addone");
+        branch(fast2,fast_label,slow_label);label(fast_label);
+        let fbase=get_ptr(desc_field(desc,"0"));
+        let fnarrow_label=fresh("adnarrow");let fwide_label=fresh("adwide");
+        branch(narrow0,fnarrow_label,fwide_label);
+        label(fnarrow_label);
+        store_value(adaptive_addr(fbase,narrow_tag(k),count),
+            Operand(narrow_tag(k),adaptive_trunc(item.value)));
+        jump(push_done);label(fwide_label);
+        store_value(adaptive_addr(fbase,k,count),
+            Operand(k,item.value));
+        jump(push_done);label(slow_label);
+        // Slow: promote if needed (grow in same step).
+        let narrow=adaptive_is_narrow(cap);
+        let fits=adaptive_fits(k,item.value);
+        let not_fits=fresh("%t");
+        line(join(not_fits," = xor i1 ",concat(fits,", true")));
+        let need_promote=fresh("%t");
+        line(join(need_promote," = and i1 ",
+            join(narrow,", ",not_fits)));
+        let promote_label=fresh("adpromote");let joined=fresh("adjoined");
+        branch(need_promote,promote_label,joined);
+        label(promote_label);
+        let abs_cap=adaptive_abs(cap);
+        let full0=fresh("%t");
+        line(join(full0," = icmp eq i64 ",
+            join(count,", ",abs_cap)));
+        let grown=adaptive_grown(abs_cap,limit);
+        let newcap=fresh("%v");
+        line(join(newcap," = select i1 ",
+            join(full0,", i64 ",join(grown,", i64 ",abs_cap))));
+        adaptive_promote_to(desc,k,newcap,count);
+        jump(joined);label(joined);
+        let cap2=load_slot("v",desc_field(desc,"2"));
+        let abs_cap2=adaptive_abs(cap2);
+        let full=fresh("%t");
+        line(join(full," = icmp eq i64 ",
+            join(count,", ",abs_cap2)));
+        let grow=fresh("adgrow");let ready=fresh("adready");
+        branch(full,grow,ready);label(grow);
+        let at_limit=fresh("%t");
+        line(join(at_limit," = icmp uge i64 ",
+            join(abs_cap2,", ",limit)));
+        guard_reason(at_limit,"capacity limit exceeded");
+        adaptive_realloc(desc,adaptive_grown(abs_cap2,limit));
+        jump(ready);label(ready);
+        adaptive_store(desc,k,count,item.value);
+        jump(push_done);label(push_done);
+        store_value(len_ptr,
+            Operand("v",word_op("add","v",count,"1")));
+        return "0";
+    }
+    if op=="storage_pop" {
+        check_index("eq",count,"0");
+        let last=word_op("sub","v",count,"1");
+        store_value(len_ptr,Operand("v",last));
+        return adaptive_load(desc,k,last);
+    }
+    if op=="storage_swap" {
+        check_index("uge",index,count);
+        check_index("uge",index2,count);
+        let a=adaptive_load(desc,k,index);
+        let b=adaptive_load(desc,k,index2);
+        adaptive_store(desc,k,index,b);
+        adaptive_store(desc,k,index2,a);
+        return "0";
+    }
+    if op=="storage_remove" || op=="storage_shift_remove" {
+        check_index("uge",index,count);
+        let taken=adaptive_load(desc,k,index);
+        let last=word_op("sub","v",count,"1");
+        if op=="storage_remove" {
+            let same=fresh("%t");
+            line(join(same," = icmp eq i64 ",
+                join(index,", ",last)));
+            let fill=fresh("adfill");let done=fresh("addone");
+            branch(same,done,fill);label(fill);
+            adaptive_store(desc,k,index,
+                adaptive_load(desc,k,last));
+            jump(done);label(done);
+        }else {
+            let slot=allocate("i64");
+            store_value(slot,Operand("v",index));
+            let loop=fresh("adloop");let body=fresh("adbody");
+            let done=fresh("addone");
+            jump(loop);label(loop);
+            let at=load_slot("v",slot);
+            let more=fresh("%t");
+            line(join(more," = icmp ult i64 ",
+                join(at,", ",last)));
+            branch(more,body,done);label(body);
+            let next=word_op("add","v",at,"1");
+            adaptive_store(desc,k,at,adaptive_load(desc,k,next));
+            store_value(slot,Operand("v",next));
+            jump(loop);label(done);
+        }
+        store_value(len_ptr,Operand("v",last));
+        return taken;
+    }
+    // storage_get / storage_set
+    if !proven {check_index("uge",index,count);}
+    if op=="storage_set" {
+        adaptive_set(desc,k,index,item.value);
+        return "0";
+    }
+    return adaptive_load(desc,k,index);
+}
+// Vector builtins for adaptive kinds: branch once on width, run existing sort/search/remove emitters there. A search value outside narrow range
+// answers absent.
+function adaptive_vector_builtin(ty:string,ptr:string,
+        name:string,fixed:bool,k:string):string {
+    if name=="sort" || name=="sort_descending" {
+        if fixed {reject("mutable method requires mutable receiver");}
+        need(")");
+        let cap=load_slot("v",desc_field(ptr,"2"));
+        let narrow=adaptive_is_narrow(cap);
+        let narrow_label=fresh("adnarrow");let wide_label=fresh("adwide");
+        let done_label=fresh("addone");
+        branch(narrow,narrow_label,wide_label);
+        label(narrow_label);
+        vector_sort(ptr,narrow_tag(k));
+        jump(done_label);label(wide_label);
+        vector_sort(ptr,k);
+        jump(done_label);label(done_label);
+        if name=="sort_descending" {
+            line(concat("call void",join(function_prefix,
+                member_id(ty,"reverse"),join("(ptr ",ptr,")"))));
+        }
+        return "0";
+    }
+    if name=="remove_value" && fixed {
+        reject("mutable method requires mutable receiver");
+    }
+    let item=typed(expression(k),k);
+    need(")");
+    let removing=name=="remove_value";
+    let result_slot=allocate("i64");
+    if removing {result_slot=allocate("i1");}
+    let absent="0";
+    if name=="index" {absent="-1";}
+    if removing {
+        store_value(result_slot,Operand("b","false"));
+    }else {
+        store_value(result_slot,Operand("v",absent));
+    }
+    let cap=load_slot("v",desc_field(ptr,"2"));
+    let narrow=adaptive_is_narrow(cap);
+    let fits=adaptive_fits(k,item.value);
+    let not_fits=fresh("%t");
+    line(join(not_fits," = xor i1 ",concat(fits,", true")));
+    let absent_case=fresh("%t");
+    line(join(absent_case," = and i1 ",
+        join(narrow,", ",not_fits)));
+    let scan_label=fresh("adscan");let narrow_label=fresh("adnarrow");
+    let wide_label=fresh("adwide");let done_label=fresh("addone");
+    branch(absent_case,done_label,scan_label);
+    label(scan_label);
+    branch(narrow,narrow_label,wide_label);
+    label(narrow_label);
+    let small=adaptive_trunc(item.value);
+    if removing {
+        store_value(result_slot,Operand("b",
+            vector_remove_value(ptr,narrow_tag(k),small)));
+    }else {
+        let mode="count";if name=="index" {mode="index";}
+        store_value(result_slot,Operand("v",
+            vector_search(ptr,narrow_tag(k),small,mode)));
+    }
+    jump(done_label);label(wide_label);
+    if removing {
+        store_value(result_slot,Operand("b",
+            vector_remove_value(ptr,k,item.value)));
+    }else {
+        let mode="count";if name=="index" {mode="index";}
+        store_value(result_slot,Operand("v",
+            vector_search(ptr,k,item.value,mode)));
+    }
+    jump(done_label);label(done_label);
+    if removing {return load_slot("b",result_slot);}
+    return load_slot("v",result_slot);
+}
+
+// Width-versioning helpers (see frontend_ownership.nx): item form is ind, ind+-const, const+-ind, or a constant.
+function ver_item_parse(toks:string,item_at:long long,ind:string):void {
+    let a0=bounds_wtok(toks,item_at);let a1=bounds_wtok(toks,item_at+1);
+    let a2=bounds_wtok(toks,item_at+2);let a3=bounds_wtok(toks,item_at+3);
+    if a0==ind && a1==")" {ver_item_kind="ind";ver_item_off=0;return;}
+    if a0==ind && a1=="+" && bounds_const(a2)>=0 && a3==")" {ver_item_kind="ind";ver_item_off=bounds_const(a2);return;}
+    if a0==ind && a1=="-" && bounds_const(a2)>=0 && a3==")" {ver_item_kind="ind";ver_item_off=0-bounds_const(a2);return;}
+    if bounds_const(a0)>=0 && a1=="+" && a2==ind && a3==")" {ver_item_kind="ind";ver_item_off=bounds_const(a0);return;}
+    if bounds_const(a0)>=0 && a1==")" {ver_item_kind="const";ver_item_off=bounds_const(a0);return;}
+    if a0=="-" && bounds_const(a1)>=0 && a2==")" {ver_item_kind="const";ver_item_off=0-bounds_const(a1);}
+}
+// Strided-set unroll (kind A): body is exactly cont.set(ind,const); ind=ind+step; so the fast copy may emit the body twice with a
+// bound test between repetitions; each repetition is the original body, so value evaluation, traps and the final ind are unchanged.
+function ver_unroll_parse(toks:string,body_idx:long long,end_idx:long long,cont:string,ind:string,step:string):bool {
+    if bounds_wtok(toks,body_idx+1)!=cont || bounds_wtok(toks,body_idx+2)!="." || bounds_wtok(toks,body_idx+3)!="set" ||
+        bounds_wtok(toks,body_idx+4)!="(" || bounds_wtok(toks,body_idx+5)!=ind || bounds_wtok(toks,body_idx+6)!="," {return false;}
+    let i=body_idx+7;let depth=1;let values=0;
+    while i<end_idx && depth>0 { let tok=bounds_wtok(toks,i);
+        if tok=="(" {depth=depth+1;} if tok==")" {depth=depth-1;}
+        if depth>0 { values=values+1;
+            if !(digit(tok[0]) || listed("(|)|unsigned|char|long|int|short|true|false|-|+|",tok)) {return false;} }
+        i=i+1; }
+    if depth!=0 || values==0 || i+7!=end_idx {return false;}
+    if bounds_wtok(toks,i)!=";" || bounds_wtok(toks,i+1)!=ind || bounds_wtok(toks,i+2)!="=" ||
+        bounds_wtok(toks,i+3)!=ind || bounds_wtok(toks,i+4)!="+" || bounds_wtok(toks,i+6)!=";" {return false;}
+    if step!="" {return bounds_wtok(toks,i+5)==step;}
+    return bounds_const(bounds_wtok(toks,i+5))>0;
+}
+// Chunk guard tail for width versioning: wide storage takes the chunk as-is; narrow storage takes it only when the first item fits, with
+// the limit clamped to the fit boundary so a crossing chunk stops there and the next slow iteration promotes. Items are ind+off stepping
+// up by a positive constant, so first-fit plus the clamp proves every item in the chunk fits; a first item below the narrow range goes
+// slow and promotes on that push. Room was already proven by the caller, so cap is nonzero here.
+function ver_width_guard(elem:string,cap:string,indv:string,limit:string,
+        slow_label:string,narrow_label:string,wide_label:string):void {
+    let wide=fresh("%t");line(join(wide," = icmp sgt i64 ",concat(cap,", 0")));
+    let wide_ready=fresh("vwide");let narrow_check=fresh("vnarrow");
+    branch(wide,wide_ready,narrow_check);label(wide_ready);
+    store_value(ver_limit_slot,Operand("v",limit));jump(wide_label);
+    label(narrow_check);
+    if ver_item_kind=="const" {
+        if elem=="q" && ver_item_off<0 {jump(slow_label);return;}
+        store_value(ver_limit_slot,Operand("v",limit));jump(narrow_label);return;
+    }
+    let lo=0-2147483648-ver_item_off;let hi=2147483648-ver_item_off;
+    if elem=="q" {lo=0-ver_item_off;hi=4294967296-ver_item_off;}
+    let lo_text="";if lo<0 {lo_text=concat("-",number(0-lo));}else {lo_text=number(lo);}
+    let in_lo=fresh("%t");line(join(in_lo," = icmp sge i64 ",join(indv,", ",lo_text)));
+    let in_hi=fresh("%t");line(join(in_hi," = icmp slt i64 ",join(indv,", ",number(hi))));
+    let fits=fresh("%t");line(join(fits," = and i1 ",join(in_lo,", ",in_hi)));
+    let narrow_ready=fresh("vnready");branch(fits,narrow_ready,slow_label);label(narrow_ready);
+    let under=fresh("%t");line(join(under," = icmp slt i64 ",join(limit,", ",number(hi))));
+    let clamped=fresh("%v");line(join(clamped," = select i1 ",join(under,", i64 ",join(limit,", i64 ",number(hi)))));
+    store_value(ver_limit_slot,Operand("v",clamped));jump(narrow_label);
+}
+// Inline Vector accessors (0.122, scalar at/set item 9): length/capacity/is_empty load the descriptor directly; at/set inline for every element
+// kind (guard kept when unproven, same check_index panic as storage_get/set, so an unproven scalar access is one icmp uge + load/store in the
+// caller instead of a call into at/set; the guard is never weakened); at(i).field loads the field borrowed (bounds_at_field, frontend_vector.nx);
+// push/append take a fast path (room + width fits: store element, bump
+// length) and call the method otherwise (grow/promote/capacity panic unchanged). Exact receiver type only, so subclass overrides keep dynamic
+// dispatch. Only the base overload inlines (id==member_id): arity overloads such as at(view,i) keep the normal call, whose owner re-validates the view.
+// Descriptor vs element accesses carry disjoint TBAA tags: the descriptor lives in the owner object, elements in its heap buffer; both live
+// while the Vector lives, so they cannot overlap (forged pointers are already UB). This lets LLVM hoist descriptor fields across element stores in
+// push/at loops.
+function tbaa(tag:string):string {return join(", !tbaa !{!{!\"",tag, join("\", !{!\"Nox root\"}}, !{!\"",tag,"\", !{!\"Nox root\"}}, i64 0}"));}
+function desc_load(ptr:string,index:string,k:string):string { let out=fresh(concat("%",k)); if !ir_off() {line(join(out," = load ",join(llvm(k),", ptr ",
+join(desc_field(ptr,index),tbaa(concat("Nox desc",index)),""))));} return out; } function elem_tagged_load(k:string,addr:string):string {
+let out=fresh(concat("%",k)); if !ir_off() {line(join(out," = load ",join(llvm(k),", ptr ", join(addr,tbaa("Nox elem"),""))));} return out; }
+function elem_tagged_store(addr:string,item:Operand):void { if !ir_off() {line(join("store ",llvm(item.kind),join(" ",item.value,
+join(", ptr ",addr,tbaa("Nox elem")))));} } static let bounds_push_exit:string=""; static let bounds_push_exit_cont:string="";
+function vector_push_fast(ty:string,name:string,ptr:string, elem:string,item:Operand,cont_id:string):void { let count=desc_load(ptr,"1","v");
+let chunk=bounds_push_chunk && bounds_push_exit_cont==cont_id; let cap="0";if !chunk {cap=desc_load(ptr,"2","v");} let fast="";let narrow="";
+let width_mode="";if chunk {width_mode=bounds_push_width;}
+if chunk && adaptive_kind(elem) && width_mode=="" { cap=desc_load(ptr,"2","v"); narrow=adaptive_is_narrow(cap); let fits=adaptive_fits(elem,item.value); let wide_ok=fresh("%t");
+line(join(wide_ok," = xor i1 ",concat(narrow,", true"))); fast=fresh("%t"); line(join(fast," = or i1 ",join(wide_ok,", ",fits))); }else {if chunk {
+fast=fresh("%t"); line(join(fast," = icmp eq i64 ",join(count,", ",count))); }else {if adaptive_kind(elem) {
+let room=fresh("%t");line(join(room," = icmp ult i64 ", join(count,", ",adaptive_abs(cap)))); let allocated=fresh("%t");
+line(join(allocated," = icmp ne i64 ",concat(cap,", 0"))); narrow=adaptive_is_narrow(cap); let fits=adaptive_fits(elem,item.value); let wide_ok=fresh("%t");
+line(join(wide_ok," = xor i1 ",concat(narrow,", true"))); let value_ok=fresh("%t"); line(join(value_ok," = or i1 ",join(wide_ok,", ",fits)));
+let fast0=fresh("%t"); line(join(fast0," = and i1 ",join(room,", ",allocated))); fast=fresh("%t"); line(join(fast," = and i1 ",join(fast0,", ",value_ok)));
+}else { fast=fresh("%t"); line(join(fast," = icmp slt i64 ",join(count,", ",cap))); }}} let fast_label=fresh("vpushfast");let slow_label=fresh("vpushslow");
+let exit_slow=bounds_push_exit!="" && bounds_push_exit_cont==cont_id; if exit_slow {slow_label=bounds_push_exit;}
+let done_label=fresh("vpushdone");let bump_label=fresh("vpushbump"); if !ir_off() {line(join("br i1 ",fast,join(", label %",fast_label,
+join(", label %",slow_label, ", !prof !{!\"branch_weights\", i32 1000, i32 1}"))));} label(fast_label); let base_ptr=desc_load(ptr,"0","s");
+if width_mode=="narrow" { elem_tagged_store(adaptive_addr(base_ptr,narrow_tag(elem),count), Operand(narrow_tag(elem),adaptive_trunc(item.value))); jump(bump_label);
+}else {if width_mode=="wide" { elem_tagged_store(adaptive_addr(base_ptr,elem,count),item); jump(bump_label);
+}else {if adaptive_kind(elem) { let narrow_label=fresh("adnarrow");let wide_label=fresh("adwide"); branch(narrow,narrow_label,wide_label);label(narrow_label);
+elem_tagged_store(adaptive_addr(base_ptr,narrow_tag(elem),count), Operand(narrow_tag(elem),adaptive_trunc(item.value))); jump(bump_label);label(wide_label);
+elem_tagged_store(adaptive_addr(base_ptr,elem,count),item); jump(bump_label); }else { let addr=fresh("%p"); line(join(addr," = getelementptr inbounds ",
+join(llvm(elem),", ptr ",join(base_ptr,", i64 ",count)))); elem_tagged_store(addr,item); jump(bump_label); } } } label(bump_label);
+if !ir_off() {line(join("store i64 ",word_op("add","v",count,"1"), join(", ptr ",desc_field(ptr,"1"),tbaa("Nox desc1"))));} jump(done_label);
+if exit_slow {label(done_label);return;} label(slow_label); if !ir_off() {let call=concat("call void",function_prefix); call=concat(call,member_id(ty,name));
+call=join(call,"(ptr ",ptr); call=join(call,", ",llvm(elem)); call=join(call," ",concat(item.value,")"));line(call);} jump(done_label);label(done_label); }
+function vector_bounds_inline(ty:string,name:string,id:string,base:string, ptr:string,mode:string,site:long long):string { bounds_inline_handled=false;
+if ptr=="" || !starts_with(ty,"Vector$") || id!=member_id(ty,name) {return "0";} if !listed("at|set|push|append|length|capacity|is_empty|",name) { return "0"; }
+let bat=find_binding(base,false); if bat<0 {return "0";} let payload=binding_payload(bat); if type_name(substr(payload,split_at(payload,',')+1,
+len(payload)))!=ty {return "0";} let elem=lookup_text(st_bucket(ty,""),ty); if elem=="" {return "0";} if listed("length|capacity|is_empty|",name) {
+need(")");bounds_inline_handled=true; if bad {return "0";} if name=="capacity" { let cap=desc_load(ptr,"2","v");
+if adaptive_kind(elem) {return adaptive_abs(cap);} return cap; } let count=desc_load(ptr,"1","v"); if name=="length" {return count;} let empty=fresh("%b");
+line(join(empty," = icmp eq i64 ",concat(count,", 0"))); return empty; } if listed("push|append|",name) { let saved_escape=closure_escape;
+if token=="closure" || (token!="" && alpha(token[0])) { closure_escape=true; } owner_site=start; let item=transfer_expression(elem);owner_site=-1;
+closure_escape=saved_escape; need(")");bounds_inline_handled=true; if bad {return "0";} vector_push_fast(ty,name,ptr,elem,item,binding_id_at(bat)); return "0";
+} let closer=")";if name=="set" {closer=",";} let proven=bounds_facts!="" && bounds_index_proven(base,closer);
+if elem=="o" {return "0";} if name=="at" && resource_kind(elem) {return "0";}
+if name=="at" && mode!="value" && must_use_result(elem) { if site>=0 {start=site;} must_use_reject();bounds_inline_handled=true;return "0"; }
+let index=widen(expression("")); let item=Operand(elem,"0"); if name=="set" { need(","); let saved_escape2=closure_escape;
+if token=="closure" || (token!="" && alpha(token[0])) { closure_escape=true; } owner_site=start;item=transfer_expression(elem);owner_site=-1;
+closure_escape=saved_escape2; } need(")");bounds_inline_handled=true; if bad {return "0";} if !proven { check_index("uge",index,desc_load(ptr,"1","v")); }
+if adaptive_kind(elem) { if name=="at" {return adaptive_load(ptr,elem,index);} adaptive_set(ptr,elem,index,item.value); return "0"; }
+let base_ptr=desc_load(ptr,"0","s"); let addr=fresh("%p"); line(join(addr," = getelementptr inbounds ",
+join(llvm(elem),", ptr ",join(base_ptr,", i64 ",index)))); if name=="at" { if token=="." && mode=="value" && is_record(elem) { let field_value=bounds_at_field(elem,addr); if bounds_field_handled {return field_value;} } return elem_tagged_load(elem,addr);} if resource_kind(elem) {
+line(join(join("call void @cleanup$",type_name(elem), "(ptr "),addr,")")); } elem_tagged_store(addr,item);return "0"; }
+// Small-sort networks (P4 sort tranche; here because frontend_vector.nx is at the layer cap, like vector_bounds_inline above): Batcher odd-even
+// mergesort networks for scalar/bool segments of 2..12, branchless compare-exchange (select, no data-dependent branch); 13..23 sort the first 12 by
+// network, then insertion-sort the tail into the sorted prefix. String/record segments keep insertion (their compares are calls; a network does more
+// of them than insertion on near-sorted input). A monotonic 3-sample (lo/mid/hi) on segments of 8+ also keeps insertion, so sorted small segments
+// stay adaptive; random segments pay two compares and take the network 5/6 of the time. The network for n is the next-power-of-two Batcher network
+// with comparators past n dropped (padding with +infinity sentinels makes those comparators no-ops). Not stable, as before. Caller guarantees
+// 2<=size<24 and a scalar/bool element.
+function vector_net_ce(seg:string,k:string,
+        a:long long,b:long long):void {
+    let a_addr=vector_elem_addr(seg,k,number(a));
+    let b_addr=vector_elem_addr(seg,k,number(b));
+    let a_val=load_slot(k,a_addr);let b_val=load_slot(k,b_addr);
+    let gt=vector_compare(k,a_addr,b_val,"gt");
+    let lo_val=fresh("%t");let hi_val=fresh("%t");
+    line(join(lo_val," = select i1 ",join(gt,", ",
+        join(llvm(k)," ",join(b_val,", ",
+        join(llvm(k)," ",a_val))))));
+    line(join(hi_val," = select i1 ",join(gt,", ",
+        join(llvm(k)," ",join(a_val,", ",
+        join(llvm(k)," ",b_val))))));
+    store_value(a_addr,Operand(k,lo_val));
+    store_value(b_addr,Operand(k,hi_val));}
+function vector_net_merge(seg:string,k:string,lo:long long,
+        n:long long,r:long long,limit:long long):void {
+    let step=r*2;
+    if step<n {
+        vector_net_merge(seg,k,lo,n,step,limit);
+        vector_net_merge(seg,k,lo+r,n,step,limit);
+        let i=lo+r;
+        while i<lo+n-r {
+            if i+r<limit {vector_net_ce(seg,k,i,i+r);}
+            i=i+step;
+        }
+    }else {if lo+r<limit {vector_net_ce(seg,k,lo,lo+r);}}}
+function vector_net_rec(seg:string,k:string,lo:long long,
+        n:long long,limit:long long):void {
+    if n>1 {let m=n/2;
+        vector_net_rec(seg,k,lo,m,limit);
+        vector_net_rec(seg,k,lo+m,m,limit);
+        vector_net_merge(seg,k,lo,n,1,limit);}}
+function vector_network_range(base:string,k:string,lo:string,
+        hi:string,size:string,i_slot:string,j_slot:string,
+        key_slot:string,done_label:string):void {
+    let seg=fresh("%p");
+    line(join(seg," = getelementptr ",join(llvm(k),", ptr ",
+        join(base,", i64 ",lo))));
+    let net_disp=fresh("vnetdisp");let net_ins=fresh("vnetins");
+    let net_sample=fresh("vnetsample");let big=fresh("%b");
+    line(join(big," = icmp sge i64 ",join(size,", 8","")));
+    branch(big,net_sample,net_disp);label(net_sample);
+    let mid_sum=fresh("%v");
+    line(join(mid_sum," = add i64 ",join(lo,", ",hi)));
+    let mid=fresh("%v");
+    line(join(mid," = lshr i64 ",join(mid_sum,", 1","")));
+    let lo_addr=vector_elem_addr(base,k,lo);
+    let mid_addr=vector_elem_addr(base,k,mid);
+    let hi_addr=vector_elem_addr(base,k,hi);
+    let gt1=vector_compare(k,lo_addr,load_slot(k,mid_addr),"gt");
+    let gt2=vector_compare(k,mid_addr,load_slot(k,hi_addr),"gt");
+    let any_gt=fresh("%b");
+    line(join(any_gt," = or i1 ",join(gt1,", ",gt2)));
+    branch(any_gt,net_disp,net_ins);label(net_ins);
+    vector_insertion_range(base,k,lo,hi,i_slot,j_slot,
+        key_slot,"1",done_label);
+    label(net_disp);let net_base=fresh("vnet");
+    let cases="";let n:long long=2;
+    while n<12 {
+        cases=join(cases," i64 ",join(number(n),", label %",
+            join(net_base,"_",number(n))));n=n+1;}
+    line(join("switch i64 ",size,join(", label %",
+        join(net_base,"_12 [",cases)," ]")));
+    n=2;while n<=12 {
+        label(join(net_base,"_",number(n)));
+        let p:long long=2;while p<n {p=p*2;}
+        vector_net_rec(seg,k,0,p,n);
+        if n<12 {jump(done_label);} n=n+1;}
+    let tail=fresh("vnettail");let has_tail=fresh("%b");
+    line(join(has_tail," = icmp sgt i64 ",join(size,", 12","")));
+    branch(has_tail,tail,done_label);label(tail);
+    vector_insertion_range(base,k,lo,hi,i_slot,j_slot,
+        key_slot,"12",done_label);}
+// Branchless pure RHS (0.122 tranche A): an &&/|| right side that is one scalar/bool leaf, or a comparison of two such leaves, has no call, trap, or
+// side effect, so it may evaluate unconditionally and combine with and/or i1 instead of a branch+phi diamond. Anything else (calls, indexing, fields,
+// records, strings) keeps exact short-circuit branching.
+function pure_leaf(offset:long long):bool {
+    let begin=scan_space_n(source,offset,source_size);let end=scan_end_n(source,begin,source_size);
+    if begin>=source_size || end<=begin {return false;}
+    let tok=text_part(source,begin,end,source_size);
+    if tok=="true" || tok=="false" || digit(tok[0]) || tok[0]=='\'' {return true;}
+    if !alpha(tok[0]) {return false;}
+    let next=scan_space_n(source,end,source_size);
+    if next<source_size && contains_byte("(. [",text_byte(source,next,source_size)) {return false;}
+    let at=find_binding(tok,false);if at<0 {return false;}
+    let tag=binding_tag(at);return len(tag)==1 && contains_byte("hjlcwuvqb",tag[0]);
+}
+function pure_rhs(tree:string,at:long long):bool {
+    let n=(long long)len(tree);let words="";let count=0;let i=at;
+    while i<n && count<4 {let j=i;while j<n && tree[j]!=' ' {j=j+1;}
+        if j>=n {return false;} words=join(words,substr(tree,i,j),"|");count=count+1;i=j+1;}
+    if i!=n {return false;}
+    if count==1 {return starts_with(words,"@") && pure_leaf(dbg_parse(substr(words,1,len(words)-1)));}
+    if count!=3 {return false;}
+    let first=split_at(words,'|');let op=substr(words,0,first);
+    if !listed("==|!=|<|>|<=|>=|",op) {return false;}
+    let rest=substr(words,first+1,len(words));let second=split_at(rest,'|');
+    let left=substr(rest,0,second);let right=substr(rest,second+1,len(rest)-1);
+    return starts_with(left,"@") && starts_with(right,"@") &&
+        pure_leaf(dbg_parse(substr(left,1,len(left)))) &&
+        pure_leaf(dbg_parse(substr(right,1,len(right))));
+}
+// Inliner hint proof (0.122 tranche A): node_pos points at this definition's statement tree ("function key { ... }", kinds/@offsets/braces only, no
+// string text). A body tree within the byte limit and with no loop/switch node is a tiny accessor-shaped body; definition emission adds inlinehint (a
+// hint only, never alwaysinline, so size and recursion decisions stay with LLVM).
+function tiny_body(limit:long long):bool {
+    let n=statements_len;
+    if node_pos<0 || node_pos+9>n {return false;}
+    if !matches_n(statements,node_pos,node_pos+9,"function ",n) {return false;}
+    let i=node_pos+9;
+    while i<n && text_byte(statements,i,n)!='{' {
+        i=i+1;if i-node_pos>160 {return false;}
+    }
+    if i>=n {return false;}
+    let begin=i;let depth=0;
+    while i<n {
+        let c=text_byte(statements,i,n);
+        if c=='{' {depth=depth+1;}
+        if c=='}' {depth=depth-1;if depth==0 {break;}}
+        if i+7<=n && (matches_n(statements,i,i+6,"while@",n) ||
+           matches_n(statements,i,i+4,"for@",n) ||
+           matches_n(statements,i,i+7,"switch@",n)) {return false;}
+        i=i+1;if i-begin>limit {return false;}
+    }
+    return i<n && depth==0;
+}
+// Plain-while nonneg init (0.122 tranche A, widened item 9): a statement before the while is ind=<digits>; or let/const ind[:type]=<digits>;, with
+// at most six pure call-free statements between it and the loop (no "(" or "&", no control/closure/borrow/move tokens, and none mentioning ind, so
+// nothing between can assign, shadow, capture or call through ind; a call could invoke a pre-existing borrow_mut closure). Then ind>=digits at
+// entry (bounds_init_value) and plain while ind<bound proves like ind>=digits && ind<bound (prescan still applies). Quotes/slashes reject, so
+// string/comment text cannot fake the assignment; a "{" or "}" before the init stops the scan, so a conditional init is never trusted.
+function bounds_init_nonneg(ind:string):bool {
+    bounds_init_value=0;
+    // start is the first condition token; step back over the while keyword to the preceding statements.
+    let i=start-1;
+    while i>=0 && contains_byte(" \n\t\r(",source[i]) {i=i-1;}
+    if i<4 || substr(source,i-4,i+1)!="while" {return false;}
+    i=i-5;
+    for attempt in range(0,7) {
+        while i>=0 && contains_byte(" \n\t\r",source[i]) {i=i-1;}
+        if i<0 || source[i]!=';' {return false;}
+        let seg_end=i+1;let seg_start=i;
+        while seg_start>0 && !contains_byte(";{}",source[seg_start-1]) {
+            seg_start=seg_start-1;if seg_end-seg_start>128 {return false;}
+        }
+        for j in range(seg_start,seg_end) {if contains_byte("\"'/",source[j]) {return false;}}
+        let toks="";let count=0;let pos=seg_start;
+        while pos<seg_end && bounds_scan(pos) {
+            if bounds_tok_end>seg_end || count>32 {return false;}
+            toks=concat(toks,record_part(bounds_tok));count=count+1;pos=bounds_tok_end;
+        }
+        if count<2 {return false;}
+        let idx=0;if bounds_wtok(toks,0)=="let" || bounds_wtok(toks,0)=="const" {idx=1;}
+        if bounds_wtok(toks,idx)==ind {
+            idx=idx+1;
+            if bounds_wtok(toks,idx)==":" {let steps=0;idx=idx+1;
+                while bounds_wtok(toks,idx)!="=" {
+                    let tok=bounds_wtok(toks,idx);
+                    if idx>=count || steps>8 || (len(tok)==1 && contains_byte(",;(){}[]",tok[0])) {return false;}
+                    idx=idx+1;steps=steps+1;
+                }
+            }
+            if bounds_wtok(toks,idx)!="=" {return false;}
+            let value=bounds_const(bounds_wtok(toks,idx+1));
+            if value<0 || bounds_wtok(toks,idx+2)!=";" || idx+3!=count {return false;}
+            bounds_init_value=value;return true;
+        }
+        for k in range(0,count) {
+            let tok=bounds_wtok(toks,k);
+            if tok==ind || tok=="(" || tok=="&" || listed("closure|unsafe|asm|defer|function|goto|label|return|break|continue|while|for|if|else|switch|case|borrow|borrow_mut|move|drop|end_view|panic|assert|",tok) {return false;}
+        }
+        i=seg_start-1;
+    }
+    return false;
+}
+// Float conditional adjust (0.122 tranche A): if <float cmp> { v=v(+|-)pure; } / { v=<float literal>; }, no else, is a clamp/wrap guard. LLVM if-
+// converts it to a float select (cmp+and+andn+or chain on the loop-carried value, ~2.3x slower than a predicted branch measured; no FMA). Cold
+// branch_weights keep a real branch; hint only, semantics unchanged. Calls/fields/&&/||/else keep the ordinary branch.
+function float_literal_tok(tok:string):bool {
+    return tok!="" && digit(tok[0]) && (contains_byte(tok,'.') ||
+        contains_byte(tok,'e') || contains_byte(tok,'E'));
+}
+function float_binding_tok(tok:string):bool {
+    if tok=="" || !alpha(tok[0]) {return false;}
+    let at=find_binding(tok,false);
+    return at>=0 && contains_byte("df",binding_tag_byte(at));
+}
+function float_adjust_if():bool {
+    if bad || token!="if" {return false;}
+    let pos=start;let prev="";let depth=0;let steps=0;
+    let cmp=false;let flt=false;
+    if !bounds_scan(pos) {return false;} pos=bounds_tok_end;
+    while true {
+        if !bounds_scan(pos) {return false;}
+        let tok=bounds_tok;pos=bounds_tok_end;steps=steps+1;
+        if steps>64 {return false;}
+        if tok=="{" && depth==0 {break;}
+        if tok==";" || tok=="&&" || tok=="||" {return false;}
+        if tok=="(" || tok=="[" {
+            if tok=="(" && prev!="" && alpha(prev[0]) {return false;}
+            depth=depth+1;
+        }
+        if tok==")" || tok=="]" {depth=depth-1;if depth<0 {return false;}}
+        if listed("==|!=|<|>|<=|>=|",tok) {cmp=true;}
+        if float_literal_tok(tok) || float_binding_tok(tok) {flt=true;}
+        prev=tok;
+    }
+    if !cmp || !flt {return false;}
+    if !bounds_scan(pos) {return false;}
+    let lhs=bounds_tok;pos=bounds_tok_end;
+    if !float_binding_tok(lhs) {return false;}
+    if !bounds_scan(pos) || bounds_tok!="=" {return false;}
+    pos=bounds_tok_end;
+    if !bounds_scan(pos) {return false;}
+    let rhs=bounds_tok;pos=bounds_tok_end;
+    if rhs==lhs {
+        if !bounds_scan(pos) {return false;}
+        if bounds_tok!="+" && bounds_tok!="-" {return false;}
+        pos=bounds_tok_end;prev=bounds_tok;steps=0;
+        while true {
+            if !bounds_scan(pos) {return false;}
+            let tok=bounds_tok;pos=bounds_tok_end;steps=steps+1;
+            if steps>32 {return false;}
+            if tok==";" {break;}
+            if listed(".|[|]|{|}|&&|",tok) || tok=="||" {return false;}
+            if tok=="(" && prev!="" && alpha(prev[0]) {return false;}
+            prev=tok;
+        }
+    }else {if float_literal_tok(rhs) {
+        if !bounds_scan(pos) || bounds_tok!=";" {return false;}
+        pos=bounds_tok_end;
+    }else {return false;}}
+    if !bounds_scan(pos) || bounds_tok!="}" {return false;}
+    pos=bounds_tok_end;
+    return !(bounds_scan(pos) && bounds_tok=="else");
+}
+function branch_cold(v:string,yes:string,no:string):void {
+    if show_tir {trace_ir(join("branch bool ",v,join(" then ",yes,concat(" else ",no))));}
+    if !ir_off() {line(join(join("br i1 ",v,", label %"),yes,join(", label %",no,", !prof !{!\"branch_weights\", i32 1, i32 1000}")));}
+}

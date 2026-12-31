@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: MIT
+// Python tarfile module (0.67 tier 2) subset: ustar read/write
+// in pure Nox, optional gzip layer. Reader accepts ustar, GNU
+// longname ('L') and pax ('x'/'g', path override) headers as
+// produced by CPython tarfile; writer emits ustar. Errors:
+// err 1 ReadError, 2 unsupported, 22 unsafe path, errno files.
+import "gzip.nx";
+import "io.nx";
+import "os.nx";
+
+class PyTarInfo {
+    public let name:String;
+    public let size:long long;
+    public let mode:long long;
+    public let mtime:long long;
+    public let typeflag:long long;
+    public let linkname:String;
+    public constructor(name:String,size:long long,mode:long long,
+                       mtime:long long,typeflag:long long,
+                       linkname:String) {
+        self.name=move name;
+        self.size=size;
+        self.mode=mode;
+        self.mtime=mtime;
+        self.typeflag=typeflag;
+        self.linkname=move linkname;
+    }
+    public const function clone():PyTarInfo {
+        return PyTarInfo(self.name.clone(),self.size,self.mode,
+            self.mtime,self.typeflag,self.linkname.clone());
+    }
+    public const function is_dir():bool {return self.typeflag==53;}
+    public const function is_file():bool {
+        return self.typeflag==48 || self.typeflag==0;
+    }
+    public const function is_symlink():bool {return self.typeflag==50;}
+}
+function pyi2_tar_octal(value:long long,width:long long):String {
+    // Zero-padded octal, NUL/space terminated by caller layout:
+    // width includes the terminator.
+    let digits=String();
+    let remaining=value;
+    if remaining==0 {digits.append("0");}
+    while remaining>0 {
+        let digit=remaining%8;
+        let rev=String();
+        rev.append_byte((unsigned char)(48+digit));
+        rev.append_owned(digits.clone());
+        digits.clear();
+        digits.append_owned(move rev);
+        remaining=remaining/8;
+    }
+    let out=String();
+    let padding=width-1-digits.length();
+    for i in range(0,padding) {out.append("0");}
+    out.append_owned(move digits);
+    out.append_byte(0);
+    return move out;
+}
+function pyi2_tar_parse_octal(data:String,at:long long,
+                              width:long long):long long {
+    let value:long long=0;
+    let started=false;
+    for i in range(0,width) {
+        let b=data.byte_at(at+i);
+        if b==0 || b==32 {
+            if started {break;}
+            continue;
+        }
+        if b<48 || b>55 {return -1;}
+        value=value*8+((long long)b-48);
+        started=true;
+    }
+    return value;
+}
+function pyi2_tar_field(data:String,at:long long,
+                        width:long long):String {
+    let end=at;
+    while end<at+width && data.byte_at(end)!=0 {end=end+1;}
+    return data.substring(at,end);
+}
+class PyTarWriter {
+    private let names:Vector<String>;
+    private let datas:Vector<String>;
+    private let modes:Vector<long long>;
+    private let mtimes:Vector<long long>;
+    private let typeflags:Vector<long long>;
+    private let linknames:Vector<String>;
+    public constructor() {
+        self.names=Vector<String>();
+        self.datas=Vector<String>();
+        self.modes=Vector<long long>();
+        self.mtimes=Vector<long long>();
+        self.typeflags=Vector<long long>();
+        self.linknames=Vector<String>();
+    }
+    public function add_bytes(name:string,data:String,mode:long long,
+                              mtime:long long):void {
+        self.names.push(String.from(name));
+        self.datas.push(move data);
+        self.modes.push(mode);
+        self.mtimes.push(mtime);
+        self.typeflags.push(48);
+        self.linknames.push(String());
+    }
+    public function add_dir(name:string,mode:long long,
+                            mtime:long long):void {
+        let dir_name=String.from(name);
+        if dir_name.length()==0
+            || dir_name.byte_at(dir_name.length()-1)!=47 {
+            dir_name.append("/");
+        }
+        self.names.push(move dir_name);
+        self.datas.push(String());
+        self.modes.push(mode);
+        self.mtimes.push(mtime);
+        self.typeflags.push(53);
+        self.linknames.push(String());
+    }
+    public function add_symlink(name:string,target:string,
+                                mtime:long long):void {
+        self.names.push(String.from(name));
+        self.datas.push(String());
+        self.modes.push(511);
+        self.mtimes.push(mtime);
+        self.typeflags.push(50);
+        self.linknames.push(String.from(target));
+    }
+    public function add_file(path:string,arcname:string):Result<long long,int> {
+        let stat_r=os_stat(path);
+        if stat_r.is_err() {
+            return Result<long long,int>.err(stat_r.unwrap_err());
+        }
+        let stat=stat_r.unwrap();
+        if stat.is_dir {
+            self.add_dir(arcname,stat.mode%4096,stat.mtime);
+            return Result<long long,int>.ok(0);
+        }
+        let data_r=io_open_read_bytes(path,stat.size);
+        if data_r.is_err() {
+            return Result<long long,int>.err(data_r.unwrap_err());
+        }
+        self.add_bytes(arcname,data_r.take(),stat.mode%4096,
+            stat.mtime);
+        return Result<long long,int>.ok(0);
+    }
+    public function to_bytes():Result<String,int> {
+        let out=String();
+        for index in range(0,self.names.length()) {
+            let name=self.names.remove(0);
+            self.names.push(name.clone());
+            let data=self.datas.remove(0);
+            self.datas.push(data.clone());
+            let linkname=self.linknames.remove(0);
+            self.linknames.push(linkname.clone());
+            let header=String();
+            let name_text=name.to_string();
+            let prefix="";
+            if name.length()>100 {
+                // Split into prefix/name at a slash (ustar).
+                let split_at:long long=-1;
+                for i in range(0,name.length()) {
+                    if name.byte_at(i)==47
+                        && i<=155 && name.length()-i-1<=100 {
+                        split_at=i;
+                    }
+                }
+                if split_at<0 {
+                    return Result<String,int>.err(2);
+                }
+                prefix=substr(name_text,0,split_at);
+                name_text=substr(name_text,split_at+1,
+                    (long long)len(name_text));
+            }
+            header.append(name_text);
+            while header.length()<100 {header.append_byte(0);}
+            header.append_owned(pyi2_tar_octal(
+                self.modes.at(index),8));
+            header.append_owned(pyi2_tar_octal(0,8));
+            header.append_owned(pyi2_tar_octal(0,8));
+            header.append_owned(pyi2_tar_octal(data.length(),12));
+            header.append_owned(pyi2_tar_octal(
+                self.mtimes.at(index),12));
+            for i in range(0,8) {header.append(" ");}
+            header.append_byte((unsigned char)self.typeflags.at(index));
+            header.append(linkname.to_string());
+            while header.length()<257 {header.append_byte(0);}
+            header.append("ustar");
+            header.append_byte(0);
+            header.append("00");
+            while header.length()<345 {header.append_byte(0);}
+            header.append(prefix);
+            while header.length()<512 {header.append_byte(0);}
+            let checksum:long long=0;
+            for i in range(0,512) {
+                checksum=checksum+(long long)header.byte_at(i);
+            }
+            let checksum_text=pyi2_tar_octal(checksum,7);
+            for i in range(0,6) {
+                header.set_byte(148+i,checksum_text.byte_at(i));
+            }
+            header.set_byte(154,0);
+            header.set_byte(155,32);
+            out.append_owned(move header);
+            out.append_owned(data.clone());
+            let padding=(512-data.length()%512)%512;
+            for i in range(0,padding) {out.append_byte(0);}
+        }
+        for i in range(0,1024) {out.append_byte(0);}
+        return Result<String,int>.ok(move out);
+    }
+    public function write_to_file(path:string,
+                                  gzip_layer:bool):Result<long long,int> {
+        let bytes=self.to_bytes();
+        if bytes.is_err() {
+            return Result<long long,int>.err(bytes.unwrap_err());
+        }
+        let data=bytes.take();
+        if gzip_layer {
+            return gzip_open_write(path,move data,-1);
+        }
+        return io_open_write_bytes(path,move data);
+    }
+}
+class PyTarReader {
+    private let data:String;
+    private let infos:Vector<PyTarInfo>;
+    private let offsets:Vector<long long>;
+    public constructor(data:String,infos:Vector<PyTarInfo>,
+                       offsets:Vector<long long>) {
+        self.data=move data;
+        self.infos=move infos;
+        self.offsets=move offsets;
+    }
+    public function getnames():Vector<String> {
+        let out=Vector<String>();
+        for i in range(0,self.infos.length()) {
+            let info=self.infos.remove(0);
+            out.push(info.name.clone());
+            self.infos.push(move info);
+        }
+        return move out;
+    }
+    public function getmembers():Vector<PyTarInfo> {
+        let out=Vector<PyTarInfo>();
+        for i in range(0,self.infos.length()) {
+            let info=self.infos.remove(0);
+            out.push(info.clone());
+            self.infos.push(move info);
+        }
+        return move out;
+    }
+    private function find_info(name:string):long long {
+        let found:long long=-1;
+        for i in range(0,self.infos.length()) {
+            let info=self.infos.remove(0);
+            let matches=info.name.equals_text(name);
+            self.infos.push(move info);
+            if matches && found<0 {found=i;}
+        }
+        return found;
+    }
+    private function info_at(index:long long):PyTarInfo {
+        for i in range(0,index) {
+            let info=self.infos.remove(0);
+            self.infos.push(move info);
+        }
+        let head=self.infos.remove(0);
+        let copy=head.clone();
+        self.infos.push(move head);
+        for i in range(0,self.infos.length()-index-1) {
+            let info=self.infos.remove(0);
+            self.infos.push(move info);
+        }
+        return move copy;
+    }
+    public function extractfile(name:string):Result<String,int> {
+        let index=self.find_info(name);
+        if index<0 {return Result<String,int>.err(2);}
+        let info=self.info_at(index);
+        let offset=self.offsets.at(index);
+        if offset+info.size>self.data.length() {
+            return Result<String,int>.err(1);
+        }
+        return Result<String,int>.ok(
+            self.data.substring(offset,offset+info.size));
+    }
+}
+function tarfile_open_bytes(data:String):Result<PyTarReader,int> {
+    let infos=Vector<PyTarInfo>();
+    let offsets=Vector<long long>();
+    let cursor:long long=0;
+    let pending_name=String();
+    while cursor+512<=data.length() {
+        let name=pyi2_tar_field(data.clone(),cursor,100);
+        if name.length()==0 {break;}
+        let mode=pyi2_tar_parse_octal(data.clone(),cursor+100,8);
+        let size=pyi2_tar_parse_octal(data.clone(),cursor+124,12);
+        let mtime=pyi2_tar_parse_octal(data.clone(),cursor+136,12);
+        if size<0 {return Result<PyTarReader,int>.err(1);}
+        // Verify header checksum (signed/unsigned variants).
+        let stored=pyi2_tar_parse_octal(data.clone(),cursor+148,8);
+        let unsigned_sum:long long=0;
+        for i in range(0,512) {
+            if i>=148 && i<156 {
+                unsigned_sum=unsigned_sum+32;
+            }else {
+                unsigned_sum=unsigned_sum
+                    +(long long)data.byte_at(cursor+i);
+            }
+        }
+        if stored!=unsigned_sum {
+            return Result<PyTarReader,int>.err(1);
+        }
+        let typeflag=(long long)data.byte_at(cursor+156);
+        let linkname=pyi2_tar_field(data.clone(),cursor+157,100);
+        let prefix=pyi2_tar_field(data.clone(),cursor+345,155);
+        let full_name=name.clone();
+        if prefix.length()>0 {
+            let joined=prefix.clone();
+            joined.append("/");
+            joined.append_owned(name.clone());
+            full_name.clear();
+            full_name.append_owned(move joined);
+        }
+        let data_start=cursor+512;
+        if data_start+size>data.length() {
+            return Result<PyTarReader,int>.err(1);
+        }
+        if typeflag==76 {
+            // GNU longname: data is the next entry's name.
+            pending_name.clear();
+            pending_name.append_owned(
+                data.substring(data_start,data_start+size));
+            while pending_name.length()>0
+                && pending_name.byte_at(
+                    pending_name.length()-1)==0 {
+                pending_name.truncate(pending_name.length()-1);
+            }
+            drop(full_name);
+            drop(linkname);
+        }else {
+            if typeflag==120 || typeflag==103 {
+                // pax extended/global header: look for path=.
+                let records=data.substring(data_start,
+                    data_start+size);
+                let path_at=pyi_find(records.to_string()," path=",0);
+                if path_at>=0 {
+                    let rest=records.substring(path_at+6,
+                        records.length());
+                    let newline=rest.find_byte(10);
+                    if newline>0 {
+                        pending_name.clear();
+                        pending_name.append_owned(
+                            rest.substring(0,newline));
+                    }
+                }
+                drop(full_name);
+                drop(linkname);
+            }else {
+                if pending_name.length()>0 {
+                    full_name.clear();
+                    full_name.append_owned(pending_name.clone());
+                    pending_name.clear();
+                }
+                infos.push(PyTarInfo(move full_name,size,mode,mtime,
+                    typeflag,move linkname));
+                offsets.push(data_start);
+            }
+        }
+        cursor=data_start+((size+511)/512)*512;
+    }
+    return Result<PyTarReader,int>.ok(
+        PyTarReader(move data,move infos,move offsets));
+}
+function tarfile_open_file(path:string,
+                           gzip_layer:bool):Result<PyTarReader,int> {
+    if gzip_layer {
+        let data_r=gzip_open_read(path);
+        if data_r.is_err() {
+            return Result<PyTarReader,int>.err(data_r.unwrap_err());
+        }
+        return tarfile_open_bytes(data_r.take());
+    }
+    let size_r=os_path_getsize(path);
+    if size_r.is_err() {
+        return Result<PyTarReader,int>.err(size_r.unwrap_err());
+    }
+    let data_r=io_open_read_bytes(path,size_r.unwrap());
+    if data_r.is_err() {
+        return Result<PyTarReader,int>.err(data_r.unwrap_err());
+    }
+    return tarfile_open_bytes(data_r.take());
+}

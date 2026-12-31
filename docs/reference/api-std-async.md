@@ -1,0 +1,107 @@
+# `std/async.nx`
+
+Import: `import "std/async.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 52 top-level, 46 methods.
+
+- `closure once send AsyncJob` — `closure once send AsyncJob():void;`
+- `closure once send AsyncJobResult` — `closure once send AsyncJobResult():long long;`
+- `function async_supported` — `function async_supported():bool {`
+- `function async_set_workers` — `function async_set_workers(n:long long):int {`
+- `function async_workers` — `function async_workers():long long {`
+- `function async_set_preemption` — `function async_set_preemption(on:bool,quantum_ms:long long):int {`
+- `function async_preemption_enabled` — `function async_preemption_enabled():bool {`
+- `function async_steals` — `function async_steals():long long {`
+- `function async_stolen_tasks` — `function async_stolen_tasks():long long {`
+- `function async_preemptions` — `function async_preemptions():long long {`
+- `function async_ready_tasks` — `function async_ready_tasks():long long {`
+- `function async_global_queue_len` — `function async_global_queue_len():long long {`
+- `function async_direct_handoffs` — `function async_direct_handoffs():long long {`
+- `function async_stack_copyouts` — `function async_stack_copyouts():long long {`
+- `function async_stack_copied_tasks` — `function async_stack_copied_tasks():long long {`
+- `function async_stack_copy_bytes` — `function async_stack_copy_bytes():long long {`
+- `function async_set_stack_copy` — `function async_set_stack_copy(on:bool):int {`
+- `function async_worker_tasks` — `function async_worker_tasks(index:long long):long long {`
+- `function async_now_ms` — `function async_now_ms():long long {`
+- `function async_deadline_ms` — `function async_deadline_ms(timeout_ms:long long) :long long {`
+- `function async_current_task` — `function async_current_task():long long {`
+- `function async_live_tasks` — `function async_live_tasks():long long {`
+- `function async_switches` — `function async_switches():long long {`
+- `function async_stack_bytes` — `function async_stack_bytes():long long {`
+- `function async_yield` — `function async_yield():int {`
+- `function async_sleep_ms` — `function async_sleep_ms(ms:long long):int {`
+- `function async_cancelled` — `function async_cancelled():bool {`
+- `function async_await_readable` — `function async_await_readable(fd:int,timeout_ms:long long):int {`
+- `function async_await_writable` — `function async_await_writable(fd:int,timeout_ms:long long):int {`
+- `struct AsyncPipe` — `struct AsyncPipe { read_fd:int; write_fd:int; }`
+- `function async_pipe` — `function async_pipe():AsyncPipe {`
+- `function async_fd_write_byte` — `function async_fd_write_byte(fd:int,byte:int):int {`
+- `function async_fd_read_byte` — `function async_fd_read_byte(fd:int):int {`
+- `function async_fd_close` — `function async_fd_close(fd:int):int {`
+- `function async_fd_set_nonblocking` — `function async_fd_set_nonblocking(fd:int,on:bool):int {`
+- `class AsyncTask` — `class AsyncTask {`
+- `function async_spawn_words` — `function async_spawn_words(call:long long,cleanup:long long, env:long long,own:long long,has_result:long long, stack_kb:long long):long long {`
+- `function async_runtime_new_id` — `function async_runtime_new_id():long long {`
+- `class AsyncRuntime` — `class AsyncRuntime {`
+- `function async_main_status` — `function async_main_status():long long {`
+- `function async_main` — `function async_main(job:AsyncJobResult):long long {`
+- `class AsyncScope` — `class AsyncScope {`
+- `function async_chan_new_id` — `function async_chan_new_id<T>(capacity:long long):long long {`
+- `class AsyncChannel` — `class AsyncChannel<T> {`
+- `function async_payload_slot` — `function async_payload_slot<T>():long long {`
+- `function async_payload_take` — `function async_payload_take<T>(slot:long long):T {`
+- `class AsyncSelect` — `class AsyncSelect<T> {`
+- `class AsyncSelectSet` — `class AsyncSelectSet<T> {`
+- `function async_select` — `function async_select<T:Send>(channels:Vector<AsyncChannel<T>>, timeout_ms:long long):AsyncSelect<T> {`
+- `function async_try_select` — `function async_try_select<T:Send>(channels:Vector<AsyncChannel<T>>) :AsyncSelect<T> {`
+- `class AsyncSendSelect` — `class AsyncSendSelect<T> { public let index:long long; public let status:int;`
+- `function async_select_send` — `function async_select_send<T:Send>( channels:Vector<AsyncChannel<T>>,value:T, timeout_ms:long long):AsyncSendSelect<T> { let set=AsyncSendSelectSet<T>.from_vector(`
+
+## Methods
+
+- `id():long long`
+- `state():int`
+- `is_done():bool`
+- `cancel():int`
+- `join():int`
+- `join_timeout(timeout_ms:long long):int`
+- `result():long long`
+- `set_name(name:string):int`
+- `spawn(job:AsyncJob):AsyncTask`
+- `spawn_stack(job:AsyncJob, stack_kb:long long):AsyncTask`
+- `spawn_named(name:string,job:AsyncJob):AsyncTask`
+- `spawn_result_named(name:string, job:AsyncJobResult):AsyncTask`
+- `spawn_result(job:AsyncJobResult):AsyncTask`
+- `spawn_result_stack(job:AsyncJobResult, stack_kb:long long):AsyncTask`
+- `run():int`
+- `set_workers(n:long long):int`
+- `workers():long long`
+- `live_tasks():long long`
+- `spawn(job:AsyncJob):AsyncTask`
+- `spawn_named(name:string,job:AsyncJob):AsyncTask`
+- `spawn_result_named(name:string, job:AsyncJobResult):AsyncTask`
+- `spawn_result(job:AsyncJobResult):AsyncTask`
+- `cancel_all():void`
+- `join_all(timeout_ms:long long):int`
+- `live_count():long long`
+- `from_id(id:long long):AsyncChannel<T>`
+- `is_valid():bool`
+- `clone():AsyncChannel<T>`
+- `length():long long`
+- `capacity():long long`
+- `is_closed():bool`
+- `close():int`
+- `destroy():long long`
+- `send(value:T):int`
+- `send_timeout(value:T, timeout_ms:long long):int`
+- `try_send(value:T):int`
+- `recv():Result<T,int>`
+- `recv_timeout( timeout_ms:long long):Result<T,int>`
+- `try_recv():Result<T,int>`
+- `from_vector( channels:Vector<AsyncChannel<T>>) :AsyncSelectSet<T>`
+- `push(channel:AsyncChannel<T>):void`
+- `clone():AsyncSelectSet<T>`
+- `length():long long`
+- `clear():void`
+- `select(timeout_ms:long long) :AsyncSelect<T>`
+- `try_select():AsyncSelect<T>`

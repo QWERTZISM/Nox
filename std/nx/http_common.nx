@@ -1,0 +1,411 @@
+// SPDX-License-Identifier: MIT
+// Shared HTTP/1.1 message machinery for http_client/http_server/
+// urllib_request (0.67 tier 2). Protocol logic is pure Nox over
+// the socket/ssl seam. Error codes: 1003 protocol error
+// (http.client.HTTPException), 27 message too large, errno for
+// socket failures, 1001 TLS failures. Limits: head 64 KiB, line
+// 8 KiB, body 64 MiB (documented; Python is unbounded).
+import "ssl.nx";
+import "time.nx";
+import "urllib_parse.nx";
+
+class PyHttpResponse {
+    public let status:long long;
+    public let reason:String;
+    public let version:String;
+    public let headers:PyHeaders;
+    public let body:String;
+    public let url:String;
+    public constructor(status:long long,reason:String,version:String,
+                       headers:PyHeaders,body:String,url:String) {
+        self.status=status;
+        self.reason=move reason;
+        self.version=move version;
+        self.headers=move headers;
+        self.body=move body;
+        self.url=move url;
+    }
+    public const function text():String {return self.body.clone();}
+    public const function header(name:string):Option<String> {
+        return self.headers.get(name);
+    }
+    public const function is_success():bool {
+        return self.status>=200 && self.status<300;
+    }
+}
+class PyHttpRequest {
+    public let method:String;
+    public let target:String;
+    public let version:String;
+    public let headers:PyHeaders;
+    public let body:String;
+    public constructor(method:String,target:String,version:String,
+                       headers:PyHeaders,body:String) {
+        self.method=move method;
+        self.target=move target;
+        self.version=move version;
+        self.headers=move headers;
+        self.body=move body;
+    }
+    public const function path():String {
+        let parts=urllib_parse_urlparse(self.target.to_string());
+        let path=parts.path.clone();
+        if path.length()==0 {return String.from("/");}
+        return move path;
+    }
+    public const function query():String {
+        let parts=urllib_parse_urlparse(self.target.to_string());
+        return parts.query.clone();
+    }
+    public const function header(name:string):Option<String> {
+        return self.headers.get(name);
+    }
+}
+class PyHttpHead {
+    public let start_line:String;
+    public let headers:PyHeaders;
+    public constructor(start_line:String,headers:PyHeaders) {
+        self.start_line=move start_line;
+        self.headers=move headers;
+    }
+}
+// One connection, plain or TLS, with uniform buffered reads.
+class PyHttpConnection {
+    private let plain:Option<PySocket>;
+    private let tls:Option<PyTlsSocket>;
+    public constructor() {
+        self.plain=none<PySocket>();
+        self.tls=none<PyTlsSocket>();
+    }
+    public static function from_socket(sock:PySocket):PyHttpConnection {
+        let conn=PyHttpConnection();
+        conn.plain.replace(move sock);
+        return move conn;
+    }
+    public static function from_tls(sock:PyTlsSocket):PyHttpConnection {
+        let conn=PyHttpConnection();
+        conn.tls.replace(move sock);
+        return move conn;
+    }
+    public const function is_tls():bool {return self.tls.is_some();}
+    // Extract the plain socket for a STARTTLS upgrade.
+    public function take_plain():Option<PySocket> {
+        if self.plain.is_some() {
+            return some<PySocket>(self.plain.take());
+        }
+        return none<PySocket>();
+    }
+    public function take_tls():Option<PyTlsSocket> {
+        if self.tls.is_some() {
+            return some<PyTlsSocket>(self.tls.take());
+        }
+        return none<PyTlsSocket>();
+    }
+    public const function is_open():bool {
+        return self.plain.is_some() || self.tls.is_some();
+    }
+    public function close():void {
+        if self.plain.is_some() {
+            let sock=self.plain.take();
+            sock.close_graceful();
+        }
+        if self.tls.is_some() {
+            let sock=self.tls.take();
+            sock.close();
+        }
+    }
+    destructor() {self.close();}
+    public function set_timeout_ms(ms:long long)
+            :Result<long long,int> {
+        if self.tls.is_some() {
+            let sock=self.tls.take();
+            let r=sock.settimeout_ms(ms);
+            self.tls.replace(move sock);
+            return move r;
+        }
+        if self.plain.is_some() {
+            let sock=self.plain.take();
+            let r=sock.settimeout_ms(ms);
+            self.plain.replace(move sock);
+            return move r;
+        }
+        return Result<long long,int>.err(9);
+    }
+    public function sendall(data:String):Result<long long,int> {
+        if self.tls.is_some() {
+            let sock=self.tls.take();
+            let r=sock.sendall(move data);
+            self.tls.replace(move sock);
+            return move r;
+        }
+        if self.plain.is_some() {
+            let sock=self.plain.take();
+            let r=sock.sendall(move data);
+            self.plain.replace(move sock);
+            return move r;
+        }
+        return Result<long long,int>.err(9);
+    }
+    public function recv_line(limit:long long):Result<String,int> {
+        if self.tls.is_some() {
+            let sock=self.tls.take();
+            let r=sock.recv_line(limit);
+            self.tls.replace(move sock);
+            return move r;
+        }
+        if self.plain.is_some() {
+            let sock=self.plain.take();
+            let r=sock.recv_line(limit);
+            self.plain.replace(move sock);
+            return move r;
+        }
+        return Result<String,int>.err(9);
+    }
+    public function recv_exactly(n:long long):Result<String,int> {
+        if self.tls.is_some() {
+            let sock=self.tls.take();
+            let r=sock.recv_exactly(n);
+            self.tls.replace(move sock);
+            return move r;
+        }
+        if self.plain.is_some() {
+            let sock=self.plain.take();
+            let r=sock.recv_exactly(n);
+            self.plain.replace(move sock);
+            return move r;
+        }
+        return Result<String,int>.err(9);
+    }
+    public function recv_some(max:long long):Result<String,int> {
+        if self.tls.is_some() {
+            let sock=self.tls.take();
+            let r=sock.recv(max);
+            self.tls.replace(move sock);
+            return move r;
+        }
+        if self.plain.is_some() {
+            let sock=self.plain.take();
+            let r=sock.recv(max);
+            self.plain.replace(move sock);
+            return move r;
+        }
+        return Result<String,int>.err(9);
+    }
+    // Read start line + headers. Empty start line at clean EOF is
+    // err 104 so keep-alive loops can distinguish close from garbage.
+    public function read_head():Result<PyHttpHead,int> {
+        let total:long long=0;
+        let first=self.recv_line(8192);
+        if first.is_err() {
+            return Result<PyHttpHead,int>.err(first.unwrap_err());
+        }
+        let start=first.take();
+        if start.length()==0 {
+            return Result<PyHttpHead,int>.err(104);
+        }
+        total=total+start.length();
+        // Strip trailing CRLF.
+        while start.length()>0
+            && (start.byte_at(start.length()-1)==10
+                || start.byte_at(start.length()-1)==13) {
+            start.truncate(start.length()-1);
+        }
+        let headers=PyHeaders();
+        while true {
+            let line_r=self.recv_line(8192);
+            if line_r.is_err() {
+                return Result<PyHttpHead,int>.err(line_r.unwrap_err());
+            }
+            let line=line_r.take();
+            total=total+line.length();
+            if total>65536 {return Result<PyHttpHead,int>.err(27);}
+            if line.length()==0 || line.equals_text("\r\n")
+                || line.equals_text("\n") {
+                break;
+            }
+            while line.length()>0
+                && (line.byte_at(line.length()-1)==10
+                    || line.byte_at(line.length()-1)==13) {
+                line.truncate(line.length()-1);
+            }
+            if line.length()==0 {break;}
+            let first_byte=line.byte_at(0);
+            if first_byte==32 || first_byte==9 {
+                // Obsolete line folding: append to previous value.
+                if headers.length()==0 {
+                    return Result<PyHttpHead,int>.err(1003);
+                }
+                let name=headers.name_at(headers.length()-1);
+                let value=String.from(headers.value_at(headers.length()-1));
+                value.append(" ");
+                value.append(pyi_trim(line.to_string()));
+                headers.remove(name);
+                headers.add(name,value.to_string());
+                continue;
+            }
+            let colon=line.find_byte(58);
+            if colon<=0 {return Result<PyHttpHead,int>.err(1003);}
+            let name_part=line.substring(0,colon);
+            let name=pyi_trim(name_part.to_string());
+            let value_part=line.substring(colon+1,line.length());
+            let value=pyi_trim(value_part.to_string());
+            if len(name)==0 {return Result<PyHttpHead,int>.err(1003);}
+            headers.add(name,value);
+        }
+        return Result<PyHttpHead,int>.ok(PyHttpHead(move start,move headers));
+    }
+    
+    // Read a message body per framing headers. eof_body=true reads
+    // until close when no length/chunked (client responses);
+    // false means empty body (server requests).
+    public function read_body(headers:PyHeaders,eof_body:bool):Result<String,int> {
+        if pyi2_http_is_chunked(headers.clone()) {
+            let body=String();
+            while true {
+                let line_r=self.recv_line(8192);
+                if line_r.is_err() {
+                    return Result<String,int>.err(line_r.unwrap_err());
+                }
+                let line=line_r.take();
+                let text=pyi_trim(line.to_string());
+                let semi=pyi_find(text,";",0);
+                if semi>=0 {text=substr(text,0,semi);}
+                text=pyi_trim(text);
+                if len(text)==0 {return Result<String,int>.err(1003);}
+                let size:long long=0;
+                for i in range(0,(long long)len(text)) {
+                    let digit=pyi_hex_value(text[i]);
+                    if digit<0 {return Result<String,int>.err(1003);}
+                    size=size*16+digit;
+                    if size>67108864 {return Result<String,int>.err(27);}
+                }
+                if size==0 {
+                    // Trailers until empty line.
+                    while true {
+                        let trailer_r=self.recv_line(8192);
+                        if trailer_r.is_err() {
+                            return Result<String,int>.err(
+                                trailer_r.unwrap_err());
+                        }
+                        let trailer=trailer_r.take();
+                        if trailer.length()==0
+                            || trailer.equals_text("\r\n")
+                            || trailer.equals_text("\n") {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                if body.length()+size>67108864 {
+                    return Result<String,int>.err(27);
+                }
+                let chunk_r=self.recv_exactly(size);
+                if chunk_r.is_err() {
+                    return Result<String,int>.err(chunk_r.unwrap_err());
+                }
+                body.append_owned(chunk_r.take());
+                let crlf_r=self.recv_exactly(2);
+                if crlf_r.is_err() {
+                    return Result<String,int>.err(crlf_r.unwrap_err());
+                }
+                let crlf=crlf_r.take();
+                if !crlf.equals_text("\r\n") {
+                    return Result<String,int>.err(1003);
+                }
+            }
+            return Result<String,int>.ok(move body);
+        }
+        let length_value=headers.get("Content-Length");
+        if length_value.is_some() {
+            let text=length_value.take();
+            let size=pyi2_parse_uint(text.to_string());
+            if size<0 {return Result<String,int>.err(1003);}
+            if size>67108864 {return Result<String,int>.err(27);}
+            if size==0 {return Result<String,int>.ok(String());}
+            return self.recv_exactly(size);
+        }
+        if !eof_body {return Result<String,int>.ok(String());}
+        let body=String();
+        while true {
+            let chunk_r=self.recv_some(65536);
+            if chunk_r.is_err() {
+                return Result<String,int>.err(chunk_r.unwrap_err());
+            }
+            let chunk=chunk_r.take();
+            if chunk.length()==0 {break;}
+            if body.length()+chunk.length()>67108864 {
+                return Result<String,int>.err(27);
+            }
+            body.append_owned(move chunk);
+        }
+        return Result<String,int>.ok(move body);
+    }
+    
+}
+function pyi2_http_is_chunked(headers:PyHeaders):bool {
+    let value=headers.get_or("Transfer-Encoding","");
+    return pyi_find(pyi_ascii_lower(value.to_string()),"chunked",0)>=0;
+}
+function pyi2_http_keep_alive(version:string,headers:PyHeaders):bool {
+    let connection_value=headers.get_or("Connection","");
+    let connection=pyi_ascii_lower(connection_value.to_string());
+    if pyi_find(connection,"close",0)>=0 {return false;}
+    if version=="HTTP/1.0" {
+        return pyi_find(connection,"keep-alive",0)>=0;
+    }
+    return true;
+}
+function pyi2_http_reason(status:long long):string {
+    if status==100 {return "Continue";}
+    if status==101 {return "Switching Protocols";}
+    if status==200 {return "OK";}
+    if status==201 {return "Created";}
+    if status==202 {return "Accepted";}
+    if status==204 {return "No Content";}
+    if status==206 {return "Partial Content";}
+    if status==301 {return "Moved Permanently";}
+    if status==302 {return "Found";}
+    if status==303 {return "See Other";}
+    if status==304 {return "Not Modified";}
+    if status==307 {return "Temporary Redirect";}
+    if status==308 {return "Permanent Redirect";}
+    if status==400 {return "Bad Request";}
+    if status==401 {return "Unauthorized";}
+    if status==403 {return "Forbidden";}
+    if status==404 {return "Not Found";}
+    if status==405 {return "Method Not Allowed";}
+    if status==408 {return "Request Timeout";}
+    if status==409 {return "Conflict";}
+    if status==411 {return "Length Required";}
+    if status==413 {return "Content Too Large";}
+    if status==414 {return "URI Too Long";}
+    if status==415 {return "Unsupported Media Type";}
+    if status==418 {return "I'm a teapot";}
+    if status==429 {return "Too Many Requests";}
+    if status==500 {return "Internal Server Error";}
+    if status==501 {return "Not Implemented";}
+    if status==502 {return "Bad Gateway";}
+    if status==503 {return "Service Unavailable";}
+    if status==504 {return "Gateway Timeout";}
+    return "";
+}
+function pyi2_http_date(epoch:long long):String {
+    // RFC 9110 IMF-fixdate, e.g. Sun, 06 Nov 1994 08:49:37 GMT.
+    let t=time_gmtime(epoch);
+    let out=String();
+    out.append(pyi_weekday_short(t.weekday));
+    out.append(", ");
+    out.append_owned(pyi_pad2(t.day));
+    out.append(" ");
+    out.append(pyi_month_short(t.month));
+    out.append(" ");
+    out.append_owned(pyi_i64_text(t.year));
+    out.append(" ");
+    out.append_owned(pyi_pad2(t.hour));
+    out.append(":");
+    out.append_owned(pyi_pad2(t.minute));
+    out.append(":");
+    out.append_owned(pyi_pad2(t.second));
+    out.append(" GMT");
+    return move out;
+}

@@ -1,0 +1,588 @@
+// SPDX-License-Identifier: MIT
+// Unified compression facade + pure-Nox LZ4 (0.122 P5,
+// Xu-queue 5.3; clean-room from the public LZ4 block and
+// frame format specifications).
+//
+// LZ4 block codec and frame format are implemented here in
+// pure Nox (hash-table match search; frame header checksum
+// via fast_hash xxh32). zlib/gzip/bz2/lzma dispatch to the
+// existing labelled host seams in std/nx/. Brotli and zstd
+// dispatch to the host seam in std/nx_host (0.122 P6:
+// system libbrotlienc/libbrotlidec/libzstd, linked only
+// when referenced; see the seam comment there). Where
+// that seam is unavailable (Windows, macOS, bundled-libc
+// cross links) brotli_available()/zstd_available() are
+// false and calls return err 38 rather than faking a
+// codec; compress_available() probes the same way for
+// those two names. One-shot only: no streaming or
+// dictionary API for brotli/zstd here. Decompression is
+// cap-checked in 64 KiB chunks in the seam (zip-bomb
+// guard) and trailing bytes after the stream/frame are
+// err 1, as is a truncated stream.
+// Errors: 1 data error, 2 output cap exceeded, 22 bad
+// argument / unknown algorithm, 38 algorithm unavailable.
+// Names: "lz4" (frame format), "lz4-block" (raw block),
+// "zlib", "gzip", "bz2", "lzma" (alias "xz"), "brotli",
+// "zstd". Facade levels: brotli quality 0..11 (-1 = 6),
+// zstd level 1..22 (-1 or 0 = 3, the zstd default;
+// negative zstd levels are not reachable via the facade
+// because -1 means default there).
+import "fast_hash.nx";
+import "nx/zlib.nx";
+import "nx/gzip.nx";
+import "nx/bz2.nx";
+import "nx/lzma.nx";
+
+extern function nx2_brotli_available():int;
+extern function nx2_brotli_compress(quality:int):int;
+extern function nx2_brotli_decompress(
+    max_out:long long):int;
+extern function nx2_zstd_available():int;
+extern function nx2_zstd_compress(level:int):int;
+extern function nx2_zstd_decompress(
+    max_out:long long):int;
+
+// Seam return mapping shared by brotli/zstd: -38
+// unavailable, -1001 output cap, -22 bad argument, any
+// other negative is a data/library error.
+function compressi_seam_result(n:int):Result<String,int> {
+    if n==-38 {return Result<String,int>.err(38);}
+    if n==-1001 {return Result<String,int>.err(2);}
+    if n==-22 {return Result<String,int>.err(22);}
+    if n<0 {return Result<String,int>.err(1);}
+    return Result<String,int>.ok(pyi2_out_string());
+}
+function brotli_available():bool {
+    let n:int=0;
+    unsafe {n=nx2_brotli_available();}
+    return n==1;
+}
+function brotli_compress(data:String,quality:long long)
+        :Result<String,int> {
+    if quality<0 || quality>11 {
+        return Result<String,int>.err(22);
+    }
+    pyi2_stage(move data);
+    let n:int=0;
+    unsafe {n=nx2_brotli_compress((int)quality);}
+    return compressi_seam_result(n);
+}
+function brotli_decompress_capped(data:String,
+        max_out:long long):Result<String,int> {
+    if max_out<0 {return Result<String,int>.err(22);}
+    pyi2_stage(move data);
+    let n:int=0;
+    unsafe {n=nx2_brotli_decompress(max_out);}
+    return compressi_seam_result(n);
+}
+function brotli_decompress(data:String)
+        :Result<String,int> {
+    return brotli_decompress_capped(move data,268435456);
+}
+function zstd_available():bool {
+    let n:int=0;
+    unsafe {n=nx2_zstd_available();}
+    return n==1;
+}
+function zstd_compress(data:String,level:long long)
+        :Result<String,int> {
+    if level<1 || level>22 {
+        return Result<String,int>.err(22);
+    }
+    pyi2_stage(move data);
+    let n:int=0;
+    unsafe {n=nx2_zstd_compress((int)level);}
+    return compressi_seam_result(n);
+}
+function zstd_decompress_capped(data:String,
+        max_out:long long):Result<String,int> {
+    if max_out<0 {return Result<String,int>.err(22);}
+    pyi2_stage(move data);
+    let n:int=0;
+    unsafe {n=nx2_zstd_decompress(max_out);}
+    return compressi_seam_result(n);
+}
+function zstd_decompress(data:String)
+        :Result<String,int> {
+    return zstd_decompress_capped(move data,268435456);
+}
+
+class Lz4Encoder {
+    private let data:String;
+    private let out:String;
+    public constructor(data:String) {
+        self.data=move data;
+        self.out=String();
+    }
+    private const function load32(at:long long)
+            :unsigned long long {
+        let v:unsigned long long=0;
+        for j in range(0,4) {
+            v=v|((unsigned long long)
+                self.data.byte_at(at+j)
+                <<(unsigned long long)(j*8));
+        }
+        return v;
+    }
+    private function emit_length_extra(length:long long):void {
+        let rest=length-15;
+        while rest>=255 {
+            self.out.append_byte(255);
+            rest=rest-255;
+        }
+        self.out.append_byte((unsigned char)rest);
+    }
+    private function emit_literals(from:long long,
+            to:long long):void {
+        let length=to-from;
+        if length<15 {
+            self.out.append_byte(
+                (unsigned char)(length*16));
+        }else {
+            self.out.append_byte(240);
+            self.emit_length_extra(length);
+        }
+        if length>0 {
+            self.out.append_owned(
+                self.data.substring(from,to));
+        }
+    }
+    private function emit_sequence(lit_from:long long,
+            lit_to:long long,offset:long long,
+            match_length:long long):void {
+        let lit_length=lit_to-lit_from;
+        let match_code=match_length-4;
+        let token:long long=0;
+        if lit_length<15 {token=lit_length*16;}
+        else {token=240;}
+        if match_code<15 {token=token+match_code;}
+        else {token=token+15;}
+        self.out.append_byte((unsigned char)token);
+        if lit_length>=15 {
+            self.emit_length_extra(lit_length);
+        }
+        if lit_length>0 {
+            self.out.append_owned(
+                self.data.substring(lit_from,lit_to));
+        }
+        self.out.append_byte((unsigned char)(offset%256));
+        self.out.append_byte((unsigned char)(offset/256));
+        if match_code>=15 {
+            self.emit_length_extra(match_code);
+        }
+    }
+    public function encode_block():String {
+        let n=self.data.length();
+        if n<13 {
+            self.emit_literals(0,n);
+            return self.out.clone();
+        }
+        let table=Vector<long long>();
+        table.reserve(4096);
+        for i in range(0,4096) {table.push(-1);}
+        let anchor:long long=0;
+        let pos:long long=0;
+        // Last match must start at or before n-12 and end
+        // at or before n-5 (format rules for decoders).
+        let search_end=n-12;
+        while pos<=search_end {
+            let word=self.load32(pos);
+            let hashed=(wrapping_mul(word,2654435761)
+                %4294967296)/1048576;
+            let slot=(long long)(hashed%4096);
+            let candidate=table.at(slot);
+            table.set(slot,pos);
+            if candidate<0 || pos-candidate>65535
+                    || self.load32(candidate)!=word {
+                pos=pos+1;
+                continue;
+            }
+            let match_start=pos;
+            let match_ref=candidate;
+            while match_start>anchor && match_ref>0
+                    && self.data.byte_at(match_start-1)
+                        ==self.data.byte_at(match_ref-1) {
+                match_start=match_start-1;
+                match_ref=match_ref-1;
+            }
+            let length:long long=4;
+            while match_start+length<n-5
+                    && self.data.byte_at(
+                        match_ref+length)
+                        ==self.data.byte_at(
+                            match_start+length) {
+                length=length+1;
+            }
+            self.emit_sequence(anchor,match_start,
+                match_start-match_ref,length);
+            pos=match_start+length;
+            anchor=pos;
+        }
+        self.emit_literals(anchor,n);
+        return self.out.clone();
+    }
+}
+function lz4_block_compress(data:String):String {
+    let encoder=Lz4Encoder(move data);
+    return encoder.encode_block();
+}
+function lz4_block_bound(n:long long):long long {
+    // Worst case: literals only, token + length bytes.
+    return n+n/255+16;
+}
+
+class Lz4Decoder {
+    private let input:String;
+    private let out:String;
+    private let cap:long long;
+    public constructor(input:String,cap:long long) {
+        self.input=move input;
+        self.out=String();
+        self.cap=cap;
+    }
+    public const function output_length():long long {
+        return self.out.length();
+    }
+    public function output_from(start:long long):String {
+        return self.out.substring(start,self.out.length());
+    }
+    public function take_output():String {
+        return self.out.clone();
+    }
+    // Decode one block (data[start..start+length]) appending
+    // to the output; match offsets may reach back into
+    // earlier output (linked frame blocks).
+    public function append_raw(start:long long,
+            length:long long):Result<long long,int> {
+        if start<0 || length<0
+                || start+length>self.input.length() {
+            return Result<long long,int>.err(22);
+        }
+        if self.out.length()+length>self.cap {
+            return Result<long long,int>.err(2);
+        }
+        if length>0 {
+            self.out.append_owned(
+                self.input.substring(start,start+length));
+        }
+        return Result<long long,int>.ok(self.out.length());
+    }
+    public function decode_block(start:long long,
+            length:long long):Result<long long,int> {
+        let pos=start;
+        let end=start+length;
+        if start<0 || length<0 || end>self.input.length() {
+            return Result<long long,int>.err(22);
+        }
+        while pos<end {
+            let token=(long long)self.input.byte_at(pos);
+            pos=pos+1;
+            let lit_length=token/16;
+            if lit_length==15 {
+                while true {
+                    if pos>=end {
+                        return Result<long long,int>.err(1);
+                    }
+                    let extra=(long long)self.input.byte_at(pos);
+                    pos=pos+1;
+                    lit_length=lit_length+extra;
+                    if extra!=255 {break;}
+                }
+            }
+            if pos+lit_length>end {
+                return Result<long long,int>.err(1);
+            }
+            if self.out.length()+lit_length>self.cap {
+                return Result<long long,int>.err(2);
+            }
+            if lit_length>0 {
+                self.out.append_owned(self.input.substring(
+                    pos,pos+lit_length));
+            }
+            pos=pos+lit_length;
+            if pos==end {break;}
+            if pos+2>end {
+                return Result<long long,int>.err(1);
+            }
+            let offset=(long long)self.input.byte_at(pos)
+                +(long long)self.input.byte_at(pos+1)*256;
+            pos=pos+2;
+            if offset==0 || offset>self.out.length() {
+                return Result<long long,int>.err(1);
+            }
+            let match_length=token%16;
+            if match_length==15 {
+                while true {
+                    if pos>=end {
+                        return Result<long long,int>.err(1);
+                    }
+                    let extra=(long long)self.input.byte_at(pos);
+                    pos=pos+1;
+                    match_length=match_length+extra;
+                    if extra!=255 {break;}
+                }
+            }
+            match_length=match_length+4;
+            if self.out.length()+match_length>self.cap {
+                return Result<long long,int>.err(2);
+            }
+            let from=self.out.length()-offset;
+            for j in range(0,match_length) {
+                self.out.append_byte(
+                    self.out.byte_at(from+j));
+            }
+        }
+        return Result<long long,int>.ok(self.out.length());
+    }
+}
+function lz4_block_decompress(data:String,max_out:long long)
+        :Result<String,int> {
+    if max_out<0 {return Result<String,int>.err(22);}
+    let length=data.length();
+    let decoder=Lz4Decoder(move data,max_out);
+    let done=decoder.decode_block(0,length);
+    if done.is_err() {
+        return Result<String,int>.err(done.unwrap_err());
+    }
+    return Result<String,int>.ok(decoder.take_output());
+}
+function lz4_block_decompress_exact(data:String,
+        expected:long long):Result<String,int> {
+    let out=lz4_block_decompress(move data,expected);
+    if out.is_err() {return move out;}
+    let value=out.take();
+    if value.length()!=expected {
+        return Result<String,int>.err(1);
+    }
+    return Result<String,int>.ok(move value);
+}
+
+// ---- LZ4 frame format ----
+// Encoder: version 1, independent blocks, 64 KiB block max,
+// no content/block checksums, no content size, no dict.
+function lz4_frame_compress(data:String):String {
+    let out=String();
+    out.append_byte(4);
+    out.append_byte(34);
+    out.append_byte(77);
+    out.append_byte(24);
+    let descriptor=String();
+    descriptor.append_byte(96);
+    descriptor.append_byte(64);
+    out.append_owned(descriptor.clone());
+    let hc=(fast_hash_xxh32(descriptor.clone(),0)/256)%256;
+    out.append_byte((unsigned char)hc);
+    let pos:long long=0;
+    while pos<data.length() {
+        let chunk=data.length()-pos;
+        if chunk>65536 {chunk=65536;}
+        let piece=data.substring(pos,pos+chunk);
+        let compressed=lz4_block_compress(piece.clone());
+        if compressed.length()>=chunk {
+            let size=chunk+2147483648;
+            for j in range(0,4) {
+                let shift=j*8;
+                out.append_byte((unsigned char)(
+                    (size>>shift)%256));
+            }
+            out.append_owned(piece.clone());
+        }else {
+            let size=compressed.length();
+            for j in range(0,4) {
+                let shift=j*8;
+                out.append_byte((unsigned char)(
+                    (size>>shift)%256));
+            }
+            out.append_owned(compressed.clone());
+        }
+        pos=pos+chunk;
+    }
+    for j in range(0,4) {out.append_byte(0);}
+    return move out;
+}
+function lz4i_u32le(data:String,at:long long)
+        :unsigned long long {
+    let v:unsigned long long=0;
+    for j in range(0,4) {
+        v=v|((unsigned long long)data.byte_at(at+j)
+            <<(unsigned long long)(j*8));
+    }
+    return v;
+}
+function lz4_frame_decompress(data:String,max_out:long long)
+        :Result<String,int> {
+    if max_out<0 {return Result<String,int>.err(22);}
+    let n=data.length();
+    if n<11 {return Result<String,int>.err(1);}
+    if data.byte_at(0)!=4 || data.byte_at(1)!=34
+            || data.byte_at(2)!=77 || data.byte_at(3)!=24 {
+        return Result<String,int>.err(1);
+    }
+    let flg=(long long)data.byte_at(4);
+    if flg/64!=1 {return Result<String,int>.err(1);}
+    let block_checksum=(flg/16)%2==1;
+    let content_size=(flg/8)%2==1;
+    let content_checksum=(flg/4)%2==1;
+    let has_dict=flg%2==1;
+    let pos:long long=6;
+    if content_size {pos=pos+8;}
+    if has_dict {pos=pos+4;}
+    if pos>=n {return Result<String,int>.err(1);}
+    // Header checksum over FLG..end of descriptor.
+    let descriptor=data.substring(4,pos);
+    let hc=(fast_hash_xxh32(descriptor.clone(),0)/256)%256;
+    if (long long)data.byte_at(pos)!=(long long)hc {
+        return Result<String,int>.err(1);
+    }
+    pos=pos+1;
+    let decoder=Lz4Decoder(data.clone(),max_out);
+    while true {
+        if pos+4>n {return Result<String,int>.err(1);}
+        let block_size=lz4i_u32le(data.clone(),pos);
+        pos=pos+4;
+        if block_size==0 {break;}
+        let uncompressed=block_size>=2147483648;
+        let size=block_size%2147483648;
+        if size>4194304 {
+            return Result<String,int>.err(1);
+        }
+        if pos+(long long)size>n {
+            return Result<String,int>.err(1);
+        }
+        if uncompressed {
+            if decoder.output_length()+(long long)size
+                    >max_out {
+                return Result<String,int>.err(2);
+            }
+            let appended=decoder.append_raw(pos,
+                (long long)size);
+            if appended.is_err() {
+                return Result<String,int>.err(
+                    appended.unwrap_err());
+            }
+        }else {
+            let done=decoder.decode_block(pos,
+                (long long)size);
+            if done.is_err() {
+                return Result<String,int>.err(
+                    done.unwrap_err());
+            }
+        }
+        if block_checksum {
+            if pos+(long long)size+4>n {
+                return Result<String,int>.err(1);
+            }
+            let stored=lz4i_u32le(data.clone(),
+                pos+(long long)size);
+            let block_bytes=data.substring(pos,
+                pos+(long long)size);
+            if stored!=fast_hash_xxh32(
+                    block_bytes.clone(),0) {
+                return Result<String,int>.err(1);
+            }
+            pos=pos+(long long)size+4;
+        }else {
+            pos=pos+(long long)size;
+        }
+    }
+    if content_checksum {
+        if pos+4>n {return Result<String,int>.err(1);}
+        let stored=lz4i_u32le(data.clone(),pos);
+        let actual=fast_hash_xxh32(
+            decoder.take_output(),0);
+        if stored!=actual {
+            return Result<String,int>.err(1);
+        }
+        pos=pos+4;
+    }
+    if pos!=n {return Result<String,int>.err(1);}
+    return Result<String,int>.ok(decoder.take_output());
+}
+
+// ---- facade ----
+function compress_algorithms():String {
+    return String.from(
+        "lz4,lz4-block,zlib,gzip,bz2,lzma,brotli,zstd");
+}
+function compress_unavailable():String {
+    // No labelled codec gap remains in the facade;
+    // brotli/zstd still return err 38 where their host
+    // seam is unavailable (see header).
+    return String.from("none");
+}
+function compress_available(name:string):bool {
+    if name=="brotli" {return brotli_available();}
+    if name=="zstd" {return zstd_available();}
+    return name=="lz4" || name=="lz4-block"
+        || name=="zlib" || name=="gzip" || name=="bz2"
+        || name=="lzma" || name=="xz";
+}
+function compress_compress(name:string,data:String,
+        level:long long):Result<String,int> {
+    if name=="brotli" {
+        let use_level=level;
+        if use_level==-1 {use_level=6;}
+        return brotli_compress(move data,use_level);
+    }
+    if name=="zstd" {
+        let use_level=level;
+        if use_level==-1 || use_level==0 {use_level=3;}
+        return zstd_compress(move data,use_level);
+    }
+    if name=="lz4" {
+        return Result<String,int>.ok(
+            lz4_frame_compress(move data));
+    }
+    if name=="lz4-block" {
+        return Result<String,int>.ok(
+            lz4_block_compress(move data));
+    }
+    if name=="zlib" {
+        return zlib_compress_level(move data,level);
+    }
+    if name=="gzip" {
+        let use_level=level;
+        if use_level==-1 {use_level=6;}
+        return gzip_compress(move data,use_level,0);
+    }
+    if name=="bz2" {
+        let use_level=level;
+        if use_level==-1 {use_level=9;}
+        return bz2_compress_level(move data,use_level);
+    }
+    if name=="lzma" || name=="xz" {
+        let use_level=level;
+        if use_level==-1 {use_level=6;}
+        return lzma_compress_preset(move data,use_level);
+    }
+    return Result<String,int>.err(22);
+}
+function compress_decompress(name:string,data:String,
+        max_out:long long):Result<String,int> {
+    if max_out<0 {return Result<String,int>.err(22);}
+    if name=="brotli" {
+        return brotli_decompress_capped(move data,max_out);
+    }
+    if name=="zstd" {
+        return zstd_decompress_capped(move data,max_out);
+    }
+    if name=="lz4" {
+        return lz4_frame_decompress(move data,max_out);
+    }
+    if name=="lz4-block" {
+        return lz4_block_decompress(move data,max_out);
+    }
+    if name=="zlib" {
+        return zlib_decompress_capped(move data,max_out);
+    }
+    if name=="gzip" {
+        return gzip_decompress_capped(move data,max_out);
+    }
+    if name=="bz2" {
+        return bz2_decompress_capped(move data,max_out);
+    }
+    if name=="lzma" || name=="xz" {
+        return lzma_decompress_capped(move data,max_out);
+    }
+    return Result<String,int>.err(22);
+}

@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: MIT
+// OS depth for Nui (0.105): pure-Nox logic behind the platform
+// seams — accessibility tree, IME composition state machine,
+// drag-and-drop payload (text/uri-list) and clipboard target
+// negotiation. No externs here; the X11 seam in
+// platform_x11.nx executes these against a real X server,
+// Windows/macOS seams declare the same surface (native
+// execution not claimed). Honest labels: the a11y tree is
+// exposed on X11 as a window property dump, not AT-SPI/DBus;
+// IME composition here is the dead-key/candidate state machine
+// fed by XIM when an input method is present, otherwise by
+// XLookupString compose results.
+import "core.nx";
+
+// ---- accessibility tree ----
+// Encoded one node per line: depth|role|name|value|focusable
+// (1/0). Names/values must not contain '|' or newline; they are
+// sanitized to spaces on add.
+function nui_a11y_sanitize(text:string):String {
+    let out=String();
+    let n=(long long)len(text);
+    for i in range(0,n) {
+        let b=(int)text_byte(text,i,n);
+        if b==124 || b==10 || b==13 {out.append_byte(32);}
+        else {out.append_byte((unsigned char)b);}
+    }
+    return move out;
+}
+function nui_a11y_add(tree:string,depth:int,role:string,
+        name:string,value:string,focusable:bool):String {
+    let out=String.from(tree);
+    let d=nui_number_string((long long)depth);
+    out.append(d.to_string()); out.append("|");
+    let r=nui_a11y_sanitize(role); out.append(r.to_string());
+    out.append("|");
+    let nm=nui_a11y_sanitize(name); out.append(nm.to_string());
+    out.append("|");
+    let v=nui_a11y_sanitize(value); out.append(v.to_string());
+    out.append("|");
+    if focusable {out.append("1");} else {out.append("0");}
+    out.append("\n");
+    return move out;
+}
+function nui_a11y_count(tree:string):int {
+    if len(tree)==0 {return 0;}
+    let c=nui_count_lines(tree);
+    if text_byte(tree,(long long)len(tree)-1,
+            (long long)len(tree))==10 {c=c-1;}
+    return c;
+}
+function nui_a11y_field(tree:string,index:int,field:int):string {
+    let line=nui_get_line(tree,index);
+    let n=(long long)len(line);
+    let start:long long=0;
+    let f:int=0;
+    for i in range(0,n+1) {
+        if i==n || text_byte(line,i,n)==124 {
+            if f==field {return substr(line,start,i);}
+            f=f+1; start=i+1;
+        }
+    }
+    return "";
+}
+function nui_a11y_role(tree:string,index:int):string {
+    return nui_a11y_field(tree,index,1);
+}
+function nui_a11y_name(tree:string,index:int):string {
+    return nui_a11y_field(tree,index,2);
+}
+function nui_a11y_focusable(tree:string,index:int):bool {
+    return nui_a11y_field(tree,index,4)=="1";
+}
+// Next focusable node after `current` in tree order, wrapping;
+// -1 when none is focusable.
+function nui_a11y_focus_next(tree:string,current:int):int {
+    let count=nui_a11y_count(tree);
+    if count==0 {return -1;}
+    for step in range(1,count+1) {
+        let idx=(current+(int)step)%count;
+        if idx<0 {idx=idx+count;}
+        if nui_a11y_focusable(tree,idx) {return idx;}
+    }
+    return -1;
+}
+function nui_a11y_focus_prev(tree:string,current:int):int {
+    let count=nui_a11y_count(tree);
+    if count==0 {return -1;}
+    for step in range(1,count+1) {
+        let idx=(current-(int)step)%count;
+        if idx<0 {idx=idx+count;}
+        if nui_a11y_focusable(tree,idx) {return idx;}
+    }
+    return -1;
+}
+// Find first node with role+name; -1 when absent.
+function nui_a11y_find(tree:string,role:string,name:string):int {
+    let count=nui_a11y_count(tree);
+    for i in range(0,count) {
+        if nui_a11y_role(tree,(int)i)==role
+                && nui_a11y_name(tree,(int)i)==name {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+// ---- IME composition state machine ----
+// State is the preedit text; feed returns committed text
+// (possibly "") and the new preedit is read back through the
+// encoded result "committed\tpreedit". Dead keys: ^ ` ' " ~
+// compose with the next vowel/consonant into Latin-1 accents;
+// Backspace (8) edits preedit, Enter (13) commits, Escape
+// (27) cancels. Plain printable input commits immediately
+// when no composition is pending.
+function nui_ime_compose(dead:int,code:int):int {
+    // Returns composed codepoint or -1.
+    if dead==94 { // circumflex
+        if code==97 {return 226;} if code==101 {return 234;}
+        if code==105 {return 238;} if code==111 {return 244;}
+        if code==117 {return 251;}
+    }
+    if dead==96 { // grave
+        if code==97 {return 224;} if code==101 {return 232;}
+        if code==105 {return 236;} if code==111 {return 242;}
+        if code==117 {return 249;}
+    }
+    if dead==39 { // acute
+        if code==97 {return 225;} if code==101 {return 233;}
+        if code==105 {return 237;} if code==111 {return 243;}
+        if code==117 {return 250;} if code==121 {return 253;}
+    }
+    if dead==34 { // diaeresis
+        if code==97 {return 228;} if code==101 {return 235;}
+        if code==105 {return 239;} if code==111 {return 246;}
+        if code==117 {return 252;} if code==121 {return 255;}
+    }
+    if dead==126 { // tilde
+        if code==97 {return 227;} if code==110 {return 241;}
+        if code==111 {return 245;}
+    }
+    return -1;
+}
+function nui_ime_is_dead(code:int):bool {
+    return code==94 || code==96 || code==39 || code==34
+        || code==126;
+}
+// Encode one codepoint as UTF-8 String (BMP + astral).
+function nui_ime_encode(cp:int):String {
+    let out=String();
+    if cp<128 {out.append_byte((unsigned char)cp);}
+    else { if cp<2048 {
+        out.append_byte((unsigned char)(192+(cp>>6)));
+        out.append_byte((unsigned char)(128+(cp&63)));
+    } else { if cp<65536 {
+        out.append_byte((unsigned char)(224+(cp>>12)));
+        out.append_byte((unsigned char)(128+((cp>>6)&63)));
+        out.append_byte((unsigned char)(128+(cp&63)));
+    } else {
+        out.append_byte((unsigned char)(240+(cp>>18)));
+        out.append_byte((unsigned char)(128+((cp>>12)&63)));
+        out.append_byte((unsigned char)(128+((cp>>6)&63)));
+        out.append_byte((unsigned char)(128+(cp&63)));
+    } } }
+    return move out;
+}
+// Feed one input codepoint. Result: "committed\tpreedit".
+function nui_ime_feed(preedit:string,code:int):String {
+    let out=String();
+    if code==27 { // Escape cancels composition
+        out.append("\t");
+        return move out;
+    }
+    if code==8 { // Backspace edits preedit (drop last byte
+        // sequence start; preedit here is a dead key or text)
+        out.append("\t");
+        let n=(long long)len(preedit);
+        if n>1 {out.append(substr(preedit,0,n-1));}
+        return move out;
+    }
+    if code==13 { // Enter commits preedit verbatim
+        out.append(preedit); out.append("\t");
+        return move out;
+    }
+    if len(preedit)==1 {
+        let dead=(int)text_byte(preedit,0,1);
+        if nui_ime_is_dead(dead) {
+            let composed=nui_ime_compose(dead,code);
+            if composed>=0 {
+                let enc=nui_ime_encode(composed);
+                out.append(enc.to_string());
+            } else {
+                // No composition: dead key then the char.
+                out.append(preedit);
+                let enc=nui_ime_encode(code);
+                out.append(enc.to_string());
+            }
+            out.append("\t");
+            return move out;
+        }
+    }
+    if nui_ime_is_dead(code) {
+        out.append("\t");
+        let enc=nui_ime_encode(code);
+        out.append(enc.to_string());
+        return move out;
+    }
+    if len(preedit)>0 {
+        out.append(preedit);
+    }
+    let enc=nui_ime_encode(code);
+    out.append(enc.to_string());
+    out.append("\t");
+    return move out;
+}
+function nui_ime_committed(result:string):string {
+    let n=(long long)len(result);
+    for i in range(0,n) {
+        if text_byte(result,i,n)==9 {
+            return substr(result,0,i);
+        }
+    }
+    return result;
+}
+function nui_ime_preedit(result:string):string {
+    let n=(long long)len(result);
+    for i in range(0,n) {
+        if text_byte(result,i,n)==9 {
+            return substr(result,i+1,n);
+        }
+    }
+    return "";
+}
+
+// ---- drag-and-drop / clipboard payloads ----
+// text/uri-list (RFC 2483): CRLF lines, '#' comments.
+function nui_uri_list_format(uris:string):String {
+    // Input: newline-separated URIs.
+    let out=String();
+    let items=nui_split_options(uris);
+    for i in range(0,items.length()) {
+        let u=items.at(i);
+        if len(u)>0 {
+            out.append(u); out.append("\r\n");
+        }
+    }
+    return move out;
+}
+function nui_uri_list_parse(payload:string):String {
+    // Output: newline-separated URIs, comments/blanks dropped.
+    let out=String();
+    let n=(long long)len(payload);
+    let start:long long=0;
+    let first=true;
+    for i in range(0,n+1) {
+        if i==n || text_byte(payload,i,n)==10 {
+            let end=i;
+            if end>start && text_byte(payload,end-1,n)==13 {
+                end=end-1;
+            }
+            if end>start && text_byte(payload,start,n)!=35 {
+                if !first {out.append("\n");}
+                out.append(substr(payload,start,end));
+                first=false;
+            }
+            start=i+1;
+        }
+    }
+    return move out;
+}
+function nui_uri_list_count(payload:string):int {
+    let parsed=nui_uri_list_parse(payload);
+    if parsed.length()==0 {return 0;}
+    return nui_count_lines(parsed.to_string());
+}
+// Negotiate a clipboard/dnd target: offered is comma-separated,
+// wanted in preference order; returns chosen or "".
+function nui_target_negotiate(offered:string,
+        wanted:string):string {
+    // Both lists comma-separated, wanted in preference order.
+    let wants=Vector<string>();
+    let wn=(long long)len(wanted);
+    let wstart:long long=0;
+    for wi in range(0,wn+1) {
+        if wi==wn || text_byte(wanted,wi,wn)==44 {
+            wants.push(substr(wanted,wstart,wi));
+            wstart=wi+1;
+        }
+    }
+    for i in range(0,wants.length()) {
+        let w=wants.at(i);
+        // scan offered comma list
+        let n=(long long)len(offered);
+        let start:long long=0;
+        for j in range(0,n+1) {
+            if j==n || text_byte(offered,j,n)==44 {
+                if substr(offered,start,j)==w {return w;}
+                start=j+1;
+            }
+        }
+    }
+    return "";
+}
+// Percent-decode a file:// URI to a local path (subset:
+// %XX hex, host must be empty or localhost).
+function nui_file_uri_path(uri:string):String {
+    let out=String();
+    let prefix="file://";
+    if len(uri)<7 || substr(uri,0,7)!=prefix {return move out;}
+    let rest=substr(uri,7,len(uri));
+    if len(rest)>=9 && substr(rest,0,9)=="localhost" {
+        rest=substr(rest,9,len(rest));
+    }
+    let n=(long long)len(rest);
+    let i:long long=0;
+    while i<n {
+        let b=(int)text_byte(rest,i,n);
+        if b==37 && i+2<n {
+            let hi=nui_hex_val((int)text_byte(rest,i+1,n));
+            let lo=nui_hex_val((int)text_byte(rest,i+2,n));
+            if hi>=0 && lo>=0 {
+                out.append_byte((unsigned char)(hi*16+lo));
+                i=i+3; continue;
+            }
+        }
+        out.append_byte((unsigned char)b);
+        i=i+1;
+    }
+    return move out;
+}
+function nui_hex_val(b:int):int {
+    if b>=48 && b<=57 {return b-48;}
+    if b>=97 && b<=102 {return b-87;}
+    if b>=65 && b<=70 {return b-55;}
+    return -1;
+}

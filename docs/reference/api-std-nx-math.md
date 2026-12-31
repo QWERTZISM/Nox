@@ -1,0 +1,65 @@
+# `std/nx/math.nx`
+
+Import: `import "std/nx/math.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 59 top-level, 0 methods.
+
+- `function math_pi` — `function math_pi():double {return 3.141592653589793;}`
+- `function math_e` — `function math_e():double {return 2.718281828459045;}`
+- `function math_tau` — `function math_tau():double {return 6.283185307179586;}`
+- `function math_inf` — `function math_inf():double {return 1.0/0.0;}`
+- `function math_nan` — `function math_nan():double {return 0.0/0.0;}`
+- `function math_sqrt` — `function math_sqrt(x:double):double {unsafe {return sqrt(x);}}`
+- `function math_sin` — `function math_sin(x:double):double {unsafe {return sin(x);}}`
+- `function math_cos` — `function math_cos(x:double):double {unsafe {return cos(x);}}`
+- `function math_tan` — `function math_tan(x:double):double {unsafe {return tan(x);}}`
+- `function math_asin` — `function math_asin(x:double):double {unsafe {return asin(x);}}`
+- `function math_acos` — `function math_acos(x:double):double {unsafe {return acos(x);}}`
+- `function math_atan` — `function math_atan(x:double):double {unsafe {return atan(x);}}`
+- `function math_atan2` — `function math_atan2(y:double,x:double):double {unsafe {return atan2(y,x);}}`
+- `function math_sinh` — `function math_sinh(x:double):double {unsafe {return sinh(x);}}`
+- `function math_cosh` — `function math_cosh(x:double):double {unsafe {return cosh(x);}}`
+- `function math_tanh` — `function math_tanh(x:double):double {unsafe {return tanh(x);}}`
+- `function math_asinh` — `function math_asinh(x:double):double {unsafe {return asinh(x);}}`
+- `function math_acosh` — `function math_acosh(x:double):double {unsafe {return acosh(x);}}`
+- `function math_atanh` — `function math_atanh(x:double):double {unsafe {return atanh(x);}}`
+- `function math_exp` — `function math_exp(x:double):double {unsafe {return exp(x);}}`
+- `function math_expm1` — `function math_expm1(x:double):double {unsafe {return expm1(x);}}`
+- `function math_log` — `function math_log(x:double):double {unsafe {return log(x);}}`
+- `function math_log_base` — `function math_log_base(x:double,base:double):double {`
+- `function math_log2` — `function math_log2(x:double):double {unsafe {return log2(x);}}`
+- `function math_log10` — `function math_log10(x:double):double {unsafe {return log10(x);}}`
+- `function math_log1p` — `function math_log1p(x:double):double {unsafe {return log1p(x);}}`
+- `function math_pow` — `function math_pow(x:double,y:double):double {unsafe {return pow(x,y);}}`
+- `function math_floor` — `function math_floor(x:double):long long {`
+- `function math_ceil` — `function math_ceil(x:double):long long {`
+- `function math_trunc` — `function math_trunc(x:double):long long {`
+- `function math_fabs` — `function math_fabs(x:double):double {unsafe {return fabs(x);}}`
+- `function math_fmod` — `function math_fmod(x:double,y:double):double {unsafe {return fmod(x,y);}}`
+- `function math_hypot` — `function math_hypot(x:double,y:double):double {unsafe {return hypot(x,y);}}`
+- `function math_hypot3` — `function math_hypot3(x:double,y:double,z:double):double {`
+- `function math_copysign` — `function math_copysign(x:double,y:double):double {unsafe {return copysign(x,y);}}`
+- `function math_erf` — `function math_erf(x:double):double {unsafe {return erf(x);}}`
+- `function math_erfc` — `function math_erfc(x:double):double {unsafe {return erfc(x);}}`
+- `function math_gamma` — `function math_gamma(x:double):double {unsafe {return tgamma(x);}}`
+- `function math_lgamma` — `function math_lgamma(x:double):double {unsafe {return lgamma(x);}}`
+- `function math_degrees` — `function math_degrees(x:double):double {return x*180.0/math_pi();}`
+- `function math_radians` — `function math_radians(x:double):double {return x*math_pi()/180.0;}`
+- `function math_isnan` — `function math_isnan(x:double):bool {return x!=x;}`
+- `function math_isinf` — `function math_isinf(x:double):bool {`
+- `function math_isfinite` — `function math_isfinite(x:double):bool {`
+- `function math_isclose` — `function math_isclose(a:double,b:double,rel_tol:double,abs_tol:double):bool {`
+- `function math_sqrt_checked` — `function math_sqrt_checked(x:double):Result<double,int> {`
+- `function math_log_checked` — `function math_log_checked(x:double):Result<double,int> {`
+- `function math_exp_checked` — `function math_exp_checked(x:double):Result<double,int> {`
+- `function math_float_mod` — `function math_float_mod(x:double,y:double):double {`
+- `function math_remainder` — `function math_remainder(x:double,y:double):double {`
+- `function math_fsum` — `function math_fsum(values:Vector<double>):double {`
+- `function math_prod` — `function math_prod(values:Vector<double>):double {`
+- `function math_gcd` — `function math_gcd(a:long long,b:long long):long long {`
+- `function math_lcm` — `function math_lcm(a:long long,b:long long):long long {`
+- `function math_factorial` — `function math_factorial(n:long long):Result<long long,int> {`
+- `function math_comb` — `function math_comb(n:long long,k:long long):Result<long long,int> {`
+- `function math_perm` — `function math_perm(n:long long,k:long long):Result<long long,int> {`
+- `function math_isqrt` — `function math_isqrt(n:long long):Result<long long,int> {`
+- `function math_dist` — `function math_dist(x1:double,y1:double,x2:double,y2:double):double {`

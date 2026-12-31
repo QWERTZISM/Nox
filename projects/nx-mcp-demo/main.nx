@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: MIT
+// nx-mcp-demo: a runnable MCP server over stdio
+// (newline-delimited JSON) built on std/mcp.nx.
+//
+//   nx-mcp-demo [sandbox-dir]     (default: current dir)
+//
+// Tools: echo{text}, add{a,b} (numbers; integer result
+// when both are integers), read_file{path} confined to
+// the sandbox directory. One static resource
+// (demo://about) and one prompt (greet). Diagnostics go
+// to stderr only; stdout carries protocol messages.
+//
+// read_file sandbox rules (all labelled, strict):
+// absolute paths are rejected; the path is normalized
+// lexically against the absolute sandbox root and must
+// stay inside it (".." escapes are rejected); every
+// existing component of the target path that is a
+// symlink is rejected (no symlink is ever followed, so
+// a link inside the sandbox cannot point out of it);
+// directories are rejected; files over 1 MiB or
+// containing NUL bytes are rejected (read_text caps).
+// Failures are tool execution errors (isError), not
+// protocol errors, per MCP.
+//
+// Unsafe/FFI, narrow and counted: 0 new externs (the
+// nx2_fs_readlink/nx2_out_* seam surface std/walk.nx
+// uses is already declared via std:nx/os) and 3 unsafe
+// blocks, each wrapping one call.
+import "std:mcp";
+import "std:path";
+import "std:fs";
+import "std:nx/os";
+import "std:nx/sys";
+
+function demo_is_symlink(path:string):bool {
+    let rc:int=0;
+    unsafe {rc=nx2_fs_readlink(path);}
+    if rc<0 {return false;}
+    let n:long long=0;
+    unsafe {n=nx2_out_len();}
+    // Drain the seam buffer so no state leaks onward.
+    let seen:long long=0;
+    for i in range(0,n) {
+        let b:int=0;
+        unsafe {b=nx2_out_byte(i);}
+        seen=seen+(long long)b;
+    }
+    if seen<0 {return false;}
+    return true;
+}
+
+function demo_arg_string(arguments:PyJsonValue,
+        key:string):String {
+    let opt=arguments.get(key);
+    if opt.is_none() {return String();}
+    let value=opt.take();
+    let text=value.as_string();
+    if text.is_err() {
+        let _code=text.unwrap_err();
+        return String();
+    }
+    return text.take();
+}
+
+// Ok(content) or Err(message). Sandbox root is
+// absolute and normalized; rel is the tool argument.
+function demo_read_sandboxed(root:string,rel:string)
+        :Result<string,string> {
+    if len(rel)==0 {
+        return Result<string,string>.err("path must not be empty");
+    }
+    let rel_path=Path.parse(rel);
+    if rel_path.is_absolute() {
+        return Result<string,string>.err("absolute paths are not allowed");
+    }
+    let root_path=Path.parse(root);
+    let joined=root_path.join(move rel_path);
+    let normalized=joined.normalize();
+    if normalized.is_err() {
+        let _code=normalized.unwrap_err();
+        return Result<string,string>.err("path escapes the sandbox");
+    }
+    let target=normalized.take();
+    let root_again=Path.parse(root);
+    if !target.is_relative_to(move root_again) {
+        return Result<string,string>.err("path escapes the sandbox");
+    }
+    let target_text=target.to_string();
+    if target_text.equals_text(root) {
+        return Result<string,string>.err("path is the sandbox directory");
+    }
+    // Reject any symlink component below the root.
+    let root_path2=Path.parse(root);
+    let relative=target.relative_to(move root_path2);
+    if relative.is_err() {
+        let _code=relative.unwrap_err();
+        return Result<string,string>.err("path escapes the sandbox");
+    }
+    let relative_path=relative.take();
+    let components=relative_path.components();
+    let prefix=String.from(root);
+    while components.length()>0 {
+        let part=components.remove(0);
+        prefix.append("/");
+        prefix.append(part.to_string());
+        if demo_is_symlink(prefix.to_string()) {
+            return Result<string,string>.err("symlink components are not allowed");
+        }
+    }
+    if os_path_isdir(target_text.to_string()) {
+        return Result<string,string>.err("path is a directory");
+    }
+    let read=read_text(target_text.to_string(),1048576);
+    if read.is_err() {
+        let code=read.unwrap_err();
+        let msg=String.from("cannot read file (errno ");
+        msg.append_i64((long long)code);
+        msg.append(")");
+        return Result<string,string>.err(msg.to_string());
+    }
+    return Result<string,string>.ok(read.take());
+}
+
+function demo_add(arguments:PyJsonValue):String {
+    let a_opt=arguments.get("a");
+    let b_opt=arguments.get("b");
+    let a=a_opt.take();
+    let b=b_opt.take();
+    if a.kind==2 && b.kind==2 {
+        // Checked arithmetic: overflow traps would kill
+        // the server, so bound-check first.
+        let x=a.int_value;
+        let y=b.int_value;
+        if (y>0 && x>9223372036854775807-y)
+            || (y<0 && x<-9223372036854775807-1-y) {
+            return String.from("overflow");
+        }
+        let out=String();
+        out.append_i64(x+y);
+        return move out;
+    }
+    let a_r=a.as_double();
+    let b_r=b.as_double();
+    let x=a_r.unwrap();
+    let y=b_r.unwrap();
+    let dumped=json_dumps(json_double(x+y));
+    return move dumped;
+}
+
+function demo_run():int {
+    let sandbox=".";
+    if argc()>2 {
+        let _n=sys_stderr_write(
+            "usage: nx-mcp-demo [sandbox-dir]\n");
+        return 2;
+    }
+    if argc()==2 {sandbox=arg(1);}
+    if !os_path_isdir(sandbox) {
+        let msg=String.from("error: sandbox is not a directory: ");
+        msg.append(sandbox);
+        msg.append("\n");
+        let _n=sys_stderr_write(msg.to_string());
+        return 2;
+    }
+    let root_owned=os_path_abspath(sandbox);
+    let root=root_owned.to_string();
+    let server=McpServer("nx-mcp-demo","0.1.0");
+    server.set_instructions(
+        "Demo MCP server: echo, add and sandboxed read_file tools.");
+    let ok1=server.add_tool("echo",
+        "Echo the given text back",
+        "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"Text to echo\"}},\"required\":[\"text\"],\"additionalProperties\":false}");
+    let ok2=server.add_tool("add",
+        "Add two numbers",
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\"},\"b\":{\"type\":\"number\"}},\"required\":[\"a\",\"b\"],\"additionalProperties\":false}");
+    let ok3=server.add_tool("read_file",
+        "Read a UTF-8 text file inside the sandbox directory",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the sandbox\"}},\"required\":[\"path\"],\"additionalProperties\":false}");
+    let ok4=server.add_resource("demo://about","about",
+        "About this demo server","text/plain",
+        "nx-mcp-demo: MCP server core demo (std/mcp.nx). Tools: echo, add, read_file (sandboxed).");
+    let ok5=server.add_prompt("greet",
+        "Greet someone by name",
+        "[{\"name\":\"who\",\"description\":\"Who to greet\",\"required\":true}]",
+        "Please greet {who} warmly.");
+    if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
+        let _n=sys_stderr_write(
+            "error: registration failed\n");
+        return 1;
+    }
+    while true {
+        let line_opt=sys_stdin_readline();
+        if line_opt.is_none() {break;}
+        let line=line_opt.take();
+        while line.length()>0
+            && (line.byte_at(line.length()-1)==10
+                || line.byte_at(line.length()-1)==13) {
+            line.truncate(line.length()-1);
+        }
+        if line.length()==0 {continue;}
+        let outcome=server.handle_message(
+            line.to_string());
+        while outcome.pending.length()>0 {
+            let call=outcome.pending.remove(0);
+            let name=call.name.to_string();
+            if name=="echo" {
+                let text=demo_arg_string(
+                    call.arguments.clone(),"text");
+                outcome.fill(call.slot,
+                    mcp_tool_text_result(call.id.clone(),
+                        text.to_string(),false));
+            }
+            if name=="add" {
+                let sum=demo_add(call.arguments.clone());
+                let failed=sum.equals_text("overflow");
+                outcome.fill(call.slot,
+                    mcp_tool_text_result(call.id.clone(),
+                        sum.to_string(),failed));
+            }
+            if name=="read_file" {
+                let rel=demo_arg_string(
+                    call.arguments.clone(),"path");
+                let read=demo_read_sandboxed(root,
+                    rel.to_string());
+                if read.is_err() {
+                    outcome.fill(call.slot,
+                        mcp_tool_text_result(
+                            call.id.clone(),
+                            read.unwrap_err(),true));
+                }else {
+                    outcome.fill(call.slot,
+                        mcp_tool_text_result(
+                            call.id.clone(),
+                            read.unwrap(),false));
+                }
+            }
+        }
+        let out=outcome.text();
+        if out.length()>0 {
+            out.append("\n");
+            let _n=sys_stdout_write(out.to_string());
+        }
+    }
+    return 0;
+}
+
+set_exit_code(demo_run());

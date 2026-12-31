@@ -1,0 +1,599 @@
+// SPDX-License-Identifier: MIT
+// Unicode collation (0.122): UTS #10 root collation over
+// the DUCET table (allkeys 15.1.0), in a separate module so
+// importing std/unicode.nx does not pay this table's
+// compile/binary cost (~320 KiB of hex table source).
+//
+// Algorithm (UTS #10 main algorithm, root order only):
+//   1. NFD-normalize (std/unicode.nx, Unicode 15.0 data;
+//      the DUCET table itself is 15.1.0 -- codepoints added
+//      in 15.1 collate by their DUCET/implicit weights but
+//      do not decompose).
+//   2. Longest-match collation elements: contractions (up
+//      to 3 codepoints, including discontiguous matching of
+//      a following non-starter that is not blocked, per
+//      UTS #10 S2.1), expansions, single weights, and
+//      implicit weights for CJK ideographs, Tangut/Nushu/
+//      Khitan (@implicitweights ranges) and unassigned or
+//      private-use codepoints.
+//   3. Shifted variable weighting (the perl Unicode::Collate
+//      and ICU root default): variable-weighted elements
+//      (punctuation/symbols) and any immediately following
+//      zero-primary elements contribute only to the
+//      quaternary level, so "a-b" sorts with "ab" at the
+//      primary/secondary/tertiary levels and before it at
+//      the quaternary level. Non-variable elements have
+//      quaternary weight FFFF.
+// Sort key format: primary weights, 0000, secondary
+// weights, 0000, tertiary weights, 0000, quaternary
+// weights; each weight is 16-bit big-endian and zero
+// weights are omitted within a level. Keys compare
+// bytewise (unsigned) in collation order. The key is a
+// binary String and may contain NUL bytes.
+//
+// Locale tailoring subset (0.122 tranche E), selected by
+// the *_locale functions / collator.set_locale(id):
+//   0 root (DUCET, the default and the old contract);
+//   1 Turkic (tr/az): dotless i (U+0131, and capital I as
+//     its uppercase) is a primary letter before dotted i;
+//     U+0130 and I+U+0307 sort as capital dotted i;
+//   2 Persian (fa): Arabic kaf/yeh are tertiary variants
+//     of keheh/Farsi yeh, teh marbuta a variant of heh,
+//     alef maksura and yeh-with-hamza variants of Farsi
+//     yeh, waw-with-hamza a variant of waw, hamza-on-alef
+//     forms variants of alef (peh/tcheh/jeh/gaf already
+//     sit in Persian dictionary places in root order);
+//   3 Arabic (ar): Persian peh/tcheh/jeh/gaf/keheh/Farsi
+//     yeh are tertiary variants of beh/jeem/zain/kaf/yeh,
+//     teh marbuta a variant of heh, alef maksura and
+//     yeh-with-hamza variants of yeh, waw-with-hamza a
+//     variant of waw, hamza-on-alef variants of alef.
+// This is a labelled subset, not CLDR: no other locales
+// (Swedish, Spanish, German phonebook, ...), no
+// alternate/backwards/numeric options, tailored pairs
+// match contiguously only, and other Arabic-script
+// letters keep root primaries. Unknown locale id/name is
+// an error, never a silent root fallback.
+//
+// unicode_collate_compare returns -1/0/1 by sort key, then
+// breaks exact key ties by codepoint sequence so the order
+// is a deterministic total order (canonically equivalent
+// or weight-identical strings such as precomposed vs
+// decomposed e-acute have equal keys but compare by their
+// codepoints; use unicode_collation_key equality for pure
+// UCA equality). Errors: Result err is the byte offset of
+// the first invalid UTF-8 sequence, checking the first
+// input before the second. String parameters are consumed
+// (move-only, tree idiom); clone() first if still needed.
+// Reuse one UnicodeCollator for many strings: it holds the
+// table handles; the free functions build one per call.
+import "unicode.nx";
+import "unicode_collate_tables.nx";
+
+// One collation element packed into a long long:
+// primary<<24 | secondary<<8 | tertiary_byte, where
+// tertiary_byte is the tertiary weight plus 0x80 when the
+// element is variable-weighted.
+function uni_collate_pack(primary:long long,
+        secondary:long long,ter_byte:long long):long long {
+    return primary*16777216+secondary*256+ter_byte;
+}
+
+function uni_collate_level_text(weights:Vector<long long>,
+        separator:bool):String {
+    let out=String();
+    if separator {
+        out.append_byte(0);
+        out.append_byte(0);
+    }
+    for i in range(0,weights.length()) {
+        let w=weights.at(i);
+        out.append_byte((unsigned char)(w/256));
+        out.append_byte((unsigned char)(w%256));
+    }
+    return move out;
+}
+
+class UnicodeCollator {
+    private let runs:UniTable;
+    private let multi:UniTable;
+    private let contractions:UniTable;
+    private let ces:UniTable;
+    private let ccc_table:UniTable;
+    private let tailor:long long;
+    public constructor() {
+        self.runs=UniTable(uni_table_collate_runs(),22);
+        self.multi=UniTable(
+            uni_table_collate_multi_index(),12);
+        self.contractions=UniTable(
+            uni_table_collate_contractions(),24);
+        self.ces=UniTable(uni_table_collate_ces(),10);
+        self.ccc_table=UniTable(uni_table_ccc_ranges(),14);
+        self.tailor=0;
+    }
+    // Tailoring id 0..3 (see header); false, unchanged,
+    // for any other id.
+    public function set_locale(id:long long):bool {
+        if id<0 || id>3 {return false;}
+        self.tailor=id;
+        return true;
+    }
+    public const function locale_id():long long {
+        return self.tailor;
+    }
+    // Tailored single-codepoint CE, or -1 for root.
+    // Primaries are root primaries of the base letter
+    // (measured from the DUCET table); tertiary 2 is the
+    // base form, 3..5 its variants in listed order.
+    private const function tailored_ce(cp:long long)
+            :long long {
+        if self.tailor==1 {
+            // h=8577 < dotless 8592 < dotted i=8604 < j.
+            if cp==305 {return uni_collate_pack(8592,32,2);}
+            if cp==73 {return uni_collate_pack(8592,32,8);}
+            if cp==304 {return uni_collate_pack(8604,32,8);}
+            return -1;
+        }
+        if self.tailor==2 {
+            if cp==0x643 {return uni_collate_pack(10277,32,4);}
+            if cp==0x64A {return uni_collate_pack(10345,32,4);}
+            if cp==0x629 {return uni_collate_pack(10323,32,4);}
+            if cp==0x649 {return uni_collate_pack(10345,32,3);}
+            return -1;
+        }
+        if self.tailor==3 {
+            if cp==0x67E {return uni_collate_pack(10142,32,4);}
+            if cp==0x686 {return uni_collate_pack(10169,32,4);}
+            if cp==0x698 {return uni_collate_pack(10207,32,4);}
+            if cp==0x6AF {return uni_collate_pack(10276,32,4);}
+            if cp==0x6A9 {return uni_collate_pack(10276,32,3);}
+            if cp==0x6CC {return uni_collate_pack(10344,32,3);}
+            if cp==0x629 {return uni_collate_pack(10323,32,4);}
+            if cp==0x649 {return uni_collate_pack(10344,32,3);}
+            return -1;
+        }
+        return -1;
+    }
+    // Tailored contiguous pair (post-NFD form), or -1.
+    private const function tailored_pair(cp1:long long,
+            cp2:long long):long long {
+        if self.tailor==1 {
+            if cp1==73 && cp2==0x307 {
+                return uni_collate_pack(8604,32,8);
+            }
+            return -1;
+        }
+        if self.tailor==2 || self.tailor==3 {
+            let yeh:long long=10345;
+            if self.tailor==3 {yeh=10344;}
+            if cp1==0x627 && cp2==0x654 {
+                return uni_collate_pack(10140,32,3);
+            }
+            if cp1==0x627 && cp2==0x655 {
+                return uni_collate_pack(10140,32,4);
+            }
+            if cp1==0x648 && cp2==0x654 {
+                return uni_collate_pack(10329,32,4);
+            }
+            if cp1==0x64A && cp2==0x654 {
+                return uni_collate_pack(yeh,32,5);
+            }
+            return -1;
+        }
+        return -1;
+    }
+    private const function ccc(cp:long long):long long {
+        if cp<128 {return 0;}
+        return self.ccc_table.ccc(cp);
+    }
+    // Single-CE run lookup: packed CE, or -1.
+    private const function run_ce(cp:long long):long long {
+        let lo:long long=0;
+        let hi=self.runs.record_count();
+        let found:long long=-1;
+        while lo<hi {
+            let mid=(lo+hi)/2;
+            if self.runs.hex_field(mid*22,6)<=cp {
+                found=mid;
+                lo=mid+1;
+            }else {hi=mid;}
+        }
+        if found<0 {return -1;}
+        let start=self.runs.hex_field(found*22,6);
+        let end=self.runs.hex_field(found*22+6,6);
+        if cp>end {return -1;}
+        let primary0=self.runs.hex_field(found*22+12,4);
+        let primary=primary0;
+        if primary0!=0 {primary=primary0+(cp-start);}
+        let secondary=self.runs.hex_field(found*22+16,4);
+        let ter_byte=self.runs.hex_field(found*22+20,2);
+        return uni_collate_pack(primary,secondary,ter_byte);
+    }
+    // Expansion index lookup: packed ce_offset*32+count,
+    // or -1.
+    private const function multi_packed(cp:long long)
+            :long long {
+        let lo:long long=0;
+        let hi=self.multi.record_count();
+        while lo<hi {
+            let mid=(lo+hi)/2;
+            let key=self.multi.hex_field(mid*12,6);
+            if key<cp {lo=mid+1;}
+            else {if key>cp {hi=mid;}
+            else {
+                return self.multi.hex_field(mid*12+6,6);
+            }}
+        }
+        return -1;
+    }
+    // Contraction lookup: packed ce_offset*32+count, or -1.
+    // cp3 is 16777215 (0xFFFFFF) for a two-codepoint key.
+    private const function contraction_packed(cp1:long long,
+            cp2:long long,cp3:long long):long long {
+        let lo:long long=0;
+        let hi=self.contractions.record_count();
+        while lo<hi {
+            let mid=(lo+hi)/2;
+            let a=self.contractions.hex_field(mid*24,6);
+            let b=self.contractions.hex_field(mid*24+6,6);
+            let c=self.contractions.hex_field(mid*24+12,6);
+            if a<cp1 || (a==cp1 && (b<cp2
+                    || (b==cp2 && c<cp3))) {
+                lo=mid+1;
+            }else {if a>cp1 || (a==cp1 && (b>cp2
+                    || (b==cp2 && c>cp3))) {
+                hi=mid;
+            }else {
+                return self.contractions
+                    .hex_field(mid*24+18,6);
+            }}
+        }
+        return -1;
+    }
+    private const function ce_at(index:long long)
+            :long long {
+        let primary=self.ces.hex_field(index*10,4);
+        let secondary=self.ces.hex_field(index*10+4,4);
+        let ter_byte=self.ces.hex_field(index*10+8,2);
+        return uni_collate_pack(primary,secondary,ter_byte);
+    }
+    // The CEs of a packed expansion/contraction.
+    private function packed_ces(packed:long long)
+            :Vector<long long> {
+        let out=Vector<long long>();
+        let offset=packed/32;
+        let count=packed%32;
+        for i in range(0,count) {
+            out.push(self.ce_at(offset+i));
+        }
+        return move out;
+    }
+    // Implicit weights (UTS #10): two CEs, the first with
+    // secondary 0020 / tertiary 0002, the second with zero
+    // secondary/tertiary. AAAA = base + ((cp-start)>>15),
+    // BBBB = 8000 | (cp & 7FFF). Ranges: @implicitweights
+    // from allkeys (asserted by the generator) plus the CJK
+    // ideograph blocks; everything else unassigned/private
+    // uses base FBC0 with start 0. Note the CJK ranges are
+    // whole blocks, so an unassigned codepoint inside a CJK
+    // block gets CJK implicit weights where a strict
+    // assigned-only reading would give it FBC0 weights;
+    // assigned ideographs (the observable case) match.
+    private function implicit_ces(cp:long long)
+            :Vector<long long> {
+        let out=Vector<long long>();
+        let base:long long=64448;   // FBC0 unassigned
+        let start:long long=0;
+        if cp>=19968 && cp<=40959 {
+            base=64320;start=19968;       // FB40, 4E00..9FFF
+        }else {if cp>=13312 && cp<=19903 {
+            base=64384;start=13312;       // FB80, 3400..4DBF
+        }else {if cp>=131072 && cp<=205743 {
+            base=64388;start=131072;      // FB84, 20000..323AF
+        }else {if cp>=94208 && cp<=101119 {
+            base=64256;start=94208;       // FB00, 17000..18AFF
+        }else {if cp>=101632 && cp<=101775 {
+            base=64256;start=101632;      // FB00, 18D00..18D8F
+        }else {if cp>=110960 && cp<=111359 {
+            base=64257;start=110960;      // FB01, 1B170..1B2FF
+        }else {if cp>=101120 && cp<=101631 {
+            base=64258;start=101120;      // FB02, 18B00..18CFF
+        }}}}}}}
+        let aaaa=base+(cp-start)/32768;
+        let bbbb=32768+(cp%32768);
+        out.push(uni_collate_pack(aaaa,32,2));
+        out.push(uni_collate_pack(bbbb,0,0));
+        return move out;
+    }
+    // CEs for one codepoint with no contraction match.
+    private function single_ces(cp:long long)
+            :Vector<long long> {
+        let tailored=self.tailored_ce(cp);
+        if tailored>=0 {
+            let out=Vector<long long>();
+            out.push(tailored);
+            return move out;
+        }
+        let packed=self.multi_packed(cp);
+        if packed>=0 {
+            return self.packed_ces(packed);
+        }
+        let out=Vector<long long>();
+        let ce=self.run_ce(cp);
+        if ce>=0 {
+            out.push(ce);
+            return move out;
+        }
+        return self.implicit_ces(cp);
+    }
+    // Collation elements for an NFD codepoint sequence.
+    // `cps` is consumed and mutated (discontiguous
+    // contraction matching removes matched non-starters).
+    private function elements(cps:Vector<long long>)
+            :Vector<long long> {
+        let out=Vector<long long>();
+        let i:long long=0;
+        while i<cps.length() {
+            // Tailored contiguous pair wins over the root
+            // contraction for the same sequence.
+            if self.tailor!=0 && i+1<cps.length() {
+                let pair=self.tailored_pair(cps.at(i),
+                    cps.at(i+1));
+                if pair>=0 {
+                    out.push(pair);
+                    i=i+2;
+                    continue;
+                }
+            }
+            // Longest contiguous contraction match.
+            let matched:long long=1;
+            let packed:long long=-1;
+            if i+2<cps.length() {
+                packed=self.contraction_packed(cps.at(i),
+                    cps.at(i+1),cps.at(i+2));
+                if packed>=0 {matched=3;}
+            }
+            if matched==1 && i+1<cps.length() {
+                packed=self.contraction_packed(cps.at(i),
+                    cps.at(i+1),16777215);
+                if packed>=0 {matched=2;}
+            }
+            let ces_box=some<Vector<long long>>(
+                Vector<long long>());
+            if packed>=0 {
+                ces_box.replace(self.packed_ces(packed));
+            }else {
+                ces_box.replace(
+                    self.single_ces(cps.at(i)));
+            }
+            // Discontiguous extension (UTS #10 S2.1): a
+            // following non-starter that is not blocked may
+            // extend the matched sequence into a contraction
+            // even when an intervening non-starter does not.
+            // The matched codepoints are tracked explicitly
+            // (a discontiguously matched codepoint is removed
+            // from `cps`, so indexing cps would name the
+            // intervening mark instead), the scan continues
+            // after the consumed candidate, and `advance`
+            // counts only the contiguous prefix: intervening
+            // marks stay in `cps` and are processed as their
+            // own elements next, never dropped.
+            let advance=matched;
+            let matched_cp2:long long=-1;
+            if matched>=2 {matched_cp2=cps.at(i+1);}
+            let scan=i+matched;
+            let max_skipped_ccc:long long=0;
+            while matched<3 {
+                let extended=false;
+                let j=scan;
+                while j<cps.length()
+                        && self.ccc(cps.at(j))!=0 {
+                    let cand_ccc=self.ccc(cps.at(j));
+                    if max_skipped_ccc<cand_ccc {
+                        let cp2=cps.at(j);
+                        if matched==2 {cp2=matched_cp2;}
+                        let cp3:long long=16777215;
+                        if matched==2 {cp3=cps.at(j);}
+                        let ext=self.contraction_packed(
+                            cps.at(i),cp2,cp3);
+                        if ext>=0 {
+                            ces_box.replace(
+                                self.packed_ces(ext));
+                            if matched==1 {
+                                matched_cp2=cps.at(j);
+                            }
+                            let removed=cps.remove(j);
+                            matched=matched+1;
+                            scan=j;
+                            extended=true;
+                            break;
+                        }
+                    }
+                    if cand_ccc>max_skipped_ccc {
+                        max_skipped_ccc=cand_ccc;
+                    }
+                    j=j+1;
+                }
+                if !extended {break;}
+            }
+            let ces=ces_box.take();
+            while ces.length()>0 {
+                out.push(ces.remove(0));
+            }
+            i=i+advance;
+        }
+        return move out;
+    }
+    public function collation_key(data:String)
+            :Result<String,long long> {
+        let normalized=unicode_nfd(move data);
+        if normalized.is_err() {
+            return Result<String,long long>
+                .err(normalized.unwrap_err());
+        }
+        let decoded=unicode_codepoints(normalized.take());
+        if decoded.is_err() {
+            return Result<String,long long>
+                .err(decoded.unwrap_err());
+        }
+        let ces=self.elements(decoded.take());
+        let primary=Vector<long long>();
+        let secondary=Vector<long long>();
+        let tertiary=Vector<long long>();
+        let quaternary=Vector<long long>();
+        let shifted_run=false;
+        for i in range(0,ces.length()) {
+            let ce=ces.at(i);
+            let p=ce/16777216;
+            let s=(ce/256)%65536;
+            let ter_byte=ce%256;
+            let variable=ter_byte>=128;
+            let t=ter_byte%128;
+            if variable {
+                // Shifted: only the quaternary level sees
+                // this element (by its primary weight).
+                quaternary.push(p);
+                shifted_run=true;
+                continue;
+            }
+            if p==0 && shifted_run {
+                // Zero-primary element following a variable
+                // element is shifted too: contributes
+                // nothing at any level.
+                continue;
+            }
+            if p!=0 {shifted_run=false;}
+            if p!=0 {primary.push(p);}
+            if s!=0 {secondary.push(s);}
+            if t!=0 {tertiary.push(t);}
+            quaternary.push(65535);
+        }
+        let key=String();
+        key.reserve((primary.length()+secondary.length()
+            +tertiary.length()+quaternary.length()+3)*2);
+        key.append_owned(uni_collate_level_text(
+            move primary,false));
+        key.append_owned(uni_collate_level_text(
+            move secondary,true));
+        key.append_owned(uni_collate_level_text(
+            move tertiary,true));
+        key.append_owned(uni_collate_level_text(
+            move quaternary,true));
+        return Result<String,long long>.ok(move key);
+    }
+    public function compare(a:String,b:String)
+            :Result<long long,long long> {
+        let key_a=self.collation_key(a.clone());
+        if key_a.is_err() {
+            return Result<long long,long long>
+                .err(key_a.unwrap_err());
+        }
+        let key_b=self.collation_key(b.clone());
+        if key_b.is_err() {
+            return Result<long long,long long>
+                .err(key_b.unwrap_err());
+        }
+        let ka=key_a.take();
+        let kb=key_b.take();
+        let shared=ka.length();
+        if kb.length()<shared {shared=kb.length();}
+        for i in range(0,shared) {
+            if ka.byte_at(i)!=kb.byte_at(i) {
+                if ka.byte_at(i)<kb.byte_at(i) {
+                    return Result<long long,long long>.ok(-1);
+                }
+                return Result<long long,long long>.ok(1);
+            }
+        }
+        if ka.length()!=kb.length() {
+            if ka.length()<kb.length() {
+                return Result<long long,long long>.ok(-1);
+            }
+            return Result<long long,long long>.ok(1);
+        }
+        // Exact key tie: codepoint-sequence tiebreak for a
+        // deterministic total order (see header).
+        let cps_a=unicode_codepoints(move a);
+        let cps_b=unicode_codepoints(move b);
+        let list_a=cps_a.take();
+        let list_b=cps_b.take();
+        let common=list_a.length();
+        if list_b.length()<common {common=list_b.length();}
+        for i in range(0,common) {
+            if list_a.at(i)!=list_b.at(i) {
+                if list_a.at(i)<list_b.at(i) {
+                    return Result<long long,long long>.ok(-1);
+                }
+                return Result<long long,long long>.ok(1);
+            }
+        }
+        if list_a.length()==list_b.length() {
+            return Result<long long,long long>.ok(0);
+        }
+        if list_a.length()<list_b.length() {
+            return Result<long long,long long>.ok(-1);
+        }
+        return Result<long long,long long>.ok(1);
+    }
+}
+
+function unicode_collation_key(data:String)
+        :Result<String,long long> {
+    let collator=UnicodeCollator();
+    return collator.collation_key(move data);
+}
+function unicode_collate_compare(a:String,b:String)
+        :Result<long long,long long> {
+    let collator=UnicodeCollator();
+    return collator.compare(move a,move b);
+}
+function unicode_collate_compare_text(a:string,b:string)
+        :Result<long long,long long> {
+    return unicode_collate_compare(String.from(a),
+        String.from(b));
+}
+// Locale name -> tailoring id, or -1 when unsupported:
+// root/C/POSIX/en* = 0, tr/az = 1, fa = 2, ar = 3.
+// Language prefix only; region/script suffixes ignored.
+function unicode_collate_locale_id(name:string):long long {
+    if name=="root" || name=="C" || name=="POSIX" {
+        return 0;
+    }
+    if len(name)<2 {return -1;}
+    let a=name[0];
+    let b=name[1];
+    if a==101 && b==110 {return 0;}        // en
+    if a==116 && b==114 {return 1;}        // tr
+    if a==97 && b==122 {return 1;}         // az
+    if a==102 && b==97 {return 2;}         // fa
+    if a==97 && b==114 {return 3;}         // ar
+    return -1;
+}
+// Tailored key/compare. Err -2 for an unknown locale id;
+// otherwise the UTF-8 offset errors of the root forms.
+function unicode_collation_key_locale(data:String,
+        locale:long long):Result<String,long long> {
+    let collator=UnicodeCollator();
+    if !collator.set_locale(locale) {
+        return Result<String,long long>.err(-2);
+    }
+    return collator.collation_key(move data);
+}
+function unicode_collate_compare_locale(a:String,b:String,
+        locale:long long):Result<long long,long long> {
+    let collator=UnicodeCollator();
+    if !collator.set_locale(locale) {
+        return Result<long long,long long>.err(-2);
+    }
+    return collator.compare(move a,move b);
+}
+function unicode_collate_compare_locale_text(a:string,
+        b:string,locale_name:string)
+        :Result<long long,long long> {
+    let locale=unicode_collate_locale_id(locale_name);
+    if locale<0 {
+        return Result<long long,long long>.err(-2);
+    }
+    return unicode_collate_compare_locale(String.from(a),
+        String.from(b),locale);
+}

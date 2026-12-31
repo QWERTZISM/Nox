@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: MIT
+// nx-fd: fd-subset finder dogfooding std/walk.nx
+// (deterministic walk + .gitignore) and
+// std/regex_linear.nx.
+//
+//   nx-fd [flags] [PATTERN] [PATH...]
+//   -H/--hidden        include dotfiles/dot-dirs
+//   -I/--no-ignore     do not respect .gitignore
+//                      (with -H this also enters .git)
+//   -t/--type f|d|l    files / directories / symlinks
+//                      (repeatable; also file|directory|
+//                      symlink spellings)
+//   -d/--max-depth N   descend at most N levels
+//                      (1 = direct children only)
+//   -p/--full-path     match PATTERN against the
+//                      displayed path, not the name
+//   -F/--fixed-strings PATTERN is a literal substring
+//   -i/--ignore-case   case-insensitive match
+//   -s/--case-sensitive
+//                      case-sensitive match
+//   -h/--help, -V/--version
+//   -- PATTERN         pattern starting with '-'
+//
+// No PATTERN lists everything under PATH (default
+// "."). The first positional is the pattern, the rest
+// are search roots (fd semantics); flags may appear
+// before or after the pattern, but a root starting
+// with '-' needs '--' before it and then is taken as
+// the pattern, so such roots are a labelled remainder.
+// Case is smart by default like fd: a pattern with no
+// uppercase byte matches case-insensitively, any
+// uppercase byte (even inside a class or escape, a
+// labelled simplification) makes it sensitive; -i/-s
+// override. Matching is the std/regex_linear subset
+// (no backreferences/lookaround, byte semantics).
+// Hidden entries (any root-relative component starting
+// with '.') are skipped unless -H; .gitignore is
+// respected unless -I, and a respecting walk never
+// enters '.git'. Output is one path per line in
+// deterministic walk order (byte-sorted siblings,
+// depth-first; a labelled divergence from fd's
+// parallel order), directories with a trailing '/',
+// a leading "./" stripped. A root that is a file is
+// printed when it matches (its symlink-ness is not
+// distinguished, labelled); the root directory itself
+// is never printed. Exit codes like fd/find: 0 when
+// the search completed (matches or not), 2 on usage,
+// regex, or IO error (other roots still searched).
+// Import note: std/walk.nx cannot compose with
+// std:nx/* modules (duplicate host-seam externs,
+// verified in item 13c), so this app uses walk +
+// regex_linear and declares one write seam extern;
+// stat comes from walk's declarations.
+import "std:walk";
+import "std:regex_linear";
+
+extern function nx_py_write_fd(fd:int,text:string):int;
+
+function fd_write(fd:int,text:string):void {
+    let n:int=0;
+    unsafe {n=nx_py_write_fd(fd,text);}
+    if n<0 {return;}
+}
+function fd_out(text:string):void {fd_write(1,text);}
+function fd_err(text:string):void {fd_write(2,text);}
+
+function fd_help():void {
+    fd_out("usage: nx-fd [-HIpFis] [-t f|d|l] [-d N] [PATTERN] [PATH...]\n");
+    fd_out("  -H --hidden         include dotfiles\n");
+    fd_out("  -I --no-ignore      ignore .gitignore rules\n");
+    fd_out("  -t --type f|d|l     file/directory/symlink (repeatable)\n");
+    fd_out("  -d --max-depth N    maximum search depth\n");
+    fd_out("  -p --full-path      match against full path\n");
+    fd_out("  -F --fixed-strings  literal substring pattern\n");
+    fd_out("  -i --ignore-case    case-insensitive\n");
+    fd_out("  -s --case-sensitive case-sensitive\n");
+    fd_out("  -h --help  -V --version\n");
+    fd_out("Exit 0 search completed, 2 usage/regex/IO error.\n");
+}
+
+function fd_usage_error(message:string):int {
+    fd_err(message);
+    fd_err("usage: nx-fd [-HIpFis] [-t f|d|l] [-d N] [PATTERN] [PATH...]\n");
+    return 2;
+}
+
+// Non-negative integer, or -1 when malformed.
+function fd_parse_depth(text:string):long long {
+    if len(text)==0 {return -1;}
+    let value:long long=0;
+    for i in range(0,(long long)len(text)) {
+        let b=text[i];
+        if b<48 || b>57 {return -1;}
+        value=value*10+((long long)b-48);
+        if value>1000000 {return -1;}
+    }
+    return value;
+}
+
+function fd_has_upper(text:string):bool {
+    for i in range(0,(long long)len(text)) {
+        let b=text[i];
+        if b>=65 && b<=90 {return true;}
+    }
+    return false;
+}
+
+// Any component of the root-relative path is a dotname.
+function fd_is_hidden(rel:string):bool {
+    let start:long long=0;
+    let n=(long long)len(rel);
+    for i in range(0,n+1) {
+        if i==n || rel[i]==47 {
+            if i-start>1 && rel[start]==46 {
+                return true;
+            }
+            start=i+1;
+        }
+    }
+    return false;
+}
+
+function fd_basename(path:string):string {
+    let n=(long long)len(path);
+    let start:long long=0;
+    for i in range(0,n) {
+        if path[i]==47 {start=i+1;}
+    }
+    if start==0 {return path;}
+    return substr(path,(int)start,(int)n);
+}
+
+function fd_display(path:string):String {
+    let out=String.from(path);
+    if out.starts_with_text("./") {
+        return out.substring(2,out.length());
+    }
+    return move out;
+}
+
+class FdOptions {
+    public let hidden:bool;
+    public let no_ignore:bool;
+    public let full_path:bool;
+    public let fixed:bool;
+    public let case_mode:long long;  // 0 smart 1 ignore 2 sensitive
+    public let type_file:bool;
+    public let type_dir:bool;
+    public let type_link:bool;
+    public let max_depth:long long;
+    public constructor() {
+        self.hidden=false;
+        self.no_ignore=false;
+        self.full_path=false;
+        self.fixed=false;
+        self.case_mode=0;
+        self.type_file=false;
+        self.type_dir=false;
+        self.type_link=false;
+        self.max_depth=-1;
+    }
+    public const function any_type():bool {
+        return self.type_file || self.type_dir
+            || self.type_link;
+    }
+    // Returns false for an unknown type spelling.
+    public function add_type(text:string):bool {
+        if text=="f" || text=="file" {
+            self.type_file=true;
+            return true;
+        }
+        if text=="d" || text=="directory" || text=="dir" {
+            self.type_dir=true;
+            return true;
+        }
+        if text=="l" || text=="symlink" || text=="link" {
+            self.type_link=true;
+            return true;
+        }
+        return false;
+    }
+    public const function type_ok(is_dir:bool,
+            is_file:bool,is_link:bool):bool {
+        if !self.any_type() {return true;}
+        if self.type_file && is_file && !is_link {
+            return true;
+        }
+        if self.type_dir && is_dir && !is_link {
+            return true;
+        }
+        if self.type_link && is_link {return true;}
+        return false;
+    }
+    public const function clone_options():FdOptions {
+        let out=FdOptions();
+        out.hidden=self.hidden;
+        out.no_ignore=self.no_ignore;
+        out.full_path=self.full_path;
+        out.fixed=self.fixed;
+        out.case_mode=self.case_mode;
+        out.type_file=self.type_file;
+        out.type_dir=self.type_dir;
+        out.type_link=self.type_link;
+        out.max_depth=self.max_depth;
+        return move out;
+    }
+}
+
+function fd_run():int {
+    let options=FdOptions();
+    let pattern="";
+    let have_pattern=false;
+    let roots=Vector<string>();
+    let only_positional=false;
+    let i:int=1;
+    while i<argc() {
+        let arg_text=arg(i);
+        i=i+1;
+        if only_positional {
+            if !have_pattern {
+                pattern=arg_text;
+                have_pattern=true;
+            }else {
+                roots.push(arg_text);
+            }
+            continue;
+        }
+        if arg_text=="--" {
+            only_positional=true;
+            continue;
+        }
+        if arg_text=="--help" {
+            fd_help();
+            return 0;
+        }
+        if arg_text=="--version" {
+            fd_out("nx-fd 0.1.0\n");
+            return 0;
+        }
+        if arg_text=="--hidden" {
+            options.hidden=true;
+            continue;
+        }
+        if arg_text=="--no-ignore" {
+            options.no_ignore=true;
+            continue;
+        }
+        if arg_text=="--full-path" {
+            options.full_path=true;
+            continue;
+        }
+        if arg_text=="--fixed-strings" {
+            options.fixed=true;
+            continue;
+        }
+        if arg_text=="--ignore-case" {
+            options.case_mode=1;
+            continue;
+        }
+        if arg_text=="--case-sensitive" {
+            options.case_mode=2;
+            continue;
+        }
+        if arg_text=="--type" || arg_text=="--max-depth" {
+            if i>=argc() {
+                return fd_usage_error(
+                    "error: flag needs a value\n");
+            }
+            let value=arg(i);
+            i=i+1;
+            if arg_text=="--type" {
+                if !options.add_type(value) {
+                    return fd_usage_error(
+                        "error: unknown --type value\n");
+                }
+            }else {
+                let depth=fd_parse_depth(value);
+                if depth<0 {
+                    return fd_usage_error(
+                        "error: bad --max-depth value\n");
+                }
+                options.max_depth=depth;
+            }
+            continue;
+        }
+        if len(arg_text)>7
+            && substr(arg_text,0,7)=="--type=" {
+            let value=substr(arg_text,7,len(arg_text));
+            if !options.add_type(value) {
+                return fd_usage_error(
+                    "error: unknown --type value\n");
+            }
+            continue;
+        }
+        if len(arg_text)>12
+            && substr(arg_text,0,12)=="--max-depth=" {
+            let value=substr(arg_text,12,len(arg_text));
+            let depth=fd_parse_depth(value);
+            if depth<0 {
+                return fd_usage_error(
+                    "error: bad --max-depth value\n");
+            }
+            options.max_depth=depth;
+            continue;
+        }
+        if len(arg_text)>1 && arg_text[0]==45
+            && arg_text[1]==45 {
+            let msg=String.from("error: unknown flag ");
+            msg.append(arg_text);
+            msg.append("\n");
+            return fd_usage_error(msg.to_string());
+        }
+        if len(arg_text)>1 && arg_text[0]==45 {
+            let bad=false;
+            let j:long long=1;
+            while j<(long long)len(arg_text) {
+                let flag=arg_text[j];
+                j=j+1;
+                if flag==72 {options.hidden=true; continue;}
+                if flag==73 {options.no_ignore=true; continue;}
+                if flag==112 {options.full_path=true; continue;}
+                if flag==70 {options.fixed=true; continue;}
+                if flag==105 {options.case_mode=1; continue;}
+                if flag==115 {options.case_mode=2; continue;}
+                if flag==104 {fd_help(); return 0;}
+                if flag==86 {
+                    fd_out("nx-fd 0.1.0\n");
+                    return 0;
+                }
+                if flag==116 || flag==100 {
+                    // -t/-d take the rest of the arg or
+                    // the next arg as their value.
+                    let value="";
+                    if j<(long long)len(arg_text) {
+                        value=substr(arg_text,(int)j,
+                            len(arg_text));
+                        j=(long long)len(arg_text);
+                    }else {
+                        if i>=argc() {
+                            return fd_usage_error(
+                                "error: flag needs a value\n");
+                        }
+                        value=arg(i);
+                        i=i+1;
+                    }
+                    if flag==116 {
+                        if !options.add_type(value) {
+                            return fd_usage_error(
+                                "error: unknown --type value\n");
+                        }
+                    }else {
+                        let depth=fd_parse_depth(value);
+                        if depth<0 {
+                            return fd_usage_error(
+                                "error: bad --max-depth value\n");
+                        }
+                        options.max_depth=depth;
+                    }
+                    continue;
+                }
+                bad=true;
+            }
+            if bad {
+                let msg=String.from(
+                    "error: unknown flag in ");
+                msg.append(arg_text);
+                msg.append("\n");
+                return fd_usage_error(msg.to_string());
+            }
+            continue;
+        }
+        if !have_pattern {
+            pattern=arg_text;
+            have_pattern=true;
+        }else {
+            roots.push(arg_text);
+        }
+    }
+    if roots.length()==0 {roots.push(".");}
+
+    let ignore_case=false;
+    if options.case_mode==1 {ignore_case=true;}
+    if options.case_mode==0 && have_pattern
+        && !fd_has_upper(pattern) {
+        ignore_case=true;
+    }
+    let fixed_needle=String.from(pattern);
+    if options.fixed && ignore_case {
+        let lowered=fixed_needle.lower();
+        fixed_needle.clear();
+        fixed_needle.append_owned(move lowered);
+    }
+
+    // Compile the regex once (unless fixed/no pattern).
+    let dummy=linear_compile_flags("",0);
+    let regex_box=some<LinearRegex>(dummy.take());
+    if have_pattern && !options.fixed {
+        let flags:long long=0;
+        if ignore_case {
+            flags=linear_flag_ignorecase();
+        }
+        let compiled=linear_compile_flags(pattern,flags);
+        if compiled.is_err() {
+            let code=compiled.unwrap_err();
+            let msg=String.from(
+                "error: invalid regex (code ");
+            msg.append_i64((long long)code);
+            msg.append("): ");
+            msg.append(pattern);
+            msg.append("\n");
+            fd_err(msg.to_string());
+            return 2;
+        }
+        regex_box.replace(compiled.take());
+    }
+    let regex=regex_box.take();
+
+    let had_error=false;
+    for r in range(0,roots.length()) {
+        let root=roots.at(r);
+        let root_is_dir:long long=0;
+        let root_is_file:long long=0;
+        unsafe {root_is_dir=nx_py_stat(root,4);}
+        unsafe {root_is_file=nx_py_stat(root,5);}
+        // Candidate lists for this root: parallel vectors
+        // of display path, match name, rel, kind flags.
+        let cand_path=Vector<String>();
+        let cand_name=Vector<string>();
+        let cand_rel=Vector<string>();
+        let cand_dir=Vector<bool>();
+        let cand_file=Vector<bool>();
+        let cand_link=Vector<bool>();
+        if root_is_file>0 {
+            cand_path.push(fd_display(root));
+            cand_name.push(fd_basename(root));
+            cand_rel.push(fd_basename(root));
+            cand_dir.push(false);
+            cand_file.push(true);
+            cand_link.push(false);
+        }else {
+            if root_is_dir<=0 {
+                let msg=String.from(
+                    "error: no such path: ");
+                msg.append(root);
+                msg.append("\n");
+                fd_err(msg.to_string());
+                had_error=true;
+                continue;
+            }
+            let walked=walk_list(root,options.max_depth,
+                false,!options.no_ignore);
+            if walked.is_err() {
+                let code=walked.unwrap_err();
+                let msg=String.from(
+                    "error: cannot walk ");
+                msg.append(root);
+                msg.append(" (errno ");
+                msg.append_i64((long long)code);
+                msg.append(")\n");
+                fd_err(msg.to_string());
+                had_error=true;
+                continue;
+            }
+            let entries=walked.take();
+            while entries.length()>0 {
+                let entry=entries.remove(0);
+                cand_path.push(fd_display(
+                    entry.path.to_string()));
+                cand_name.push(entry.name.to_string());
+                cand_rel.push(entry.rel.to_string());
+                cand_dir.push(entry.is_dir);
+                cand_file.push(entry.is_file);
+                cand_link.push(entry.is_symlink);
+            }
+        }
+        let opts=options.clone_options();
+        while cand_path.length()>0 {
+            let display=cand_path.remove(0);
+            let cand_name_text=cand_name.remove(0);
+            let cand_rel_text=cand_rel.remove(0);
+            let is_dir=cand_dir.remove(0);
+            let is_file=cand_file.remove(0);
+            let is_link=cand_link.remove(0);
+            if !opts.hidden
+                && fd_is_hidden(cand_rel_text) {
+                continue;
+            }
+            if !opts.type_ok(is_dir,is_file,is_link) {
+                continue;
+            }
+            let matched=true;
+            if have_pattern {
+                let target=String.from(cand_name_text);
+                if opts.full_path {
+                    target.clear();
+                    target.append_owned(display.clone());
+                }
+                if opts.fixed {
+                    if ignore_case {
+                        let hay=target.lower();
+                        matched=hay.contains(
+                            fixed_needle.to_string());
+                    }else {
+                        matched=target.contains(pattern);
+                    }
+                }else {
+                    matched=regex.is_match(target.clone());
+                }
+            }
+            if !matched {continue;}
+            let out=display.clone();
+            if is_dir && !is_link
+                && (out.length()==0
+                    || out.byte_at(out.length()-1)!=47) {
+                out.append("/");
+            }
+            out.append("\n");
+            fd_out(out.to_string());
+        }
+    }
+    if had_error {return 2;}
+    return 0;
+}
+
+set_exit_code(fd_run());

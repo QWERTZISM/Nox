@@ -1,0 +1,106 @@
+# `std/simd.nx`
+
+Import: `import "std/simd.nx";` (or the `std:` form where documented in STDLIB.md/NUI.md/WEB.md).
+
+Declarations: 100 top-level, 0 methods.
+
+- `struct I32x4` — `struct I32x4 { a:int; b:int; c:int; d:int; }`
+- `struct F32x4` — `struct F32x4 { a:float; b:float; c:float; d:float; }`
+- `struct I64x2` — `struct I64x2 { a:long long; b:long long; }`
+- `struct F64x2` — `struct F64x2 { a:double; b:double; }`
+- `function i32x4_splat` — `function i32x4_splat(v:int):I32x4 {return I32x4(v,v,v,v);}`
+- `function f32x4_splat` — `function f32x4_splat(v:float):F32x4 {return F32x4(v,v,v,v);}`
+- `function i64x2_splat` — `function i64x2_splat(v:long long):I64x2 {return I64x2(v,v);}`
+- `function f64x2_splat` — `function f64x2_splat(v:double):F64x2 {return F64x2(v,v);}`
+- `function i32x4_lane` — `function i32x4_lane(v:I32x4,i:long long):int {`
+- `function i32x4_with_lane` — `function i32x4_with_lane(v:I32x4,i:long long,x:int):I32x4 {`
+- `function f32x4_lane` — `function f32x4_lane(v:F32x4,i:long long):float {`
+- `function i64x2_lane` — `function i64x2_lane(v:I64x2,i:long long):long long {`
+- `function f64x2_lane` — `function f64x2_lane(v:F64x2,i:long long):double {`
+- `function i32x4_add_checked` — `function i32x4_add_checked(x:I32x4,y:I32x4):I32x4 { return I32x4(x.a+y.a,x.b+y.b,x.c+y.c,x.d+y.d); }`
+- `function i32x4_add_wrapping` — `function i32x4_add_wrapping(x:I32x4,y:I32x4):I32x4 {`
+- `function i32x4_sub_checked` — `function i32x4_sub_checked(x:I32x4,y:I32x4):I32x4 { return I32x4(x.a-y.a,x.b-y.b,x.c-y.c,x.d-y.d); }`
+- `function i32x4_sub_wrapping` — `function i32x4_sub_wrapping(x:I32x4,y:I32x4):I32x4 {`
+- `function i32x4_mul_checked` — `function i32x4_mul_checked(x:I32x4,y:I32x4):I32x4 { return I32x4(x.a*y.a,x.b*y.b,x.c*y.c,x.d*y.d); }`
+- `function i32x4_mul_wrapping` — `function i32x4_mul_wrapping(x:I32x4,y:I32x4):I32x4 {`
+- `function i32x4_neg_checked` — `function i32x4_neg_checked(x:I32x4):I32x4 { return I32x4(-x.a,-x.b,-x.c,-x.d); }`
+- `function i32x4_neg_wrapping` — `function i32x4_neg_wrapping(x:I32x4):I32x4 {`
+- `function i32x4_min` — `function i32x4_min(x:I32x4,y:I32x4):I32x4 {`
+- `function i32x4_max` — `function i32x4_max(x:I32x4,y:I32x4):I32x4 {`
+- `function i32x4_and` — `function i32x4_and(x:I32x4,y:I32x4):I32x4 { return I32x4(x.a&y.a,x.b&y.b,x.c&y.c,x.d&y.d); }`
+- `function i32x4_or` — `function i32x4_or(x:I32x4,y:I32x4):I32x4 { return I32x4(x.a|y.a,x.b|y.b,x.c|y.c,x.d|y.d); }`
+- `function i32x4_xor` — `function i32x4_xor(x:I32x4,y:I32x4):I32x4 { return I32x4(x.a^y.a,x.b^y.b,x.c^y.c,x.d^y.d); }`
+- `function i32x4_shuffle` — `function i32x4_shuffle(v:I32x4,i0:long long,i1:long long, i2:long long,i3:long long):I32x4 {`
+- `function i32x4_select` — `function i32x4_select(m0:bool,m1:bool,m2:bool,m3:bool, x:I32x4,y:I32x4):I32x4 {`
+- `function i32x4_sum_checked` — `function i32x4_sum_checked(v:I32x4):int { return v.a+v.b+v.c+v.d; }`
+- `function i32x4_sum_wrapping` — `function i32x4_sum_wrapping(v:I32x4):int {`
+- `function i32x4_dot_i64` — `function i32x4_dot_i64(x:I32x4,y:I32x4):long long {`
+- `function i32x4_to_f32x4` — `function i32x4_to_f32x4(v:I32x4):F32x4 { return F32x4((float)v.a,(float)v.b,(float)v.c,(float)v.d); }`
+- `function i32x4_to_i64x2_lo` — `function i32x4_to_i64x2_lo(v:I32x4):I64x2 { return I64x2((long long)v.a,(long long)v.b); }`
+- `function i32x4_to_i64x2_hi` — `function i32x4_to_i64x2_hi(v:I32x4):I64x2 { return I64x2((long long)v.c,(long long)v.d); }`
+- `function i64x2_add_checked` — `function i64x2_add_checked(x:I64x2,y:I64x2):I64x2 { return I64x2(x.a+y.a,x.b+y.b); }`
+- `function i64x2_add_wrapping` — `function i64x2_add_wrapping(x:I64x2,y:I64x2):I64x2 {`
+- `function i64x2_sub_checked` — `function i64x2_sub_checked(x:I64x2,y:I64x2):I64x2 { return I64x2(x.a-y.a,x.b-y.b); }`
+- `function i64x2_sub_wrapping` — `function i64x2_sub_wrapping(x:I64x2,y:I64x2):I64x2 {`
+- `function i64x2_mul_checked` — `function i64x2_mul_checked(x:I64x2,y:I64x2):I64x2 { return I64x2(x.a*y.a,x.b*y.b); }`
+- `function i64x2_mul_wrapping` — `function i64x2_mul_wrapping(x:I64x2,y:I64x2):I64x2 {`
+- `function i64x2_neg_checked` — `function i64x2_neg_checked(x:I64x2):I64x2 { return I64x2(-x.a,-x.b); }`
+- `function i64x2_neg_wrapping` — `function i64x2_neg_wrapping(x:I64x2):I64x2 { return I64x2(wrapping_neg(x.a),wrapping_neg(x.b)); }`
+- `function i64x2_min` — `function i64x2_min(x:I64x2,y:I64x2):I64x2 {`
+- `function i64x2_max` — `function i64x2_max(x:I64x2,y:I64x2):I64x2 {`
+- `function i64x2_sum_checked` — `function i64x2_sum_checked(v:I64x2):long long {return v.a+v.b;}`
+- `function i64x2_sum_wrapping` — `function i64x2_sum_wrapping(v:I64x2):long long { return wrapping_add(v.a,v.b); }`
+- `function i64x2_to_f64x2` — `function i64x2_to_f64x2(v:I64x2):F64x2 { return F64x2((double)v.a,(double)v.b); }`
+- `function f32x4_add` — `function f32x4_add(x:F32x4,y:F32x4):F32x4 { return F32x4(x.a+y.a,x.b+y.b,x.c+y.c,x.d+y.d); }`
+- `function f32x4_sub` — `function f32x4_sub(x:F32x4,y:F32x4):F32x4 { return F32x4(x.a-y.a,x.b-y.b,x.c-y.c,x.d-y.d); }`
+- `function f32x4_mul` — `function f32x4_mul(x:F32x4,y:F32x4):F32x4 { return F32x4(x.a*y.a,x.b*y.b,x.c*y.c,x.d*y.d); }`
+- `function f32x4_div` — `function f32x4_div(x:F32x4,y:F32x4):F32x4 { return F32x4(x.a/y.a,x.b/y.b,x.c/y.c,x.d/y.d); }`
+- `function f32x4_neg` — `function f32x4_neg(x:F32x4):F32x4 { return F32x4(-x.a,-x.b,-x.c,-x.d); }`
+- `function simdi_min_f32` — `function simdi_min_f32(a:float,b:float):float {`
+- `function simdi_max_f32` — `function simdi_max_f32(a:float,b:float):float {`
+- `function f32x4_min` — `function f32x4_min(x:F32x4,y:F32x4):F32x4 {`
+- `function f32x4_max` — `function f32x4_max(x:F32x4,y:F32x4):F32x4 {`
+- `function f32x4_fma_scalar` — `function f32x4_fma_scalar(x:F32x4,y:F32x4,z:F32x4):F32x4 {`
+- `function f32x4_sum` — `function f32x4_sum(v:F32x4):float { return ((v.a+v.b)+v.c)+v.d; }`
+- `function f32x4_dot` — `function f32x4_dot(x:F32x4,y:F32x4):float { return ((x.a*y.a+x.b*y.b)+x.c*y.c)+x.d*y.d; }`
+- `function f32x4_shuffle` — `function f32x4_shuffle(v:F32x4,i0:long long,i1:long long, i2:long long,i3:long long):F32x4 {`
+- `function f32x4_to_i32x4_checked` — `function f32x4_to_i32x4_checked(v:F32x4):I32x4 { return I32x4((int)v.a,(int)v.b,(int)v.c,(int)v.d); }`
+- `function f32x4_to_f64x2_lo` — `function f32x4_to_f64x2_lo(v:F32x4):F64x2 { return F64x2((double)v.a,(double)v.b); }`
+- `function f32x4_to_f64x2_hi` — `function f32x4_to_f64x2_hi(v:F32x4):F64x2 { return F64x2((double)v.c,(double)v.d); }`
+- `function f64x2_add` — `function f64x2_add(x:F64x2,y:F64x2):F64x2 { return F64x2(x.a+y.a,x.b+y.b); }`
+- `function f64x2_sub` — `function f64x2_sub(x:F64x2,y:F64x2):F64x2 { return F64x2(x.a-y.a,x.b-y.b); }`
+- `function f64x2_mul` — `function f64x2_mul(x:F64x2,y:F64x2):F64x2 { return F64x2(x.a*y.a,x.b*y.b); }`
+- `function f64x2_div` — `function f64x2_div(x:F64x2,y:F64x2):F64x2 { return F64x2(x.a/y.a,x.b/y.b); }`
+- `function f64x2_neg` — `function f64x2_neg(x:F64x2):F64x2 {return F64x2(-x.a,-x.b);}`
+- `function simdi_min_f64` — `function simdi_min_f64(a:double,b:double):double {`
+- `function simdi_max_f64` — `function simdi_max_f64(a:double,b:double):double {`
+- `function f64x2_min` — `function f64x2_min(x:F64x2,y:F64x2):F64x2 {`
+- `function f64x2_max` — `function f64x2_max(x:F64x2,y:F64x2):F64x2 {`
+- `function f64x2_fma_scalar` — `function f64x2_fma_scalar(x:F64x2,y:F64x2,z:F64x2):F64x2 { return F64x2(x.a*y.a+z.a,x.b*y.b+z.b); }`
+- `function f64x2_sum` — `function f64x2_sum(v:F64x2):double {return v.a+v.b;}`
+- `function f64x2_dot` — `function f64x2_dot(x:F64x2,y:F64x2):double { return x.a*y.a+x.b*y.b; }`
+- `function f64x2_shuffle` — `function f64x2_shuffle(v:F64x2,i0:long long,i1:long long):F64x2 {`
+- `function f64x2_to_f32x4_pair` — `function f64x2_to_f32x4_pair(v:F64x2,w:F64x2):F32x4 {`
+- `function f64x2_to_i64x2_checked` — `function f64x2_to_i64x2_checked(v:F64x2):I64x2 { return I64x2((long long)v.a,(long long)v.b); }`
+- `function i32x4_mask_eq` — `function i32x4_mask_eq(x:I32x4,y:I32x4):int {`
+- `function i32x4_mask_lt` — `function i32x4_mask_lt(x:I32x4,y:I32x4):int {`
+- `function i32x4_mask_gt` — `function i32x4_mask_gt(x:I32x4,y:I32x4):int {`
+- `function f32x4_mask_eq` — `function f32x4_mask_eq(x:F32x4,y:F32x4):int {`
+- `function f32x4_mask_lt` — `function f32x4_mask_lt(x:F32x4,y:F32x4):int {`
+- `function mask4_check` — `function mask4_check(mask:int):void {`
+- `function i32x4_select_mask` — `function i32x4_select_mask(mask:int,x:I32x4,y:I32x4):I32x4 {`
+- `function f32x4_select` — `function f32x4_select(m0:bool,m1:bool,m2:bool,m3:bool, x:F32x4,y:F32x4):F32x4 {`
+- `function f32x4_select_mask` — `function f32x4_select_mask(mask:int,x:F32x4,y:F32x4):F32x4 {`
+- `function mask4_any` — `function mask4_any(mask:int):bool {`
+- `function mask4_all` — `function mask4_all(mask:int):bool {`
+- `function mask4_count` — `function mask4_count(mask:int):int {`
+- `function i32x4_shuffle2` — `function i32x4_shuffle2(x:I32x4,y:I32x4,i0:long long, i1:long long,i2:long long,i3:long long):I32x4 {`
+- `function f32x4_shuffle2` — `function f32x4_shuffle2(x:F32x4,y:F32x4,i0:long long, i1:long long,i2:long long,i3:long long):F32x4 {`
+- `function i32x4_reverse` — `function i32x4_reverse(v:I32x4):I32x4 {`
+- `function f32x4_reverse` — `function f32x4_reverse(v:F32x4):F32x4 {`
+- `struct U8x16` — `struct U8x16 {`
+- `function u8x16_splat` — `function u8x16_splat(v:unsigned char):U8x16 {`
+- `function u8x16_lane` — `function u8x16_lane(v:U8x16,i:long long):unsigned char {`
+- `function u8x16_eq_mask` — `function u8x16_eq_mask(v:U8x16,byte:unsigned char):int {`
+- `function u8x16_find_byte` — `function u8x16_find_byte(v:U8x16,byte:unsigned char):long long {`
+- `function u8x16_add_wrapping` — `function u8x16_add_wrapping(x:U8x16,y:U8x16):U8x16 {`

@@ -1,0 +1,1107 @@
+// SPDX-License-Identifier: MIT
+import "outcome.nx";
+import "vector.nx";
+
+// BTreeMap<K,V> / BTreeSet<K>: ordered map and set backed by
+// a real B-tree (Blood btree row, item 13; clean-room Nox
+// design, Blood not executed). Minimum degree t=6: every
+// non-root node holds 5..11 keys, all leaves sit at the same
+// depth, and height is O(log_6 n), so get/insert/remove/
+// rank/select/range_count are O(log n) node visits with at
+// most 11 key comparisons per node. Subtree entry counts
+// are maintained per node, which is what makes rank(key),
+// select(i) and range_count(lo,hi) logarithmic instead of
+// scans. keys()/range_keys() snapshot in ascending order in
+// O(n) key copies (range prunes subtrees outside [lo,hi));
+// cursors iterate such a snapshot, so later mutation does
+// not update a cursor and keys removed after cursor
+// creation are simply absent when looked up again.
+//
+// Representation: the compiler rejects self-referential
+// generic records, so nodes live in a flat arena (parallel
+// count/leaf/subtree-count vectors plus fixed-stride key and
+// child slot vectors, freed nodes recycled through a free
+// list). Node key slots hold entry indices, not key/value
+// pairs: entries live in dense parallel key/value vectors
+// with a back-pointer to their node slot. Splits, merges
+// and borrows therefore move only long long indices, never
+// values, so V may be move-only: insert transfers ownership
+// in, take/pop/split_off/merge transfer it out, erase/
+// clear/destruction destroy each value exactly once, and
+// get/get_or copy out (copyable V only: calling them on a
+// move-only map is rejected by the frontend copy-out
+// guard, like HashMap.get; remove() is the discard
+// spelling with the same guard, erase()/take() are the
+// move-only-safe forms). get/get_or are non-const, unlike
+// HashMap.get: Nox has no borrowed element access and the
+// guard exempts only built-in containers' bodies, so a
+// copy-out swaps the boxed entry out, copies, and restores
+// its exact dense position in O(1). Entry removal
+// swap-fills the dense hole and
+// repairs the moved entry's node slot through its
+// back-pointer, O(1).
+//
+// Keys must be copyable with a total order under `<`:
+// integer, char, double, legacy string (lexicographic) and
+// record keys defining operator< and operator!= work (the
+// != is what the NaN self-check uses). bool has no `<` and is
+// rejected by the compiler; owned String is move-only with
+// no borrowed element access in Vector, so String keys are
+// not supported -- use string keys here or StringMap for
+// owned-text hashing. NaN double keys have no total order
+// and trap on entry to any key-taking operation instead of
+// silently corrupting the ordering. -0.0 and 0.0 compare
+// equal and are the same key. split_off/merge are built on
+// remove+insert, O(k log n) for k moved entries, labelled
+// as such rather than a logarithmic tree splice; no
+// persistence or structural sharing. Not thread-safe; share
+// via std/sync.nx.
+function btree_max_keys():long long {return 11;}
+function btree_min_keys():long long {return 5;}
+
+// Internal boxed value. peek() copies the payload out
+// through Option.get_or_insert (take, reinsert, copy);
+// it is only sound for copyable V and is called solely
+// from BTreeMap.get/get_or, whose call sites the frontend
+// copy-out guard rejects for move-only V (the phantom
+// field in BTreeMap keeps that guard's field-position
+// heuristic aligned: field 1 is Vector<V>).
+class BTreeValue<V> {
+    private let boxed:Option<V>;
+    public constructor(value:V) {
+        self.boxed=some<V>(move value);
+    }
+    public function peek():V {
+        let value=self.boxed.take();
+        return self.boxed.get_or_insert(move value);
+    }
+    public function take_value():V {return self.boxed.take();}
+}
+
+class BTreePair<K,V> {
+    public let key:K;
+    public let value:Option<V>;
+    public constructor(key:K,value:V) {
+        self.key=key;
+        self.value=some<V>(move value);
+    }
+}
+
+// Ascending snapshot cursor; see header for semantics.
+class BTreeKeyCursor<K> {
+    private let keys:Vector<K>;
+    private let position:long long;
+    public constructor(keys:Vector<K>) {
+        self.keys=move keys;
+        self.position=0;
+    }
+    public const function has_next():bool {
+        return self.position<self.keys.length();
+    }
+    public const function remaining():long long {
+        return self.keys.length()-self.position;
+    }
+    public function next():Option<K> {
+        if !self.has_next() {return none<K>();}
+        let key=self.keys.at(self.position);
+        self.position=self.position+1;
+        return some<K>(key);
+    }
+}
+
+class BTreeMap<K,V> {
+    // Dense entries.
+    private let ekeys:Vector<K>;
+    // Always empty; see BTreeValue comment (guard layout).
+    private let phantom:Vector<V>;
+    private let evals:Vector<BTreeValue<V>>;
+    private let enode:Vector<long long>;
+    private let eslot:Vector<long long>;
+    // Node arena; key stride 12 and child stride 13 leave
+    // room for the transient 12-key overflow node that
+    // insert splits on the way back up.
+    private let ncount:Vector<long long>;
+    private let nleaf:Vector<bool>;
+    private let nsub:Vector<long long>;
+    private let kslot:Vector<long long>;
+    private let cslot:Vector<long long>;
+    private let free_nodes:Vector<long long>;
+    private let root:long long;
+    // Single-operation scratch (no callbacks, no reentrancy):
+    // insert/remove report the displaced value through here.
+    private let scratch_old:Option<V>;
+    private let scratch_found:bool;
+    private let split_entry:long long;
+    private let split_node:long long;
+
+    public constructor() {
+        self.ekeys=Vector<K>();
+        self.phantom=Vector<V>();
+        self.evals=Vector<BTreeValue<V>>();
+        self.enode=Vector<long long>();
+        self.eslot=Vector<long long>();
+        self.ncount=Vector<long long>();
+        self.nleaf=Vector<bool>();
+        self.nsub=Vector<long long>();
+        self.kslot=Vector<long long>();
+        self.cslot=Vector<long long>();
+        self.free_nodes=Vector<long long>();
+        self.root=-1;
+        self.scratch_old=none<V>();
+        self.scratch_found=false;
+        self.split_entry=-1;
+        self.split_node=-1;
+    }
+
+    public const function length():long long {
+        return self.ekeys.length();
+    }
+    public const function is_empty():bool {
+        return self.ekeys.is_empty();
+    }
+    public const function node_count():long long {
+        return self.ncount.length()-self.free_nodes.length();
+    }
+    public const function height():long long {
+        let node=self.root;
+        let depth:long long=0;
+        while node>=0 {
+            depth=depth+1;
+            if self.nleaf.at(node) {return depth;}
+            node=self.child(node,0);
+        }
+        return depth;
+    }
+
+    private const function check_key(key:K):void {
+        if key!=key {panic("BTreeMap key has no total order (NaN)");}
+    }
+    private const function cmp_key(a:K,b:K):long long {
+        if a<b {return -1;}
+        if b<a {return 1;}
+        return 0;
+    }
+    private const function child(node:long long,i:long long)
+            :long long {
+        return self.cslot.at(node*13+i);
+    }
+    private function set_child(node:long long,i:long long,
+            value:long long):void {
+        self.cslot.set(node*13+i,value);
+    }
+    private const function entry_at(node:long long,i:long long)
+            :long long {
+        return self.kslot.at(node*12+i);
+    }
+    private const function key_at_node(node:long long,
+            i:long long):K {
+        return self.ekeys.at(self.entry_at(node,i));
+    }
+    private function place_entry(entry:long long,node:long long,
+            slot:long long):void {
+        self.kslot.set(node*12+slot,entry);
+        self.enode.set(entry,node);
+        self.eslot.set(entry,slot);
+    }
+    private function recount(node:long long):void {
+        let total=self.ncount.at(node);
+        if !self.nleaf.at(node) {
+            for i in range(0,self.ncount.at(node)+1) {
+                total=total+self.nsub.at(self.child(node,i));
+            }
+        }
+        self.nsub.set(node,total);
+    }
+    private function new_node(leaf:bool):long long {
+        if !self.free_nodes.is_empty() {
+            let node=self.free_nodes.pop();
+            self.ncount.set(node,0);
+            self.nleaf.set(node,leaf);
+            self.nsub.set(node,0);
+            return node;
+        }
+        let node=self.ncount.length();
+        self.ncount.push(0);
+        self.nleaf.push(leaf);
+        self.nsub.push(0);
+        for i in range(0,12) {self.kslot.push(-1);}
+        for i in range(0,13) {self.cslot.push(-1);}
+        return node;
+    }
+    private function free_node(node:long long):void {
+        self.ncount.set(node,0);
+        self.nsub.set(node,0);
+        self.free_nodes.push(node);
+    }
+    // First slot whose key is >= `key` (lower bound).
+    private const function lower_bound(node:long long,key:K)
+            :long long {
+        let lo:long long=0;
+        let hi=self.ncount.at(node);
+        while lo<hi {
+            let mid=lo+(hi-lo)/2;
+            if self.key_at_node(node,mid)<key {lo=mid+1;}
+            else {hi=mid;}
+        }
+        return lo;
+    }
+    private const function find_entry(key:K):long long {
+        let node=self.root;
+        while node>=0 {
+            let pos=self.lower_bound(node,key);
+            if pos<self.ncount.at(node) &&
+                    self.cmp_key(self.key_at_node(node,pos),
+                        key)==0 {
+                return self.entry_at(node,pos);
+            }
+            if self.nleaf.at(node) {return -1;}
+            node=self.child(node,pos);
+        }
+        return -1;
+    }
+    private function entry_new(key:K,value:V,node:long long,
+            slot:long long):long long {
+        let entry=self.ekeys.length();
+        self.ekeys.push(key);
+        self.evals.push(BTreeValue<V>(move value));
+        self.enode.push(node);
+        self.eslot.push(slot);
+        self.kslot.set(node*12+slot,entry);
+        return entry;
+    }
+    // Destroy dense entry `entry`, returning its value; the
+    // entry swapped into the hole gets its node slot repaired
+    // through its back-pointer.
+    private function entry_destroy(entry:long long):V {
+        let boxed=self.evals.swap_remove(entry);
+        let value=boxed.take_value();
+        self.ekeys.swap_remove(entry);
+        self.enode.swap_remove(entry);
+        self.eslot.swap_remove(entry);
+        if entry<self.ekeys.length() {
+            self.kslot.set(self.enode.at(entry)*12+
+                self.eslot.at(entry),entry);
+        }
+        return move value;
+    }
+    // Swap a new value into an existing entry, returning the
+    // old one, O(1) for move-only V (entry relocates to the
+    // dense tail, node slot and swapped entry repaired).
+    private function entry_replace_value(entry:long long,
+            value:V):V {
+        let old_boxed=self.evals.swap_remove(entry);
+        let old=old_boxed.take_value();
+        self.evals.push(BTreeValue<V>(move value));
+        let key=self.ekeys.swap_remove(entry);
+        self.ekeys.push(key);
+        let node=self.enode.swap_remove(entry);
+        self.enode.push(node);
+        let slot=self.eslot.swap_remove(entry);
+        self.eslot.push(slot);
+        let last=self.ekeys.length()-1;
+        self.kslot.set(node*12+slot,last);
+        if entry<last {
+            self.kslot.set(self.enode.at(entry)*12+
+                self.eslot.at(entry),entry);
+        }
+        return move old;
+    }
+
+    public const function contains_key(key:K):bool {
+        self.check_key(key);
+        return self.find_entry(key)>=0;
+    }
+    // Copy an entry's value out, restoring its exact dense
+    // position (see header). Copyable V only; only called
+    // from the guarded copy-out methods below.
+    private function peek_entry(entry:long long):V {
+        let boxed=self.evals.swap_remove(entry);
+        let copy=boxed.peek();
+        self.evals.push(move boxed);
+        if entry!=self.evals.length()-1 {
+            let moved=self.evals.swap_remove(entry);
+            self.evals.push(move moved);
+        }
+        return move copy;
+    }
+    // Copy-out access (copyable V only, non-const).
+    public function get(key:K):Option<V> {
+        self.check_key(key);
+        let entry=self.find_entry(key);
+        if entry<0 {return none<V>();}
+        return some<V>(self.peek_entry(entry));
+    }
+    public function get_or(key:K,fallback:V):V {
+        self.check_key(key);
+        let entry=self.find_entry(key);
+        if entry<0 {return move fallback;}
+        let copy=self.peek_entry(entry);
+        // fallback destroyed by scope exit, exactly once.
+        return move copy;
+    }
+    public const function first_key():Option<K> {
+        if self.root<0 {return none<K>();}
+        let node=self.root;
+        while !self.nleaf.at(node) {node=self.child(node,0);}
+        return some<K>(self.key_at_node(node,0));
+    }
+    public const function last_key():Option<K> {
+        if self.root<0 {return none<K>();}
+        let node=self.root;
+        while !self.nleaf.at(node) {
+            node=self.child(node,self.ncount.at(node));
+        }
+        return some<K>(self.key_at_node(node,
+            self.ncount.at(node)-1));
+    }
+    // Number of keys strictly below `key`, O(log n).
+    public const function rank(key:K):long long {
+        self.check_key(key);
+        let node=self.root;
+        let acc:long long=0;
+        while node>=0 {
+            let pos=self.lower_bound(node,key);
+            let leaf=self.nleaf.at(node);
+            if !leaf {
+                for i in range(0,pos) {
+                    acc=acc+self.nsub.at(self.child(node,i));
+                }
+            }
+            acc=acc+pos;
+            if pos<self.ncount.at(node) &&
+                    self.cmp_key(self.key_at_node(node,pos),
+                        key)==0 {
+                if !leaf {
+                    acc=acc+self.nsub.at(self.child(node,pos));
+                }
+                return acc;
+            }
+            if leaf {return acc;}
+            node=self.child(node,pos);
+        }
+        return acc;
+    }
+    // The i-th smallest key (0-based), O(log n).
+    public const function select(i:long long):Option<K> {
+        if i<0 || i>=self.length() {return none<K>();}
+        let node=self.root;
+        let index=i;
+        while true {
+            let count=self.ncount.at(node);
+            let leaf=self.nleaf.at(node);
+            let descended=false;
+            for slot in range(0,count) {
+                if !leaf {
+                    let sub=self.nsub.at(self.child(node,slot));
+                    if index<sub {
+                        node=self.child(node,slot);
+                        descended=true;
+                        break;
+                    }
+                    index=index-sub;
+                }
+                if index==0 {
+                    return some<K>(self.key_at_node(node,slot));
+                }
+                index=index-1;
+            }
+            if descended {continue;}
+            // Only the last child remains.
+            node=self.child(node,count);
+        }
+        return none<K>();
+    }
+    // Keys in [lo,hi), O(log n) via rank difference.
+    public const function range_count(lo:K,hi:K):long long {
+        self.check_key(lo);
+        self.check_key(hi);
+        if !(lo<hi) {return 0;}
+        return self.rank(hi)-self.rank(lo);
+    }
+
+    private const function collect_keys(node:long long,
+            has_lo:bool,lo:K,has_hi:bool,hi:K):Vector<K> {
+        let out=Vector<K>();
+        if node<0 {return move out;}
+        let count=self.ncount.at(node);
+        let leaf=self.nleaf.at(node);
+        for slot in range(0,count) {
+            let key=self.key_at_node(node,slot);
+            if !leaf {
+                // Child subtree keys are all < key; skip it
+                // when key<=lo (all below range). The hi side
+                // is pruned by the previous entry check below
+                // via slot>0 keys, and by recursion bounds.
+                if !(has_lo && !(lo<key)) {
+                    let sub=self.collect_keys(
+                        self.child(node,slot),
+                        has_lo,lo,has_hi,hi);
+                    out.extend(move sub);
+                }
+            }
+            if has_lo && key<lo {continue;}
+            if has_hi && !(key<hi) {continue;}
+            out.push(key);
+        }
+        if !leaf {
+            let last_key=self.key_at_node(node,count-1);
+            if !(has_hi && !(last_key<hi)) {
+                let sub=self.collect_keys(self.child(node,count),
+                    has_lo,lo,has_hi,hi);
+                out.extend(move sub);
+            }
+        }
+        return move out;
+    }
+    // Ascending snapshot of all keys, O(n) key copies.
+    public const function keys():Vector<K> {
+        if self.root<0 {return Vector<K>();}
+        let dummy=self.first_key();
+        let key=dummy.unwrap();
+        return self.collect_keys(self.root,false,key,false,key);
+    }
+    // Ascending snapshot of keys in [lo,hi).
+    public const function range_keys(lo:K,hi:K):Vector<K> {
+        self.check_key(lo);
+        self.check_key(hi);
+        if self.root<0 || !(lo<hi) {return Vector<K>();}
+        return self.collect_keys(self.root,true,lo,true,hi);
+    }
+    public const function cursor():BTreeKeyCursor<K> {
+        return BTreeKeyCursor<K>(self.keys());
+    }
+    public const function range_cursor(lo:K,hi:K)
+            :BTreeKeyCursor<K> {
+        return BTreeKeyCursor<K>(self.range_keys(lo,hi));
+    }
+
+    // Split a 12-key overflow node: left keeps 6 keys, the
+    // median entry and new right node (5 keys) are reported
+    // through split_entry/split_node for the parent to place.
+    private function split_overflow(node:long long):void {
+        let right=self.new_node(self.nleaf.at(node));
+        for slot in range(0,5) {
+            self.place_entry(self.entry_at(node,7+slot),
+                right,slot);
+        }
+        if !self.nleaf.at(node) {
+            for slot in range(0,6) {
+                self.set_child(right,slot,
+                    self.child(node,7+slot));
+            }
+        }
+        self.ncount.set(right,5);
+        self.ncount.set(node,6);
+        self.split_entry=self.entry_at(node,6);
+        self.enode.set(self.split_entry,-1);
+        self.eslot.set(self.split_entry,-1);
+        self.split_node=right;
+        self.recount(node);
+        self.recount(right);
+    }
+    private function insert_rec(node:long long,key:K,
+            value:V):void {
+        let count=self.ncount.at(node);
+        let pos=self.lower_bound(node,key);
+        if pos<count && self.cmp_key(
+                self.key_at_node(node,pos),key)==0 {
+            let old=self.entry_replace_value(
+                self.entry_at(node,pos),move value);
+            self.scratch_old.replace(move old);
+            self.scratch_found=true;
+            self.split_entry=-1;
+            self.split_node=-1;
+            self.recount(node);
+            return;
+        }
+        if self.nleaf.at(node) {
+            let slot=count;
+            while slot>pos {
+                self.place_entry(self.entry_at(node,slot-1),
+                    node,slot);
+                slot=slot-1;
+            }
+            self.entry_new(key,move value,node,pos);
+            self.ncount.set(node,count+1);
+            self.scratch_found=false;
+            if count+1>btree_max_keys() {
+                self.split_overflow(node);
+            }else {
+                self.split_entry=-1;
+                self.split_node=-1;
+                self.recount(node);
+            }
+            return;
+        }
+        self.insert_rec(self.child(node,pos),key,move value);
+        if self.split_entry<0 {
+            self.recount(node);
+            return;
+        }
+        let median=self.split_entry;
+        let right=self.split_node;
+        let slot=count;
+        while slot>pos {
+            self.place_entry(self.entry_at(node,slot-1),
+                node,slot);
+            slot=slot-1;
+        }
+        let cslot=count+1;
+        while cslot>pos+1 {
+            self.set_child(node,cslot,self.child(node,cslot-1));
+            cslot=cslot-1;
+        }
+        self.place_entry(median,node,pos);
+        self.set_child(node,pos+1,right);
+        self.ncount.set(node,count+1);
+        if count+1>btree_max_keys() {
+            self.split_overflow(node);
+        }else {
+            self.split_entry=-1;
+            self.split_node=-1;
+            self.recount(node);
+        }
+    }
+    // Insert or replace; returns the displaced value, or
+    // none for a fresh key. The returned Option owns the old
+    // value exactly once (move-only V included).
+    public function insert(key:K,value:V):Option<V> {
+        self.check_key(key);
+        self.scratch_found=false;
+        self.scratch_old.clear();
+        if self.root<0 {
+            self.root=self.new_node(true);
+            self.entry_new(key,move value,self.root,0);
+            self.ncount.set(self.root,1);
+            self.recount(self.root);
+            return none<V>();
+        }
+        self.insert_rec(self.root,key,move value);
+        if self.split_entry>=0 {
+            let new_root=self.new_node(false);
+            self.place_entry(self.split_entry,new_root,0);
+            self.set_child(new_root,0,self.root);
+            self.set_child(new_root,1,self.split_node);
+            self.ncount.set(new_root,1);
+            self.root=new_root;
+            self.split_entry=-1;
+            self.split_node=-1;
+            self.recount(new_root);
+        }
+        if self.scratch_found {
+            let old=self.scratch_old.take();
+            return some<V>(move old);
+        }
+        return none<V>();
+    }
+    // HashMap-style put: true for a fresh key, false for a
+    // replacement (displaced value destroyed exactly once).
+    public function put(key:K,value:V):bool {
+        let old=self.insert(key,move value);
+        if old.is_none() {return true;}
+        let discarded=old.take();
+        // discarded destroyed by scope exit, exactly once.
+        return false;
+    }
+
+    private function borrow_from_left(node:long long,
+            idx:long long):void {
+        let left=self.child(node,idx-1);
+        let cur=self.child(node,idx);
+        let cur_count=self.ncount.at(cur);
+        let left_count=self.ncount.at(left);
+        let slot=cur_count;
+        while slot>0 {
+            self.place_entry(self.entry_at(cur,slot-1),cur,slot);
+            slot=slot-1;
+        }
+        if !self.nleaf.at(cur) {
+            let cslot=cur_count+1;
+            while cslot>0 {
+                self.set_child(cur,cslot,
+                    self.child(cur,cslot-1));
+                cslot=cslot-1;
+            }
+            self.set_child(cur,0,self.child(left,left_count));
+        }
+        self.place_entry(self.entry_at(node,idx-1),cur,0);
+        self.place_entry(self.entry_at(left,left_count-1),
+            node,idx-1);
+        self.ncount.set(left,left_count-1);
+        self.ncount.set(cur,cur_count+1);
+        self.recount(left);
+        self.recount(cur);
+        self.recount(node);
+    }
+    private function borrow_from_right(node:long long,
+            idx:long long):void {
+        let right=self.child(node,idx+1);
+        let cur=self.child(node,idx);
+        let cur_count=self.ncount.at(cur);
+        let right_count=self.ncount.at(right);
+        self.place_entry(self.entry_at(node,idx),cur,cur_count);
+        if !self.nleaf.at(cur) {
+            self.set_child(cur,cur_count+1,self.child(right,0));
+        }
+        self.place_entry(self.entry_at(right,0),node,idx);
+        for slot in range(1,right_count) {
+            self.place_entry(self.entry_at(right,slot),
+                right,slot-1);
+        }
+        if !self.nleaf.at(right) {
+            for slot in range(1,right_count+1) {
+                self.set_child(right,slot-1,
+                    self.child(right,slot));
+            }
+        }
+        self.ncount.set(right,right_count-1);
+        self.ncount.set(cur,cur_count+1);
+        self.recount(right);
+        self.recount(cur);
+        self.recount(node);
+    }
+    // Merge child idx, separator idx and child idx+1 into
+    // child idx; the parent loses one key (may underflow,
+    // fixed by its own parent or root shrink).
+    private function merge_children(node:long long,
+            idx:long long):void {
+        let left=self.child(node,idx);
+        let right=self.child(node,idx+1);
+        let left_count=self.ncount.at(left);
+        let right_count=self.ncount.at(right);
+        self.place_entry(self.entry_at(node,idx),left,
+            left_count);
+        for slot in range(0,right_count) {
+            self.place_entry(self.entry_at(right,slot),left,
+                left_count+1+slot);
+        }
+        if !self.nleaf.at(left) {
+            for slot in range(0,right_count+1) {
+                self.set_child(left,left_count+1+slot,
+                    self.child(right,slot));
+            }
+        }
+        self.ncount.set(left,left_count+1+right_count);
+        let count=self.ncount.at(node);
+        for slot in range(idx+1,count) {
+            self.place_entry(self.entry_at(node,slot),
+                node,slot-1);
+        }
+        for slot in range(idx+2,count+1) {
+            self.set_child(node,slot-1,self.child(node,slot));
+        }
+        self.ncount.set(node,count-1);
+        self.free_node(right);
+        self.recount(left);
+        self.recount(node);
+    }
+    // Restore child idx to at least btree_min_keys() keys
+    // after a deletion in its subtree, by borrowing from a
+    // sibling or merging through the separator.
+    private function fix_child(node:long long,idx:long long)
+            :void {
+        let cur=self.child(node,idx);
+        if self.ncount.at(cur)>=btree_min_keys() {return;}
+        let count=self.ncount.at(node);
+        if idx>0 && self.ncount.at(self.child(node,idx-1))>
+                btree_min_keys() {
+            self.borrow_from_left(node,idx);
+            return;
+        }
+        if idx<count && self.ncount.at(self.child(node,idx+1))>
+                btree_min_keys() {
+            self.borrow_from_right(node,idx);
+            return;
+        }
+        if idx>0 {self.merge_children(node,idx-1);}
+        else {self.merge_children(node,0);}
+    }
+    private function remove_rec(node:long long,key:K):void {
+        let count=self.ncount.at(node);
+        let pos=self.lower_bound(node,key);
+        let found_here=pos<count && self.cmp_key(
+            self.key_at_node(node,pos),key)==0;
+        if found_here && self.nleaf.at(node) {
+            let entry=self.entry_at(node,pos);
+            for slot in range(pos+1,count) {
+                self.place_entry(self.entry_at(node,slot),
+                    node,slot-1);
+            }
+            self.ncount.set(node,count-1);
+            let old=self.entry_destroy(entry);
+            self.scratch_old.replace(move old);
+            self.scratch_found=true;
+            self.recount(node);
+            return;
+        }
+        if self.nleaf.at(node) {
+            self.scratch_found=false;
+            return;
+        }
+        if found_here {
+            // Swap the entry with its predecessor entry (the
+            // maximum of the left subtree, always in a leaf),
+            // then delete the key from that subtree; the
+            // recursion destroys the swapped entry and reports
+            // its value, and underflow is fixed on the way up.
+            let entry=self.entry_at(node,pos);
+            let pred_node=self.child(node,pos);
+            while !self.nleaf.at(pred_node) {
+                pred_node=self.child(pred_node,
+                    self.ncount.at(pred_node));
+            }
+            let pred_slot=self.ncount.at(pred_node)-1;
+            let pred=self.entry_at(pred_node,pred_slot);
+            self.place_entry(pred,node,pos);
+            self.place_entry(entry,pred_node,pred_slot);
+            self.remove_rec(self.child(node,pos),key);
+            self.fix_child(node,pos);
+            self.recount(node);
+            return;
+        }
+        self.remove_rec(self.child(node,pos),key);
+        if self.scratch_found {self.fix_child(node,pos);}
+        self.recount(node);
+    }
+    // Remove and return the value, or none when absent.
+    // Transfer-out, so move-only V is supported.
+    public function take(key:K):Option<V> {
+        self.check_key(key);
+        self.scratch_found=false;
+        self.scratch_old.clear();
+        if self.root<0 {return none<V>();}
+        self.remove_rec(self.root,key);
+        if self.ncount.at(self.root)==0 {
+            let old_root=self.root;
+            if self.nleaf.at(old_root) {self.root=-1;}
+            else {self.root=self.child(old_root,0);}
+            self.free_node(old_root);
+        }
+        if self.scratch_found {
+            let old=self.scratch_old.take();
+            return some<V>(move old);
+        }
+        return none<V>();
+    }
+    // Discard-style removal; true when a key was removed
+    // (value destroyed exactly once, move-only V included).
+    public function erase(key:K):bool {
+        let old=self.take(key);
+        if old.is_none() {return false;}
+        let discarded=old.take();
+        // discarded destroyed by scope exit, exactly once.
+        return true;
+    }
+    // HashMap-shaped spelling of erase. The frontend
+    // copy-out guard rejects remove() calls on move-only
+    // maps (like HashMap.remove); use erase()/take() there.
+    public function remove(key:K):bool {
+        return self.erase(key);
+    }
+    public function pop_first():Option<BTreePair<K,V>> {
+        let first=self.first_key();
+        if first.is_none() {return none<BTreePair<K,V>>();}
+        let key=first.unwrap();
+        let value=self.take(key);
+        let taken=value.take();
+        return some<BTreePair<K,V>>(
+            BTreePair<K,V>(key,move taken));
+    }
+    public function pop_last():Option<BTreePair<K,V>> {
+        let last=self.last_key();
+        if last.is_none() {return none<BTreePair<K,V>>();}
+        let key=last.unwrap();
+        let value=self.take(key);
+        let taken=value.take();
+        return some<BTreePair<K,V>>(
+            BTreePair<K,V>(key,move taken));
+    }
+
+    // Move every entry with key>=`key` into a new map;
+    // self keeps keys<`key`. O(k log n) for k moved entries
+    // via remove+insert (labelled, not a tree splice).
+    public function split_off(key:K):BTreeMap<K,V> {
+        self.check_key(key);
+        let out=BTreeMap<K,V>();
+        if self.root<0 {return move out;}
+        let moved=self.collect_keys(self.root,true,key,false,key);
+        for i in range(0,moved.length()) {
+            let entry_key=moved.at(i);
+            let value=self.take(entry_key);
+            let taken=value.take();
+            let displaced=out.insert(entry_key,move taken);
+            if displaced.is_some() {
+                let discarded=displaced.take();
+                // discarded destroyed by scope exit, exactly once.
+            }
+        }
+        return move out;
+    }
+    // Move every entry of `other` into self; on duplicate
+    // keys the incoming value wins and the displaced value
+    // is destroyed. Returns the number of replaced keys.
+    // O(m log n) for m incoming entries.
+    public function merge(other:BTreeMap<K,V>):long long {
+        let incoming=other.keys();
+        let replaced:long long=0;
+        for i in range(0,incoming.length()) {
+            let key=incoming.at(i);
+            let value=other.take(key);
+            let taken=value.take();
+            let displaced=self.insert(key,move taken);
+            if displaced.is_some() {
+                replaced=replaced+1;
+                let discarded=displaced.take();
+                // discarded destroyed by scope exit, exactly once.
+            }
+        }
+        return replaced;
+    }
+    // Append a map whose keys are all greater than self's
+    // (either side may be empty). On overlap/order violation
+    // nothing is merged and `other` is returned in Err, so
+    // no entries are lost; the Result is must-use. Returns
+    // the number of appended entries on success.
+    public function append_checked(other:BTreeMap<K,V>)
+            :Result<long long,BTreeMap<K,V>> {
+        if other.is_empty() {
+            return Result<long long,BTreeMap<K,V>>.ok(0);
+        }
+        if !self.is_empty() {
+            let last=self.last_key();
+            let first=other.first_key();
+            if !(last.unwrap()<first.unwrap()) {
+                return Result<long long,BTreeMap<K,V>>.err(
+                    move other);
+            }
+        }
+        let appended=other.length();
+        let replaced=self.merge(move other);
+        // Order check above guarantees no duplicates.
+        if replaced!=0 {panic("BTreeMap append invariant");}
+        return Result<long long,BTreeMap<K,V>>.ok(appended);
+    }
+
+    // Destroy every value and reset to the empty tree;
+    // arena capacity is released with the vectors.
+    public function clear():void {
+        self.evals.clear();
+        self.phantom.clear();
+        self.ekeys.clear();
+        self.enode.clear();
+        self.eslot.clear();
+        self.ncount.clear();
+        self.nleaf.clear();
+        self.nsub.clear();
+        self.kslot.clear();
+        self.cslot.clear();
+        self.free_nodes.clear();
+        self.root=-1;
+        self.scratch_old.clear();
+        self.scratch_found=false;
+    }
+
+    private const function validate_rec(node:long long,
+            has_lo:bool,lo:K,has_hi:bool,hi:K,is_root:bool)
+            :long long {
+        let count=self.ncount.at(node);
+        if is_root {
+            if count<1 || count>btree_max_keys() {return -1;}
+        }else {
+            if count<btree_min_keys() ||
+                    count>btree_max_keys() {return -1;}
+        }
+        for slot in range(0,count) {
+            let key=self.key_at_node(node,slot);
+            if has_lo && !(lo<key) {return -1;}
+            if has_hi && !(key<hi) {return -1;}
+            if slot>0 && !(self.key_at_node(node,slot-1)<key) {
+                return -1;
+            }
+            let entry=self.entry_at(node,slot);
+            if entry<0 || entry>=self.ekeys.length() {
+                return -1;
+            }
+            if self.enode.at(entry)!=node ||
+                    self.eslot.at(entry)!=slot {return -1;}
+        }
+        if self.nleaf.at(node) {
+            if self.nsub.at(node)!=count {return -1;}
+            return 1;
+        }
+        let child_height:long long=-1;
+        let total=count;
+        for slot in range(0,count+1) {
+            let child_node=self.child(node,slot);
+            if child_node<0 ||
+                    child_node>=self.ncount.length() {
+                return -1;
+            }
+            let child_lo=lo;
+            let child_has_lo=has_lo;
+            if slot>0 {
+                child_lo=self.key_at_node(node,slot-1);
+                child_has_lo=true;
+            }
+            let child_hi=hi;
+            let child_has_hi=has_hi;
+            if slot<count {
+                child_hi=self.key_at_node(node,slot);
+                child_has_hi=true;
+            }
+            let height=self.validate_rec(child_node,
+                child_has_lo,child_lo,child_has_hi,child_hi,
+                false);
+            if height<0 {return -1;}
+            if child_height<0 {child_height=height;}
+            else {
+                if height!=child_height {return -1;}
+            }
+            total=total+self.nsub.at(child_node);
+        }
+        if self.nsub.at(node)!=total {return -1;}
+        return child_height+1;
+    }
+    // O(n) structural self-check for tests/debug: occupancy,
+    // ordering and bounds, uniform leaf depth, subtree
+    // counts, entry back-pointers, root/entry totals.
+    // Returns false instead of trapping on any violation.
+    public const function validate():bool {
+        if self.root<0 {return self.ekeys.is_empty();}
+        if self.ekeys.is_empty() {return false;}
+        let dummy=self.first_key();
+        let key=dummy.unwrap();
+        let height=self.validate_rec(self.root,false,key,
+            false,key,true);
+        if height<0 {return false;}
+        if self.nsub.at(self.root)!=self.ekeys.length() {
+            return false;
+        }
+        return height==self.height();
+    }
+}
+
+class BTreeSet<K> {
+    private let map:BTreeMap<K,long long>;
+    public constructor() {self.map=BTreeMap<K,long long>();}
+    public const function length():long long {
+        return self.map.length();
+    }
+    public const function is_empty():bool {
+        return self.map.is_empty();
+    }
+    public const function height():long long {
+        return self.map.height();
+    }
+    // True when the key was newly inserted.
+    public function insert(key:K):bool {
+        let old=self.map.insert(key,1);
+        return old.is_none();
+    }
+    public const function contains(key:K):bool {
+        return self.map.contains_key(key);
+    }
+    public function remove(key:K):bool {
+        return self.map.erase(key);
+    }
+    public function clear():void {self.map.clear();}
+    public const function first():Option<K> {
+        return self.map.first_key();
+    }
+    public const function last():Option<K> {
+        return self.map.last_key();
+    }
+    public function pop_first():Option<K> {
+        let pair=self.map.pop_first();
+        if pair.is_none() {return none<K>();}
+        let taken=pair.take();
+        return some<K>(taken.key);
+    }
+    public function pop_last():Option<K> {
+        let pair=self.map.pop_last();
+        if pair.is_none() {return none<K>();}
+        let taken=pair.take();
+        return some<K>(taken.key);
+    }
+    public const function keys():Vector<K> {
+        return self.map.keys();
+    }
+    public const function range_keys(lo:K,hi:K):Vector<K> {
+        return self.map.range_keys(lo,hi);
+    }
+    public const function cursor():BTreeKeyCursor<K> {
+        return self.map.cursor();
+    }
+    public const function range_cursor(lo:K,hi:K)
+            :BTreeKeyCursor<K> {
+        return self.map.range_cursor(lo,hi);
+    }
+    public const function rank(key:K):long long {
+        return self.map.rank(key);
+    }
+    public const function select(i:long long):Option<K> {
+        return self.map.select(i);
+    }
+    public const function range_count(lo:K,hi:K):long long {
+        return self.map.range_count(lo,hi);
+    }
+    // Move keys>=`key` into a new set; self keeps the rest.
+    public function split_off(key:K):BTreeSet<K> {
+        let out=BTreeSet<K>();
+        let moved=self.map.split_off(key);
+        let keys=moved.keys();
+        for i in range(0,keys.length()) {
+            let added=out.insert(keys.at(i));
+            if !added {panic("BTreeSet split invariant");}
+        }
+        return move out;
+    }
+    // Union: move every key of `other` into self; returns
+    // the number of newly added keys. Consumes `other`.
+    public function union_with(other:BTreeSet<K>):long long {
+        let keys=other.keys();
+        let added:long long=0;
+        for i in range(0,keys.length()) {
+            if self.insert(keys.at(i)) {added=added+1;}
+        }
+        return added;
+    }
+    // Intersection: drop self keys absent from `other`;
+    // returns the number removed. Consumes `other`.
+    public function intersect_with(other:BTreeSet<K>)
+            :long long {
+        let keys=self.map.keys();
+        let removed:long long=0;
+        for i in range(0,keys.length()) {
+            if !other.contains(keys.at(i)) {
+                if self.remove(keys.at(i)) {
+                    removed=removed+1;
+                }
+            }
+        }
+        return removed;
+    }
+    // Difference: drop self keys present in `other`;
+    // returns the number removed. Consumes `other`.
+    public function difference_with(other:BTreeSet<K>)
+            :long long {
+        let keys=other.keys();
+        let removed:long long=0;
+        for i in range(0,keys.length()) {
+            if self.remove(keys.at(i)) {removed=removed+1;}
+        }
+        return removed;
+    }
+    // True when every key of self is in `other`.
+    // Consumes `other` (no borrowed map parameters in Nox).
+    public const function is_subset(other:BTreeSet<K>):bool {
+        let keys=self.map.keys();
+        for i in range(0,keys.length()) {
+            if !other.contains(keys.at(i)) {return false;}
+        }
+        return true;
+    }
+    public const function validate():bool {
+        return self.map.validate();
+    }
+}

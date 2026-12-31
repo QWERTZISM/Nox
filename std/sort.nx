@@ -1,0 +1,915 @@
+// SPDX-License-Identifier: MIT
+import "outcome.nx";
+import "slice.nx";
+import "vector.nx";
+
+// Sorting and searching contract (item 13 tranche
+// B, sort row; clean-room Nox design, Blood not
+// executed or copied).
+//
+// Shape: parameters are owned (the Nox collection
+// idiom), so every function here consumes its
+// vector/slice and returns the rearranged value;
+// reassign or bind the result, clone first to keep
+// the input. There is no borrowed in-place sort of
+// a caller's vector, because a Vector<T> parameter
+// cannot alias the caller's binding. Element type
+// T must be copyable (elements are copied during
+// swaps/merges, like BinaryHeap) and, for the
+// natural-order functions, comparable with </>:
+// integers, string byte order, double, or a record
+// defining ordered comparison operators. Sorting
+// move-only elements is a compile error, not a
+// shallow copy; sort an index/key vector instead
+// (sort_by_key over a copyable key is the shape).
+//
+// Stability: sort_stable, sort_stable_desc,
+// sort_by, sort_by_key, merge_sorted,
+// merge_sorted_by and partition are stable --
+// elements that compare equal keep their input
+// relative order (merge takes from the left run on
+// equality). sort_unstable, sort_unstable_desc,
+// sort_unstable_by and nth_element make no
+// stability promise: equal elements may be
+// reordered. Stable sorts are bottom-up merge
+// sort, O(n log n) time and O(n) auxiliary space.
+// Unstable sorts are introsort (median-of-three
+// quicksort, insertion sort at 16 elements or
+// fewer, heapsort once the recursion depth budget
+// of 2*floor(log2(n)) is spent), O(n log n) worst
+// case and O(log n) stack. nth_element is
+// quickselect with the same partition, expected
+// O(n), O(n^2) worst case on adversarial pivots.
+//
+// Comparator contract for sort_by /
+// sort_unstable_by / is_sorted_by /
+// binary_search_by / lower_bound_by /
+// upper_bound_by / merge_sorted_by /
+// nth_element_by: cmp(a,b) returns a long long
+// whose sign is the order (negative: a before b,
+// zero: equivalent, positive: a after b; only the
+// sign is read, the value is never negated, so
+// returning -1/0/1 is the recommended shape). The
+// comparator must define a strict weak ordering:
+// cmp(a,a) is zero, sign(cmp(a,b)) is
+// -sign(cmp(b,a)), and both "before" and
+// "equivalent" are transitive. The closure type is
+// an explicit type argument (no generic closure
+// type exists): sort_by<long long,MyCmp>(v,cmp).
+// Passing the closure consumes it. If the contract
+// is violated the result order is unspecified, but
+// every function still terminates, returns a
+// permutation of its input, and cannot trap or
+// read out of bounds from the violation alone:
+// all loop bounds are index-based, never
+// comparator-based.
+//
+// Double NaN: natural double order is not total,
+// because every comparison with NaN is false, so
+// NaN violates the strict-weak-ordering contract
+// above. Sorting doubles that contain NaN with
+// the natural-order functions yields an
+// unspecified order (still a permutation, no
+// trap); is_sorted can report true for a sequence
+// whose only disorder involves NaN (it checks
+// !(next<prev) per adjacent pair, which NaN makes
+// vacuously true); binary_search/lower_bound/
+// upper_bound with NaN elements or a NaN needle
+// return an unspecified in-range index. Use
+// sort_double_nan_last for a total order (all
+// non-NaN values ascending, -0.0 equivalent to
+// 0.0, every NaN after +infinity, NaNs equivalent
+// to each other and stable among themselves), or
+// supply an equivalent total comparator to
+// sort_by (NaN is detectable as x!=x).
+//
+// Search precondition: binary_search,
+// lower_bound, upper_bound, equal_range and the
+// _by and slice_ forms require the input sorted
+// ascending in the same order the search uses.
+// On unsorted input the returned index is
+// unspecified but always in [0,length] (or an err
+// insertion point in that range); nothing traps.
+// binary_search returns ok(first index equal to
+// the needle) -- deterministically the first, via
+// lower_bound -- or err(insertion point), the
+// index where the needle would be inserted to
+// keep the sequence sorted. lower_bound is the
+// first index whose element is not before the
+// needle, upper_bound the first index whose
+// element is after it, equal_range both as an
+// IndexRange [lo,hi).
+//
+// Errors: nth_element/nth_element_by/kth_smallest
+// return must-use Result<_,int>, err 1 when the
+// index is outside 0..length-1 (including any
+// index into an empty vector). No other function
+// here fails.
+//
+// Labelled remainder: no parallel sort, no
+// radix/counting integer specialization, no
+// unstable sort_by_key (sort_unstable_by with an
+// element comparator covers it), no stored
+// comparator that survives a call, no sorting of
+// a borrowed BorrowedView range in place (snapshot
+// it with slice_from_view, sort the Slice), and
+// no bit-level total order for doubles beyond
+// sort_double_nan_last.
+
+struct IndexRange {
+    lo:long long;
+    hi:long long;
+    const function length():long long {
+        return self.hi-self.lo;
+    }
+    const function is_empty():bool {
+        return self.hi<=self.lo;
+    }
+}
+
+class Partitioned<T> {
+    public let matched:Vector<T>;
+    public let rest:Vector<T>;
+    public constructor(matched:Vector<T>,
+            rest:Vector<T>) {
+        self.matched=move matched;
+        self.rest=move rest;
+    }
+}
+
+// Internal workhorse for the natural-order
+// algorithms: a class so helper methods can mutate
+// the items field (a Vector<T> parameter would be
+// consumed by every helper call). Not part of the
+// public contract; use the free functions below.
+class SortWork<T> {
+    public let items:Vector<T>;
+    public constructor(items:Vector<T>) {
+        self.items=move items;
+    }
+    public function swap_at(i:long long,j:long long)
+            :void {
+        if i==j {return;}
+        let tmp=self.items.at(i);
+        self.items.set(i,self.items.at(j));
+        self.items.set(j,move tmp);
+    }
+    private const function before(a:T,b:T,
+            descending:bool):bool {
+        if descending {return a>b;}
+        return a<b;
+    }
+    public function insertion_range(lo:long long,
+            hi:long long,descending:bool):void {
+        for i in range(lo+1,hi) {
+            let value=self.items.at(i);
+            let j=i;
+            while j>lo && self.before(value,
+                    self.items.at(j-1),descending) {
+                self.items.set(j,self.items.at(j-1));
+                j=j-1;
+            }
+            self.items.set(j,move value);
+        }
+    }
+    // Heapsort of [lo,hi): max-heap with respect to
+    // the sort order, extracted to the end.
+    public function heap_range(lo:long long,
+            hi:long long,descending:bool):void {
+        let n=hi-lo;
+        let start=n/2-1;
+        while start>=0 {
+            self.sift_down(lo,start,n,descending);
+            start=start-1;
+        }
+        let stop=n-1;
+        while stop>0 {
+            self.swap_at(lo,lo+stop);
+            self.sift_down(lo,0,stop,descending);
+            stop=stop-1;
+        }
+    }
+    private function sift_down(lo:long long,
+            root:long long,count:long long,
+            descending:bool):void {
+        let pos=root;
+        while true {
+            let child=2*pos+1;
+            if child>=count {break;}
+            if child+1<count && self.before(
+                    self.items.at(lo+child),
+                    self.items.at(lo+child+1),
+                    descending) {
+                child=child+1;
+            }
+            if !self.before(self.items.at(lo+pos),
+                    self.items.at(lo+child),
+                    descending) {
+                break;
+            }
+            self.swap_at(lo+pos,lo+child);
+            pos=child;
+        }
+    }
+    // Lomuto partition of [lo,hi) around the
+    // median-of-three pivot; returns the pivot's
+    // final index p, with [lo,p) before the pivot
+    // and (p,hi) not before it.
+    public function partition_range(lo:long long,
+            hi:long long,descending:bool):long long {
+        let mid=lo+(hi-lo)/2;
+        // Order lo/mid/hi-1 so mid holds the median.
+        if self.before(self.items.at(mid),
+                self.items.at(lo),descending) {
+            self.swap_at(lo,mid);
+        }
+        if self.before(self.items.at(hi-1),
+                self.items.at(mid),descending) {
+            self.swap_at(mid,hi-1);
+        }
+        if self.before(self.items.at(mid),
+                self.items.at(lo),descending) {
+            self.swap_at(lo,mid);
+        }
+        self.swap_at(mid,hi-1);
+        let pivot=self.items.at(hi-1);
+        let store=lo;
+        for j in range(lo,hi-1) {
+            if self.before(self.items.at(j),pivot,
+                    descending) {
+                self.swap_at(store,j);
+                store=store+1;
+            }
+        }
+        self.swap_at(store,hi-1);
+        return store;
+    }
+    public function introsort_range(lo:long long,
+            hi:long long,depth:long long,
+            descending:bool):void {
+        let low=lo;
+        let high=hi;
+        let budget=depth;
+        while high-low>16 {
+            if budget<=0 {
+                self.heap_range(low,high,descending);
+                return;
+            }
+            budget=budget-1;
+            let p=self.partition_range(low,high,
+                descending);
+            // Recurse on the smaller side, loop on
+            // the larger: stack stays O(log n).
+            if p-low<high-(p+1) {
+                self.introsort_range(low,p,budget,
+                    descending);
+                low=p+1;
+            }else {
+                self.introsort_range(p+1,high,budget,
+                    descending);
+                high=p;
+            }
+        }
+        self.insertion_range(low,high,descending);
+    }
+    // Bottom-up merge sort; stable (left run wins
+    // ties). O(n) auxiliary space.
+    public function merge_sort(descending:bool):void {
+        let n=self.items.length();
+        if n<2 {return;}
+        let src=self.items.clone();
+        let dst=self.items.clone();
+        let width:long long=1;
+        while width<n {
+            let base:long long=0;
+            while base<n {
+                let mid=base+width;
+                if mid>n {mid=n;}
+                let hi=base+2*width;
+                if hi>n {hi=n;}
+                let left=base;
+                let right=mid;
+                let out_at=base;
+                while left<mid && right<hi {
+                    if self.before(src.at(right),
+                            src.at(left),descending) {
+                        dst.set(out_at,src.at(right));
+                        right=right+1;
+                    }else {
+                        dst.set(out_at,src.at(left));
+                        left=left+1;
+                    }
+                    out_at=out_at+1;
+                }
+                while left<mid {
+                    dst.set(out_at,src.at(left));
+                    left=left+1;
+                    out_at=out_at+1;
+                }
+                while right<hi {
+                    dst.set(out_at,src.at(right));
+                    right=right+1;
+                    out_at=out_at+1;
+                }
+                base=base+2*width;
+            }
+            src.clear();
+            src.extend(dst.clone());
+            width=width*2;
+        }
+        self.items.clear();
+        self.items.extend(move src);
+    }
+    // Quickselect: rearrange so items[k] is the
+    // element sorted order would put there, with
+    // [0,k) not after it and (k,n) not before it.
+    public function select(k:long long,
+            descending:bool):void {
+        let lo:long long=0;
+        let hi=self.items.length();
+        while hi-lo>16 {
+            let p=self.partition_range(lo,hi,
+                descending);
+            if k==p {return;}
+            if k<p {hi=p;}else {lo=p+1;}
+        }
+        self.insertion_range(lo,hi,descending);
+    }
+    // Transfer items out, leaving the work empty.
+    public function take_items():Vector<T> {
+        let out=Vector<T>();
+        out.reserve(self.items.length());
+        self.items.reverse();
+        while self.items.length()>0 {
+            let item=self.items.pop();
+            out.push(move item);
+        }
+        return move out;
+    }
+}
+
+// Comparator twin of SortWork; cmp is consumed by
+// construction and called with copies of elements.
+class SortByWork<T,F> {
+    public let items:Vector<T>;
+    private let cmp:F;
+    public constructor(items:Vector<T>,cmp:F) {
+        self.items=move items;
+        self.cmp=move cmp;
+    }
+    public function swap_at(i:long long,j:long long)
+            :void {
+        if i==j {return;}
+        let tmp=self.items.at(i);
+        self.items.set(i,self.items.at(j));
+        self.items.set(j,move tmp);
+    }
+    private function before(a:T,b:T):bool {
+        return self.cmp(a,b)<0;
+    }
+    public function insertion_range(lo:long long,
+            hi:long long):void {
+        for i in range(lo+1,hi) {
+            let value=self.items.at(i);
+            let j=i;
+            while j>lo && self.before(value,
+                    self.items.at(j-1)) {
+                self.items.set(j,self.items.at(j-1));
+                j=j-1;
+            }
+            self.items.set(j,move value);
+        }
+    }
+    public function heap_range(lo:long long,
+            hi:long long):void {
+        let n=hi-lo;
+        let start=n/2-1;
+        while start>=0 {
+            self.sift_down(lo,start,n);
+            start=start-1;
+        }
+        let stop=n-1;
+        while stop>0 {
+            self.swap_at(lo,lo+stop);
+            self.sift_down(lo,0,stop);
+            stop=stop-1;
+        }
+    }
+    private function sift_down(lo:long long,
+            root:long long,count:long long):void {
+        let pos=root;
+        while true {
+            let child=2*pos+1;
+            if child>=count {break;}
+            if child+1<count && self.before(
+                    self.items.at(lo+child),
+                    self.items.at(lo+child+1)) {
+                child=child+1;
+            }
+            if !self.before(self.items.at(lo+pos),
+                    self.items.at(lo+child)) {
+                break;
+            }
+            self.swap_at(lo+pos,lo+child);
+            pos=child;
+        }
+    }
+    public function partition_range(lo:long long,
+            hi:long long):long long {
+        let mid=lo+(hi-lo)/2;
+        if self.before(self.items.at(mid),
+                self.items.at(lo)) {
+            self.swap_at(lo,mid);
+        }
+        if self.before(self.items.at(hi-1),
+                self.items.at(mid)) {
+            self.swap_at(mid,hi-1);
+        }
+        if self.before(self.items.at(mid),
+                self.items.at(lo)) {
+            self.swap_at(lo,mid);
+        }
+        self.swap_at(mid,hi-1);
+        let pivot=self.items.at(hi-1);
+        let store=lo;
+        for j in range(lo,hi-1) {
+            if self.before(self.items.at(j),pivot) {
+                self.swap_at(store,j);
+                store=store+1;
+            }
+        }
+        self.swap_at(store,hi-1);
+        return store;
+    }
+    public function introsort_range(lo:long long,
+            hi:long long,depth:long long):void {
+        let low=lo;
+        let high=hi;
+        let budget=depth;
+        while high-low>16 {
+            if budget<=0 {
+                self.heap_range(low,high);
+                return;
+            }
+            budget=budget-1;
+            let p=self.partition_range(low,high);
+            if p-low<high-(p+1) {
+                self.introsort_range(low,p,budget);
+                low=p+1;
+            }else {
+                self.introsort_range(p+1,high,budget);
+                high=p;
+            }
+        }
+        self.insertion_range(low,high);
+    }
+    public function merge_sort():void {
+        let n=self.items.length();
+        if n<2 {return;}
+        let src=self.items.clone();
+        let dst=self.items.clone();
+        let width:long long=1;
+        while width<n {
+            let base:long long=0;
+            while base<n {
+                let mid=base+width;
+                if mid>n {mid=n;}
+                let hi=base+2*width;
+                if hi>n {hi=n;}
+                let left=base;
+                let right=mid;
+                let out_at=base;
+                while left<mid && right<hi {
+                    if self.before(src.at(right),
+                            src.at(left)) {
+                        dst.set(out_at,src.at(right));
+                        right=right+1;
+                    }else {
+                        dst.set(out_at,src.at(left));
+                        left=left+1;
+                    }
+                    out_at=out_at+1;
+                }
+                while left<mid {
+                    dst.set(out_at,src.at(left));
+                    left=left+1;
+                    out_at=out_at+1;
+                }
+                while right<hi {
+                    dst.set(out_at,src.at(right));
+                    right=right+1;
+                    out_at=out_at+1;
+                }
+                base=base+2*width;
+            }
+            src.clear();
+            src.extend(dst.clone());
+            width=width*2;
+        }
+        self.items.clear();
+        self.items.extend(move src);
+    }
+    public function select(k:long long):void {
+        let lo:long long=0;
+        let hi=self.items.length();
+        while hi-lo>16 {
+            let p=self.partition_range(lo,hi);
+            if k==p {return;}
+            if k<p {hi=p;}else {lo=p+1;}
+        }
+        self.insertion_range(lo,hi);
+    }
+    // Transfer items out, leaving the work empty.
+    public function take_items():Vector<T> {
+        let out=Vector<T>();
+        out.reserve(self.items.length());
+        self.items.reverse();
+        while self.items.length()>0 {
+            let item=self.items.pop();
+            out.push(move item);
+        }
+        return move out;
+    }
+}
+
+function sort_depth_budget(n:long long):long long {
+    let depth:long long=0;
+    let m=n;
+    while m>1 {
+        m=m/2;
+        depth=depth+1;
+    }
+    return 2*depth;
+}
+
+// ---- stable / unstable, natural order ----
+function sort_stable<T>(items:Vector<T>):Vector<T> {
+    let work=SortWork<T>(move items);
+    work.merge_sort(false);
+    return work.take_items();
+}
+function sort_stable_desc<T>(items:Vector<T>)
+        :Vector<T> {
+    let work=SortWork<T>(move items);
+    work.merge_sort(true);
+    return work.take_items();
+}
+function sort_unstable<T>(items:Vector<T>):Vector<T> {
+    let n=items.length();
+    let work=SortWork<T>(move items);
+    work.introsort_range(0,n,sort_depth_budget(n),
+        false);
+    return work.take_items();
+}
+function sort_unstable_desc<T>(items:Vector<T>)
+        :Vector<T> {
+    let n=items.length();
+    let work=SortWork<T>(move items);
+    work.introsort_range(0,n,sort_depth_budget(n),
+        true);
+    return work.take_items();
+}
+// ---- comparator sorts (stable sort_by) ----
+function sort_by<T,F>(items:Vector<T>,cmp:F)
+        :Vector<T> {
+    let work=SortByWork<T,F>(move items,move cmp);
+    work.merge_sort();
+    return work.take_items();
+}
+function sort_unstable_by<T,F>(items:Vector<T>,cmp:F)
+        :Vector<T> {
+    let n=items.length();
+    let work=SortByWork<T,F>(move items,move cmp);
+    work.introsort_range(0,n,sort_depth_budget(n));
+    return work.take_items();
+}
+// Stable sort by a key computed exactly once per
+// element (decorate-sort-undecorate over indices);
+// keys must be copyable and comparable with <.
+function sort_by_key<T,K,F>(items:Vector<T>,key:F)
+        :Vector<T> {
+    let n=items.length();
+    let keys=Vector<K>();
+    keys.reserve(n);
+    for i in range(0,n) {
+        keys.push(key(items.at(i)));
+    }
+    let order=Vector<long long>();
+    order.reserve(n);
+    for i in range(0,n) {order.push(i);}
+    if n>=2 {
+        let src=order.clone();
+        let dst=order.clone();
+        let width:long long=1;
+        while width<n {
+            let base:long long=0;
+            while base<n {
+                let mid=base+width;
+                if mid>n {mid=n;}
+                let hi=base+2*width;
+                if hi>n {hi=n;}
+                let left=base;
+                let right=mid;
+                let out_at=base;
+                while left<mid && right<hi {
+                    if keys.at(src.at(right))<
+                            keys.at(src.at(left)) {
+                        dst.set(out_at,src.at(right));
+                        right=right+1;
+                    }else {
+                        dst.set(out_at,src.at(left));
+                        left=left+1;
+                    }
+                    out_at=out_at+1;
+                }
+                while left<mid {
+                    dst.set(out_at,src.at(left));
+                    left=left+1;
+                    out_at=out_at+1;
+                }
+                while right<hi {
+                    dst.set(out_at,src.at(right));
+                    right=right+1;
+                    out_at=out_at+1;
+                }
+                base=base+2*width;
+            }
+            src.clear();
+            src.extend(dst.clone());
+            width=width*2;
+        }
+        order.clear();
+        order.extend(move src);
+    }
+    let out=Vector<T>();
+    out.reserve(n);
+    for i in range(0,n) {
+        out.push(items.at(order.at(i)));
+    }
+    return move out;
+}
+// Total order for doubles: ascending, NaN last.
+closure DoubleOrderCmp(a:double,b:double):long long;
+function sort_double_nan_last(items:Vector<double>)
+        :Vector<double> {
+    let cmp:DoubleOrderCmp=closure (a:double,
+            b:double):long long {
+        let a_nan=a!=a;
+        let b_nan=b!=b;
+        if a_nan && b_nan {return 0;}
+        if a_nan {return 1;}
+        if b_nan {return -1;}
+        if a<b {return -1;}
+        if a>b {return 1;}
+        return 0;
+    };
+    return sort_by<double,DoubleOrderCmp>(
+        move items,cmp);
+}
+// ---- predicates and simple transforms ----
+function is_sorted<T>(items:Vector<T>):bool {
+    for i in range(1,items.length()) {
+        if items.at(i)<items.at(i-1) {return false;}
+    }
+    return true;
+}
+function is_sorted_desc<T>(items:Vector<T>):bool {
+    for i in range(1,items.length()) {
+        if items.at(i)>items.at(i-1) {return false;}
+    }
+    return true;
+}
+function is_sorted_by<T,F>(items:Vector<T>,cmp:F)
+        :bool {
+    for i in range(1,items.length()) {
+        if cmp(items.at(i),items.at(i-1))<0 {
+            return false;
+        }
+    }
+    return true;
+}
+function vector_reverse<T>(items:Vector<T>):Vector<T> {
+    items.reverse();
+    return move items;
+}
+// Remove consecutive duplicates (the dedup a
+// sorted vector wants; unsorted input only loses
+// adjacent repeats). Stable, first of each run
+// kept.
+function dedup<T>(items:Vector<T>):Vector<T> {
+    let out=Vector<T>();
+    for i in range(0,items.length()) {
+        if i==0 || items.at(i)!=items.at(i-1) {
+            out.push(items.at(i));
+        }
+    }
+    return move out;
+}
+// Stable merge of two ascending-sorted vectors.
+function merge_sorted<T>(left:Vector<T>,right:Vector<T>)
+        :Vector<T> {
+    let out=Vector<T>();
+    out.reserve(left.length()+right.length());
+    let i:long long=0;
+    let j:long long=0;
+    while i<left.length() && j<right.length() {
+        if right.at(j)<left.at(i) {
+            out.push(right.at(j));
+            j=j+1;
+        }else {
+            out.push(left.at(i));
+            i=i+1;
+        }
+    }
+    while i<left.length() {
+        out.push(left.at(i));
+        i=i+1;
+    }
+    while j<right.length() {
+        out.push(right.at(j));
+        j=j+1;
+    }
+    return move out;
+}
+function merge_sorted_by<T,F>(left:Vector<T>,
+        right:Vector<T>,cmp:F):Vector<T> {
+    let out=Vector<T>();
+    out.reserve(left.length()+right.length());
+    let i:long long=0;
+    let j:long long=0;
+    while i<left.length() && j<right.length() {
+        if cmp(right.at(j),left.at(i))<0 {
+            out.push(right.at(j));
+            j=j+1;
+        }else {
+            out.push(left.at(i));
+            i=i+1;
+        }
+    }
+    while i<left.length() {
+        out.push(left.at(i));
+        i=i+1;
+    }
+    while j<right.length() {
+        out.push(right.at(j));
+        j=j+1;
+    }
+    return move out;
+}
+// Stable partition: pred is called exactly once
+// per element, in order; both sides keep input
+// relative order.
+function partition<T,F>(items:Vector<T>,pred:F)
+        :Partitioned<T> {
+    let matched=Vector<T>();
+    let rest=Vector<T>();
+    for i in range(0,items.length()) {
+        let value=items.at(i);
+        if pred(value) {
+            matched.push(move value);
+        }else {
+            rest.push(move value);
+        }
+    }
+    return Partitioned<T>(move matched,move rest);
+}
+// ---- selection ----
+function nth_element<T>(items:Vector<T>,n:long long)
+        :Result<Vector<T>,int> {
+    if n<0 || n>=items.length() {
+        return Result<Vector<T>,int>.err(1);
+    }
+    let work=SortWork<T>(move items);
+    work.select(n,false);
+    return Result<Vector<T>,int>.ok(
+        work.take_items());
+}
+function nth_element_by<T,F>(items:Vector<T>,
+        n:long long,cmp:F):Result<Vector<T>,int> {
+    if n<0 || n>=items.length() {
+        return Result<Vector<T>,int>.err(1);
+    }
+    let work=SortByWork<T,F>(move items,move cmp);
+    work.select(n);
+    return Result<Vector<T>,int>.ok(
+        work.take_items());
+}
+// The k-th smallest element, 0-based; err 1 when
+// k is outside 0..length-1.
+function kth_smallest<T>(items:Vector<T>,k:long long)
+        :Result<T,int> {
+    if k<0 || k>=items.length() {
+        return Result<T,int>.err(1);
+    }
+    let work=SortWork<T>(move items);
+    work.select(k,false);
+    return Result<T,int>.ok(work.items.at(k));
+}
+// ---- binary search (sorted ascending input) ----
+function lower_bound<T>(items:Vector<T>,value:T)
+        :long long {
+    let lo:long long=0;
+    let hi=items.length();
+    while lo<hi {
+        let mid=lo+(hi-lo)/2;
+        if items.at(mid)<value {
+            lo=mid+1;
+        }else {
+            hi=mid;
+        }
+    }
+    return lo;
+}
+function upper_bound<T>(items:Vector<T>,value:T)
+        :long long {
+    let lo:long long=0;
+    let hi=items.length();
+    while lo<hi {
+        let mid=lo+(hi-lo)/2;
+        if value<items.at(mid) {
+            hi=mid;
+        }else {
+            lo=mid+1;
+        }
+    }
+    return lo;
+}
+function equal_range<T>(items:Vector<T>,value:T)
+        :IndexRange {
+    let lo=lower_bound<T>(items.clone(),value);
+    let hi=upper_bound<T>(move items,value);
+    return IndexRange(lo,hi);
+}
+function binary_search<T>(items:Vector<T>,value:T)
+        :Result<long long,long long> {
+    let at=lower_bound<T>(items.clone(),value);
+    if at<items.length() && items.at(at)==value {
+        return Result<long long,long long>.ok(at);
+    }
+    return Result<long long,long long>.err(at);
+}
+function lower_bound_by<T,F>(items:Vector<T>,value:T,
+        cmp:F):long long {
+    let lo:long long=0;
+    let hi=items.length();
+    while lo<hi {
+        let mid=lo+(hi-lo)/2;
+        if cmp(items.at(mid),value)<0 {
+            lo=mid+1;
+        }else {
+            hi=mid;
+        }
+    }
+    return lo;
+}
+function upper_bound_by<T,F>(items:Vector<T>,value:T,
+        cmp:F):long long {
+    let lo:long long=0;
+    let hi=items.length();
+    while lo<hi {
+        let mid=lo+(hi-lo)/2;
+        if cmp(value,items.at(mid))<0 {
+            hi=mid;
+        }else {
+            lo=mid+1;
+        }
+    }
+    return lo;
+}
+function binary_search_by<T,F>(items:Vector<T>,
+        value:T,cmp:F):Result<long long,long long> {
+    // cmp is consumed by the lower_bound_by call;
+    // equality is then tested with ==, so _by
+    // search needs an equality-comparable T (the
+    // comparator alone cannot be reused here).
+    let at=lower_bound_by<T,F>(items.clone(),value,
+        move cmp);
+    if at<items.length() && items.at(at)==value {
+        return Result<long long,long long>.ok(at);
+    }
+    return Result<long long,long long>.err(at);
+}
+// ---- Slice forms (snapshot in, value out) ----
+function slice_sort_stable<T>(items:Slice<T>):Slice<T> {
+    return Slice<T>(sort_stable<T>(items.to_vector()));
+}
+function slice_sort_unstable<T>(items:Slice<T>)
+        :Slice<T> {
+    return Slice<T>(
+        sort_unstable<T>(items.to_vector()));
+}
+function slice_is_sorted<T>(items:Slice<T>):bool {
+    return is_sorted<T>(items.to_vector());
+}
+function slice_lower_bound<T>(items:Slice<T>,value:T)
+        :long long {
+    return lower_bound<T>(items.to_vector(),value);
+}
+function slice_upper_bound<T>(items:Slice<T>,value:T)
+        :long long {
+    return upper_bound<T>(items.to_vector(),value);
+}
+function slice_binary_search<T>(items:Slice<T>,value:T)
+        :Result<long long,long long> {
+    return binary_search<T>(items.to_vector(),value);
+}

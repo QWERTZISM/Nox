@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: MIT
+// HTTP/2 connection core (0.85 split of http2.nx): state,
+// framing send, SETTINGS/GOAWAY/RST/PING/WINDOW_UPDATE send,
+// stream table queries, handshake. Layer 1 of 3, Nui-style
+// layered inheritance: H2ConnectionCore ->
+// H2ConnectionFrames (http2_frames.nx) -> H2Connection
+// (http2_client.nx). Protected members are the layer
+// interface; pump_once/flush_* are abstract here.
+// Interface: imports http2_types.nx. See http2.nx facade
+// header for the protocol contract/remainders.
+import "http2_types.nx";
+import "../nx/ssl.nx";
+
+abstract class H2ConnectionCore {
+    public let sock:PySocket;
+    // TLS transport (0.91): when tls is some, all I/O goes
+    // through it and sock is a detached dummy (fd -1). The
+    // negotiated ALPN protocol is recorded at attach time.
+    public let tls:Option<PyTlsSocket>;
+    public let negotiated_alpn:String;
+    public let is_server:bool;
+    public let encoder:HpackEncoder;
+    public let decoder:HpackDecoder;
+    public let recv_buf:String;
+    public let streams:Vector<H2Stream>;
+    public let completed:Vector<H2Stream>;
+    public let rst_ids:Vector<long long>;
+    public let rst_codes:Vector<long long>;
+    public let next_stream_id:long long;
+    public let highest_peer_stream:long long;
+    public let settings_received:bool;
+    public let settings_acked:bool;
+    public let goaway_received:bool;
+    public let goaway_sent:bool;
+    public let goaway_code:long long;
+    public let goaway_last_stream:long long;
+    public let ping_acked:bool;
+    public let ping_ack_data:String;
+    public let closed:bool;
+    // Local settings (set before handshake).
+    public let local_initial_window:long long;
+    public let local_max_frame_size:long long;
+    public let local_max_concurrent:long long;
+    public let local_header_table_size:long long;
+    public let local_max_header_list:long long;
+    public let max_body_bytes:long long;
+    public let auto_replenish:bool;
+    public let conn_window_increment:long long;
+    // Peer settings.
+    public let peer_initial_window:long long;
+    public let peer_max_frame_size:long long;
+    public let peer_max_concurrent:long long;
+    public let peer_max_header_list:long long;
+    public let conn_send_window:long long;
+    public let conn_recv_window:long long;
+    public let frag_stream:long long;
+    public let frag_data:String;
+    public let frag_end_stream:bool;
+    protected constructor(sock:PySocket,is_server:bool) {
+        self.sock=move sock;
+        self.tls=none<PyTlsSocket>();
+        self.negotiated_alpn=String();
+        self.is_server=is_server;
+        self.encoder=HpackEncoder();
+        self.decoder=HpackDecoder();
+        self.recv_buf=String();
+        self.streams=Vector<H2Stream>();
+        self.completed=Vector<H2Stream>();
+        self.rst_ids=Vector<long long>();
+        self.rst_codes=Vector<long long>();
+        self.next_stream_id=1;
+        self.highest_peer_stream=0;
+        self.settings_received=false;
+        self.settings_acked=false;
+        self.goaway_received=false;
+        self.goaway_sent=false;
+        self.goaway_code=0;
+        self.goaway_last_stream=0;
+        self.ping_acked=false;
+        self.ping_ack_data=String();
+        self.closed=false;
+        self.local_initial_window=65535;
+        self.local_max_frame_size=16384;
+        self.local_max_concurrent=100;
+        self.local_header_table_size=4096;
+        self.local_max_header_list=65536;
+        self.max_body_bytes=16777216;
+        self.auto_replenish=true;
+        self.conn_window_increment=0;
+        self.peer_initial_window=65535;
+        self.peer_max_frame_size=16384;
+        self.peer_max_concurrent=0;
+        self.peer_max_header_list=0;
+        self.conn_send_window=65535;
+        self.conn_recv_window=65535;
+        self.frag_stream=-1;
+        self.frag_data=String();
+        self.frag_end_stream=false;
+    }
+    public function attach_tls(tls:PyTlsSocket):void {
+        self.negotiated_alpn.clear();
+        self.negotiated_alpn.append_owned(tls.alpn());
+        self.tls.replace(move tls);
+    }
+    public const function is_tls():bool {
+        return self.tls.is_some();
+    }
+    public function set_timeout_ms(ms:long long)
+            :Result<long long,int> {
+        if self.tls.is_some() {
+            let tls=self.tls.take();
+            let r=tls.settimeout_ms(ms);
+            self.tls.replace(move tls);
+            return move r;
+        }
+        return self.sock.settimeout_ms(ms);
+    }
+    public function close():void {
+        self.closed=true;
+        if self.tls.is_some() {
+            let tls=self.tls.take();
+            tls.close();
+        }
+        self.sock.close();
+    }
+    public function send_raw(data:String)
+            :Result<long long,int> {
+        if self.tls.is_some() {
+            let tls=self.tls.take();
+            let r=tls.sendall(move data);
+            self.tls.replace(move tls);
+            return move r;
+        }
+        return self.sock.sendall(move data);
+    }
+    public function send_frame(frame_type:long long,
+                               flags:long long,
+                               stream_id:long long,
+                               payload:String)
+            :Result<long long,int> {
+        let frame=h2_encode_frame(frame_type,flags,stream_id,
+                                  move payload);
+        return self.send_raw(move frame);
+    }
+    protected function settings_payload():String {
+        let out=String();
+        let ids=Vector<long long>();
+        ids.push(1); ids.push(2); ids.push(3);
+        ids.push(4); ids.push(5); ids.push(6);
+        let values=Vector<long long>();
+        values.push(self.local_header_table_size);
+        values.push(0);
+        values.push(self.local_max_concurrent);
+        values.push(self.local_initial_window);
+        values.push(self.local_max_frame_size);
+        values.push(self.local_max_header_list);
+        for i in range(0,6) {
+            out.append_byte(0);
+            out.append_byte((unsigned char)ids.at(i));
+            let encoded=h2_u32be_bytes(values.at(i));
+            out.append_owned(move encoded);
+        }
+        return move out;
+    }
+    public function send_settings():Result<long long,int> {
+        self.decoder.set_max_capacity(
+            self.local_header_table_size);
+        return self.send_frame(4,0,0,self.settings_payload());
+    }
+    public function send_goaway(code:long long,debug:string)
+            :Result<long long,int> {
+        if self.goaway_sent {
+            return Result<long long,int>.ok(0);
+        }
+        self.goaway_sent=true;
+        let payload=h2_u32be_bytes(self.highest_peer_stream);
+        let code_bytes=h2_u32be_bytes(code);
+        payload.append_owned(move code_bytes);
+        payload.append(debug);
+        return self.send_frame(7,0,0,move payload);
+    }
+    public function send_rst(stream_id:long long,
+                             code:long long)
+            :Result<long long,int> {
+        return self.send_frame(3,0,stream_id,
+                               h2_u32be_bytes(code));
+    }
+    public function send_ping(data:String)
+            :Result<long long,int> {
+        if data.length()!=8 {
+            return Result<long long,int>.err(2001);
+        }
+        self.ping_acked=false;
+        return self.send_frame(6,0,0,move data);
+    }
+    public function send_window_update(stream_id:long long,
+                                       increment:long long)
+            :Result<long long,int> {
+        if increment<=0 || increment>2147483647 {
+            return Result<long long,int>.err(2003);
+        }
+        let sent=self.send_frame(8,0,stream_id,
+                                 h2_u32be_bytes(increment));
+        if sent.is_ok() {
+            if stream_id==0 {
+                self.conn_recv_window=
+                    self.conn_recv_window+increment;
+            }else {
+                let index=self.find_index(stream_id);
+                if index>=0 {
+                    let stream=self.streams.remove(index);
+                    stream.recv_window=
+                        stream.recv_window+increment;
+                    self.streams.insert(index,move stream);
+                }
+            }
+        }
+        return move sent;
+    }
+    public function find_index(stream_id:long long)
+            :long long {
+        for i in range(0,self.streams.length()) {
+            // Stream ids are read via a cloned probe: remove
+            // and reinsert would disturb order, so ids are
+            // mirrored by scanning with swap_remove pairs.
+            let stream=self.streams.remove(i);
+            let found=stream.stream_id==stream_id;
+            self.streams.insert(i,move stream);
+            if found {return i;}
+        }
+        return -1;
+    }
+    public function stream_state(stream_id:long long)
+            :long long {
+        let index=self.find_index(stream_id);
+        if index<0 {return 0;}
+        let stream=self.streams.remove(index);
+        let state=stream.state;
+        self.streams.insert(index,move stream);
+        return state;
+    }
+    public function stream_send_window(
+            stream_id:long long):long long {
+        let index=self.find_index(stream_id);
+        if index<0 {return -1;}
+        let stream=self.streams.remove(index);
+        let window=stream.send_window;
+        self.streams.insert(index,move stream);
+        return window;
+    }
+    public function stream_pending(stream_id:long long)
+            :long long {
+        let index=self.find_index(stream_id);
+        if index<0 {return -1;}
+        let stream=self.streams.remove(index);
+        let pending=stream.pending.length();
+        self.streams.insert(index,move stream);
+        return pending;
+    }
+    public const function completed_count():long long {
+        return self.completed.length();
+    }
+    public function take_completed(stream_id:long long)
+            :Option<H2Stream> {
+        for i in range(0,self.completed.length()) {
+            let stream=self.completed.remove(i);
+            if stream.stream_id==stream_id {
+                return some<H2Stream>(move stream);
+            }
+            self.completed.insert(i,move stream);
+        }
+        return none<H2Stream>();
+    }
+    public function take_any_completed():Option<H2Stream> {
+        if self.completed.length()==0 {
+            return none<H2Stream>();
+        }
+        return some<H2Stream>(self.completed.remove(0));
+    }
+    public const function was_reset(stream_id:long long)
+            :long long {
+        for i in range(0,self.rst_ids.length()) {
+            if self.rst_ids.at(i)==stream_id {
+                return self.rst_codes.at(i);
+            }
+        }
+        return -1;
+    }
+    protected function prune_closed():void {
+        let closed_count:long long=0;
+        for i in range(0,self.streams.length()) {
+            let stream=self.streams.remove(i);
+            if stream.state==4 {closed_count=closed_count+1;}
+            self.streams.insert(i,move stream);
+        }
+        while closed_count>128 {
+            let removed=false;
+            for i in range(0,self.streams.length()) {
+                let stream=self.streams.remove(i);
+                if stream.state==4 && !removed {
+                    closed_count=closed_count-1;
+                    removed=true;
+                    continue;
+                }
+                self.streams.insert(i,move stream);
+            }
+            if !removed {break;}
+        }
+    }
+    public function open_peer_streams():long long {
+        let count:long long=0;
+        for i in range(0,self.streams.length()) {
+            let stream=self.streams.remove(i);
+            let peer_initiated=self.is_server
+                && stream.stream_id%2==1
+                || !self.is_server && stream.stream_id%2==0;
+            if peer_initiated && stream.state!=4 {
+                count=count+1;
+            }
+            self.streams.insert(i,move stream);
+        }
+        return count;
+    }
+    // Fill recv_buf once. ok(1) data, ok(0) EOF, err errno.
+    protected function fill():Result<long long,int> {
+        if self.tls.is_some() {
+            let tls=self.tls.take();
+            let chunk=tls.recv(65536);
+            self.tls.replace(move tls);
+            if chunk.is_err() {
+                return Result<long long,int>.err(
+                    chunk.unwrap_err());
+            }
+            let data=chunk.take();
+            if data.length()==0 {
+                return Result<long long,int>.ok(0);
+            }
+            self.recv_buf.append_owned(move data);
+            return Result<long long,int>.ok(1);
+        }
+        let chunk=self.sock.recv(65536);
+        if chunk.is_err() {
+            return Result<long long,int>.err(
+                chunk.unwrap_err());
+        }
+        let data=chunk.take();
+        if data.length()==0 {
+            return Result<long long,int>.ok(0);
+        }
+        self.recv_buf.append_owned(move data);
+        return Result<long long,int>.ok(1);
+    }
+    protected function take_buffered(count:long long):String {
+        let out=self.recv_buf.substring(0,count);
+        let rest=self.recv_buf.substring(
+            count,self.recv_buf.length());
+        self.recv_buf.clear();
+        self.recv_buf.append_owned(move rest);
+        return move out;
+    }
+    public function client_handshake()
+            :Result<long long,int> {
+        if self.is_server {
+            return Result<long long,int>.err(2001);
+        }
+        let preface=String.from(
+            "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        let sent=self.send_raw(move preface);
+        if sent.is_err() {return move sent;}
+        let settings=self.send_settings();
+        if settings.is_err() {return move settings;}
+        while !self.settings_received {
+            let pumped=self.pump_once();
+            if pumped.is_err() {return move pumped;}
+            if pumped.unwrap()==0 {
+                return Result<long long,int>.err(2004);
+            }
+        }
+        return self.after_handshake();
+    }
+    public function server_handshake()
+            :Result<long long,int> {
+        if !self.is_server {
+            return Result<long long,int>.err(2001);
+        }
+        while self.recv_buf.length()<24 {
+            let filled=self.fill();
+            if filled.is_err() {return move filled;}
+            if filled.unwrap()==0 {
+                return Result<long long,int>.err(2004);
+            }
+        }
+        let preface=self.take_buffered(24);
+        if !preface.equals_text(
+                "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") {
+            return Result<long long,int>.err(2001);
+        }
+        let settings=self.send_settings();
+        if settings.is_err() {return move settings;}
+        while !self.settings_received {
+            let pumped=self.pump_once();
+            if pumped.is_err() {return move pumped;}
+            if pumped.unwrap()==0 {
+                return Result<long long,int>.err(2004);
+            }
+        }
+        return self.after_handshake();
+    }
+    protected function after_handshake():Result<long long,int> {
+        if self.conn_window_increment>0 {
+            return self.send_window_update(
+                0,self.conn_window_increment);
+        }
+        return Result<long long,int>.ok(0);
+    }
+    // Process one frame. ok(1) processed, ok(0) clean EOF,
+    // err errno / 2001 protocol / 2002 HPACK / 2003 flow.
+    // Implemented by later layers (0.85 split): frame pump in
+    // http2_frames.nx, flow-control flush in http2_client.nx.
+    public abstract function pump_once():Result<long long,int>;
+    public abstract function flush_all():Result<long long,int>;
+    public abstract function flush_stream(stream_id:long long)
+        :Result<long long,int>;
+}

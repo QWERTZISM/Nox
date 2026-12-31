@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: MIT
+// Deduplicated worklist + IdSet (item 13 tranche D,
+// Blood worklist row; clean-room Nox design, Blood not
+// executed). The matrix gap was a deduplicated FIFO
+// worklist and an IdSet: a set that also remembers
+// insertion order, the compiler/graph staple pair.
+//
+// IdSet<T> is an insertion-ordered set over copyable,
+// equality-comparable T: insert reports whether the
+// item was new, items() snapshots in insertion order,
+// remove() keeps the order of the rest. Membership is
+// a linear scan, labelled: T has no hash requirement
+// in this design (no Hash trait surface to bound on),
+// so contains/insert are O(n) and a worklist run over
+// n distinct items is O(n^2) in dedup checks. That is
+// the honest trade for working with any == type
+// (integers, string, records with operator==); use
+// std/hashmap.nx / std/set.nx when a hashed set over a
+// supported key type is what is actually needed.
+//
+// Worklist<T> is a priority queue with dedup: higher
+// priority pops first, ties break FIFO by insertion
+// sequence, so pushing everything at priority 0 is
+// exactly the deduplicated FIFO the matrix asked for.
+// push(item, priority) returns a code, never silently
+// drops: 1 inserted, 2 already pending and its
+// priority was raised to the new one, 3 already
+// pending at an equal-or-higher priority (kept, FIFO
+// position unchanged), 0 suppressed because the item
+// was already visited. pop() marks the item visited
+// before returning it, so a fixpoint expansion that
+// re-derives an ancestor is suppressed by code 0
+// instead of looping. With dedup disabled
+// (Worklist.with_dedup(false)) duplicates queue
+// normally and visited is still recorded for queries;
+// the caller then owns termination (run() still caps
+// steps). forget(item) removes an item from visited
+// so it can be queued again (re-analysis after an
+// invalidation); reset_visited() forgets all of them
+// but keeps pending items and statistics. Statistics
+// count inserted/upgraded/kept/suppressed/popped so a
+// driver can report how much work dedup saved.
+//
+// run(step, max_steps) is the fixpoint driver: it pops
+// items, hands each to the caller's closure, and
+// pushes the returned WorklistExpansion successors
+// (item/priority pairs) until the queue drains,
+// returning the number of items processed. Exceeding
+// max_steps with work still pending is must-use
+// Result err 1 (the queue and visited set are left
+// intact, so the caller can inspect or resume);
+// max_steps < 0 is err 2. The closure type is the
+// caller's named closure (tree idiom, see
+// std/option.nx): closure Expand(x:long long)
+// :WorklistExpansion<long long>; and the call is
+// wl.run<Expand>(closure ..., cap). Expansion order
+// is preserved through the FIFO tie-break. Not
+// thread-safe; share via std/sync.nx. Remainder,
+// labelled: no hashed membership (above), no
+// decrease-priority (push only raises), no persistence
+// or checkpointing, and move-only T is rejected by
+// the copy-out guard (items are copied during sift).
+import "outcome.nx";
+import "vector.nx";
+
+// Insertion-ordered set; see header for the O(n) label.
+class IdSet<T> {
+    private let items_vec:Vector<T>;
+    public constructor() {
+        self.items_vec=Vector<T>();
+    }
+    public const function length():long long {
+        return self.items_vec.length();
+    }
+    public const function is_empty():bool {
+        return self.items_vec.is_empty();
+    }
+    public const function contains(item:T):bool {
+        return self.index_of(item)>=0;
+    }
+    public const function index_of(item:T):long long {
+        for i in range(0,self.items_vec.length()) {
+            if self.items_vec.at(i)==item {return i;}
+        }
+        return 0-1;
+    }
+    // True when the item was new.
+    public function insert(item:T):bool {
+        if self.contains(item) {return false;}
+        self.items_vec.push(item);
+        return true;
+    }
+    // True when the item was present (order of the
+    // remaining items is preserved).
+    public function remove(item:T):bool {
+        let idx=self.index_of(item);
+        if idx<0 {return false;}
+        let dropped=self.items_vec.remove(idx);
+        return true;
+    }
+    public const function items():Vector<T> {
+        return self.items_vec.clone();
+    }
+    public const function at(index:long long)
+            :Option<T> {
+        if index<0 || index>=self.items_vec.length() {
+            return none<T>();
+        }
+        return some<T>(self.items_vec.at(index));
+    }
+    public function clear():void {
+        self.items_vec.clear();
+    }
+    public const function clone():IdSet<T> {
+        let out=IdSet<T>();
+        for i in range(0,self.items_vec.length()) {
+            out.items_vec.push(self.items_vec.at(i));
+        }
+        return move out;
+    }
+}
+
+// Successors produced by one fixpoint step.
+class WorklistExpansion<T> {
+    private let items_vec:Vector<T>;
+    private let priorities:Vector<long long>;
+    public constructor() {
+        self.items_vec=Vector<T>();
+        self.priorities=Vector<long long>();
+    }
+    public function add(item:T,priority:long long)
+            :void {
+        self.items_vec.push(item);
+        self.priorities.push(priority);
+    }
+    // Priority 0 successor (FIFO order among equals).
+    public function add_fifo(item:T):void {
+        self.add(item,0);
+    }
+    public const function length():long long {
+        return self.items_vec.length();
+    }
+    public const function is_empty():bool {
+        return self.items_vec.is_empty();
+    }
+    public const function item_at(index:long long):T {
+        return self.items_vec.at(index);
+    }
+    public const function priority_at(index:long long)
+            :long long {
+        return self.priorities.at(index);
+    }
+}
+
+class Worklist<T> {
+    private let heap_items:Vector<T>;
+    private let heap_prios:Vector<long long>;
+    private let heap_seqs:Vector<long long>;
+    private let visited_set:IdSet<T>;
+    private let dedup:bool;
+    private let next_seq:long long;
+    private let stat_inserted:long long;
+    private let stat_upgraded:long long;
+    private let stat_kept:long long;
+    private let stat_suppressed:long long;
+    private let stat_popped:long long;
+    public constructor() {
+        self.heap_items=Vector<T>();
+        self.heap_prios=Vector<long long>();
+        self.heap_seqs=Vector<long long>();
+        self.visited_set=IdSet<T>();
+        self.dedup=true;
+        self.next_seq=0;
+        self.stat_inserted=0;
+        self.stat_upgraded=0;
+        self.stat_kept=0;
+        self.stat_suppressed=0;
+        self.stat_popped=0;
+    }
+    public static function with_dedup(dedup:bool)
+            :Worklist<T> {
+        let out=Worklist<T>();
+        out.dedup=dedup;
+        return move out;
+    }
+    public const function dedup_enabled():bool {
+        return self.dedup;
+    }
+    public const function length():long long {
+        return self.heap_items.length();
+    }
+    public const function is_empty():bool {
+        return self.heap_items.is_empty();
+    }
+    public const function visited_count():long long {
+        return self.visited_set.length();
+    }
+    public const function inserted_count():long long {
+        return self.stat_inserted;
+    }
+    public const function upgraded_count():long long {
+        return self.stat_upgraded;
+    }
+    public const function kept_count():long long {
+        return self.stat_kept;
+    }
+    public const function suppressed_count():long long {
+        return self.stat_suppressed;
+    }
+    public const function popped_count():long long {
+        return self.stat_popped;
+    }
+    public const function is_visited(item:T):bool {
+        return self.visited_set.contains(item);
+    }
+    public const function is_pending(item:T):bool {
+        return self.pending_index(item)>=0;
+    }
+    private const function pending_index(item:T)
+            :long long {
+        for i in range(0,self.heap_items.length()) {
+            if self.heap_items.at(i)==item {return i;}
+        }
+        return 0-1;
+    }
+    // a pops before b: higher priority, then lower seq.
+    private const function before(a:long long,
+            b:long long):bool {
+        if self.heap_prios.at(a)!=self.heap_prios.at(b) {
+            return self.heap_prios.at(a)
+                >self.heap_prios.at(b);
+        }
+        return self.heap_seqs.at(a)<self.heap_seqs.at(b);
+    }
+    private function swap_slots(a:long long,
+            b:long long):void {
+        let item=self.heap_items.at(a);
+        self.heap_items.set(a,self.heap_items.at(b));
+        self.heap_items.set(b,item);
+        let prio=self.heap_prios.at(a);
+        self.heap_prios.set(a,self.heap_prios.at(b));
+        self.heap_prios.set(b,prio);
+        let seq=self.heap_seqs.at(a);
+        self.heap_seqs.set(a,self.heap_seqs.at(b));
+        self.heap_seqs.set(b,seq);
+    }
+    private function sift_up(index:long long):void {
+        let i=index;
+        while i>0 {
+            let parent=(i-1)/2;
+            if !self.before(i,parent) {return;}
+            self.swap_slots(i,parent);
+            i=parent;
+        }
+    }
+    private function sift_down(index:long long):void {
+        let i=index;
+        let n=self.heap_items.length();
+        while true {
+            let left=i*2+1;
+            let right=left+1;
+            let best=i;
+            if left<n && self.before(left,best) {
+                best=left;
+            }
+            if right<n && self.before(right,best) {
+                best=right;
+            }
+            if best==i {return;}
+            self.swap_slots(i,best);
+            i=best;
+        }
+    }
+    // Codes: 1 inserted, 2 priority raised, 3 kept
+    // pending, 0 suppressed (already visited).
+    public function push(item:T,priority:long long)
+            :long long {
+        if self.dedup {
+            if self.visited_set.contains(item) {
+                self.stat_suppressed=
+                    self.stat_suppressed+1;
+                return 0;
+            }
+            let idx=self.pending_index(item);
+            if idx>=0 {
+                if priority>self.heap_prios.at(idx) {
+                    self.heap_prios.set(idx,priority);
+                    self.sift_up(idx);
+                    self.stat_upgraded=
+                        self.stat_upgraded+1;
+                    return 2;
+                }
+                self.stat_kept=self.stat_kept+1;
+                return 3;
+            }
+        }
+        self.heap_items.push(item);
+        self.heap_prios.push(priority);
+        self.heap_seqs.push(self.next_seq);
+        self.next_seq=self.next_seq+1;
+        self.sift_up(self.heap_items.length()-1);
+        self.stat_inserted=self.stat_inserted+1;
+        return 1;
+    }
+    // FIFO push at priority 0.
+    public function push_fifo(item:T):long long {
+        return self.push(item,0);
+    }
+    public const function peek():Option<T> {
+        if self.is_empty() {return none<T>();}
+        return some<T>(self.heap_items.at(0));
+    }
+    public const function peek_priority()
+            :Option<long long> {
+        if self.is_empty() {
+            return none<long long>();
+        }
+        return some<long long>(self.heap_prios.at(0));
+    }
+    // Pop the next item and mark it visited.
+    public function pop():Option<T> {
+        if self.is_empty() {return none<T>();}
+        let top=self.heap_items.at(0);
+        let last=self.heap_items.length()-1;
+        if last>0 {
+            self.swap_slots(0,last);
+        }
+        let dropped_item=self.heap_items.pop();
+        let dropped_prio=self.heap_prios.pop();
+        let dropped_seq=self.heap_seqs.pop();
+        if last>0 {self.sift_down(0);}
+        let fresh=self.visited_set.insert(top);
+        self.stat_popped=self.stat_popped+1;
+        return some<T>(top);
+    }
+    // Pending items in the order they would pop.
+    public const function pending_in_order()
+            :Vector<T> {
+        let idx=Vector<long long>();
+        for i in range(0,self.heap_items.length()) {
+            idx.push(i);
+        }
+        // Insertion sort by pop order (snapshot only;
+        // the heap itself is untouched).
+        for i in range(1,idx.length()) {
+            let j=i;
+            while j>0 && self.before(idx.at(j),
+                    idx.at(j-1)) {
+                let tmp=idx.at(j);
+                idx.set(j,idx.at(j-1));
+                idx.set(j-1,tmp);
+                j=j-1;
+            }
+        }
+        let out=Vector<T>();
+        for i in range(0,idx.length()) {
+            out.push(self.heap_items.at(idx.at(i)));
+        }
+        return move out;
+    }
+    public const function visited_items():Vector<T> {
+        return self.visited_set.items();
+    }
+    // Allow a visited item to be queued again.
+    public function forget(item:T):bool {
+        return self.visited_set.remove(item);
+    }
+    public function reset_visited():void {
+        self.visited_set.clear();
+    }
+    public function clear_pending():void {
+        self.heap_items.clear();
+        self.heap_prios.clear();
+        self.heap_seqs.clear();
+    }
+    public function clear():void {
+        self.clear_pending();
+        self.visited_set.clear();
+    }
+    // Fixpoint driver; see header. Returns the number
+    // of items processed, err 1 when max_steps is
+    // exhausted with work pending, err 2 for a
+    // negative cap.
+    public function run<F>(step:F,max_steps:long long)
+            :Result<long long,int> {
+        if max_steps<0 {
+            return Result<long long,int>.err(2);
+        }
+        let processed:long long=0;
+        while !self.is_empty() {
+            if processed>=max_steps {
+                return Result<long long,int>.err(1);
+            }
+            let item_opt=self.pop();
+            let item=item_opt.unwrap();
+            let expansion=step(item);
+            processed=processed+1;
+            for i in range(0,expansion.length()) {
+                let code=self.push(
+                    expansion.item_at(i),
+                    expansion.priority_at(i));
+            }
+        }
+        return Result<long long,int>.ok(processed);
+    }
+}

@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: MIT
+// nx-hash: checksum CLI dogfooding std/nx/hashlib.nx
+// and std/stream.nx, sha256sum-shaped.
+//
+//   nx-hash [--sha256|--sha512|--sha1|--md5] [FILE...]
+//   nx-hash [--sha256|...] -c CHECKSUMFILE
+//
+// Default algorithm sha256. With no FILE (or FILE "-")
+// reads stdin as text lines rejoined with "\n" plus a
+// final newline when any line was read (labelled: stdin
+// is not binary-safe through the readline seam; hash
+// files for exact bytes). Files are streamed in 64 KiB
+// chunks into the hasher, but PyHash buffers its input
+// internally (documented in std/nx/hashlib.nx), so peak
+// memory is near file size, not constant.
+// Output: "<hex>  <name>" (two spaces, like sha256sum
+// text mode). -c verifies lines of that shape (also
+// "<hex> *<name>" binary marker), prints
+// "<name>: OK" / "<name>: FAILED" /
+// "<name>: FAILED open or read", and counts malformed
+// lines as errors. Exit codes: 0 all ok, 1 checksum
+// mismatch or unreadable file in -c, 2 usage/IO error
+// outside -c.
+import "std:nx/hashlib";
+import "std:stream";
+import "std:fs";
+import "std:nx/sys";
+
+function hash_file(algorithm:string,path:string)
+        :Result<String,int> {
+    let opened=stream_open_reader_buffered(path,65536);
+    if opened.is_err() {
+        return Result<String,int>.err(
+            opened.unwrap_err());
+    }
+    let reader=opened.take();
+    let hasher_r=hashlib_new(algorithm);
+    let hasher=hasher_r.take();
+    while true {
+        let chunk_r=reader.read_chunk();
+        if chunk_r.is_err() {
+            let code=chunk_r.unwrap_err();
+            let closed=reader.close();
+            if closed.is_err() {
+                let _c=closed.unwrap_err();
+            }
+            return Result<String,int>.err(code);
+        }
+        let chunk=chunk_r.take();
+        if chunk.length()==0 {break;}
+        hasher.update(move chunk);
+    }
+    let closed=reader.close();
+    if closed.is_err() {
+        let _c=closed.unwrap_err();
+    }
+    return Result<String,int>.ok(hasher.hexdigest());
+}
+
+function hash_stdin(algorithm:string):String {
+    let hasher_r=hashlib_new(algorithm);
+    let hasher=hasher_r.take();
+    while true {
+        let line_opt=sys_stdin_readline();
+        if line_opt.is_none() {break;}
+        let line=line_opt.take();
+        // The readline seam keeps the trailing newline;
+        // normalize to exactly one.
+        if line.length()>0
+            && line.byte_at(line.length()-1)==10 {
+            line.truncate(line.length()-1);
+        }
+        line.append("\n");
+        hasher.update(move line);
+    }
+    return hasher.hexdigest();
+}
+
+function hash_is_hex(text:string):bool {
+    if len(text)==0 {return false;}
+    for i in range(0,(long long)len(text)) {
+        let b=text[i];
+        let ok=(b>=48 && b<=57) || (b>=97 && b<=102)
+            || (b>=65 && b<=70);
+        if !ok {return false;}
+    }
+    return true;
+}
+
+function hash_lower(text:string):String {
+    let owned=String.from(text);
+    return owned.lower();
+}
+
+function hash_check(algorithm:string,path:string):int {
+    let read=read_text(path,67108864);
+    if read.is_err() {
+        let code=read.unwrap_err();
+        let msg=String.from("error: cannot read ");
+        msg.append(path);
+        msg.append(" (errno ");
+        msg.append_i64((long long)code);
+        msg.append(")\n");
+        let _n=sys_stderr_write(msg.to_string());
+        return 2;
+    }
+    let text=String.from(read.take());
+    let lines=text.split_byte(10);
+    let failures:long long=0;
+    let malformed:long long=0;
+    let checked:long long=0;
+    while lines.length()>0 {
+        let line=lines.remove(0);
+        if line.length()==0 {continue;}
+        // "<hex>  <name>" or "<hex> *<name>"
+        let space=line.find_byte(32);
+        if space<=0 || space+2>=line.length() {
+            malformed=malformed+1;
+            continue;
+        }
+        let hex_part=line.substring(0,space);
+        let marker=line.byte_at(space+1);
+        if marker!=32 && marker!=42 {
+            malformed=malformed+1;
+            continue;
+        }
+        if !hash_is_hex(hex_part.to_string()) {
+            malformed=malformed+1;
+            continue;
+        }
+        let name_owned=line.substring(space+2,
+            line.length());
+        let name=name_owned.to_string();
+        checked=checked+1;
+        let computed=hash_file(algorithm,name);
+        if computed.is_err() {
+            let _code=computed.unwrap_err();
+            let out=String.from(name);
+            out.append(": FAILED open or read\n");
+            let _n=sys_stdout_write(out.to_string());
+            failures=failures+1;
+            continue;
+        }
+        let digest=computed.take();
+        let expected=hash_lower(hex_part.to_string());
+        let out=String.from(name);
+        if digest.equals_owned(move expected) {
+            out.append(": OK\n");
+        }else {
+            out.append(": FAILED\n");
+            failures=failures+1;
+        }
+        let _n=sys_stdout_write(out.to_string());
+    }
+    if malformed>0 {
+        let msg=String.from("warning: ");
+        msg.append_i64(malformed);
+        msg.append(" malformed line(s)\n");
+        let _n=sys_stderr_write(msg.to_string());
+    }
+    if checked==0 {
+        let _n=sys_stderr_write(
+            "error: no properly formatted lines\n");
+        return 1;
+    }
+    if failures>0 || malformed>0 {return 1;}
+    return 0;
+}
+
+function hash_run():int {
+    let algorithm="sha256";
+    let check=false;
+    let files=Vector<string>();
+    let i:int=1;
+    while i<argc() {
+        let arg_text=arg(i);
+        i=i+1;
+        if arg_text=="--sha256" {
+            algorithm="sha256";
+            continue;
+        }
+        if arg_text=="--sha512" {
+            algorithm="sha512";
+            continue;
+        }
+        if arg_text=="--sha1" {
+            algorithm="sha1";
+            continue;
+        }
+        if arg_text=="--md5" {
+            algorithm="md5";
+            continue;
+        }
+        if arg_text=="-c" || arg_text=="--check" {
+            check=true;
+            continue;
+        }
+        if len(arg_text)>1 && arg_text[0]==45
+            && arg_text!="-" {
+            let msg=String.from("error: unknown option ");
+            msg.append(arg_text);
+            msg.append("\nusage: nx-hash [--sha256|--sha512|--sha1|--md5] [-c] [FILE...]\n");
+            let _n=sys_stderr_write(msg.to_string());
+            return 2;
+        }
+        files.push(arg_text);
+    }
+    if check {
+        if files.length()!=1 {
+            let _n=sys_stderr_write(
+                "usage: nx-hash [-c] CHECKSUMFILE\n");
+            return 2;
+        }
+        return hash_check(algorithm,files.at(0));
+    }
+    if files.length()==0 {files.push("-");}
+    let had_error=false;
+    for f in range(0,files.length()) {
+        let path=files.at(f);
+        if path=="-" {
+            let digest=hash_stdin(algorithm);
+            let out=String();
+            out.append(digest.to_string());
+            out.append("  -\n");
+            let _n=sys_stdout_write(out.to_string());
+            continue;
+        }
+        let computed=hash_file(algorithm,path);
+        if computed.is_err() {
+            let code=computed.unwrap_err();
+            let msg=String.from("error: cannot read ");
+            msg.append(path);
+            msg.append(" (errno ");
+            msg.append_i64((long long)code);
+            msg.append(")\n");
+            let _n=sys_stderr_write(msg.to_string());
+            had_error=true;
+            continue;
+        }
+        let digest=computed.take();
+        let out=String();
+        out.append(digest.to_string());
+        out.append("  ");
+        out.append(path);
+        out.append("\n");
+        let _n=sys_stdout_write(out.to_string());
+    }
+    if had_error {return 2;}
+    return 0;
+}
+
+set_exit_code(hash_run());

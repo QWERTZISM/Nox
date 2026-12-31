@@ -1,0 +1,1021 @@
+// SPDX-License-Identifier: MIT
+// PNG decoder (ISO/IEC 15948 / RFC 2083), 0.122 P1/P2/P4.
+// Decodes to normalized RGBA8 (width*height*4 bytes,
+// row-major, no padding). All color types (0 gray, 2 RGB,
+// 3 palette, 4 gray+alpha, 6 RGBA) and legal bit depths
+// (1/2/4/8/16 as the spec allows per type), all five row
+// filters including Paeth, PLTE/tRNS, and Adam7 interlace.
+// IDAT inflate runs in the zlib host seam (labelled, like
+// std/nx/zlib.nx); chunk parsing, CRC-32 verification,
+// unfiltering and sample expansion are pure Nox.
+// Conversion to RGBA8: gray replicates into RGB; missing
+// alpha is 255; palette indices look up PLTE (+tRNS alpha);
+// sub-8-bit gray scales by 255/(2^depth-1); 16-bit samples
+// keep the high byte; tRNS compares full-depth samples and
+// sets alpha 0. Ancillary chunks are skipped (CRC still
+// verified, computed in 64 KiB slices); unknown critical
+// chunks are an error. Multiple IDATs are fed to the
+// inflate stream in order (non-consecutive IDATs are
+// tolerated, a labelled leniency; IDAT bytes past the end
+// of the zlib stream are ignored, as before P4).
+// Streaming (P2 row API, P4 streaming inflate):
+// png_open_rows[_capped] returns a PngRowReader;
+// next_row() yields one RGBA8 row (width*4 bytes) at a
+// time, or none at end of image. Inflate is chunked
+// through ZlibInflateStream (<=64 KiB output chunks, IDAT
+// fed in <=64 KiB slices, total capped at the exact
+// expected filtered size): neither the whole inflated
+// buffer nor (non-interlaced) the RGBA8 pixel buffer is
+// materialized. Beyond the caller-supplied PNG input
+// String, which the reader retains while rows remain, a
+// non-interlaced reader holds O(width) row state plus one
+// inflate chunk and the seam's bounded pending input.
+// Adam7 rows arrive in pass order, so interlaced images
+// use a labelled buffered fallback: the whole image is
+// decoded at open (inflate still streamed pass by pass;
+// is_buffered() is true, errors surface at open) and rows
+// are then served from the pixel buffer, the input String
+// dropped. png_decode likewise streams inflate into the
+// pixel buffer without an inflated copy. Error timing
+// (non-interlaced rows): header/CRC/cap errors at open;
+// a bad filter byte, palette index, inflate error (4),
+// output-cap excess (2) or short stream (1) surfaces from
+// the next_row() call that reaches it, and the reader
+// stays failed. The final next_row() call (the one that
+// returns none) validates stream end, exact inflated size
+// and the Adler checksum before returning none; a caller
+// that stops after the last row skips that validation.
+// The encoder (png_encode_rgba) is still whole-buffer.
+// Fail-closed caps: dimensions and pixel count are capped
+// before allocation, inflated output is capped at the
+// exact expected filtered size, and palette indices are
+// bounds checked. Errors: Result err 1 = invalid format,
+// CRC or short inflated stream, 2 = size cap exceeded
+// (including inflated output past the expected size),
+// 3 = unsupported feature (unknown critical chunk, bad
+// color-type/bit-depth combination, nonzero compression/
+// filter method), 4 = zlib inflate error or seam limit.
+import "zlib.nx";
+import "../string.nx";
+import "../vector.nx";
+import "../outcome.nx";
+
+class PngImage {
+    public let width:long long;
+    public let height:long long;
+    public let color_type:long long;
+    public let bit_depth:long long;
+    public let pixels:String;
+    public constructor(width:long long,height:long long,
+            color_type:long long,bit_depth:long long,
+            pixels:String) {
+        self.width=width;
+        self.height=height;
+        self.color_type=color_type;
+        self.bit_depth=bit_depth;
+        self.pixels=move pixels;
+    }
+}
+
+function pyi_png_be32(data:String,off:long long):long long {
+    return ((long long)data.byte_at(off)<<24)
+        |((long long)data.byte_at(off+1)<<16)
+        |((long long)data.byte_at(off+2)<<8)
+        |(long long)data.byte_at(off+3);
+}
+function pyi_png_type_is(data:String,off:long long,
+        a:long long,b:long long,c:long long,d:long long):bool {
+    return (long long)data.byte_at(off)==a
+        && (long long)data.byte_at(off+1)==b
+        && (long long)data.byte_at(off+2)==c
+        && (long long)data.byte_at(off+3)==d;
+}
+function pyi_png_channels(color_type:long long):long long {
+    if color_type==0 {return 1;}
+    if color_type==2 {return 3;}
+    if color_type==3 {return 1;}
+    if color_type==4 {return 2;}
+    if color_type==6 {return 4;}
+    return 0;
+}
+function pyi_png_depth_ok(color_type:long long,
+        depth:long long):bool {
+    if color_type==0 {
+        return depth==1 || depth==2 || depth==4
+            || depth==8 || depth==16;
+    }
+    if color_type==3 {
+        return depth==1 || depth==2 || depth==4 || depth==8;
+    }
+    if color_type==2 || color_type==4 || color_type==6 {
+        return depth==8 || depth==16;
+    }
+    return false;
+}
+function pyi_png_paeth(a:long long,b:long long,c:long long)
+        :long long {
+    let p=a+b-c;
+    let pa=p-a; if pa<0 {pa=0-pa;}
+    let pb=p-b; if pb<0 {pb=0-pb;}
+    let pc=p-c; if pc<0 {pc=0-pc;}
+    if pa<=pb && pa<=pc {return a;}
+    if pb<=pc {return b;}
+    return c;
+}
+function pyi_png_to8(sample:long long,depth:long long):long long {
+    if depth==8 {return sample;}
+    if depth==16 {return sample>>8;}
+    if depth==1 {return sample*255;}
+    if depth==2 {return sample*85;}
+    return sample*17;
+}
+
+// Expanded RGBA8 row plus the unfiltered row it came
+// from (kept as the next row's filter predecessor, so
+// expand_row need not clone it).
+class PyiPngExpanded {
+    private let row:String;
+    private let cur:String;
+    public constructor(row:String,cur:String) {
+        self.row=move row;
+        self.cur=move cur;
+    }
+    public function take_row():String {
+        return self.row.take();
+    }
+    public function take_cur():String {
+        return self.cur.take();
+    }
+}
+// Parsed image plus streaming inflate state: header
+// fields, PLTE/tRNS, the retained input String with IDAT
+// segment offsets, and a ZlibInflateStream capped at the
+// exact expected filtered size. Rows are pulled through
+// pull_exact; nothing inflated is held beyond one chunk.
+class PyiPngParsed {
+    public let width:long long;
+    public let height:long long;
+    public let depth:long long;
+    public let color_type:long long;
+    public let interlace:long long;
+    public let palette:String;
+    public let trns:String;
+    public let trns_gray:long long;
+    public let trns_r:long long;
+    public let trns_g:long long;
+    public let trns_b:long long;
+    public let expected:long long;
+    private let data:String;
+    private let idat_off:Vector<long long>;
+    private let idat_len:Vector<long long>;
+    private let stream:ZlibInflateStream;
+    private let seg:long long;
+    private let seg_pos:long long;
+    private let buffer:String;
+    private let buf_pos:long long;
+    private let last_chunk_len:long long;
+    private let inflate_done:bool;
+    public constructor(width:long long,height:long long,
+            depth:long long,color_type:long long,
+            interlace:long long,palette:String,trns:String,
+            trns_gray:long long,trns_r:long long,
+            trns_g:long long,trns_b:long long,
+            expected:long long,data:String,
+            idat_off:Vector<long long>,
+            idat_len:Vector<long long>,
+            stream:ZlibInflateStream) {
+        self.width=width;
+        self.height=height;
+        self.depth=depth;
+        self.color_type=color_type;
+        self.interlace=interlace;
+        self.palette=move palette;
+        self.trns=move trns;
+        self.trns_gray=trns_gray;
+        self.trns_r=trns_r;
+        self.trns_g=trns_g;
+        self.trns_b=trns_b;
+        self.expected=expected;
+        self.data=move data;
+        self.idat_off=move idat_off;
+        self.idat_len=move idat_len;
+        self.stream=move stream;
+        self.seg=0;
+        self.seg_pos=0;
+        self.buffer=String();
+        self.buf_pos=0;
+        self.last_chunk_len=0;
+        self.inflate_done=false;
+    }
+    public function close_inflate():void {self.stream.close();}
+    // Drop the retained input (buffered Adam7 after decode).
+    public function drop_data():void {
+        self.data.clear();
+        self.idat_off.clear();
+        self.idat_len.clear();
+        self.buffer.clear();
+        self.buf_pos=0;
+    }
+    private function note_chunk(r:Result<String,int>)
+            :Result<String,int> {
+        if r.is_err() {
+            let e=r.unwrap_err();
+            if e==2 {return Result<String,int>.err(2);}
+            return Result<String,int>.err(4);
+        }
+        let chunk=r.take();
+        self.last_chunk_len=chunk.length();
+        return Result<String,int>.ok(move chunk);
+    }
+    // Next inflated chunk (<=64 KiB), empty only at stream
+    // end. Err 2 cap, err 4 inflate/truncated/seam limit.
+    private function next_chunk():Result<String,int> {
+        if self.stream.output_pending()
+                && self.last_chunk_len>0 {
+            return self.note_chunk(self.stream.drain());
+        }
+        if self.seg<self.idat_off.length() {
+            let seg_start=self.idat_off.at(self.seg);
+            let seg_len=self.idat_len.at(self.seg);
+            let take=seg_len-self.seg_pos;
+            if take>65536 {take=65536;}
+            let slice=self.data.substring(
+                seg_start+self.seg_pos,
+                seg_start+self.seg_pos+take);
+            self.seg_pos=self.seg_pos+take;
+            if self.seg_pos>=seg_len {
+                self.seg=self.seg+1;
+                self.seg_pos=0;
+            }
+            return self.note_chunk(self.stream.feed(move slice));
+        }
+        if self.stream.is_ended() {
+            self.last_chunk_len=0;
+            return Result<String,int>.ok(String());
+        }
+        if self.stream.output_pending() {
+            // Draining produced nothing and no input is
+            // left: the decoder is stuck mid-symbol.
+            return Result<String,int>.err(4);
+        }
+        let fin=self.stream.finish();
+        if fin.is_err() {
+            return Result<String,int>.err(4);
+        }
+        self.last_chunk_len=0;
+        return Result<String,int>.ok(String());
+    }
+    // Exactly n inflated bytes. Err 1 if the stream ends
+    // short, 2 on cap excess, 4 on inflate error.
+    public function pull_exact(n:long long)
+            :Result<String,int> {
+        let out=String();
+        out.reserve(n);
+        while out.length()<n {
+            let avail=self.buffer.length()-self.buf_pos;
+            if avail>0 {
+                let need=n-out.length();
+                if out.length()==0 && avail>=need {
+                    let row=self.buffer.substring(
+                        self.buf_pos,self.buf_pos+need);
+                    self.buf_pos=self.buf_pos+need;
+                    if self.buf_pos>=self.buffer.length() {
+                        self.buffer.clear();
+                        self.buf_pos=0;
+                    }
+                    return Result<String,int>.ok(move row);
+                }
+                // Chunk-crossing row: copy the buffered
+                // part byte-wise (bounded by one row) and
+                // keep the buffer, rather than copying the
+                // varying-size remainder each crossing.
+                let take=need;
+                if take>avail {take=avail;}
+                for i in range(0,take) {
+                    out.append_byte(
+                        self.buffer.byte_at(self.buf_pos+i));
+                }
+                self.buf_pos=self.buf_pos+take;
+                if self.buf_pos>=self.buffer.length() {
+                    self.buffer.clear();
+                    self.buf_pos=0;
+                }
+            }else {
+                let chunk_r=self.next_chunk();
+                if chunk_r.is_err() {
+                    return Result<String,int>.err(
+                        chunk_r.unwrap_err());
+                }
+                let chunk=chunk_r.take();
+                if chunk.length()==0 {
+                    // Decoder needs more input (or ended
+                    // short): loop; next_chunk feeds the
+                    // next segment or errors when none is
+                    // left, so this cannot spin.
+                    if self.stream.is_ended() {
+                        return Result<String,int>.err(1);
+                    }
+                    continue;
+                }
+                self.buffer.clear();
+                self.buffer.append_owned(move chunk);
+                self.buf_pos=0;
+            }
+        }
+        return Result<String,int>.ok(move out);
+    }
+    // Validate stream end + exact inflated size after all
+    // rows were pulled. Err 2 on output past the expected
+    // size, 1 on short stream, 4 on inflate/truncation.
+    public function finish_inflate():Result<long long,int> {
+        if self.inflate_done {
+            return Result<long long,int>.ok(self.expected);
+        }
+        if self.buf_pos<self.buffer.length() {
+            return Result<long long,int>.err(2);
+        }
+        while !self.stream.is_ended() {
+            let chunk_r=self.next_chunk();
+            if chunk_r.is_err() {
+                return Result<long long,int>.err(
+                    chunk_r.unwrap_err());
+            }
+            let chunk=chunk_r.take();
+            if chunk.length()>0 {
+                return Result<long long,int>.err(2);
+            }
+            if self.seg>=self.idat_off.length()
+                    && !self.stream.is_ended() {
+                return Result<long long,int>.err(4);
+            }
+        }
+        if self.stream.total_out()>self.expected {
+            return Result<long long,int>.err(2);
+        }
+        if self.stream.total_out()!=self.expected {
+            return Result<long long,int>.err(1);
+        }
+        self.inflate_done=true;
+        return Result<long long,int>.ok(self.expected);
+    }
+    // Unfilter one filtered row (filter byte + rowbytes
+    // bytes) against prev (rowbytes, zeros for row 0).
+    // Err 1 on a filter byte above 4.
+    public const function unfilter_row(filtered:String,
+            rowbytes:long long,bpp:long long,prev:String)
+            :Result<String,int> {
+        let filter=(long long)filtered.byte_at(0);
+        if filter>4 {return Result<String,int>.err(1);}
+        let cur=String();
+        cur.reserve(rowbytes);
+        for i in range(0,rowbytes) {
+            let filt=(long long)filtered.byte_at(1+i);
+            let left:long long=0;
+            if i>=bpp {left=(long long)cur.byte_at(i-bpp);}
+            let up=(long long)prev.byte_at(i);
+            let up_left:long long=0;
+            if i>=bpp {up_left=(long long)prev.byte_at(i-bpp);}
+            let recon:long long=0;
+            if filter==0 {recon=filt;}
+            if filter==1 {recon=filt+left;}
+            if filter==2 {recon=filt+up;}
+            if filter==3 {recon=filt+(left+up)/2;}
+            if filter==4 {
+                recon=filt+pyi_png_paeth(left,up,up_left);
+            }
+            cur.append_byte((unsigned char)(recon%256));
+        }
+        return Result<String,int>.ok(move cur);
+    }
+    // Expand one unfiltered row of pw pixels to RGBA8 (pw*4
+    // bytes). Err 1 on an out-of-range palette index.
+    public const function expand_row(cur:String,pw:long long)
+            :Result<PyiPngExpanded,int> {
+        let channels=pyi_png_channels(self.color_type);
+        let depth=self.depth;
+        let out=String();
+        out.reserve(pw*4);
+        for x in range(0,pw) {
+            // Samples s0..s3 read in place via byte_at; the row
+            // is never cloned per sample.
+            let s0:long long=0;let s1:long long=0;
+            let s2:long long=0;let s3:long long=0;
+            for c in range(0,channels) {
+                let bp=(x*channels+c)*depth;
+                let sample:long long=0;
+                if depth==8 {
+                    sample=(long long)cur.byte_at(bp/8);
+                }
+                if depth==16 {
+                    let i=bp/8;
+                    sample=((long long)cur.byte_at(i)<<8)
+                        |(long long)cur.byte_at(i+1);
+                }
+                if depth<8 {
+                    let byte=(long long)cur.byte_at(bp/8);
+                    sample=(byte>>(8-depth-(bp%8)))
+                        &((1<<depth)-1);
+                }
+                if c==0 {s0=sample;}
+                if c==1 {s1=sample;}
+                if c==2 {s2=sample;}
+                if c==3 {s3=sample;}
+            }
+            let r:long long=0;let g:long long=0;
+            let b:long long=0;let a:long long=255;
+            if self.color_type==0 {
+                r=pyi_png_to8(s0,depth);g=r;b=r;
+                if s0==self.trns_gray {a=0;}
+            }
+            if self.color_type==2 {
+                r=pyi_png_to8(s0,depth);
+                g=pyi_png_to8(s1,depth);
+                b=pyi_png_to8(s2,depth);
+                if s0==self.trns_r && s1==self.trns_g
+                        && s2==self.trns_b {
+                    a=0;
+                }
+            }
+            if self.color_type==3 {
+                if s0*3+2>=self.palette.length() {
+                    return Result<PyiPngExpanded,int>.err(1);
+                }
+                r=(long long)self.palette.byte_at(s0*3);
+                g=(long long)self.palette.byte_at(s0*3+1);
+                b=(long long)self.palette.byte_at(s0*3+2);
+                if s0<self.trns.length() {
+                    a=(long long)self.trns.byte_at(s0);
+                }
+            }
+            if self.color_type==4 {
+                r=pyi_png_to8(s0,depth);g=r;b=r;
+                a=pyi_png_to8(s1,depth);
+            }
+            if self.color_type==6 {
+                r=pyi_png_to8(s0,depth);
+                g=pyi_png_to8(s1,depth);
+                b=pyi_png_to8(s2,depth);
+                a=pyi_png_to8(s3,depth);
+            }
+            out.append_byte((unsigned char)r);
+            out.append_byte((unsigned char)g);
+            out.append_byte((unsigned char)b);
+            out.append_byte((unsigned char)a);
+        }
+        return Result<PyiPngExpanded,int>.ok(
+            PyiPngExpanded(move out,move cur));
+    }
+    // Whole-image decode, inflate streamed row by row
+    // into the pixel buffer (Adam7 passes in stream order).
+    public function decode_inner():Result<PngImage,int> {
+        let width=self.width;
+        let height=self.height;
+        let channels=pyi_png_channels(self.color_type);
+        let passes:long long=1;
+        if self.interlace==1 {passes=7;}
+        let pixels=String();
+        pixels.reserve(width*height*4);
+        for i in range(0,width*height*4) {
+            pixels.append_byte(0);
+        }
+        let bpp=(channels*self.depth+7)/8;
+        for pass in range(0,passes) {
+            let pw=pyi_png_pass_dim(width,pass,
+                self.interlace,true);
+            let ph=pyi_png_pass_dim(height,pass,
+                self.interlace,false);
+            if pw==0 || ph==0 {continue;}
+            let rowbytes=(pw*channels*self.depth+7)/8;
+            let prev=String();
+            for i in range(0,rowbytes) {prev.append_byte(0);}
+            for y in range(0,ph) {
+                let filtered_r=self.pull_exact(1+rowbytes);
+                if filtered_r.is_err() {
+                    return Result<PngImage,int>.err(
+                        filtered_r.unwrap_err());
+                }
+                let cur_r=self.unfilter_row(
+                    filtered_r.take(),rowbytes,bpp,
+                    prev.take());
+                if cur_r.is_err() {
+                    return Result<PngImage,int>.err(
+                        cur_r.unwrap_err());
+                }
+                let cur=cur_r.take();
+                let row_r=self.expand_row(move cur,pw);
+                if row_r.is_err() {
+                    return Result<PngImage,int>.err(
+                        row_r.unwrap_err());
+                }
+                let expanded=row_r.take();
+                let row=expanded.take_row();
+                let cur2=expanded.take_cur();
+                let py=pyi_png_pass_pos(y,pass,
+                    self.interlace,false);
+                for x in range(0,pw) {
+                    let px=pyi_png_pass_pos(x,pass,
+                        self.interlace,true);
+                    let dst=(py*width+px)*4;
+                    for k in range(0,4) {
+                        pixels.set_byte(dst+k,
+                            row.byte_at(x*4+k));
+                    }
+                }
+                prev.clear();
+                prev.append_owned(move cur2);
+            }
+        }
+        let fin=self.finish_inflate();
+        if fin.is_err() {
+            return Result<PngImage,int>.err(fin.unwrap_err());
+        }
+        return Result<PngImage,int>.ok(PngImage(
+            width,height,self.color_type,self.depth,
+            move pixels));
+    }
+    public function decode():Result<PngImage,int> {
+        let r=self.decode_inner();
+        self.close_inflate();
+        return move r;
+    }
+}
+function pyi_png_parse(data:String,max_pixels:long long)
+        :Result<PyiPngParsed,int> {
+    let n=data.length();
+    if max_pixels<1 {return Result<PyiPngParsed,int>.err(2);}
+    if n<8 {return Result<PyiPngParsed,int>.err(1);}
+    if (long long)data.byte_at(0)!=137
+            || (long long)data.byte_at(1)!=80
+            || (long long)data.byte_at(2)!=78
+            || (long long)data.byte_at(3)!=71
+            || (long long)data.byte_at(4)!=13
+            || (long long)data.byte_at(5)!=10
+            || (long long)data.byte_at(6)!=26
+            || (long long)data.byte_at(7)!=10 {
+        return Result<PyiPngParsed,int>.err(1);
+    }
+    let width:long long=0;
+    let height:long long=0;
+    let depth:long long=0;
+    let color_type:long long=0;
+    let interlace:long long=0;
+    let seen_ihdr=false;
+    let seen_iend=false;
+    let palette=String();
+    let trns=String();
+    let has_trns=false;
+    let idat_off=Vector<long long>();
+    let idat_len=Vector<long long>();
+    let idat_total:long long=0;
+    let pos:long long=8;
+    while pos+8<=n && !seen_iend {
+        let chunk_len=pyi_png_be32(data.substring(pos,pos+4),0);
+        if chunk_len<0 || pos+12+chunk_len>n {
+            return Result<PyiPngParsed,int>.err(1);
+        }
+        let type_off=pos+4;
+        let data_off=pos+8;
+        // CRC-32 over chunk type + data, always verified,
+        // computed in 64 KiB slices (no whole-chunk copy).
+        let want_crc=pyi_png_be32(data.substring(
+            data_off+chunk_len,data_off+chunk_len+4),0);
+        let got_crc=(long long)zlib_crc32(
+            data.substring(type_off,type_off+4));
+        let crc_off=data_off;
+        while crc_off<data_off+chunk_len {
+            let crc_take=data_off+chunk_len-crc_off;
+            if crc_take>65536 {crc_take=65536;}
+            got_crc=(long long)zlib_crc32_value(
+                data.substring(crc_off,crc_off+crc_take),
+                (unsigned long long)got_crc);
+            crc_off=crc_off+crc_take;
+        }
+        if got_crc!=want_crc {
+            return Result<PyiPngParsed,int>.err(1);
+        }
+        let is_ihdr=pyi_png_type_is(
+            data.substring(type_off,type_off+4),0,
+            73,72,68,82);
+        let is_plte=pyi_png_type_is(
+            data.substring(type_off,type_off+4),0,
+            80,76,84,69);
+        let is_trns=pyi_png_type_is(
+            data.substring(type_off,type_off+4),0,
+            116,82,78,83);
+        let is_idat=pyi_png_type_is(
+            data.substring(type_off,type_off+4),0,
+            73,68,65,84);
+        let is_iend=pyi_png_type_is(
+            data.substring(type_off,type_off+4),0,
+            73,69,78,68);
+        if !seen_ihdr && !is_ihdr {
+            return Result<PyiPngParsed,int>.err(1);
+        }
+        if is_ihdr {
+            if seen_ihdr || chunk_len!=13 {
+                return Result<PyiPngParsed,int>.err(1);
+            }
+            seen_ihdr=true;
+            width=pyi_png_be32(data.substring(data_off,data_off+4),0);
+            height=pyi_png_be32(data.substring(data_off+4,data_off+8),0);
+            depth=(long long)data.byte_at(data_off+8);
+            color_type=(long long)data.byte_at(data_off+9);
+            let compression=(long long)data.byte_at(data_off+10);
+            let filter_method=(long long)data.byte_at(data_off+11);
+            interlace=(long long)data.byte_at(data_off+12);
+            if width<1 || height<1 {
+                return Result<PyiPngParsed,int>.err(1);
+            }
+            if width>max_pixels || height>max_pixels
+                    || width>max_pixels/height {
+                return Result<PyiPngParsed,int>.err(2);
+            }
+            if !pyi_png_depth_ok(color_type,depth)
+                    || compression!=0 || filter_method!=0
+                    || (interlace!=0 && interlace!=1) {
+                return Result<PyiPngParsed,int>.err(3);
+            }
+        }else {
+            if is_plte {
+                if chunk_len%3!=0 || chunk_len==0
+                        || chunk_len>768 {
+                    return Result<PyiPngParsed,int>.err(1);
+                }
+                palette.clear();
+                palette.append_owned(
+                    data.substring(data_off,data_off+chunk_len));
+            }else {
+                if is_trns {
+                    // Valid tRNS is at most 256 bytes
+                    // (palette alpha); reject before copying.
+                    if chunk_len>768 {
+                        return Result<PyiPngParsed,int>.err(1);
+                    }
+                    has_trns=true;
+                    trns.clear();
+                    trns.append_owned(data.substring(
+                        data_off,data_off+chunk_len));
+                }else {
+                    if is_idat {
+                        if idat_total+chunk_len>536870912 {
+                            return Result<PyiPngParsed,int>.err(2);
+                        }
+                        idat_total=idat_total+chunk_len;
+                        idat_off.push(data_off);
+                        idat_len.push(chunk_len);
+                    }else {
+                        if is_iend {
+                            seen_iend=true;
+                        }else {
+                            // Unknown chunk: critical (uppercase
+                            // first letter) is unsupported,
+                            // ancillary is skipped.
+                            let first=(long long)
+                                data.byte_at(type_off);
+                            if first>=65 && first<=90 {
+                                return Result<PyiPngParsed,int>.err(3);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos=data_off+chunk_len+4;
+    }
+    if !seen_ihdr || !seen_iend || idat_total==0 {
+        return Result<PyiPngParsed,int>.err(1);
+    }
+    if color_type==3 && palette.length()==0 {
+        return Result<PyiPngParsed,int>.err(1);
+    }
+    // tRNS shape validation per color type.
+    let trns_gray:long long=-1;
+    let trns_r:long long=-1;
+    let trns_g:long long=-1;
+    let trns_b:long long=-1;
+    if has_trns {
+        if color_type==0 {
+            if trns.length()!=2 {
+                return Result<PyiPngParsed,int>.err(1);
+            }
+            trns_gray=((long long)trns.byte_at(0)<<8)
+                |(long long)trns.byte_at(1);
+        }else {
+            if color_type==2 {
+                if trns.length()!=6 {
+                    return Result<PyiPngParsed,int>.err(1);
+                }
+                trns_r=((long long)trns.byte_at(0)<<8)
+                    |(long long)trns.byte_at(1);
+                trns_g=((long long)trns.byte_at(2)<<8)
+                    |(long long)trns.byte_at(3);
+                trns_b=((long long)trns.byte_at(4)<<8)
+                    |(long long)trns.byte_at(5);
+            }else {
+                if color_type==3 {
+                    if trns.length()>palette.length()/3 {
+                        return Result<PyiPngParsed,int>.err(1);
+                    }
+                }else {
+                    // tRNS is forbidden with alpha color types.
+                    return Result<PyiPngParsed,int>.err(1);
+                }
+            }
+        }
+    }
+    let channels=pyi_png_channels(color_type);
+    // Expected inflated size: per pass, rows of 1 + rowbytes.
+    let passes:long long=1;
+    if interlace==1 {passes=7;}
+    let expected:long long=0;
+    for pass in range(0,passes) {
+        let pw=pyi_png_pass_dim(width,pass,interlace,true);
+        let ph=pyi_png_pass_dim(height,pass,interlace,false);
+        if pw>0 && ph>0 {
+            let rowbytes=(pw*channels*depth+7)/8;
+            expected=expected+ph*(1+rowbytes);
+        }
+    }
+    if expected<1 || expected>1073741824 {
+        return Result<PyiPngParsed,int>.err(2);
+    }
+    // Streaming inflate capped at the exact expected
+    // size; the seam delivers bytes up to the cap before
+    // reporting excess, so valid rows still arrive and
+    // finish_inflate reports err 2. No inflated buffer is
+    // materialized at parse time.
+    let stream_r=zlib_inflate_open_capped(expected);
+    if stream_r.is_err() {
+        return Result<PyiPngParsed,int>.err(4);
+    }
+    return Result<PyiPngParsed,int>.ok(PyiPngParsed(
+        width,height,depth,color_type,interlace,move palette,
+        move trns,trns_gray,trns_r,trns_g,trns_b,expected,
+        move data,move idat_off,move idat_len,
+        stream_r.take()));
+}
+function png_decode_capped(data:String,max_pixels:long long)
+        :Result<PngImage,int> {
+    let parsed_r=pyi_png_parse(move data,max_pixels);
+    if parsed_r.is_err() {
+        return Result<PngImage,int>.err(parsed_r.unwrap_err());
+    }
+    let parsed=parsed_r.take();
+    return parsed.decode();
+}
+// Adam7 pass geometry (ISO 15948): starts and steps per pass.
+function pyi_png_pass_start(pass:long long,is_x:bool):long long {
+    if is_x {
+        if pass==0 {return 0;} if pass==1 {return 4;}
+        if pass==2 {return 0;} if pass==3 {return 2;}
+        if pass==4 {return 0;} if pass==5 {return 1;}
+        return 0;
+    }
+    if pass==0 {return 0;} if pass==1 {return 0;}
+    if pass==2 {return 4;} if pass==3 {return 0;}
+    if pass==4 {return 2;} if pass==5 {return 0;}
+    return 1;
+}
+function pyi_png_pass_step(pass:long long,is_x:bool):long long {
+    if is_x {
+        if pass==0 {return 8;} if pass==1 {return 8;}
+        if pass==2 {return 4;} if pass==3 {return 4;}
+        if pass==4 {return 2;} if pass==5 {return 2;}
+        return 1;
+    }
+    if pass==0 {return 8;} if pass==1 {return 8;}
+    if pass==2 {return 8;} if pass==3 {return 4;}
+    if pass==4 {return 4;} if pass==5 {return 2;}
+    return 2;
+}
+function pyi_png_pass_dim(size:long long,pass:long long,
+        interlace:long long,is_x:bool):long long {
+    if interlace==0 {return size;}
+    let start=pyi_png_pass_start(pass,is_x);
+    let step=pyi_png_pass_step(pass,is_x);
+    if size<=start {return 0;}
+    return (size-start+step-1)/step;
+}
+function pyi_png_pass_pos(index:long long,pass:long long,
+        interlace:long long,is_x:bool):long long {
+    if interlace==0 {return index;}
+    return pyi_png_pass_start(pass,is_x)
+        +index*pyi_png_pass_step(pass,is_x);
+}
+// Default cap: 64 megapixels (256 MiB of RGBA8).
+function png_decode(data:String):Result<PngImage,int> {
+    return png_decode_capped(move data,67108864);
+}
+
+
+// ---- Streaming/row API (see header for honest limits) ----
+class PngRowReader {
+    public let width:long long;
+    public let height:long long;
+    public let color_type:long long;
+    public let bit_depth:long long;
+    public let interlaced:bool;
+    private let parsed:PyiPngParsed;
+    private let image:PngImage;
+    private let buffered:bool;
+    private let rowbytes:long long;
+    private let bpp:long long;
+    private let row:long long;
+    private let prev:String;
+    private let failed:bool;
+    private let validated:bool;
+    public constructor(width:long long,height:long long,
+            color_type:long long,bit_depth:long long,
+            interlaced:bool,parsed:PyiPngParsed,
+            image:PngImage,buffered:bool,rowbytes:long long,
+            bpp:long long,prev:String) {
+        self.width=width;
+        self.height=height;
+        self.color_type=color_type;
+        self.bit_depth=bit_depth;
+        self.interlaced=interlaced;
+        self.parsed=move parsed;
+        self.image=move image;
+        self.buffered=buffered;
+        self.rowbytes=rowbytes;
+        self.bpp=bpp;
+        self.row=0;
+        self.prev=move prev;
+        self.failed=false;
+        self.validated=buffered;
+    }
+    // True only for the Adam7 buffered fallback (whole image
+    // decoded at open); false for row-at-a-time decoding.
+    public const function is_buffered():bool {
+        return self.buffered;
+    }
+    public const function rows_remaining():long long {
+        return self.height-self.row;
+    }
+    // Next RGBA8 row (width*4 bytes), none after the last
+    // row. The none-returning call first validates stream
+    // end and exact inflated size (see header). Err codes
+    // match png_decode; after an error the reader stays
+    // failed and every later call returns err 1.
+    public function next_row():Result<Option<String>,int> {
+        if self.failed {
+            return Result<Option<String>,int>.err(1);
+        }
+        if self.row>=self.height {
+            if !self.validated {
+                let fin=self.parsed.finish_inflate();
+                self.parsed.close_inflate();
+                if fin.is_err() {
+                    self.failed=true;
+                    return Result<Option<String>,int>.err(
+                        fin.unwrap_err());
+                }
+                self.validated=true;
+            }
+            return Result<Option<String>,int>.ok(
+                none<String>());
+        }
+        if self.buffered {
+            let start=self.row*self.width*4;
+            let out=self.image.pixels.substring(
+                start,start+self.width*4);
+            self.row=self.row+1;
+            return Result<Option<String>,int>.ok(
+                some<String>(move out));
+        }
+        let filtered_r=self.parsed.pull_exact(
+            1+self.rowbytes);
+        if filtered_r.is_err() {
+            self.failed=true;
+            self.parsed.close_inflate();
+            return Result<Option<String>,int>.err(
+                filtered_r.unwrap_err());
+        }
+        let cur_r=self.parsed.unfilter_row(
+            filtered_r.take(),self.rowbytes,self.bpp,
+            self.prev.take());
+        if cur_r.is_err() {
+            self.failed=true;
+            self.parsed.close_inflate();
+            return Result<Option<String>,int>.err(
+                cur_r.unwrap_err());
+        }
+        let cur=cur_r.take();
+        let row_r=self.parsed.expand_row(move cur,
+            self.width);
+        if row_r.is_err() {
+            self.failed=true;
+            self.parsed.close_inflate();
+            return Result<Option<String>,int>.err(
+                row_r.unwrap_err());
+        }
+        let expanded=row_r.take();
+        self.row=self.row+1;
+        self.prev.clear();
+        self.prev.append_owned(expanded.take_cur());
+        return Result<Option<String>,int>.ok(
+            some<String>(expanded.take_row()));
+    }
+}
+function png_open_rows_capped(data:String,max_pixels:long long)
+        :Result<PngRowReader,int> {
+    let parsed_r=pyi_png_parse(move data,max_pixels);
+    if parsed_r.is_err() {
+        return Result<PngRowReader,int>.err(
+            parsed_r.unwrap_err());
+    }
+    let parsed=parsed_r.take();
+    let width=parsed.width;
+    let height=parsed.height;
+    let color_type=parsed.color_type;
+    let depth=parsed.depth;
+    let channels=pyi_png_channels(color_type);
+    let rowbytes=(width*channels*depth+7)/8;
+    let bpp=(channels*depth+7)/8;
+    let prev=String();
+    for i in range(0,rowbytes) {prev.append_byte(0);}
+    if parsed.interlace==1 {
+        // Adam7 buffered fallback: decode whole at open
+        // (inflate streamed), then drop the input; rows
+        // serve from pixels.
+        let image_r=parsed.decode();
+        if image_r.is_err() {
+            return Result<PngRowReader,int>.err(
+                image_r.unwrap_err());
+        }
+        parsed.drop_data();
+        return Result<PngRowReader,int>.ok(PngRowReader(
+            width,height,color_type,depth,true,move parsed,
+            image_r.take(),true,rowbytes,bpp,move prev));
+    }
+    let empty=PngImage(0,0,0,0,String());
+    return Result<PngRowReader,int>.ok(PngRowReader(
+        width,height,color_type,depth,false,move parsed,
+        move empty,false,rowbytes,bpp,move prev));
+}
+// Default cap: 64 megapixels, as png_decode.
+function png_open_rows(data:String):Result<PngRowReader,int> {
+    return png_open_rows_capped(move data,67108864);
+}
+
+// ---- Minimal encoder (RGBA8, filter 0 rows) ----
+function pyi_png_chunk(out:String,kind:String,data:String):String {
+    let result=out.clone();
+    let dlen=data.length();
+    result.append_byte((unsigned char)((dlen>>24)%256));
+    result.append_byte((unsigned char)((dlen>>16)%256));
+    result.append_byte((unsigned char)((dlen>>8)%256));
+    result.append_byte((unsigned char)(dlen%256));
+    result.append_owned(kind.clone());
+    result.append_owned(data.clone());
+    let crc_input=kind.clone();
+    crc_input.append_owned(data.clone());
+    let crc=(long long)zlib_crc32(move crc_input);
+    result.append_byte((unsigned char)((crc>>24)%256));
+    result.append_byte((unsigned char)((crc>>16)%256));
+    result.append_byte((unsigned char)((crc>>8)%256));
+    result.append_byte((unsigned char)(crc%256));
+    return move result;
+}
+function png_encode_rgba(width:long long,height:long long,
+        rgba:String):Result<String,int> {
+    if width<1 || height<1 || rgba.length()!=width*height*4 {
+        return Result<String,int>.err(1);
+    }
+    let raw=String();
+    for y in range(0,height) {
+        raw.append_byte(0);
+        for i in range(0,width*4) {
+            raw.append_byte(rgba.byte_at(y*width*4+i));
+        }
+    }
+    let comp_r=zlib_compress(move raw);
+    if comp_r.is_err() {
+        return Result<String,int>.err(4);
+    }
+    let out=String();
+    out.append_byte(137);out.append_byte(80);
+    out.append_byte(78);out.append_byte(71);
+    out.append_byte(13);out.append_byte(10);
+    out.append_byte(26);out.append_byte(10);
+    let ihdr=String();
+    ihdr.append_byte((unsigned char)((width>>24)%256));
+    ihdr.append_byte((unsigned char)((width>>16)%256));
+    ihdr.append_byte((unsigned char)((width>>8)%256));
+    ihdr.append_byte((unsigned char)(width%256));
+    ihdr.append_byte((unsigned char)((height>>24)%256));
+    ihdr.append_byte((unsigned char)((height>>16)%256));
+    ihdr.append_byte((unsigned char)((height>>8)%256));
+    ihdr.append_byte((unsigned char)(height%256));
+    ihdr.append_byte(8);
+    ihdr.append_byte(6);
+    ihdr.append_byte(0);
+    ihdr.append_byte(0);
+    ihdr.append_byte(0);
+    let step1=pyi_png_chunk(move out,String.from("IHDR"),move ihdr);
+    let step2=pyi_png_chunk(move step1,String.from("IDAT"),
+        comp_r.take());
+    let step3=pyi_png_chunk(move step2,String.from("IEND"),
+        String());
+    return Result<String,int>.ok(move step3);
+}
