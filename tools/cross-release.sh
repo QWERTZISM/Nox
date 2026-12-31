@@ -11,6 +11,7 @@ for target in linux-x86_64 windows-x86_64 macos-arm64 macos-x86_64; do
   cp LICENSE NOTICE NUI.md STDLIB.md LANGUAGE.md nx kit-demo.nx KIT.md "$dir/"
   git archive HEAD libc | tar -x -C "$dir"
   git archive HEAD std | tar -x -C "$dir"
+  if [[ $target == windows-* ]]; then cp tools/install-kit.ps1 "$dir/install.ps1"; else cp tools/install-kit.sh "$dir/install.sh"; chmod +x "$dir/install.sh"; fi
   if [[ $target == linux-* ]]; then
     cp dist/nxc-linux-x86_64 "$dir/nxc-self"
     cp nx-native nx-imports nx-pkg ir-object "$dir/"

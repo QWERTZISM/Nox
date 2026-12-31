@@ -309,16 +309,30 @@ int nx_py_getenv(const char *name){
 int nx_py_environ(void){
     size_t n=0;
 #ifdef _WIN32
-    char **env=_environ;
+    /* MinGW and UCRT expose different _environ import symbols. */
+    LPCH block=GetEnvironmentStringsA();
+    if(!block)return -1;
+    for(const char *entry=block;*entry;entry+=strlen(entry)+1){
+        if(*entry=='=')continue; /* Windows drive working directories */
+        size_t size=strlen(entry);
+        if(strchr(entry,'\n') || size+1>=sizeof(result)-n){
+            FreeEnvironmentStringsA(block);
+            return -1;
+        }
+        memcpy(result+n,entry,size);
+        n+=size;
+        result[n++]='\n';
+    }
+    FreeEnvironmentStringsA(block);
 #else
     char **env=environ;
-#endif
     if(!env)return -1;
     for(int i=0;env[i];i++){
         size_t size=strlen(env[i]);
         if(strchr(env[i],'\n') || n+size+1>=sizeof(result))return -1;
         memcpy(result+n,env[i],size);n+=size;result[n++]='\n';
     }
+#endif
     return (int)n;
 }
 int nx_py_getcwd(void){

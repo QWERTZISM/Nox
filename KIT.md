@@ -19,3 +19,19 @@ Use the driver directly for the following commands.
 
 On Windows use nxc-self.exe. The demo should print true twice and nui-ok.
 See NUI.md for GUI backends and STDLIB.md for the library reference.
+
+## Use nox from any directory
+
+Run the installer once from the extracted kit. It copies files into your
+own profile, so you can move or delete the download afterward.
+
+- Linux or macOS with Bash or Zsh: `sh ./install.sh`. Start a new terminal
+  or run `export PATH="$HOME/.local/bin:$PATH"` in the current shell.
+  The launcher lives in ~/.local/bin and kits live in ~/.local/share/nox.
+- Windows PowerShell: `.\install.ps1`. The user PATH gains
+  %LOCALAPPDATA%\Programs\Nox. Restart the terminal application if needed.
+
+Run `nox --version` and `nox --help`. To compile a source file, run
+`nox build hello.nx -o hello.exe`. The driver checks local imports first
+and looks for missing standard modules beside the installed executable.
+LLVM and a linker are still required for native builds.

@@ -1,6 +1,6 @@
 # Nox 0.122.0 repaired development snapshot
 
-**Publication is blocked.** GitHub private reporting could not be confirmed. Six historical reports are missing. The manifest lists their paths in `missing_reports`. The [publication checklist](../../PUBLISH-CHECKLIST.md) describes the remaining steps.
+**Original combined-source audit.** These notes describe the earlier source snapshot. See [the workflow](../../GITHUB.md) for the self-hosted prerelease process. GitHub private reporting could not be confirmed. Six historical reports are missing. The manifest lists their paths in `missing_reports`. The [publication checklist](../../PUBLISH-CHECKLIST.md) describes the remaining steps.
 
 ## Reproduced checks
 
@@ -18,7 +18,7 @@ Tests ran on Debian 13 x86-64 with GCC 14.2.0, Python 3.12.14 and LLVM 19.1.7. S
 | make test, completed prerequisite suites | Projects 215, separate compilation 62, packages 98, native tools 76, ownership 998, Valen group 39, standard library 153 |
 | python3 release.py | Refused public packaging as expected while N60 is pending |
 
-The broader serial run stopped at tests/phase1_stabilization.py with 12 failures in scheduler progress and Argon2 checks. This environment lacked libargon2.so.1. The scheduler failures remain unresolved.
+The broader serial run stopped at tests/phase1_stabilization.py with 12 failures in scheduler progress and Argon2 checks. This environment lacked libargon2.so.1. Follow-up testing passed all 28 stabilization checks without skips after servicing overdue timers before dequeuing more local work, supplying libargon2 and testing loader failure in an isolated child. The async suite passed 46/46. The entire serial suite has not been rerun.
 
 The serial test run used a separate working copy. These counts cover only completed suites. They do not establish a full gate pass. The original LLVM 17 results, formal proofs, benchmarks and campaigns were not reproduced.
 

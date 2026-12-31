@@ -26,16 +26,22 @@ gh run list -w selfhost.yml
 
 Pushing a matching vMAJOR.MINOR.PATCH tag publishes a public GitHub prerelease automatically after checks pass. Only the publish job has write permission. Protect v* tags and review workflow and bootstrap pin changes. Never reuse a published version. Check the result with `gh release view "$tag"`.
 
-The Linux job cross-compiles Windows x64 with MinGW and macOS 13+ Intel and Apple Silicon with Clang and LLD. Separate Windows and Mac runners test version output, type checking and IR emission. These checks do not cover native linking or the full regression suite. See [known limitations](docs/verification/SNAPSHOT.md).
+The Linux job cross-compiles Windows x64 with MinGW and macOS 13+ Intel and Apple Silicon with Clang and LLD. Each platform must check and compile a program, link and execute it, then render a headless Nui sample and verify pixel values. This covers selected runtime checks only. The optional -kit.N tag suffix identifies packaging revisions of the same compiler version. Keep bootstrap.tag on a plain version or bootstrap tag. See [known limitations](docs/verification/SNAPSHOT.md).
 
 ## Downloads
 
 ```bash
-gh release download v0.122.0 -R QWERTZISM/Nox -D downloads
+gh release download v0.122.0-kit.1 -R QWERTZISM/Nox -D downloads
 (cd downloads && sha256sum -c SHA256SUMS)
 ```
 
-On macOS use `shasum -a 256 -c SHA256SUMS`. On Windows use PowerShell Get-FileHash with SHA256. These are unsigned development binaries. Linux users should make nxc-linux-x86_64 executable and use it in the matching source tree. Extract the Windows ZIP or matching Mac archive and run nxc-self.exe or ./nxc-self inside the extracted folder. For native object generation set NIX_LLVM_LIB to the absolute path of the matching LLVM 19.1 DLL, dylib or shared object. Linking also needs a platform toolchain. macOS binaries are not notarized.
+On macOS use `shasum -a 256 -c SHA256SUMS`. On Windows use PowerShell Get-FileHash with SHA256. Choose the matching nox-* archive for the full standard library, Nui and runtime. See [KIT.md](KIT.md) for native dependencies and a working example. The standalone nxc-linux-x86_64 is a bootstrap driver. Verify the signed build provenance for the downloaded archive with a recent GitHub CLI.
+
+```bash
+gh attestation verify downloads/nox-linux-x86_64.tar.gz -R QWERTZISM/Nox
+```
+
+GitHub attestations identify the build workflow. Windows Authenticode and Apple Developer ID signing and notarization are still outstanding.
 
 ## Promote a new bootstrap compiler
 
