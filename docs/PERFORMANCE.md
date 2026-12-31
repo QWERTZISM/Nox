@@ -42,3 +42,21 @@ assuming anything about the divisor. Run `python3 tests/perf_division.py`
 to compare emitted guards, results and panic reasons. This saves two
 comparisons, a Boolean operation and a branch in frontend IR per eligible
 operation. LLVM can already fold these, so native timing gains are unknown.
+
+## 3. Borrow input for prefix and suffix checks
+
+The legacy str_startswith and str_endswith functions now read the
+original string directly. They previously built a temporary owned String.
+The suffix comparison uses text_byte with the lengths of the two exact
+operands. The size check ensures that every suffix offset lies in range.
+The borrow_edges lemma assumes the previous copy preserved bytes. It
+equates prefix and suffix observations on that copy and the original.
+The executable test checks results against Python and inspects both
+wrapper bodies for the eliminated allocation path.
+
+Run python3 tests/perf_workloads.py for the timing fixture. A local
+alternating comparison on Linux x86-64 (12 runs per version, median)
+took 11.96 ms before and 3.79 ms after for 100,000 pairs of checks on
+2,048 bytes. Timings include process startup and vary by machine.
+
+Run `python3 tests/perf_edges.py` from the source root.
