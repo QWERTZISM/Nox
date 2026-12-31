@@ -316,6 +316,17 @@ static void as_worker_loop(Nx2Worker *worker) {
                 atomic_load(&as_run_deadline_a) >= 0 ||
                 atomic_load(&as_global.len) > 0)
                 limit = 8;
+            /* A due timer can be the reason we were preempted.
+               Do not immediately resume the same CPU-bound task
+               for another eight quanta before servicing the timer. */
+            long long due = atomic_load(&as_next_deadline_a);
+            long long stop_at = atomic_load(&as_run_deadline_a);
+            if (due >= 0 || stop_at >= 0) {
+                long long now = now_ms();
+                if ((due >= 0 && due <= now) ||
+                    (stop_at >= 0 && stop_at <= now))
+                    limit = 0;
+            }
             if (worker->local_picks < limit) {
                 as_spin_lock(&worker->queue_lock);
                 long long id =

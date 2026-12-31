@@ -18,7 +18,7 @@ jobs:
       - name: Install native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libllvm19 gcc-mingw-w64-x86-64 clang lld zip
+          sudo apt-get install -y build-essential libllvm19 gcc-mingw-w64-x86-64 clang lld zip libsqlite3-dev libssl-dev libargon2-dev libbz2-dev liblzma-dev zlib1g-dev libbrotli-dev libzstd-dev
       - name: Download pinned self-hosted compiler
         env:
           GH_TOKEN: ${{ github.token }}
@@ -32,10 +32,12 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           version=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' nx)
-          test "$GITHUB_REF_NAME" = "v$version"
+          test "${GITHUB_REF_NAME%%-kit.*}" = "v$version"
           test "$(dist/nxc-linux-x86_64 --version | awk '{print $3}')" = "$version"
       - name: Cross-compile Windows and macOS kits
         run: bash tools/cross-release.sh
+      - name: Check runtime stabilization
+        run: python3 tests/phase1_stabilization.py
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: nox-release
@@ -47,6 +49,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - {runner: ubuntu-24.04, target: linux-x86_64}
           - {runner: windows-2022, target: windows-x86_64}
           - {runner: macos-15, target: macos-arm64}
           - {runner: macos-15-intel, target: macos-x86_64}
@@ -56,7 +59,15 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: nox-release
-      - uses: mamba-org/setup-micromamba@add3a49764cedee8ee24e82dfde87f5bc2914462
+      - if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-llvm mingw-w64-ucrt-x86_64-gcc
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libllvm19
+      - if: runner.os == 'macOS'
+        uses: mamba-org/setup-micromamba@add3a49764cedee8ee24e82dfde87f5bc2914462
         with:
           environment-name: native
           create-args: >-
@@ -64,7 +75,7 @@ jobs:
             libllvm19=19.1.7
           init-shell: none
       - name: Test compiler on target OS
-        shell: micromamba-shell {0}
+        shell: ${{ runner.os == 'macOS' && 'micromamba-shell {0}' || 'bash' }}
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -72,10 +83,15 @@ jobs:
           if [[ $TARGET == windows-* ]]; then
             python -m zipfile -e "nox-$TARGET.zip" .
             driver=./nxc-self.exe
-            export NIX_WINDOWS_CC=gcc
-            dll=$(find "$(cygpath -u "$CONDA_PREFIX")/Library/bin" -iname '*LLVM*.dll' | head -1)
+            bin=$(cygpath -u "$RUNNER_TEMP")/msys64/ucrt64/bin
+            if [[ ! -x "$bin/gcc.exe" ]]; then bin=/c/msys64/ucrt64/bin; fi
+            export PATH="$bin:$PATH" NIX_WINDOWS_CC=gcc
+            dll=$(find "$bin" -iname 'libLLVM*.dll' -print -quit)
             test -n "$dll"
             export NIX_LLVM_LIB=$(cygpath -w "$dll")
+          elif [[ $TARGET == linux-* ]]; then
+            tar -xzf "nox-$TARGET.tar.gz"
+            driver=./nxc-self
           else
             tar -xzf "nox-$TARGET.tar.gz"
             driver=./nxc-self
@@ -95,24 +111,37 @@ jobs:
           ./smoke.exe > actual.txt
           tr -d '\r' < actual.txt > normalized.txt
           printf '42\n' | cmp - normalized.txt
+          "$driver" build kit-demo.nx --libc system -o demo.exe
+          ./demo.exe > pixels.txt
+          tr -d '\r' < pixels.txt > output.txt
+          printf 'true\ntrue\nnui-ok\n' | cmp - output.txt
   publish:
     needs: [bootstrap, smoke]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: nox-release
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-path: |
+            nxc-linux-x86_64
+            nox-*.tar.gz
+            nox-*.zip
+            SHA256SUMS
       - name: Publish verified compiler prerelease
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-kit\.[0-9]+)?$ ]]
           sha256sum --strict -c SHA256SUMS
           gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
             --verify-tag --prerelease --latest=false --title "Nox $GITHUB_REF_NAME" \
-            --notes "Self-hosted compiler built by GitHub Actions. Linux x86-64 driver, Windows x64 ZIP and macOS 13+ Intel and Apple Silicon archives. Unsigned, no notarization. For object generation and linking install LLVM 19.1 and a native linker. Set NIX_LLVM_LIB to the shared library path. Windows and macOS smoke tests cover version, checking and IR only. Development prerelease, full regression suite outstanding. Build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            nxc-linux-x86_64 nox-windows-x86_64.zip nox-macos-{arm64,x86_64}.tar.gz SHA256SUMS
+            --notes "Self-hosted compiler built by GitHub Actions. Linux x86-64 driver and kit, Windows x64 ZIP and macOS 13+ Intel and Apple Silicon archives. Unsigned, no notarization. For object generation and linking install LLVM 19.1 and a native linker. Set NIX_LLVM_LIB to the shared library path. All kits tested with native linking, execution and headless Nui rendering. Development prerelease, full regression suite outstanding. Build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            nxc-linux-x86_64 nox-linux-x86_64.tar.gz nox-windows-x86_64.zip nox-macos-{arm64,x86_64}.tar.gz SHA256SUMS

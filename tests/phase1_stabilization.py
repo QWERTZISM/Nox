@@ -312,29 +312,25 @@ if h.is_err() { print("hash_err",h.unwrap_err()); }
     check("argon2 presence", q.returncode == 0 and
           "available true" in q.stdout and "hash_ok true" in q.stdout,
           f"rc={q.returncode} out={q.stdout!r} err={q.stderr[:200]!r}")
-    # Absence (N37): mask libargon2 in a mount namespace;
-    # the program must start, report unavailable, and fail
-    # closed with err 38 -- never a loader failure or fake hash.
+    # Exercise dlopen failure without root or a hard-coded host path.
     ldd = subprocess.run(["ldd", str(exe)], capture_output=True,
                          text=True, timeout=30)
     check("argon2 not DT_NEEDED", "argon2" not in ldd.stdout,
           ldd.stdout[:300])
-    masked = subprocess.run(
-        ["unshare", "-rm", "bash", "-c",
-         "mount --bind /dev/null "
-         "/lib/x86_64-linux-gnu/libargon2.so.1 && " + str(exe)],
-        capture_output=True, text=True, timeout=120)
-    if masked.returncode != 0 and "unshare" in masked.stderr:
-        skip("argon2 absence simulated",
-             f"unshare unavailable: {masked.stderr[:200]}")
-    else:
-        check("argon2 absence fails closed err 38",
-              masked.returncode == 0 and
-              "available false" in masked.stdout and
-              "hash_ok false" in masked.stdout and
-              "hash_err 38" in masked.stdout,
-              f"rc={masked.returncode} out={masked.stdout!r} "
-              f"err={masked.stderr[:200]!r}")
+    mask = tmp / "missing-library"
+    mask.mkdir()
+    (mask / "libargon2.so.1").write_bytes(b"")
+    env = dict(os.environ, LD_LIBRARY_PATH=str(mask) + os.pathsep +
+               os.environ.get("LD_LIBRARY_PATH", ""))
+    masked = subprocess.run([str(exe)], env=env, capture_output=True,
+                            text=True, timeout=120)
+    check("argon2 absence fails closed err 38",
+          masked.returncode == 0 and
+          "available false" in masked.stdout and
+          "hash_ok false" in masked.stdout and
+          "hash_err 38" in masked.stdout,
+          f"rc={masked.returncode} out={masked.stdout!r} "
+          f"err={masked.stderr[:200]!r}")
 
 
 def package_trust_docs():

@@ -4,13 +4,20 @@ set -euo pipefail
 make -o nxc-self windows-driver macos-driver
 mkdir -p dist
 x86_64-w64-mingw32-strip dist-windows/nxc-self.exe
-for target in windows-x86_64 macos-arm64 macos-x86_64; do
+make -o nxc-self std/host.o std/nx_host.o nx-tools
+for target in linux-x86_64 windows-x86_64 macos-arm64 macos-x86_64; do
   dir="nox-$target"
   mkdir -p "$dir/std"
-  cp LICENSE NOTICE "$dir/"
+  cp LICENSE NOTICE NUI.md STDLIB.md LANGUAGE.md nx kit-demo.nx KIT.md "$dir/"
   git archive HEAD libc | tar -x -C "$dir"
   git archive HEAD std | tar -x -C "$dir"
-  if [[ $target == windows-* ]]; then
+  if [[ $target == linux-* ]]; then
+    cp dist/nxc-linux-x86_64 "$dir/nxc-self"
+    cp nx-native nx-imports nx-pkg ir-object "$dir/"
+    cp std/{threads,audit,host,nx_host}.o "$dir/std/"
+    tar -czf "dist/$dir.tar.gz" "$dir"
+  elif [[ $target == windows-* ]]; then
+    printf '@python "%%~dp0nx" %%*\r\n' > "$dir/nx.cmd"
     cp dist-windows/nxc-self.exe "$dir/"
     cp dist-windows/std/*.o "$dir/std/"
     zip -qr "dist/$dir.zip" "$dir"
