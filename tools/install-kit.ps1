@@ -1,9 +1,10 @@
-param([switch]$WithTools, [string]$MsysRoot = 'C:\msys64')
+param([switch]$WithTools, [string]$MsysRoot = 'C:\msys64', [switch]$WithoutTools)
 $ErrorActionPreference = 'Stop'
+if ($WithTools -and $WithoutTools) { throw "Choose only one toolchain option." }
 $root = Join-Path $env:LOCALAPPDATA 'Programs\Nox'
 if (!(Test-Path "$PSScriptRoot\std\nui\nui.nx")) { throw 'Extract the whole Nox kit first.' }
 if ((Test-Path "$root\nox.exe") -and !(Test-Path "$root\.nox-kit")) { throw "Existing command in $root" }
-if ($WithTools) {
+if (!$WithoutTools) {
     if (!(Test-Path "$MsysRoot\usr\bin\bash.exe")) {
         if ($MsysRoot -ne 'C:\msys64') { throw 'Set -MsysRoot to the installed MSYS2 directory.' }
         winget install --id MSYS2.MSYS2 --exact --source winget
@@ -28,7 +29,7 @@ foreach ($item in 'nxc-self.exe','nx','nx.cmd','std','libc','LICENSE','NOTICE','
 Copy-Item "$root\nxc-self.exe" "$root\nox.exe" -Force
 & "$root\nox.exe" --version
 if ($LASTEXITCODE) { throw 'Compiler failed to start' }
-if ($WithTools) {
+if (!$WithoutTools) {
     $work = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
     New-Item -ItemType Directory -Path $work | Out-Null
     Copy-Item "$root\kit-demo.nx" $work

@@ -1,6 +1,6 @@
 # Nox 0.122.0
 
-For the standard library and Nui, choose a **nox-** platform archive from [compiler kits](https://github.com/QWERTZISM/Nox/releases/tag/v0.122.0-kit.2). See [KIT.md](KIT.md) for prerequisites. The standalone Linux binary is for bootstrapping.
+For the standard library and Nui, choose a **nox-** platform archive from [compiler kits](https://github.com/QWERTZISM/Nox/releases/tag/v0.122.0-kit.3). See [KIT.md](KIT.md) for prerequisites. The standalone Linux binary is for bootstrapping.
 
 Build on Linux x86-64 with the pinned self-hosted compiler using [GITHUB.md](GITHUB.md). The C seed is distributed separately.
 
@@ -158,8 +158,8 @@ checks on.
 ## Quickstart
 
 Extract the complete archive for your platform and open a terminal in the extracted folder.
-Use `sh ./install.sh --with-tools` on Ubuntu 24.04, Debian 13 or macOS with Homebrew.
-Use `.\install.ps1 -WithTools` in Windows PowerShell. These options use system package
+Use `sh ./install.sh` on Ubuntu 24.04, Debian 13 or macOS with Homebrew.
+Use `.\install.ps1` in Windows PowerShell. The installers use system package
 managers and can request administrator access. See [KIT.md](KIT.md) for installing
 with existing dependencies. Start a new terminal, then run
 

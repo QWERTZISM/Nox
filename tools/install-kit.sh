@@ -1,13 +1,14 @@
 #!/bin/sh
-# Install an extracted Nox kit for this user. No root privileges.
+# Nox installs per user. System packages may require sudo.
 set -eu
 src=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 test -x "$src/nxc-self" && test -f "$src/std/nui/nui.nx" || {
   echo "Run install.sh from an extracted Nox kit." >&2; exit 1;
 }
+[ "$#" -le 1 ] || { echo "Expected at most one installer option." >&2; exit 2; }
 case "${1:-}" in
-  "") ;;
-  --with-tools)
+  --without-tools) ;;
+  ""|--with-tools)
     case "$(uname -s)" in
       Linux)
         command -v apt-get >/dev/null || { echo "Install LLVM 19 and GCC using your distribution's package manager." >&2; exit 1; }
@@ -31,7 +32,7 @@ case "${1:-}" in
         ;;
       *) echo "Unsupported system for automatic dependency installation." >&2; exit 1 ;;
     esac ;;
-  *) echo "Usage: sh install.sh [--with-tools]" >&2; exit 2 ;;
+  *) echo "Usage: sh install.sh [--without-tools|--with-tools]" >&2; exit 2 ;;
 esac
 base="$HOME/.local/share/nox"
 bin="$HOME/.local/bin"
@@ -62,7 +63,7 @@ SH
 chmod +x "$dest/nox" "$dest/nxc-self"
 if [ -n "${NIX_LLVM_LIB:-}" ]; then printf '%s\n' "$NIX_LLVM_LIB" > "$dest/llvm.path"; fi
 "$dest/nox" --version
-if [ "${1:-}" = --with-tools ]; then
+if [ "${1:-}" != --without-tools ]; then
   (
     testdir=$(mktemp -d)
     trap 'rm -f "$testdir/kit-demo.nx" "$testdir/verify"; rmdir "$testdir"' EXIT
