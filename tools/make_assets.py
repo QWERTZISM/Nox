@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Generate favicon sizes and a logo contact sheet from the official logo.
 
-Source of truth: assets/nix-logo-black.png / nix-logo-white.png
+Source of truth: assets/nox-logo-black.png / nox-logo-white.png
 (2048x2048, transparent), adopted from Nox-01-Logos.zip
 (SHA-256 32ffe76a3bcb15bd15cc91c2a46a9726a40fd709b4b90606a37313fe1754473d).
 
@@ -80,8 +80,8 @@ def main():
     parser.add_argument("--contact-sheet", type=Path,
                         help="also write a sizes contact sheet PNG here")
     args = parser.parse_args()
-    black = Image.open(ASSETS / "nix-logo-black.png").convert("RGBA")
-    white = Image.open(ASSETS / "nix-logo-white.png").convert("RGBA")
+    black = Image.open(ASSETS / "nox-logo-black.png").convert("RGBA")
+    white = Image.open(ASSETS / "nox-logo-white.png").convert("RGBA")
     assert black.size == (2048, 2048), black.size
     for size, name in SIZES:
         scaled(black, size).save(ASSETS / name)

@@ -1,122 +1,81 @@
-# Contributing to Nox Bootstrap
+# Contributing to Nox
 
-Read AGENTS.md for contributor guidance, STRUCTURE.md for the repository map,
-and docs/verification/SNAPSHOT.md for current checks.
-SEMANTICS.md is normative for language behaviour; LANGUAGE.md is
-the surface reference; COMPATIBILITY.md states what may break.
-Participation is governed by CODE_OF_CONDUCT.md (enforcement
-contact github.com/QWERTZISM/Nox). Release/publish state and the remaining
-owner decisions live in PUBLISH-CHECKLIST.md: this tree is
-0.122.0, not Stable, with no public repository or publish
-destination yet — do not push or publish anything without the
-owner's explicit approval for a named destination.
+## Every commit must stand on its own
 
-Rules of the tree:
+These rules apply equally to people and AI agents, including documentation
+and maintenance changes. Submit a pull request. Each commit must satisfy
+the [Nox Zen](README.md#nox-zen) and pass review independently. A later
+fix cannot excuse an unsafe intermediate commit. Rework it before review.
+
+1. Explain the intended behavior, affected Zen principles and tradeoffs.
+   Follow [SEMANTICS.md](SEMANTICS.md) and [COMPATIBILITY.md](COMPATIBILITY.md).
+2. Protect correct results. Reject silent miscompilation, hidden special
+   cases, incorrect output and suppressed errors. For behavioral changes,
+   start with a failing regression, include boundary and invalid inputs,
+   and compare actual results with an independently justified expectation.
+3. Reject backdoors, hidden access, undisclosed network or filesystem
+   effects, data leaks and attempts to bypass checks. Review dependencies,
+   generated code, installers and CI permissions. Never weaken a test,
+   proof or expected result to hide a failure. Report vulnerabilities
+   privately under [SECURITY.md](SECURITY.md).
+4. Require an independent human reviewer to inspect the diff, proof scope,
+   security impact and evidence before merge. Disclose AI assistance.
+   Follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Formal verification for every commit
+
+Use [pinned Coq 8.18.0](formal/rocq/PROVISIONING.md) in a clean checkout
+of **each commit**, including documentation changes. Run
+
+```sh
+bash formal/rocq/assurance.sh
+```
+
+Only exit code 0 passes. Missing tools, skipped checks, timeouts and
+failures block acceptance. Do not introduce admitted proofs, unchecked
+axioms or weaker specifications. For a changed behavior, identify the
+property, link its theorem to the implementation and extend the model and
+proof when coverage is missing. If the property cannot yet be verified,
+keep the change in draft. For nonbehavioral changes, explain why the
+proof obligations are unchanged and still run the gate.
+
+Record each commit SHA, Zen rationale, proof names and assumptions,
+commands, results, regression evidence and remaining risks in the PR.
+Recheck rewritten commits and the final merge result. Review changes to
+the verifier itself against the trusted base branch.
+
+The [assurance suite](formal/rocq/ASSURANCE.md) checks selected models
+and proofs. Passing it cannot establish that an arbitrary implementation
+matches the model or contains no backdoor. Security review and implementation
+tests remain mandatory.
+
+## Development and release checks
+
+See [GITHUB.md](GITHUB.md) for the self-hosted build and
+[verification snapshot](docs/verification/SNAPSHOT.md) for known gaps.
+Keep release checks separate from the per-commit proof requirement.
 
 - One coherent tranche at a time, based on the current version,
   earlier trees preserved. Local verification is the gate: serial
   `make test` green with exact counts, selfhost byte-identical,
   parity vs the previous version, upgrade/recovery identical —
   before any release zip is produced (MAINTENANCE.md).
-- Fixtures first for semantics changes: a failing regression or
-  parity test before the fix, in both the Nox frontend and the C
-  seed where the seed subset covers the feature (SEMANTICS S9
-  enumerates seed divergences).
+- Add a failing fixture before changing semantics. Check both accepted and rejected inputs.
+
 - Honest labels: state the LLVM backend actually run, the evidence
   level actually reached per target, and every skip. Never claim a
   gate, backend or execution path that was not run.
 - New source files carry `SPDX-License-Identifier: MIT`
   (see LICENSE). Core sources
-  (`bootstrap/`, `std/`, `src/`, `tools/`, launcher, `projects/`)
+  (`bootstrap/`, `std/`, `tools/`, launcher, `projects/`)
   already do; tests and examples are exempt.
 - Breaking changes require a MIGRATION.md entry with a fix in the
   same tranche; new reserved names likewise (COMPATIBILITY.md).
 - Secrets are supplied transiently and never committed, printed or
   stored. No network code in the compiler or launcher.
 
-## Enable GitHub Actions (owner steps, 0.83 CI prep)
-
-The workflows in `.github/workflows/` are prepared but have never
-run: this tree has no public repository yet. Native Windows/macOS
-execution is owed; the Windows/macOS CI jobs are experimental
-attempts, not evidence. To enable, the owner must:
-
-1. **Create the repository** on GitHub (name/visibility are the
-   owner's choice; the README deliberately carries no badge URLs
-   until a real repository and CI run exist). Do not enable a
-   public registry/domain claim by accident: SECURITY.md contact
-   and PACKAGES.md registry domain are still github.com/QWERTZISM/Nox.
-2. **Push this tree** as the initial commit on `main`, including
-   `.github/` (verify `.github/workflows/ci.yml` and
-   `release.yml` are in the pushed tree; some archive tools drop
-   dot-directories). No secrets, tokens or private keys in the
-   push — check `git status` / the file list before pushing.
-3. **Enable Actions**: repository Settings → Actions → General →
-   allow actions (GitHub-owned + the pinned third-party actions
-   used: `msys2/setup-msys2`, `ilammy/msvc-dev-cmd`). Set workflow
-   permissions to read-only by default; `release.yml` requests
-   `contents: write` itself for the draft release. Verify the
-   pinned action versions still exist at enable time (Dependabot
-   is configured in `.github/dependabot.yml` to propose bumps;
-   review them, never auto-merge).
-4. **First run**: push to `main` or use Actions → CI → Run
-   workflow. Expect the two Linux jobs (LLVM 19.1, LLVM 17) to be
-   the real gate: apt.llvm.org install, serial `make test`,
-   `make selfhost-check`, artifacts + `SHA256SUMS.txt`. The full
-   suite is long; the job timeout is 120 minutes. Compare PASS /
-   skipped counts with the local gate for the same version and
-   investigate any delta (missing qemu/wine/mingw tools change
-   skip counts; skips are labelled, never passes).
-5. **Branch protection** (after the first green Linux run):
-   Settings → Branches → protect `main`: require a pull request,
-   require status checks `linux / LLVM 19.1` and `linux / LLVM 17`,
-   require branches up to date, block force-pushes. Do **not**
-   require the Windows/macOS jobs yet: they are
-   `continue-on-error: true` experimental native attempts. When a
-   Windows or macOS job first goes green on a real runner, remove
-   its `continue-on-error`, update the honest-status comments in
-   `ci.yml`/README/MAINTENANCE, and only then add it as a required
-   check.
-6. **Signing (owner decision recorded)**: the first release
-   (0.122.0) is explicitly **unsigned** with SHA-256 sidecars —
-   no signing key is required and no artifact may be labelled
-   signed. If a later release adopts signing, create an offline
-   release GPG key, add `RELEASE_SIGNING_KEY` /
-   `RELEASE_SIGNING_PASSPHRASE` as Actions secrets, and publish
-   the public key fingerprint in SECURITY.md/README at the same
-   time. Never commit a private key to the tree.
-7. **First release**: only after PUBLISH-CHECKLIST.md is
-   complete and the owner approves publishing to the named
-   destination. Tag `v<version>` matching `VERSION` in `nx`
-   (first release: `v0.122.0`, after the version sweep from
-   `0.122.0`), push the tag, watch `release.yml`, then review
-   the **draft** release (zip + `.sha256` sidecar, unsigned) and
-   publish it manually. Add README badges only after the first
-   real CI run exists.
-
-### Known likely first-run failures (Windows/macOS)
-
-These jobs have never executed natively; expect red-but-labelled
-(`continue-on-error`) first runs. Likely causes, in order:
-
-- **Windows**: Makefile assumes a POSIX shell and `ldconfig`-based
-  LLVM selection; seed/driver POSIX assumptions (`realpath`,
-  `fork`, `/usr/bin/cc` launcher paths); LLVM-for-Windows link of
-  the C seed unproven (Chocolatey LLVM layout vs `-lLLVM`);
-  MSYS2 path translation; `install.ps1` smoke skipped because no
-  `nxc-self.exe` was built. Evidence so far is Wine execution of
-  PE/DLL corpora only (`tests/platforms.py`), not native Windows.
-- **macOS**: Makefile `ldconfig` LLVM selection (overridden via
-  Homebrew LLVM in the workflow, unproven); Linux-only seams
-  (epoll reactor; ssl/lzma labelled ENOSYS); Xcode SDK/clang vs
-  GNU-assuming build flags; case-insensitive filesystem; arm64
-  (macos-14) vs x86-64 assumptions in asm/seams. Evidence so far
-  is Mach-O link against an authored `libSystem.tbd` stub on
-  Linux, not Apple SDK execution.
-- **Both**: action version pins that have aged, runner image
-  changes (windows-2022 / macos-14 labels), and tool-version
-  drift. Fix forward in small tranches; do not weaken the Linux
-  gate or relabel a failed native job as a pass.
+Use [GitHub Actions](.github/workflows/selfhost.yml) for platform checks.
+Only maintainers may authorize publication.
 
 ## Worked walkthrough: adding a builtin (Phase 4, N70)
 
@@ -133,19 +92,10 @@ Use this recipe for a real tranche:
    (argument parsing and operand typing) — update both.
 3. IR emission: same function, via `line(...)`/`fresh(...)`;
    check with `./nxc-self ir fixture.nx`.
-4. Build: `make nxc-hybrid nxc-self` (serial, ~1-2 min).
-   Targeted gates before full `make test`:
-   `python3 tests/phase4_tooling.py`,
-   `python3 tests/tooling.py`, `make selfhost-check`.
-5. Seed mirror in `src/` or document the frontend-only reject
-   in SEMANTICS.md S9; update SEMANTICS.md/LANGUAGE.md and
-   regenerate reference docs if std/ changed
-   (`python3 tools/gen_reference.py`).
-6. Rollback: keep the previous tree/driver; a tranche is
-   reverted by discarding its tree copy and rebuilding from
-   the preserved base (`make nxc-self`), never by patching
-   a release zip. Recovery from a previous `nxir` is the
-   `make standalone` path.
+4. Rebuild with [GITHUB.md](GITHUB.md), run the regression on the
+   self-hosted compiler and compare generated IR and execution results.
+5. Update the semantics, language reference and formal model. Run the
+   proof suite and record the evidence before requesting review.
 
 ## Licence
 
@@ -175,7 +125,7 @@ plus these rules. Start from AGENTS.md and docs/ai/README.md.
   or rerun substitution to reach green. Fix root cause, add a
   regression test, rerun the whole affected gate.
 - **Proof requirements**: semantics changes update SEMANTICS.md,
-  tests in frontend and seed where covered, and the Rocq
+  frontend regression tests, and the Rocq
   traceability row; unsafe/FFI additions are documented, counted
   and differential-tested; security fixes get a regression test
   without publishing exploitable detail for unfixed issues.

@@ -1,15 +1,3 @@
-# Nox 0.122.0
-
-For the standard library and Nui, choose a **nox-** platform archive from [compiler kits](https://github.com/QWERTZISM/Nox/releases/tag/v0.122.0-kit.3). See [KIT.md](KIT.md) for prerequisites. The standalone Linux binary is for bootstrapping.
-
-Build on Linux x86-64 with the pinned self-hosted compiler using [GITHUB.md](GITHUB.md). The C seed is distributed separately.
-
-```bash
-gh release download "$(cat bootstrap.tag)" -R QWERTZISM/Nox -p nxc-linux-x86_64
-bash tools/bootstrap-ci.sh ./nxc-linux-x86_64
-```
-
-
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/nox-logo-white.svg">
@@ -17,28 +5,28 @@ bash tools/bootstrap-ci.sh ./nxc-linux-x86_64
   </picture>
 </p>
 
-<h1 align="center">Nox</h1>
+# Nox
 
-<p align="center">
-  <strong>A typed, compiled systems language with Python-like readability,
-  checked safety in safe code, and native-code performance.</strong>
-</p>
+**A self-hosted systems language for the age of AI.**
 
-<p align="center">
-  Self-hosted · 306-module standard library · development snapshot
-</p>
+Nox aims to make code easy to review, whether a person or an AI agent
+wrote it. Explicit types show what a function expects. Ownership checks
+catch invalid uses of data. Checked arithmetic makes overflow visible.
 
-<p align="center">
-  <strong>Version 0.122.0 — repaired development snapshot. Not Stable, not 1.0.</strong><br>
-  Explicitly unsigned, with SHA-256 sidecars. Renamed from its development
-  name NIX; the <code>nx</code> CLI, <code>.nx</code> files and
-  <code>std:nx</code> imports are unchanged.
-</p>
+[Download the 0.122.0 development kit](https://github.com/QWERTZISM/Nox/releases/tag/v0.122.0-kit.3) · [Quickstart](#quickstart) · [Nox Zen](#nox-zen) · [Contribute](CONTRIBUTING.md)
 
-<!-- Badges: add real CI/release badges only after the first public CI run
-     exists. No placeholder badge URLs are shipped. -->
+Choose the platform archive beginning with **nox-** for the compiler,
+306 standard library modules including Nui, and the installer.
+See [KIT.md](KIT.md) for prerequisites.
 
----
+## Nox Zen
+
+- Write code a reader can explain.
+- Preserve correct results before optimizing for speed.
+- Make ownership, side effects and unsafe operations explicit.
+- Fail visibly when a program cannot proceed safely.
+- Keep the language small. Justify each new feature with a real use case.
+- Prove what you can, test the implementation and state what remains uncertain.
 
 ## What is Nox?
 
@@ -55,12 +43,9 @@ functions are declared with explicit types:
 - explicit `unsafe` / `extern` boundaries for FFI and hardware access
 - compile-time Send/Sync, async tasks, structured concurrency
 
-Nox is written in Nox. A small C17 seed (`nixc`) bootstraps the Nox
-frontend, which then compiles the full compiler into the self-hosted
-driver `nxc-self`; stage-2 and stage-3 compiler objects are
-byte-identical (`make selfhost-check`). Programs compile through LLVM
-(19.1 or 17 preferred, 20.1 measured fallback) to small native
-binaries — a hello-world executable is **6,120 bytes**.
+The Nox compiler is written in Nox and uses LLVM to generate native code.
+The [self-hosted build](GITHUB.md) starts from a pinned compiler release
+and builds the current compiler from source.
 
 Semantics are normative in [SEMANTICS.md](SEMANTICS.md); the surface
 reference is [LANGUAGE.md](LANGUAGE.md) and the
@@ -96,7 +81,7 @@ is a compile error.
 This development snapshot includes [current checks](docs/verification/SNAPSHOT.md)
 and [historical summaries](docs/verification/README.md). The following
 figures are historical claims. The original raw reports were absent
-from the supplied ZIP.
+from the public source snapshot.
 
 | Evidence | Result |
 |---|---|
@@ -116,7 +101,7 @@ from the supplied ZIP.
 
 Honest boundary: this is verified models plus subset refinement and
 translation validation — **not a fully verified compiler**. LLVM, the
-C seed/bridge, the runtime, and the frontend outside the proved
+native bridge, the runtime, and the frontend outside the proved
 fragments remain trusted, and the trusted base is enumerated in
 [formal/rocq/TRUSTED_BASE.md](formal/rocq/TRUSTED_BASE.md) and
 [FORMAL.md](FORMAL.md).
@@ -260,11 +245,10 @@ remains scoped to emulators or software renderers. See
 
 Read these before adopting Nox for production work:
 
-- **Pre-1.0, not Stable.** First public release; zero external users
-  so far; 0.x minor bumps may break, with breaks recorded in
+- **Pre-1.0, not Stable.** 0.x minor bumps may break, with breaks recorded in
   [MIGRATION.md](MIGRATION.md) / [COMPATIBILITY.md](COMPATIBILITY.md).
 - **Not a verified compiler.** Rocq proofs cover models and proved
-  fragments; LLVM, the C seed/bridge, runtime and frontend outside
+  fragments; LLVM, the native bridge, runtime and frontend outside
   those fragments are trusted.
 - **Platform limits.** LLVM and the native linker are external tools.
   Windows and macOS lack some host services, including Linux async fibers.
@@ -313,10 +297,11 @@ See [STRUCTURE.md](STRUCTURE.md) for the repository map.
 
 ## Contributing
 
-Contributions go through GitHub issues and pull requests. Read
-[CONTRIBUTING.md](CONTRIBUTING.md) first: fixtures first, honest
-labels, local verification as the gate. AI agents: see the AI-agent rules in CONTRIBUTING.md and start from AGENTS.md. Participation is governed
-by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+Every commit from a person or an AI agent must follow the [Nox Zen](#nox-zen)
+and pass the [formal verification and review requirements](CONTRIBUTING.md).
+Include regression tests and proof evidence for changed behavior.
+See [AGENTS.md](AGENTS.md) for agent guidance and the
+[Code of Conduct](CODE_OF_CONDUCT.md) for participation rules.
 
 ## Security
 
