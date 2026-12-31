@@ -32,3 +32,22 @@ Proof. intro b. pose proof (Z.div_mod b 16 ltac:(lia)). pose proof (Z.mod_pos_bo
 Theorem decimal_no_carry : forall b : Z,
   b / 16 = 3 -> 0 <= b + 6 < 256.
 Proof. intro b. pose proof (Z.div_mod b 16 ltac:(lia)). pose proof (Z.mod_pos_bound b 16 ltac:(lia)). lia. Qed.
+
+(* Cache delivery. A staged readback is checked independently of the
+   stream. Equality here is of reported digests. No injectivity, atomic
+   filesystem semantics or cryptographic security is assumed or proved. *)
+Definition delivery (d : list Z -> Z) (expected : Z)
+    (chunks : list (list Z)) (prior staged : list Z) : list Z :=
+  if (Z.eqb (d (List.concat chunks)) expected && Z.eqb (d staged) expected)%bool
+  then staged else prior.
+
+Theorem delivery_publish : forall d expected chunks prior staged,
+  delivery d expected chunks prior staged <> prior ->
+  d (List.concat chunks) = expected /\ d staged = expected /\
+  delivery d expected chunks prior staged = staged.
+Proof.
+  intros. unfold delivery in *.
+  destruct (Z.eqb (d (List.concat chunks)) expected && Z.eqb (d staged) expected)%bool eqn:Hboth.
+  - apply Bool.andb_true_iff in Hboth. rewrite !Z.eqb_eq in Hboth. tauto.
+  - contradiction.
+Qed.

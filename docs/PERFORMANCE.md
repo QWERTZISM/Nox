@@ -82,3 +82,21 @@ The broader item13b suite had identical output before and after this
 change on the review host. All 547 differential cases and 800 property
 cases ran. The legacy hello executable size assertion still fails
 (6,104 bytes here versus 6,120 expected). Its threshold is unchanged.
+
+## 5. Verify cache hits while staging the output
+
+The nx compile launcher now computes the source digest during the copy,
+saving one pass over the cache entry. It validates the existing authenticated
+stamp as before, then checks both the source stream and the staged file
+before renaming. Failed writes leave an existing destination untouched.
+The cache key, dependencies, and per-definition reuse rules are unchanged.
+
+The delivery_publish lemma models the decision to publish given reported
+digests. It does not establish filesystem atomicity or verify the runtime
+implementation. Regression tests cover short writes, corruption, cleanup
+and retention of previous output. In a local 12-run alternating trial,
+delivery of a 16 MiB artifact from the warm filesystem cache took a
+median 22.95 ms before and 20.53 ms after. This excludes the rest of
+compilation. Small artifacts can be dominated by launcher startup.
+
+Run `python3 tests/perf_cachetest.py` from the source root.
