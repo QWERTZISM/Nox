@@ -109,6 +109,7 @@ fragments remain trusted, and the trusted base is enumerated in
 ## Benchmarks
 
 The [performance work log](docs/PERFORMANCE.md) describes the clean and cached build checks and reproducible workloads.
+The compiler also omits the signed division overflow guard for proven small i64 numerators while preserving zero checks.
 
 
 Historical measurements follow. The original benchmark log was unavailable.

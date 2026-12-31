@@ -6,10 +6,10 @@ from `theories/*.v`; assumptions status from coqc
 headlines). Regenerate: `python3 tools/inventory.py`.
 
 - Toolchain: The Coq Proof Assistant, version 8.18.0
-- Totals: 583 theorems + 261 lemmas + 135 examples + 4 corollaries = 983
-- Assumptions closed: 983/983
+- Totals: 584 theorems + 261 lemmas + 135 examples + 4 corollaries = 984
+- Assumptions closed: 984/984
 - Admitted/Axiom/Parameter/Hypothesis hits: 0
-- File lines: Core.v 780, Soundness.v 1567, Correspondence.v 235, TranslationValidation.v 1048, Concurrency.v 312, RealIR.v 3493, F2.v 2628, Checker.v 1121, Cache.v 1171, Codegen.v 1406, Targets.v 912, StdTools.v 1718, Expansion28.v 2575 (total 19341)
+- File lines: Core.v 780, Soundness.v 1567, Correspondence.v 235, TranslationValidation.v 1048, Concurrency.v 312, RealIR.v 3493, F2.v 2628, Checker.v 1121, Cache.v 1171, Codegen.v 1406, Targets.v 912, StdTools.v 1718, Expansion28.v 2575, Performance.v 15 (total 19356)
 
 ## theories/Core.v (36 declarations)
 
@@ -1028,3 +1028,9 @@ headlines). Regenerate: `python3 tools/inventory.py`.
 | Theorem | `proved_ir_parser_pipeline` | 2522 | closed | forall bs xs p fuel, (exists instrs, parse_ir_text bs = Some instrs /\ check_real xs p instrs = true) -> (prog_fuel p <= fuel)%nat -> exists instrs... |
 | Theorem | `proved_ir_parser_rejects_mutant` | 2542 | closed | forall i, is_mutant i = true -> parse_ir_text (print_ir_text [i]) = None. |
 | Theorem | `expansion28_headline` | 2557 | closed | (forall te e x t, env_ty2 e te -> has_type2 te x t -> good2 (eval2 e x) t) /\ (forall ds emitted, dedup_decls ds = Some emitted -> NoDup (map (fun ... |
+
+## theories/Performance.v (1 declarations)
+
+| Kind | Name | Line | Assumptions | Statement |
+|---|---|---|---|---|
+| Theorem | `small_numerator_guard` | 12 | closed | forall x y : Z, -2147483648 <= x <= 2147483648 -> (div_trap64 x y <-> y = 0). |

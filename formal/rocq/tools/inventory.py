@@ -16,7 +16,7 @@ THEORIES = os.path.join(ROOT, "theories")
 ORDER = ["Core", "Soundness", "Correspondence",
          "TranslationValidation", "Concurrency", "RealIR",
          "F2", "Checker", "Cache", "Codegen", "Targets",
-         "StdTools", "Expansion28"]
+         "StdTools", "Expansion28", "Performance"]
 DECL = re.compile(r"^(Theorem|Lemma|Example|Corollary|Proposition)\s+"
                   r"([A-Za-z0-9_']+)\s*:?(.*)$")
 FORBIDDEN = re.compile(r"(^|[\s.])(Admitted|Axiom|Parameter|Hypothesis)([\s.]|$)")

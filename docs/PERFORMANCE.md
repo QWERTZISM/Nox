@@ -28,3 +28,17 @@ was 49.6 ms for a direct search build, 35.6–38.0 ms for warm arithmetic
 builds and 2.49 ms for search including process startup. No timing threshold
 is a correctness criterion. For transformations, retain guards outside
 the proven domain, document assumptions and add differential cases.
+
+## 2. Division and remainder guard elimination
+
+For signed 64-bit division and remainder, a numerator accepted by
+`const_small` lies between −2³¹ and 2³¹. It cannot be the minimum i64.
+`lower_binary` now omits the minimum/-1 branch in this case. It keeps the
+dynamic zero check. Other widths and dynamic numerators take the existing
+path. The proof `small_numerator_guard` in
+[Performance.v](../formal/rocq/theories/Performance.v) assumes a correctly
+decoded operand in that interval. It proves guard equivalence, without
+assuming anything about the divisor. Run `python3 tests/perf_division.py`
+to compare emitted guards, results and panic reasons. This saves two
+comparisons, a Boolean operation and a branch in frontend IR per eligible
+operation. LLVM can already fold these, so native timing gains are unknown.
