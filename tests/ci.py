@@ -20,59 +20,33 @@ def check(cond, why=""):
     checks += 1
 
 
-ci_path = ROOT / ".github" / "workflows" / "ci.yml"
-rel_path = ROOT / ".github" / "workflows" / "release.yml"
-dep_path = ROOT / ".github" / "dependabot.yml"
-for path in (ci_path, rel_path, dep_path):
-    check(path.is_file() and path.stat().st_size > 200,
-          f"missing/short {path.relative_to(ROOT)}")
-ci = ci_path.read_text()
-rel = rel_path.read_text()
-
-# Matrix: all three OSes x both documented LLVM versions.
-for needle in ("ubuntu-24.04", "windows-2022", "macos-14",
-               'llvm: ["19.1", "17"]', "fail-fast: false"):
-    check(needle in ci, f"ci.yml missing {needle}")
-check(ci.count('llvm: ["19.1", "17"]') == 3,
-      "ci.yml must run the LLVM matrix on all three OS jobs")
-
-# Gate commands and honest labelling.
-for needle in ("make test", "make selfhost-check",
-               "continue-on-error: true", "native smoke owed",
-               "install.ps1", "actions/cache@", "upload-artifact@",
-               "SHA256SUMS", "timeout-minutes:", "cancel-in-progress: true"):
-    check(needle in ci, f"ci.yml missing {needle}")
-check("contents: read" in ci, "ci.yml must be read-only")
-check("contents: write" not in ci, "ci.yml must not write")
-
-# Release: tag trigger, reproducible zip, checksums, draft,
-# signing placeholder that requires owner secrets.
-for needle in ('tags:', '"v*"', "release.py", "sha256sum -c",
-               "--draft", "RELEASE_SIGNING_KEY", "UNSIGNED",
-               "contents: write", "SOURCE_DATE_EPOCH"):
-    check(needle in rel, f"release.yml missing {needle}")
-
-# Every action is version-pinned (no floating @main/@master).
-for name, text in (("ci.yml", ci), ("release.yml", rel)):
-    uses = re.findall(r"uses:\s*(\S+)", text)
-    check(len(uses) >= 3, f"{name} has too few action steps")
-    for use in uses:
-        check(re.search(r"@(v\d+(\.\d+){0,2}|[0-9a-f]{40})$", use) is not None,
-              f"{name} unpinned action {use}")
-
-# Badge placeholders must not fake a live repository.
-readme = (ROOT / "README.md").read_text()
-check("add real CI/release badges only after the first" in readme,
-      "README must state no live badges yet (item27 rewrite)")
-check(not re.search(r"actions/workflows/ci\.yml/badge\.svg\)\]\("
-                    r"https://github\.com/(?!OWNER/REPO)", readme),
-      "README badge claims a live repo that does not exist yet")
-
-# Enable steps are documented for the owner.
-contrib = (ROOT / "CONTRIBUTING.md").read_text()
-for needle in ("Enable GitHub Actions", "branch protection",
-               "RELEASE_SIGNING_KEY", "first run"):
-    check(needle.lower() in contrib.lower(),
-          f"CONTRIBUTING.md missing enable step: {needle}")
-
+workflow = ROOT / ".github/workflows/selfhost.yml"
+check(workflow.is_file(), "missing self-hosted CI")
+check((ROOT / ".github/dependabot.yml").is_file())
+text = workflow.read_text()
+setup, release = text.split("\n  publish:\n")
+for item in ("ubuntu-24.04", "windows-2022", "macos-15,", "macos-15-intel",
+             "linux-x86_64", "windows-x86_64", "macos-arm64", "macos-x86_64",
+             "fail-fast: false", "timeout-minutes:", "contents: read",
+             "persist-credentials: false", "bootstrap.tag", "gh release download",
+             "tools/bootstrap-ci.sh", "tests/phase1_stabilization.py",
+             "tools/cross-release.sh", "install.ps1", "install.sh",
+             "kit-demo.nx", "desktop/window.nx", "desktop/x11.nx",
+             "actions/upload-artifact@", "actions/download-artifact@"):
+    check(item in setup, f"build or smoke jobs missing {item}")
+for item in ("contents: write", "id-token: write", "attestations: write",
+             "continue-on-error: true", "pull_request_target:"):
+    check(item not in setup, f"unexpected build privilege or bypass: {item}")
+for item in ("github.event_name == 'push'", "startsWith(github.ref, 'refs/tags/v')",
+             "needs: [bootstrap, smoke]", "contents: write", "--verify-tag",
+             "sha256sum --strict -c SHA256SUMS", "actions/attest-build-provenance@",
+             "gh release create", "--prerelease", "--latest=false"):
+    check(item in release, f"publish job missing {item}")
+check("actions/checkout" not in release, "publish should only use validated artifacts")
+for use in re.findall(r"uses:\s*(\S+)", text):
+    check(re.search(r"@[0-9a-f]{40}$", use), f"unpinned action {use}")
+bootstrap = (ROOT / "tools/bootstrap-ci.sh").read_text()
+check(bootstrap.index("sha256sum --check") < bootstrap.index("make upgrade"))
+check("tests/item9_bounds.py" in bootstrap)
+check("src/nix.c" not in (ROOT / "tools/cross-release.sh").read_text())
 print(f"ci: {checks} PASS")

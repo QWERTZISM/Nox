@@ -157,59 +157,32 @@ checks on.
 
 ## Quickstart
 
-The release package is source-only: no prebuilt compiler is shipped.
-You need a C compiler, `make`, Python 3.11+ (for the `nx` launcher
-and test gates), and LLVM 19.1 or 17 (20.1 is the measured fallback).
-Full instructions: [BUILDING.md](BUILDING.md) and
-[docs/official/install-build.md](docs/official/install-build.md).
+Extract the complete archive for your platform and open a terminal in the extracted folder.
+Use `sh ./install.sh --with-tools` on Ubuntu 24.04, Debian 13 or macOS with Homebrew.
+Use `.\install.ps1 -WithTools` in Windows PowerShell. These options use system package
+managers and can request administrator access. See [KIT.md](KIT.md) for installing
+with existing dependencies. Start a new terminal, then run
 
 ```bash
-# in the extracted source tree
-make nxc-self std/host.o std/nx_host.o nx-tools
-./nxc-self --version
-# Nox driver 0.122.0 (LLVM 19.1.1)
+nox --version
+nox build hello.nx -o hello.exe
+./hello.exe
 ```
 
-Plain `make` builds `nxc-self` using the sibling seed.
+Save this as hello.nx before building.
 
-```bash
-printf 'print("hello from Nox");\n' > app.nx
-./nxc-self build app.nx -o app && ./app
-# hello from Nox
-
-./nxc-self build collections_demo.nx -o demo && ./demo
-# 42
-# -1
-# 42
-# 42
-
-make selfhost-check   # proves Nox builds Nox, byte-identical
+```nox
+print("hello from Nox");
 ```
 
 ## Build by platform
 
-Summary only — [BUILDING.md](BUILDING.md) is the exact chain.
-
-- **Linux x86-64 (verified host).** Install a C compiler, `make`,
-  Python 3.11+, LLVM 19.1 or 17, and the host-service dev libraries
-  listed in BUILDING.md, then run the quickstart build above.
-  Native builds need no `clang`/`ld.lld`; cross-compiling does.
-  libLLVM is required and **not bundled**.
-- **Windows (kit cross-built, native run owed).** The compiler kit
-  (`nxc-self.exe`, `nixc.exe`, runtime objects, `std/`, `libc/`,
-  `nx` launcher + `nx.cmd` shim, `install.ps1`) is cross-built and
-  verified under Wine for `--version`/`check`/`ir`. Compiling
-  programs (`build`/`obj`) additionally needs a user-supplied
-  `libLLVM.dll` (19.1, 17, or 20.1) beside `nxc-self.exe` or named
-  by `NIX_LLVM_LIB`; no Windows libLLVM is bundled. Python 3.11+ is
-  required for `nx`. **Native Windows execution is still owed**, and
-  TLS/sqlite/compression/async seams return ENOSYS on Windows today.
-- **macOS (cross-built, native run owed).** Mach-O drivers for both
-  x86_64 and arm64 cross-compile from Linux (`make macos-driver`,
-  unsigned, unexecuted). A native source build on a Mac (Xcode CLT +
-  Homebrew LLVM, `NIX_LLVM_LIB` pointing at `libLLVM.dylib`) is
-  documented in BUILDING.md but **has not yet been run on a real
-  Mac**; signing and notarization are not claimed.
+The [self-hosted workflow](GITHUB.md) builds on Linux x86-64 and cross-compiles the
+Windows x64 and macOS Intel and Apple Silicon drivers. Each kit is tested on its target
+OS for object emission, native linking, execution and standard library imports after
+installation. For graphical testing, the Linux runner uses X11 under Xvfb. Windows
+and macOS use small native preview hosts to show a Nox-rendered canvas. See
+[BUILDING.md](BUILDING.md) for runtime limitations. Platform signing is outstanding.
 
 ## Standard library
 
@@ -261,10 +234,8 @@ see [WASM.md](WASM.md)), and freestanding tiny-embedded targets
 `avr`, `msp430`, `cortex-m` (emulator evidence only). A Linux
 kernel-module proof runs under QEMU ([KERNEL.md](KERNEL.md)).
 
-Evidence levels differ per target and are labelled: Linux x86-64 is
-the verified host; Windows is Wine-checked; macOS is cross-linked
-and unexecuted; embedded/GPU/kernel results are
-emulator/software-renderer scoped. See
+The compiler kits run on four native targets. Embedded, GPU and kernel evidence
+remains scoped to emulators or software renderers. See
 [docs/official/targets.md](docs/official/targets.md).
 
 ## Pros
@@ -295,9 +266,8 @@ Read these before adopting Nox for production work:
 - **Not a verified compiler.** Rocq proofs cover models and proved
   fragments; LLVM, the C seed/bridge, runtime and frontend outside
   those fragments are trusted.
-- **Native Windows/macOS owed.** Windows is Wine-checked and needs
-  a user-supplied `libLLVM.dll`; macOS drivers are cross-built and
-  unexecuted. libLLVM is external on every platform, not bundled.
+- **Platform limits.** LLVM and the native linker are external tools.
+  Windows and macOS lack some host services, including Linux async fibers.
 - **Language gaps.** Payload enums are not implemented (Option/Result
   are the sum types); LSP rename is scope-blind and cross-file
   rename is absent; DWARF column information is limited.

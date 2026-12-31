@@ -221,11 +221,8 @@ ldconfig -p | grep -i llvm
 uname -a
 ```
 
-and the failure can be matched exactly. Native Windows
-execution is not yet proven (Wine evidence only) and native
-macOS execution is owed a real Mac (cross-compile/link
-evidence only, item 24); the verified build host is x86-64
-Linux. Nox Bootstrap is not stable/1.0 yet.
+and the failure can be matched exactly. The cross-built drivers have passed native checks on GitHub runners.
+See [KIT.md](KIT.md) for the installer and [GITHUB.md](GITHUB.md) for the current build.
 
 ## Windows compiler build (item 23, mingw cross-compile)
 
@@ -248,8 +245,7 @@ No Windows libLLVM is bundled in the source zip. The Windows
 kit (exe + `std/` sources and Windows objects + `libc/` + `nx`
 launcher with `nx.cmd` shim + `install.ps1`) installs to
 `%LOCALAPPDATA%\Programs\Nox`; Python 3.11+ is
-required for `nx`. Labelled limits: native Windows execution
-is owed a user smoke test; TLS/sqlite/compression/async seam
+required for `nx`. The Windows runner uses MSYS2 UCRT64 LLVM and GCC. TLS/sqlite/compression/async seam
 functions return ENOSYS on Windows (no OpenSSL/sqlite/zlib
 dependency); programs using the tier-2 seam may need
 `libwinpthread-1.dll` beside them; long/Unicode paths over
@@ -257,9 +253,7 @@ dependency); programs using the tier-2 seam may need
 
 ## macOS compiler build (item 24)
 
-Two routes. Neither is executed on a real Mac yet: native
-macOS execution, signing and notarization are owed a Mac and
-are not claimed. The driver defaults to the host target
+The cross-built drivers run on Intel and Apple Silicon GitHub runners. Building the entire compiler from source on macOS and notarization remain unverified. The driver defaults to the host target
 (`macos` on Intel, `macos-arm64` on Apple silicon), so plain
 `build` needs no `--target` on a Mac.
 
@@ -291,7 +285,7 @@ found too. Apple clang's own LLVM is not a supported
 `nx-native` links no `-lcrypto` on macOS (host SHA uses
 CommonCrypto).
 
-### Cross-compile from Linux (verified here, unsigned, unexecuted)
+### Cross-compile from Linux (tested on both Mac architectures)
 
 ```bash
 bash tools/bootstrap-ci.sh ./nxc-linux-x86_64

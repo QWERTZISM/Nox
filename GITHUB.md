@@ -26,7 +26,7 @@ gh run list -w selfhost.yml
 
 Pushing a matching vMAJOR.MINOR.PATCH tag publishes a public GitHub prerelease automatically after checks pass. Only the publish job has write permission. Protect v* tags and review workflow and bootstrap pin changes. Never reuse a published version. Check the result with `gh release view "$tag"`.
 
-The Linux job cross-compiles Windows x64 with MinGW and macOS 13+ Intel and Apple Silicon with Clang and LLD. Each platform must check and compile a program, link and execute it, then render a headless Nui sample and verify pixel values. This covers selected runtime checks only. The optional -kit.N tag suffix identifies packaging revisions of the same compiler version. Keep bootstrap.tag on a plain version or bootstrap tag. See [known limitations](docs/verification/SNAPSHOT.md).
+The Linux job cross-compiles Windows x64 with MinGW and macOS 13+ Intel and Apple Silicon with Clang and LLD. Each platform must check and compile a program, link and execute it, then render a headless Nui sample and verify pixel values. CI also checks a visible X11 window under Xvfb, Win32 painting and Cocoa drawing. This covers selected runtime checks only. The optional -kit.N tag suffix identifies packaging revisions of the same compiler version. Keep bootstrap.tag on a plain version or bootstrap tag. See [known limitations](docs/verification/SNAPSHOT.md).
 
 ## Downloads
 

@@ -47,3 +47,28 @@ Run `nox --version` and `nox --help`. To compile a source file, run
 `nox build hello.nx -o hello.exe`. The driver checks local imports first
 and looks for missing standard modules beside the installed executable.
 LLVM and a linker are still required for native builds.
+
+## Window examples
+
+The desktop folder contains native preview examples tested by the release workflow.
+On Linux, x11.nx uses Nui's X11 event loop. On Windows and macOS, window.nx
+renders a canvas and passes it to window.c for native display. These preview
+hosts close automatically. They do not implement a full interactive widget backend.
+Run these commands in the extracted kit after installation.
+
+```sh
+# Linux with X11 and the development libraries
+nox obj desktop/x11.nx -o frame.o
+cc frame.o std/host.o std/nx_host.o -Wl,--gc-sections -pthread -lssl -lsqlite3 -lz -lbz2 -llzma -lX11 -lm -lcrypto -o window
+./window "$DISPLAY"
+
+# macOS
+nox obj desktop/window.nx -o mac.o
+clang mac.o std/host.o -x objective-c -fobjc-arc desktop/window.c -framework Cocoa -framework CoreGraphics -o preview
+./preview
+
+# Windows with UCRT64 GCC
+nox obj desktop/window.nx -o win.o
+gcc win.o desktop/window.c std/host.o -lbcrypt -lgdi32 -luser32 -lm -o preview.exe
+./preview.exe
+```

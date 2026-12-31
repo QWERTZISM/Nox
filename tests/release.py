@@ -60,7 +60,7 @@ for name in DOCS:
           f"missing/short doc {name}")
 
 check("MIT License" in (ROOT / "LICENSE").read_text()
-      and "Qwert (zeroexlive)" in (ROOT / "LICENSE").read_text(),
+      and "Copyright (c) 2026 Qwert" in (ROOT / "LICENSE").read_text(),
       "LICENSE is not MIT text")
 check("MIT License" in (ROOT / "NOTICE").read_text()
       and "LLVM" in (ROOT / "NOTICE").read_text(),
