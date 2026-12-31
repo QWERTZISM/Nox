@@ -714,20 +714,32 @@ def _unique_path(parent, directory=False):
     raise OSError(f"cannot create staging file in {parent}")
 
 
-def _copy_to(fd, source):
+def _copy_to(fd, source, expected=None):
+    hasher = hashlib.sha256() if expected is not None else None
     with open(source, "rb") as src:
         while True:
             chunk = src.read(262144)
             if not chunk: break
+            if hasher is not None:
+                hasher.update(chunk)
             view = memoryview(chunk)
-            while view: view = view[os.write(fd, view):]
+            while view:
+                n = os.write(fd, view)
+                if not n:
+                    raise OSError("short cache write")
+                view = view[n:]
+    if hasher is not None and hasher.hexdigest() != expected:
+        raise ValueError("cache artifact digest mismatch")
 
 
-def _stage_copy(source, parent, mode_bits):
+def _stage_copy(source, parent, mode_bits, expected=None):
     """Copy source to a staging file in parent; return its path."""
     staged, fd = _unique_path(parent)
     try:
-        _copy_to(fd, source)
+        _copy_to(fd, source, expected)
+        # Read back the actual staged bytes before publishing any executable.
+        if expected is not None and digest(staged) != expected:
+            raise ValueError("cache staging digest mismatch")
         try: os.fchmod(fd, mode_bits)
         except (AttributeError, OSError): os.chmod(staged, mode_bits)
         os.close(fd); fd = None; return staged
@@ -789,14 +801,19 @@ def _compile_key(mode, opts, entry_arg, modules, driver_digest=None,
         json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
-def _deliver(artifact, out, mode_bits):
+def _deliver(artifact, out, mode_bits, expected=None):
     """Copy artifact to out atomically (staging in out's dir).
     Special bits are never delivered (a forged stamp cannot
     plant setuid) and the caller's umask is honoured."""
     mask = os.umask(0)
     os.umask(mask)
     mode_bits = mode_bits & 0o777 & ~mask
-    _stage_copy(artifact, out.parent, mode_bits).replace(out)
+    staged = _stage_copy(artifact, out.parent, mode_bits, expected)
+    try:
+        staged.replace(out)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
 
 
 def _cache_evict(cache_dir, key, caps, touch_pair=None):
@@ -1064,12 +1081,8 @@ def compile_cmd(argv):
             record = json.loads(stamp.read_text())
             sealed = _stamp_hmac(key, record["sha256"],
                                  int(record["mode"]))
-            if sealed is not None and record.get("hmac") == sealed \
-                    and record["sha256"] == digest(artifact):
-                _deliver(artifact, out, int(record["mode"]))
-                if digest(out) != record["sha256"]:
-                    raise ValueError("cache artifact changed "
-                                     "during delivery")
+            if sealed is not None and record.get("hmac") == sealed:
+                _deliver(artifact, out, int(record["mode"]), record["sha256"])
                 _cache_evict(cache_dir, key, caps, (artifact, stamp))
                 print("cached", source, file=sys.stderr)
                 _self_profile(self_profile,

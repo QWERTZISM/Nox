@@ -6,10 +6,10 @@ from `theories/*.v`; assumptions status from coqc
 headlines). Regenerate: `python3 tools/inventory.py`.
 
 - Toolchain: The Coq Proof Assistant, version 8.18.0
-- Totals: 587 theorems + 261 lemmas + 135 examples + 4 corollaries = 987
-- Assumptions closed: 987/987
+- Totals: 588 theorems + 261 lemmas + 135 examples + 4 corollaries = 988
+- Assumptions closed: 988/988
 - Admitted/Axiom/Parameter/Hypothesis hits: 0
-- File lines: Core.v 780, Soundness.v 1567, Correspondence.v 235, TranslationValidation.v 1048, Concurrency.v 312, RealIR.v 3493, F2.v 2628, Checker.v 1121, Cache.v 1171, Codegen.v 1406, Targets.v 912, StdTools.v 1718, Expansion28.v 2575, Performance.v 34 (total 19375)
+- File lines: Core.v 780, Soundness.v 1567, Correspondence.v 235, TranslationValidation.v 1048, Concurrency.v 312, RealIR.v 3493, F2.v 2628, Checker.v 1121, Cache.v 1171, Codegen.v 1406, Targets.v 912, StdTools.v 1718, Expansion28.v 2575, Performance.v 53 (total 19394)
 
 ## theories/Core.v (36 declarations)
 
@@ -1029,7 +1029,7 @@ headlines). Regenerate: `python3 tools/inventory.py`.
 | Theorem | `proved_ir_parser_rejects_mutant` | 2542 | closed | forall i, is_mutant i = true -> parse_ir_text (print_ir_text [i]) = None. |
 | Theorem | `expansion28_headline` | 2557 | closed | (forall te e x t, env_ty2 e te -> has_type2 te x t -> good2 (eval2 e x) t) /\ (forall ds emitted, dedup_decls ds = Some emitted -> NoDup (map (fun ... |
 
-## theories/Performance.v (4 declarations)
+## theories/Performance.v (5 declarations)
 
 | Kind | Name | Line | Assumptions | Statement |
 |---|---|---|---|---|
@@ -1037,3 +1037,4 @@ headlines). Regenerate: `python3 tools/inventory.py`.
 | Theorem | `borrow_edges` | 21 | closed | forall s edge, matching_edges (map (fun x => x) s) edge = matching_edges s edge. |
 | Theorem | `decimal_lane` | 28 | closed | forall b : Z, (b / 16 = 3 /\ (b + 6) / 16 = 3) <-> 48 <= b <= 57. |
 | Theorem | `decimal_no_carry` | 32 | closed | forall b : Z, b / 16 = 3 -> 0 <= b + 6 < 256. |
+| Theorem | `delivery_publish` | 44 | closed | forall d expected chunks prior staged, delivery d expected chunks prior staged <> prior -> d (List.concat chunks) = expected /\ d staged = expected... |
