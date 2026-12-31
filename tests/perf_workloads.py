@@ -47,3 +47,13 @@ for i in range(0,1500) {
 }
 print(count);
 """, b"1500\n")
+
+    text = "a" * 4096 + "b"
+    for needle in ("aaaaab", "xyza", "b", "aaaa"):
+        measure("search " + needle, """import "std/strings.nx";
+function scan(t:string, s:string):long long {
+    let sum=0;
+    for i in range(0,2000) {sum=sum+find_text(t,s);}
+    return sum;
+}
+""" + f'print(scan("{text}","{needle}"));\n', f"{text.find(needle)*2000}\n".encode())

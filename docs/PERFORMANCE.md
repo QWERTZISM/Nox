@@ -100,3 +100,37 @@ median 22.95 ms before and 20.53 ms after. This excludes the rest of
 compilation. Small artifacts can be dominated by launcher startup.
 
 Run `python3 tests/perf_cachetest.py` from the source root.
+
+## 6. Reject impossible substring matches by their final byte
+
+find_text still returns the first byte offset, zero for an empty needle,
+and −1 for a miss. It reads each operand length once and uses text_byte
+with that exact length. Candidate windows end at or before the haystack
+length. For a needle with a repeated initial byte and a different final
+byte, the final comparison can reject a window before walking its common
+prefix. Single-byte search uses the same anchor. Other needles keep their
+forward scan. This avoids paying for an unselective last byte on ordinary
+misses. Worst-case complexity remains O(nm).
+
+The anchored_match theorem splits a full window equality into the last
+byte and the prefix. The executable oracle compares byte positions with
+Python, including overlaps and multibyte characters. In 12 alternating
+Linux x86-64 trials (2,000 searches of 4,096 a bytes followed by b),
+the median for aaaaab fell from 20.03 to 4.03 ms. For xyza it went from
+6.76 to 5.59 ms, for b from 4.76 to 3.81 ms, and for an immediate aaaa
+match from 0.61 to 0.64 ms. These include process startup. The latter
+difference is small compared with ordinary timing variation. Run
+python3 tests/perf_workloads.py for all four input patterns.
+
+Run `python3 tests/perf_search.py` from the source root.
+
+## Scope and next measurements
+
+These six changes cover specific hot paths. They introduce no language
+features. There is no new whole-program range or escape analysis, automatic
+SIMD pass, loop fusion, parallel compiler, or incremental linker here.
+Before broadening the scope, profile actual workloads and compare panic
+locations, side effects and emitted code with the reference implementation.
+The Coq results concern the stated local models. Run
+`bash formal/rocq/assurance.sh` with the pinned toolchain to check them.
+No historical benchmark or public release number is updated by this work.
