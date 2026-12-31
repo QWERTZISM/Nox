@@ -456,7 +456,6 @@ windows-driver: nxc-self
 	mkdir -p dist-windows/std
 	./nxc-self obj compiler.nx --target windows -o dist-windows/stage2-windows.o
 	$(MINGW_CC) $(CFLAGS) -DNIX_LLVM_SONAME='""' dist-windows/stage2-windows.o bootstrap/bridge.c bootstrap/libc_link.c src/backend.c -o dist-windows/nxc-self.exe
-	$(MINGW_CC) $(CFLAGS) -DNIX_LLVM_SONAME='""' src/nix.c src/backend.c -o dist-windows/nixc.exe
 	$(MINGW_CC) -O2 -std=c17 -Wall -Wextra -Wpedantic -ffunction-sections -fdata-sections -c std/threads.c -o dist-windows/std/threads.o
 	$(MINGW_CC) -O2 -std=c17 -Wall -Wextra -Wpedantic -ffunction-sections -fdata-sections -c std/audit.c -o dist-windows/std/audit.o
 	$(MINGW_CC) -O2 -std=c17 -Wall -Wextra -Wpedantic -ffunction-sections -fdata-sections -c std/host.c -o dist-windows/std/host.o
@@ -464,7 +463,7 @@ windows-driver: nxc-self
 
 # Item 24: macOS compiler build readiness (cross-compile, no
 # Apple SDK needed). Produces dist-macos/{x86_64,arm64}/ with
-# nxc-self + nixc Mach-O executables and runtime objects,
+# nxc-self Mach-O executables and runtime objects,
 # compiled against the bundled headers and linked with ld.lld
 # against the bundled libSystem/sqlite/z/bz2 abilists. The
 # binaries are unsigned and unexecuted here: native macOS
@@ -479,13 +478,12 @@ macos-driver: nxc-self
 		set -- $$spec; arch=$$1; triple=$$2; target=$$3; \
 		out=dist-macos/$$arch; mkdir -p $$out/std $$out/obj; \
 		./nxc-self obj compiler.nx --target $$target -o $$out/obj/stage2.o; \
-		for src in bootstrap/bridge.c bootstrap/libc_link.c src/backend.c src/nix.c std/threads.c std/audit.c std/host.c std/nx_host.c; do \
+		for src in bootstrap/bridge.c bootstrap/libc_link.c src/backend.c std/threads.c std/audit.c std/host.c std/nx_host.c; do \
 			obj=$$out/obj/$$(basename $$src .c).o; \
 			$(MACOS_CLANG) --target=$$triple -mmacosx-version-min=13.0 -nostdinc -Ilibc/include -Istd -O2 -std=c17 -Wall -Wextra -Wpedantic -ffunction-sections -fdata-sections -DNIX_LLVM_SONAME='""' -c $$src -o $$obj; \
 		done; \
 		cp $$out/obj/threads.o $$out/obj/audit.o $$out/obj/host.o $$out/obj/nx_host.o $$out/std/; \
 		$(MACOS_LLD) -flavor darwin -arch $$arch -platform_version macos 13.0 13.0 -U _nx2_panic_task_id -U _nx2_panic_task_name -o $$out/nxc-self $$out/obj/stage2.o $$out/obj/bridge.o $$out/obj/libc_link.o $$out/obj/backend.o libc/abilists/macos/libSystem.tbd libc/abilists/macos/libsqlite3.tbd libc/abilists/macos/libz.tbd libc/abilists/macos/libbz2.tbd; \
-		$(MACOS_LLD) -flavor darwin -arch $$arch -platform_version macos 13.0 13.0 -o $$out/nixc $$out/obj/nix.o $$out/obj/backend.o libc/abilists/macos/libSystem.tbd; \
-		chmod +x $$out/nxc-self $$out/nixc; \
-		echo "macos-driver: $$out/nxc-self + $$out/nixc (unsigned, unexecuted)"; \
+		chmod +x $$out/nxc-self; \
+		echo "macos-driver: $$out/nxc-self (unsigned, unexecuted)"; \
 	done

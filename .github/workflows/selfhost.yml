@@ -12,13 +12,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: Install native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libllvm19
+          sudo apt-get install -y build-essential libllvm19 gcc-mingw-w64-x86-64 clang lld zip
       - name: Download pinned self-hosted compiler
         env:
           GH_TOKEN: ${{ github.token }}
@@ -34,10 +34,65 @@ jobs:
           version=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' nx)
           test "$GITHUB_REF_NAME" = "v$version"
           test "$(dist/nxc-linux-x86_64 --version | awk '{print $3}')" = "$version"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - name: Cross-compile Windows and macOS kits
+        run: bash tools/cross-release.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: nox-linux-x86_64
-          path: |
-            dist/nxc-linux-x86_64
-            dist/SHA256SUMS
+          name: nox-release
+          path: dist/
           if-no-files-found: error
+  smoke:
+    needs: bootstrap
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: windows-2022, target: windows-x86_64}
+          - {runner: macos-15, target: macos-arm64}
+          - {runner: macos-15-intel, target: macos-x86_64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: nox-release
+      - name: Test compiler on target OS
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ $TARGET == windows-* ]]; then
+            unzip -q "nox-$TARGET.zip"
+            driver=./nxc-self.exe
+          else
+            tar -xzf "nox-$TARGET.tar.gz"
+            driver=./nxc-self
+          fi
+          cd "nox-$TARGET"
+          "$driver" --version
+          echo 'print(42);' > smoke.nx
+          "$driver" check smoke.nx
+          "$driver" ir smoke.nx > smoke.ll
+          grep -q 'define ' smoke.ll
+  publish:
+    needs: [bootstrap, smoke]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: nox-release
+      - name: Publish verified compiler prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sha256sum --strict -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
+            --verify-tag --prerelease --latest=false --title "Nox $GITHUB_REF_NAME" \
+            --notes "Self-hosted compiler built by GitHub Actions. Linux x86-64 driver, Windows x64 ZIP and macOS 13+ Intel and Apple Silicon archives. Unsigned, no notarization. For object generation and linking install LLVM 19.1 and a native linker. Set NIX_LLVM_LIB to the shared library path. Windows and macOS smoke tests cover version, checking and IR only. Development prerelease, full regression suite outstanding. Build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            nxc-linux-x86_64 nox-windows-x86_64.zip nox-macos-{arm64,x86_64}.tar.gz SHA256SUMS
