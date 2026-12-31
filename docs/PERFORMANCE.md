@@ -60,3 +60,25 @@ took 11.96 ms before and 3.79 ms after for 100,000 pairs of checks on
 2,048 bytes. Timings include process startup and vary by machine.
 
 Run `python3 tests/perf_edges.py` from the source root.
+
+## 4. Scan eight decimal bytes at a time
+
+Bytes.is_ascii_digit checks eight bytes per full iteration using ordinary
+unsigned 64-bit operations. First every upper nibble must be 3. Adding
+six per byte then preserves that nibble exactly for ASCII 0 through 9.
+The decimal_lane and decimal_no_carry lemmas establish the per-byte test
+and absence of cross-byte carry given that first check. The code still
+reads individual bounded vector elements and handles the tail scalarly.
+An empty buffer returns false as before. This path needs no ISA extension.
+
+In 12 alternating runs of the digit workload in tests/perf_workloads.py
+(1,500 passes over 65,536 digits with a changing final byte), the local
+Linux x86-64 median fell from 29.32 to 19.76 ms. Inputs that fail at
+the first byte can do more work. No general speedup is implied.
+
+Run `python3 tests/perf_digit.py` from the source root.
+
+The broader item13b suite had identical output before and after this
+change on the review host. All 547 differential cases and 800 property
+cases ran. The legacy hello executable size assertion still fails
+(6,104 bytes here versus 6,120 expected). Its threshold is unchanged.

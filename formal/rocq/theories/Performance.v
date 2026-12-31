@@ -21,3 +21,14 @@ Definition matching_edges (s edge : list Z) : Prop * Prop :=
 Theorem borrow_edges : forall s edge,
   matching_edges (map (fun x => x) s) edge = matching_edges s edge.
 Proof. intros. rewrite map_id. reflexivity. Qed.
+
+(* Each lane is first restricted to 0x30..0x3f. Adding six cannot
+   carry into another byte, and preserves the upper nibble exactly
+   for decimal digits. *)
+Theorem decimal_lane : forall b : Z,
+  (b / 16 = 3 /\ (b + 6) / 16 = 3) <-> 48 <= b <= 57.
+Proof. intro b. pose proof (Z.div_mod b 16 ltac:(lia)). pose proof (Z.mod_pos_bound b 16 ltac:(lia)).
+  pose proof (Z.div_mod (b+6) 16 ltac:(lia)). pose proof (Z.mod_pos_bound (b+6) 16 ltac:(lia)). lia. Qed.
+Theorem decimal_no_carry : forall b : Z,
+  b / 16 = 3 -> 0 <= b + 6 < 256.
+Proof. intro b. pose proof (Z.div_mod b 16 ltac:(lia)). pose proof (Z.mod_pos_bound b 16 ltac:(lia)). lia. Qed.

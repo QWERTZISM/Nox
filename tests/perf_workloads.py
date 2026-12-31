@@ -37,3 +37,13 @@ function score(t:string,p:string):long long {
     return total;
 }
 """ + 'print(score("' + "a"*2048 + '","a"));\n', b"100000\n")
+    measure("digit scan", """import "std/bytes_text.nx";
+let res=Bytes.repeat_byte(55,65536);
+let digits=res.take();
+let count=0;
+for i in range(0,1500) {
+    digits.set(65535,(unsigned char)(48+i%10));
+    if digits.is_ascii_digit() {count=count+1;}
+}
+print(count);
+""", b"1500\n")
