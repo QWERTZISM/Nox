@@ -5,6 +5,34 @@ src=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 test -x "$src/nxc-self" && test -f "$src/std/nui/nui.nx" || {
   echo "Run install.sh from an extracted Nox kit." >&2; exit 1;
 }
+case "${1:-}" in
+  "") ;;
+  --with-tools)
+    case "$(uname -s)" in
+      Linux)
+        command -v apt-get >/dev/null || { echo "Install LLVM 19 and GCC using your distribution's package manager." >&2; exit 1; }
+        as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
+        as_root apt-get update
+        as_root apt-get install -y build-essential libllvm19 libssl-dev libsqlite3-dev \
+          zlib1g-dev libbz2-dev liblzma-dev libbrotli-dev libzstd-dev libargon2-dev libx11-dev
+        ;;
+      Darwin)
+        if ! xcrun --find clang >/dev/null 2>&1; then
+          xcode-select --install
+          echo "Finish installing Command Line Tools, then run this installer again." >&2
+          exit 1
+        fi
+        if [ -z "${NIX_LLVM_LIB:-}" ]; then
+          command -v brew >/dev/null || { echo "Install Homebrew or set NIX_LLVM_LIB first." >&2; exit 1; }
+          brew install llvm@19
+          NIX_LLVM_LIB="$(brew --prefix llvm@19)/lib/libLLVM.dylib"
+          export NIX_LLVM_LIB
+        fi
+        ;;
+      *) echo "Unsupported system for automatic dependency installation." >&2; exit 1 ;;
+    esac ;;
+  *) echo "Usage: sh install.sh [--with-tools]" >&2; exit 2 ;;
+esac
 base="$HOME/.local/share/nox"
 bin="$HOME/.local/bin"
 mkdir -p "$base" "$bin"
@@ -15,7 +43,7 @@ if [ -e "$bin/nox" ] || [ -L "$bin/nox" ]; then
   esac
 fi
 dest=$(mktemp -d "$base/kit.XXXXXXXX")
-for item in nxc-self nx nx-native nx-pkg nx-imports ir-object std libc LICENSE NOTICE KIT.md NUI.md STDLIB.md LANGUAGE.md kit-demo.nx; do
+for item in nxc-self nx nx-native nx-pkg nx-imports ir-object std libc LICENSE NOTICE KIT.md NUI.md STDLIB.md LANGUAGE.md kit-demo.nx desktop; do
   if [ -e "$src/$item" ]; then cp -R "$src/$item" "$dest/"; fi
 done
 cat > "$dest/nox" <<'SH'
@@ -25,10 +53,25 @@ path=$0
 if [ -L "$path" ]; then path=$(readlink "$path"); fi
 root=$(dirname "$path")
 if [ "$(uname -s)" = Darwin ]; then export NIX_MACOS_CC="${NIX_MACOS_CC:-clang}"; fi
+if [ -z "${NIX_LLVM_LIB:-}" ] && [ -f "$root/llvm.path" ]; then
+  NIX_LLVM_LIB=$(cat "$root/llvm.path")
+  export NIX_LLVM_LIB
+fi
 exec "$root/nxc-self" "$@"
 SH
 chmod +x "$dest/nox" "$dest/nxc-self"
+if [ -n "${NIX_LLVM_LIB:-}" ]; then printf '%s\n' "$NIX_LLVM_LIB" > "$dest/llvm.path"; fi
 "$dest/nox" --version
+if [ "${1:-}" = --with-tools ]; then
+  (
+    testdir=$(mktemp -d)
+    trap 'rm -f "$testdir/kit-demo.nx" "$testdir/verify"; rmdir "$testdir"' EXIT
+    cp "$dest/kit-demo.nx" "$testdir/"
+    cd "$testdir"
+    "$dest/nox" build kit-demo.nx -o verify
+    test "$(./verify)" = "$(printf 'true\ntrue\nnui-ok')"
+  )
+fi
 ln -sfn "$dest/nox" "$bin/nox"
 case ":${PATH}:" in
   *":$bin:"*) ;;

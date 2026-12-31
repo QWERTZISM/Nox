@@ -20,7 +20,19 @@ Use the driver directly for the following commands.
 On Windows use nxc-self.exe. The demo should print true twice and nui-ok.
 See NUI.md for GUI backends and STDLIB.md for the library reference.
 
-## Use nox from any directory
+## Install with build dependencies
+
+From the extracted directory use the command for your platform. The installer will compile and run the included Nui example as a final check. These options require network access when packages are missing.
+
+| System | Command | What it uses |
+|---|---|---|
+| Ubuntu 24.04 or Debian 13 | `sh ./install.sh --with-tools` | apt and sudo to install LLVM 19, GCC and development libraries |
+| macOS | `sh ./install.sh --with-tools` | Apple Command Line Tools and Homebrew llvm@19, or an existing NIX_LLVM_LIB |
+| Windows PowerShell | `.\install.ps1 -WithTools` | MSYS2 UCRT64 LLVM and GCC via pacman, winget if MSYS2 is absent |
+
+On a new Mac, finish installing Apple Command Line Tools if prompted and rerun. Homebrew must already be installed unless you supply the library path. On Windows specify `-MsysRoot D:\msys64` for an existing non-default installation. The Windows option saves NIX_LLVM_LIB and NIX_WINDOWS_CC in your user environment and adds the UCRT64 bin directory to the user PATH. Start a new terminal afterward.
+
+## Install without changing system packages
 
 Run the installer once from the extracted kit. It copies files into your
 own profile, so you can move or delete the download afterward.

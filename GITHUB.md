@@ -31,7 +31,7 @@ The Linux job cross-compiles Windows x64 with MinGW and macOS 13+ Intel and Appl
 ## Downloads
 
 ```bash
-gh release download v0.122.0-kit.1 -R QWERTZISM/Nox -D downloads
+gh release download v0.122.0-kit.2 -R QWERTZISM/Nox -D downloads
 (cd downloads && sha256sum -c SHA256SUMS)
 ```
 

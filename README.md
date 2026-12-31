@@ -1,6 +1,6 @@
 # Nox 0.122.0
 
-For the standard library and Nui, choose a **nox-** platform archive from [compiler kits](https://github.com/QWERTZISM/Nox/releases/tag/v0.122.0-kit.1). See [KIT.md](KIT.md) for prerequisites. The standalone Linux binary is for bootstrapping.
+For the standard library and Nui, choose a **nox-** platform archive from [compiler kits](https://github.com/QWERTZISM/Nox/releases/tag/v0.122.0-kit.2). See [KIT.md](KIT.md) for prerequisites. The standalone Linux binary is for bootstrapping.
 
 Build on Linux x86-64 with the pinned self-hosted compiler using [GITHUB.md](GITHUB.md). The C seed is distributed separately.
 
