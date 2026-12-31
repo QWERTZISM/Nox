@@ -108,6 +108,9 @@ fragments remain trusted, and the trusted base is enumerated in
 
 ## Benchmarks
 
+The [performance work log](docs/PERFORMANCE.md) describes the clean and cached build checks and reproducible workloads.
+
+
 Historical measurements follow. The original benchmark log was unavailable.
 Lower is faster; Nox runs with checked arithmetic and bounds **on**.
 
