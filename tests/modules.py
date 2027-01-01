@@ -103,7 +103,7 @@ layers = ["frontend_core", "frontend_division", "frontend_types", "frontend_inst
           "frontend_literal",
           "frontend_closure",
           "frontend_print", "frontend_vector", "frontend_bounds",
-          "frontend_stmt", "frontend_pattern",
+          "frontend_fill", "frontend_stmt", "frontend_pattern",
           "frontend_program"]
 facade = Path("bootstrap/frontend.nx").read_text()
 imports = _re.findall(r'import "([a-z_]+)\.nx";', facade)
