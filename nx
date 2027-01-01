@@ -185,11 +185,12 @@ def init(path, library):
 class Package:
     __slots__ = ("path", "name", "version", "kind", "deps", "files",
                  "digest", "compiler", "targets", "description",
-                 "registry")
+                 "registry", "headers")
 
     def __init__(self, path, name, version, kind, deps, files,
                  digest, compiler="", targets="", description="",
                  registry=None):
+        self.headers = {}
         self.path, self.name, self.version, self.kind = \
             path, name, version, kind
         self.deps, self.files, self.digest = deps, files, digest
@@ -332,6 +333,8 @@ def header(filename, data):
 
 def validate_imports(pkg, filename, data, test=False):
     named, imports = header(filename,data)
+    if not test:
+        pkg.headers[filename] = named, imports
     if pkg.kind=="lib" and not test:
         require(named, f"{pkg.name}/{filename} requires a namespace")
     for item in imports:
@@ -389,6 +392,7 @@ def backend_identity():
 def build_key(project, deps, mode, opts, std, backend=None, lock=""):
     inputs = [project.digest, sorted((name,p.digest) for name,p in deps.items()),
               mode, opts, digest(DRIVER), digest(Path(__file__)),
+              {k:os.getenv(k) for k in COMPILE_ENV+_BACKEND_ENV},
               backend_identity() if backend is None else backend, lock,
               {p.relative_to(STD).as_posix():hashlib.sha256(data).hexdigest() for p,data in std.items()},
               {p.name:digest(p) for p in sorted(STD.glob("*.o"))}]
@@ -400,7 +404,11 @@ def reusable(out, stamp, key, mode):
         return False
     if mode=="build" and not os.access(out, os.X_OK):
         return False
-    return stamp.read_bytes()==(key+" "+digest(out)).encode()
+    if stamp.stat().st_size > 256:
+        return False
+    sha = digest(out)
+    seal = _stamp_hmac("project/"+key,sha,out.stat().st_mode & 0o7777)
+    return seal is not None and stamp.read_bytes()==(key+" "+sha+" "+seal).encode()
 
 
 # --- nx compile: content-hash cache for direct driver builds -------
@@ -1066,7 +1074,10 @@ def compile_cmd(argv):
             backend = probe[0] if probe else backend_identity()
             if isinstance(backend, BaseException): raise backend
             _backend_store(cache_dir, manifest_key, backend)
-        key = _compile_key(mode, key_opts, source, modules,
+        cache_opts = list(key_opts)
+        if mode == "build" and (no_defcache or os.environ.get("NIX_DEF_CACHE") == "0"):
+            cache_opts.append("--no-defcache")
+        key = _compile_key(mode, cache_opts, source, modules,
                            backend=backend, fingerprint=fingerprint)
     except (ValueError, OSError) as exc:
         print(f"nx: compile cache unavailable ({exc}); "
@@ -1090,7 +1101,7 @@ def compile_cmd(argv):
                               {"total": time.monotonic()
                                - profile_t0}, cache_hit=True)
                 return 0
-        except (ValueError, OSError, KeyError, TypeError):
+        except (ValueError, OSError, KeyError, TypeError, RecursionError, OverflowError):
             pass  # corrupted entry: rebuild below, never deliver it
     defstats = None
     tmp_dir, _ = _unique_path(out.parent, directory=True)
@@ -1282,24 +1293,26 @@ def fingerprint(data):
     return hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()
 
 
-def separate(args, stage, paths, project, target, out, std):
+def separate(args, stage, files, project, target, out, std):
     """Compile each source with just its direct dependencies' interfaces."""
     require(SCANNER.is_file(), "run make nx-imports before using --separate")
+    from tooling import units
+    from tooling.incremental import Store
     arch = target or "x86_64"
     opt = "-O0" if args.debug else "-O2"
     flags = [opt, "-g"] if args.debug else [opt]
     cache = out.parent/("."+out.name+".units")
     require(not cache.is_symlink(), "invalid module cache")
     cache.mkdir(exist_ok=True)
-    tools = [digest(path) for path in (DRIVER,SCANNER,Path(__file__))] + [backend_identity()]
+    store = Store(cache/"verified")
+    tools = [digest(path) for path in (DRIVER,SCANNER,Path(__file__),Path(units.__file__))]
+    tools += [backend_identity(),{k:os.getenv(k) for k in COMPILE_ENV+_BACKEND_ENV}]
     nodes = {}
     names = ["main.nx"]
     rows = []
     for name in names:
-        path = stage/name
-        require(path in paths, f"missing module {name}")
-        data = path.read_bytes()
-        named, imports = header(name,data)
+        require(name in files, f"missing module {name}")
+        _,(named,imports) = files[name]
         app = name=="main.nx" and project.kind=="app"
         require(named!=app, f"{name} requires a flat app entry or a namespaced library")
         direct = []
@@ -1321,66 +1334,96 @@ def separate(args, stage, paths, project, target, out, std):
     order = [int(line) for line in plan.stdout.splitlines()]
     require(sorted(order)==list(range(len(names))),"invalid native module order")
     nodes = {names[i]:nodes[names[i]] for i in order}
-    for name,node in nodes.items():
+    def scan(name):
         path = stage/name
-        data = path.read_bytes()
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_bytes(files[name][0])
+        return units.interface(store,SCANNER,tools[1],path,name,args.rebuild)
+    named_units = [name for name in nodes if not nodes[name]["app"]]
+    interfaces = {}
+    for name,(interface,warning) in zip(named_units,units.ordered(named_units,scan)):
+        interfaces[name] = interface
+        sys.stderr.write(warning)
+    for name,node in nodes.items():
+        data = files[name][0]
         named = not node["app"]
-        interface = ""
-        if named:
-            result = subprocess.run([SCANNER,path,"--interface"],capture_output=True,text=True)
-            require(result.returncode==0, f"{name} cannot extract separate module interface")
-            interface = result.stdout
+        interface = interfaces.get(name,"")
         # Typed headers retain imports. A dependency's ABI may affect a
         # nested layout or template body even if this source did not change.
         inherited = [nodes[c]["abi"] for c in node["imports"]] if interface.startswith("// typed") else []
         abi = "a"+fingerprint(["nx33",arch,project.name,name,interface,inherited])
         prefix = ("abi "+abi+"; ").encode() if named else b""
         node.update(source=prefix+data,interface=interface,abi=abi,stub=prefix+interface.encode())
-    for name,node in nodes.items():
-        (stage/name).write_bytes(node["stub"])
     objects = []
     layouts = {}
     manifest = dict(format=2,target=arch,optimization=opt,units={})
     import shutil, tempfile
     with tempfile.TemporaryDirectory(dir=cache) as tmp:
         work = Path(tmp)
+        tasks = []
         for index,(name,node) in enumerate(nodes.items()):
             deps = {child:nodes[child]["abi"] for child in node["imports"]}
-            libraries = {p.relative_to(STD).as_posix():hashlib.sha256(b).hexdigest() for p,b in std.items()} if node["uses_std"] else {}
-            key = fingerprint([tools,arch,flags,hashlib.sha256(node["source"]).hexdigest(),deps,libraries])
+            libraries = {p.relative_to(STD).as_posix():hashlib.sha256(b).hexdigest()
+                         for p,b in std.items()} if node["uses_std"] else {}
+            key = fingerprint([tools,arch,flags,name,hashlib.sha256(node["source"]).hexdigest(),deps,libraries])
             obj,stamp = cache/(key+".o"),cache/(key+".cache")
             schema = cache/(key+".layout")
-            hit = (not args.rebuild and schema.is_file() and not schema.is_symlink()
-                   and reusable(obj,stamp,key+digest(schema),"obj"))
+            # Link only from private snapshots, never reopen shared objects
+            # after validating them. Parallel builds may replace cache files.
+            local = work/f"unit{index:02d}.o"
+            hit = False
+            if not args.rebuild and all(p.is_file() and not p.is_symlink()
+                                        for p in (obj,stamp,schema)):
+                sealed = store.get("unit",key)
+                if sealed is not None and stamp.stat().st_size <= 256:
+                    shutil.copyfile(obj,local)
+                    layout = schema.read_bytes()
+                    record = (key+hashlib.sha256(layout).hexdigest()+" "+digest(local)).encode()
+                    if stamp.read_bytes()==record:
+                        if sealed!=record and sealed[:128]!=record[:128]:
+                            raise ValueError(f"ABI layout mismatch in {name} (unverified metadata)")
+                        hit = sealed==record
+                        if hit:
+                            node["layout"] = layout.decode()
             if not hit:
-                path = stage/name
-                path.write_bytes(node["source"])
-                fresh = work/f"{index}.o"
-                cmd = [DRIVER,"obj" if node["app"] else "lib",name,"--separate","--unit-layout",
-                       "--target",arch,*flags,"-o",fresh]
-                result = subprocess.run(cmd,cwd=stage,capture_output=True,text=True)
-                path.write_bytes(node["stub"])
+                local.unlink(missing_ok=True)
+                tasks.append((name,stage/str(index),local))
+            node.update(key=key,hit=hit,deps=deps,local=local)
+        def compile_one(task):
+            return units.compile_unit(task,nodes,DRIVER,arch,flags,std,STD)
+        results = iter(units.ordered(tasks,compile_one))
+        for index,(name,node) in enumerate(nodes.items()):
+            key,hit,deps,local = node["key"],node["hit"],node["deps"],node["local"]
+            obj = cache/(key+".o")
+            if not hit:
+                result = next(results)
                 if result.returncode:
                     raise ValueError(f"{name} failed compilation\n"+result.stdout+result.stderr)
-                record = work/"digest"
-                report = work/"layout"
-                report.write_text(result.stdout)
-                record.write_text(key+digest(report)+" "+digest(fresh))
-                report.replace(schema)
-                fresh.replace(obj)
-                record.replace(stamp)
+                node["layout"] = result.stdout
+                if result.stderr:
+                    sys.stderr.write(result.stderr)
+                else:
+                    report = work/"layout"
+                    report.write_bytes(result.stdout.encode())
+                    record = (key+digest(report)+" "+digest(local)).encode()
+                    (work/"digest").write_bytes(record)
+                    shutil.copyfile(local,work/"object")
+                    report.replace(cache/(key+".layout"))
+                    (work/"object").replace(obj)
+                    (work/"digest").replace(cache/(key+".cache"))
+                    store.put("unit",key,record)
             if args.action=="build":
                 print("cached" if hit else "compiled",name,file=sys.stderr)
             current = {}
-            for line in schema.read_text().splitlines():
+            for line in node["layout"].splitlines():
                 ty,space,body = line.partition(" ")
                 require(space and body, f"invalid layout in {name}")
                 if ty.startswith(("nxu$","nxp$")):
                     require(layouts.setdefault(ty,body)==body,f"ABI layout mismatch for {ty} in {name}")
                     current[ty] = body
-            objects.append(obj)
+            objects.append(local)
             manifest["units"][name] = dict(abi=node["abi"],interface=node["interface"],
-                imports=deps,layouts=current,object=obj.name,sha256=digest(obj))
+                imports=deps,layouts=current,object=obj.name,sha256=digest(local))
         # Exported names encode the target and canonical source interface.
         # Check every relocation, including those inside cross-target archives.
         defined, needed = set(), set()
@@ -1403,24 +1446,21 @@ def separate(args, stage, paths, project, target, out, std):
                     defined.add(symbol)
         require(not needed-defined, f"unresolved module ABI {sorted(needed-defined)}")
         fresh = work/"product"
-        if target or project.kind=="lib":
-            # Keep toolchain-dependent cache keys out of archive member names.
-            members = []
-            for index,obj in enumerate(objects):
-                member = work/f"unit{index:02d}.o"
-                shutil.copyfile(obj,member)
-                members.append(member)
-            cmd = ["ar","rcsD",fresh,*members]
+        archive = bool(target or project.kind=="lib")
+        if archive:
+            cmd = ["ar","rcsD",fresh,*objects]
         else:
-            # macOS host.o uses CommonCrypto, not OpenSSL.
             host = [STD/"host.o"] + ([] if sys.platform == "darwin"
                                      else ["-lcrypto"]) if use_host else []
             cmd = ["cc",*objects,*host,STD/"threads.o","-pthread","-lm","-o",fresh]
-        require(subprocess.run(cmd).returncode==0,"module link failed")
+        product_key = [fingerprint(tools),str(STD.resolve()),arch,flags,archive,use_host,
+                       [unit["sha256"] for unit in manifest["units"].values()]]
+        reused = units.link(store,product_key,archive,objects,cmd,fresh,out,digest,args.rebuild)
         report = work/"manifest"
-        manifest["output_sha256"] = digest(fresh)
+        manifest["output_sha256"] = digest(out if reused else fresh)
         report.write_text(json.dumps(manifest,indent=2,sort_keys=True)+"\n")
-        fresh.replace(out)
+        if not reused:
+            fresh.replace(out)
         report.replace(cache/"manifest.json")
     if args.action=="run":
         return subprocess.run([out,*args.arguments]).returncode
@@ -1527,10 +1567,13 @@ def execute(args):
         require(not pkg.targets or arch in pkg.targets.split(","),
                 f"package {pkg.name} does not support target {arch}")
     require(DRIVER.is_file(), f"build {DRIVER.name} first with make nxc-self")
+    diagnostics = False
     def call(*cmd):
+        nonlocal diagnostics
         if cmd[0] != DRIVER:
             return subprocess.run(cmd, cwd=root).returncode
         result = subprocess.run(cmd,cwd=root,capture_output=True,text=True)
+        diagnostics = bool(result.stdout or result.stderr)
         for text,stream in ((result.stdout,sys.stdout),(result.stderr,sys.stderr)):
             for staged,original in paths.items():
                 text = text.replace(str(staged)+":", str(original)+":")
@@ -1568,12 +1611,14 @@ def execute(args):
         paths = {}
         std = {}
         stage_done = [False]
+        def read_std():
+            if not std:
+                std.update({p:read_source(p) for p in sorted(STD.rglob("*.nx"))})
         def ensure_stage():
             if stage_done[0]:
                 return
             stage_done[0] = True
-            std.update({p:read_source(p)
-                        for p in sorted(STD.rglob("*.nx"))})
+            read_std()
             (stage/"std").mkdir()
             for path,data in std.items():
                 dest = stage/"std"/path.relative_to(STD)
@@ -1662,12 +1707,19 @@ def execute(args):
             for group in getattr(args, "changed", None) or []:
                 changed.update(c.strip() for c in group.split(",")
                                if c.strip())
+            if getattr(args,"changed",None):
+                require(changed, "--changed requires at least one path")
+                requested = {c for c in changed if c.startswith("tests/") and c.endswith(".nx")}
+                if requested and requested == changed:
+                    require(any("tests/"+t.name in requested for t in tests),
+                            "--changed matched no test files for this target")
+            selected = 0
             # Toolchain-wide changes reach every test; selection
             # by closure alone would be unsound for them.
             # Changed paths are project-relative (plus std/);
             # toolchain identity itself is in the verdict key.
             select_all = any(
-                c in ("nx", "Makefile") or c.startswith(
+                c in ("nx", "Makefile", "nix.toml", "nix.lock") or c.startswith(
                     ("bootstrap/", "tools/"))
                 or (c.startswith("std/")
                     and not c.endswith(".nx"))
@@ -1702,6 +1754,7 @@ def execute(args):
                                 print("SKIP", test.name,
                                       "(unaffected)", flush=True)
                             continue
+                selected += 1
                 inputs = None
                 if store and reads is not None:
                     inputs = _verdict_inputs(
@@ -1784,6 +1837,8 @@ def execute(args):
                     print("FAIL" if rc else "PASS",test.name,
                           flush=True)
                 failures += bool(rc)
+            if not selected:
+                print("nx: no affected tests selected",file=sys.stderr)
             if as_json:
                 print(json.dumps(dict(
                     schema="nix-test-results/1",
@@ -1793,7 +1848,7 @@ def execute(args):
                     failed=failures, tests=results),
                     indent=2,sort_keys=True))
             return int(failures!=0)
-        ensure_stage()
+        read_std()
         require(args.action!="run" or project.kind=="app","run requires an app")
         target = getattr(args,"target",None)
         if getattr(args,"all_targets",False):
@@ -1801,6 +1856,7 @@ def execute(args):
                     "--all-targets requires an app package")
             require(not args.separate,
                     "--all-targets cannot combine with --separate")
+            ensure_stage()
             return build_all_targets(args, root, project, deps,
                                      stage, paths, main, opts, bt,
                                      extra_tags)
@@ -1820,7 +1876,9 @@ def execute(args):
             product = project.name+("-"+target if target else "")+".split"
             if target or project.kind=="lib":
                 product += ".a"
-            return separate(args,stage,paths,project,target,folder/product,std)
+            files = {(name if pkg is project else f"packages/{pkg.name}/{name}"):
+                     (data,pkg.headers[name]) for pkg,name,data in kept}
+            return separate(args,stage,files,project,target,folder/product,std)
         out = folder/name
         stamp = folder/("."+name+".cache")
         lock_file = root/"nix.lock"
@@ -1834,11 +1892,14 @@ def execute(args):
         else:
             with tempfile.TemporaryDirectory(dir=folder) as tmp:
                 fresh = Path(tmp)/"output"
+                ensure_stage()
                 rc = call(DRIVER,mode,main,*opts,"-o",fresh)
                 if rc:
                     return rc
                 record = Path(tmp)/"record"
-                record.write_text(key+" "+digest(fresh))
+                sha = digest(fresh)
+                seal = None if diagnostics else _stamp_hmac("project/"+key,sha,fresh.stat().st_mode & 0o7777)
+                record.write_text(key+" "+sha+" "+(seal or ""))
                 fresh.replace(out)
                 record.replace(stamp)
         if args.action=="run":

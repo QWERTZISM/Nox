@@ -188,6 +188,12 @@ def main():
                                 .read_bytes()).hexdigest(),
               result.stderr)
 
+        for extra,env in [(["--no-defcache"], {}), ([], {"NIX_DEF_CACHE":"0"})]:
+            plain = compile_(tmp, cache, *extra, "build", "app.nx", "-o", "same-cache", env=env)
+            check("whole-driver mode isolated in the same warm cache",
+                  plain.returncode == 0 and (tmp/"same-cache").read_bytes()
+                  == (tmp/"plain-direct").read_bytes(), plain.stderr)
+
         # Layout change: struct field added, dependents follow.
         layout = tmp / "layout.nx"
         layout.write_text(

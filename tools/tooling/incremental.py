@@ -152,6 +152,8 @@ class Store:
             for path in (artifact, stamp):
                 if path.is_symlink() or not path.is_file():
                     return None
+            if stamp.stat().st_size > 1024 * 1024:
+                return None
             manifest = json.loads(stamp.read_text())
             if not isinstance(manifest, dict):
                 return None
@@ -167,6 +169,8 @@ class Store:
                     str(manifest.get("hmac", "")),
                     _manifest_hmac(self.secret, manifest)):
                 return None
+            if artifact.stat().st_size != manifest.get("size"):
+                return None
             payload = artifact.read_bytes()
             if len(payload) != manifest.get("size"):
                 return None
@@ -174,7 +178,7 @@ class Store:
                     != manifest.get("sha256"):
                 return None
             return payload
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, RecursionError):
             return None
 
     def put(self, kind, inputs, payload):

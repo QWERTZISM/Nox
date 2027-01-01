@@ -97,7 +97,7 @@ with TemporaryDirectory() as d:
 
 # --- frontend split (0.73, print 0.76, closure 0.77): layered modules ---
 import re as _re
-layers = ["frontend_core", "frontend_division", "frontend_types", "frontend_sendsync",
+layers = ["frontend_core", "frontend_division", "frontend_types", "frontend_instances", "frontend_sendsync",
           "frontend_records",
           "frontend_ownership", "frontend_expr", "frontend_cinterop",
           "frontend_literal",

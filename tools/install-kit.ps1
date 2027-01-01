@@ -23,7 +23,7 @@ if (!$WithoutTools) {
     $env:Path = "$bin;$env:Path"
 }
 New-Item -ItemType Directory -Force -Path $root | Out-Null
-foreach ($item in 'nxc-self.exe','nx','nx.cmd','std','libc','LICENSE','NOTICE','KIT.md','NUI.md','STDLIB.md','LANGUAGE.md','kit-demo.nx','desktop') {
+foreach ($item in 'nxc-self.exe','nx','nx.cmd','tools','std','libc','LICENSE','NOTICE','KIT.md','NUI.md','STDLIB.md','LANGUAGE.md','kit-demo.nx','desktop') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $item) -Destination $root -Recurse -Force
 }
 Copy-Item "$root\nxc-self.exe" "$root\nox.exe" -Force

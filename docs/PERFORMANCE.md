@@ -279,3 +279,82 @@ fell from 46.07 to 44.36 ms. The nine programs were print, modular
 recurrence, Fibonacci, GCD, sieve, dot product, edge tests, library
 search and manual search. These workloads do not predict general
 application performance or builds of larger projects.
+
+## 13. Incremental builds and checked specialization
+
+This work borrows Mach's idea of comparing the results of compiler steps
+before scheduling more work. The Nox driver still parses a whole program
+for direct builds. The module graph belongs to `nx build --separate`.
+
+1. The launcher keeps validated import headers and caches scanner output
+   by scanner digest, module name and source digest. Existing ABI keys cover
+   typed interfaces, including generic bodies and inherited interfaces.
+   Edits that preserve a stub can reuse callers. Comments retained by the
+   scanner still invalidate the interface.
+2. Module workers compile in private directories against frozen stubs.
+   `NIX_DEF_JOBS=1` selects serial execution. Separate compilation caps
+   workers at eight and consumes results in graph order. The direct LLVM
+   batch compiler retains its own worker limit.
+3. Whole-project hits read and hash the standard library without writing
+   a temporary copy. Direct per-definition builds stream normalized IR,
+   release driver output and retire the module tables before LLVM runs.
+4. The frontend remembers the most recent concrete function by template
+   and ordered type arguments. Every call still resolves types and checks
+   bounds first. The existing table owns each specialization within the
+   compilation. Separate objects keep their original ABI and ownership.
+5. For unsigned multiplication by a recognized power of two, compare
+   against the shifted unsigned maximum, then shift the value. An overflow
+   reaches the original panic site. No bounds check is relaxed.
+6. Separate builds can keep an existing archive or a native Linux GCC/BFD
+   executable when the ordered object digests, tools, flags, output mode
+   and digest match. The native check tracks GCC search directories and
+   hashes the linker's traced inputs, including runtime objects. Unknown
+   native linkers relink. Use `--rebuild` when replacing a toolchain.
+7. The launcher authenticates project stamps, interfaces, module records
+   and link records with the existing user key. Unavailable keys disable
+   reuse. Failed builds preserve the previous product. Explicit test-only
+   `--changed` selections that match nothing fail. Changes unrelated to
+   tests can still skip all tests with a message. The driver-only
+   `--no-defcache` path has a separate cache identity.
+
+The tests in `tests/perf_units.py` exercise corruption, stale permissions,
+private edits, generic changes, failure ordering and nine units at four
+worker counts. `tests/perf_specialize.py` checks unsigned widths, traps,
+generic reuse and rejection at a repeated call site. Release kits ship
+the Python modules for these launcher paths. Separate builds still
+require native auxiliary tools, supplied in the Linux kit.
+
+The Coq results in [Performance.v](../formal/rocq/theories/Performance.v)
+are local models. `client_invalidation` describes exact client and stub
+identity, `ordered_codegen` models ordered consumption and streaming,
+`reuse_instance` assumes an existing positive entry, `checked_scale`
+proves the integer limit and product, and `verified_relink` assumes
+authenticated records, complete inputs and deterministic linking.
+They do not verify the scanner, concurrency implementation, filesystem,
+compiler, linker or authentication implementation. Use a trusted working
+directory and toolchain. Avoid concurrent edits to inputs or outputs
+during a build.
+
+### Build measurements
+
+Run `python3 tests/bench_units.py /path/to/built/baseline` from a built
+checkout. The Linux x86-64 comparison used LLVM 19.1.7 and baseline
+`79f8e86`. Each row alternated the two launchers on separate copies of
+`examples/modules33`, discarded one warm-up, then took the median of
+11 wall-clock measurements in milliseconds. Every output was executed
+and checked outside the timer.
+
+| Workload | Baseline ms | Updated ms |
+|---|---:|---:|
+| Warm project | 117.26 | 101.10 |
+| Warm separate build | 134.82 | 123.99 |
+| Forced separate rebuild | 228.54 | 205.17 |
+| Private whitespace edit | 153.37 | 136.26 |
+| Interface text edit | 260.56 | 229.10 |
+
+For 512 generated functions, Python allocations measured with
+`tracemalloc` during unit generation peaked at 1,516,661 bytes before
+and 1,005,886 after. The normalized IR streams had the same SHA-256.
+This measurement excludes parsing, LLVM and the rest of the process.
+The timings are specific to this example and host. Application runtime
+and cross-platform speedups were not measured.

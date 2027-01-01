@@ -153,7 +153,7 @@ require `std/vector.nx`; `HashMap` requires `std/hashmap.nx`;
 ./nx check|build|run|test            # project tooling (Python 3.11+)
 ./nx fmt|lint|effects|derive|doc|lsp
 make selfhost-check                  # stage2 == stage3 byte-identical
-make test                            # full gate, 169 suites
+make test                            # full gate, 171 suites, 172 invocations
 python3 tests/structure.py           # layout guards (53 checks)
 ```
 

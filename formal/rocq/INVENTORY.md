@@ -6,10 +6,10 @@ from `theories/*.v`; assumptions status from coqc
 headlines). Regenerate: `python3 tools/inventory.py`.
 
 - Toolchain: The Coq Proof Assistant, version 8.18.0
-- Totals: 598 theorems + 261 lemmas + 135 examples + 4 corollaries = 998
-- Assumptions closed: 998/998
+- Totals: 603 theorems + 261 lemmas + 135 examples + 4 corollaries = 1003
+- Assumptions closed: 1003/1003
 - Admitted/Axiom/Parameter/Hypothesis hits: 0
-- File lines: Core.v 780, Soundness.v 1567, Correspondence.v 235, TranslationValidation.v 1048, Concurrency.v 312, RealIR.v 3493, F2.v 2628, Checker.v 1121, Cache.v 1171, Codegen.v 1406, Targets.v 912, StdTools.v 1718, Expansion28.v 2575, Performance.v 162 (total 19503)
+- File lines: Core.v 780, Soundness.v 1567, Correspondence.v 235, TranslationValidation.v 1048, Concurrency.v 312, RealIR.v 3493, F2.v 2628, Checker.v 1121, Cache.v 1171, Codegen.v 1406, Targets.v 912, StdTools.v 1718, Expansion28.v 2575, Performance.v 228 (total 19569)
 
 ## theories/Core.v (36 declarations)
 
@@ -1029,7 +1029,7 @@ headlines). Regenerate: `python3 tools/inventory.py`.
 | Theorem | `proved_ir_parser_rejects_mutant` | 2542 | closed | forall i, is_mutant i = true -> parse_ir_text (print_ir_text [i]) = None. |
 | Theorem | `expansion28_headline` | 2557 | closed | (forall te e x t, env_ty2 e te -> has_type2 te x t -> good2 (eval2 e x) t) /\ (forall ds emitted, dedup_decls ds = Some emitted -> NoDup (map (fun ... |
 
-## theories/Performance.v (15 declarations)
+## theories/Performance.v (20 declarations)
 
 | Kind | Name | Line | Assumptions | Statement |
 |---|---|---|---|---|
@@ -1048,3 +1048,8 @@ headlines). Regenerate: `python3 tools/inventory.py`.
 | Theorem | `signed_unit_ops` | 141 | closed | forall x : Z, Z.quot x 1 = x /\ Z.rem x 1 = 0 /\ Z.quot x (-1) = -x /\ Z.rem x (-1) = 0. |
 | Theorem | `separate_relocation_modes` | 153 | closed | forall a b, relocation_key a true <> relocation_key b false. |
 | Theorem | `relocate_groups` | 159 | closed | forall (a b : list Z) base, map (Z.add base) (a ++ b) = (map (Z.add base) a ++ map (Z.add base) b)%list. |
+| Theorem | `checked_scale` | 167 | closed | forall x w k : Z, 0 <= k < w -> 0 <= x < 2^w -> (x <= Z.shiftr (2^w-1) k <-> x * 2^k < 2^w) /\ (x <= Z.shiftr (2^w-1) k -> Z.shiftl x k = x * 2^k /... |
+| Theorem | `reuse_instance` | 194 | closed | forall names cached request value, names cached = value -> recent_lookup names cached request value = names request. |
+| Theorem | `ordered_codegen` | 205 | closed | forall (scan : Z -> list Z) (emit : list Z -> Z) (first rest : list Z), map emit (map scan (first ++ rest)) = (map (fun n => emit (scan n)) first +... |
+| Theorem | `client_invalidation` | 215 | closed | forall a b s t, client_key a s = client_key b t <-> a=b /\ s=t. |
+| Theorem | `verified_relink` | 224 | closed | forall (link : list Z -> list Z -> Z) a b c d valid executable, link_hit a b c d valid executable -> link a b = link c d /\ valid = true /\ executa... |

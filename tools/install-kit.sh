@@ -44,7 +44,7 @@ if [ -e "$bin/nox" ] || [ -L "$bin/nox" ]; then
   esac
 fi
 dest=$(mktemp -d "$base/kit.XXXXXXXX")
-for item in nxc-self nx nx-native nx-pkg nx-imports ir-object std libc LICENSE NOTICE KIT.md NUI.md STDLIB.md LANGUAGE.md kit-demo.nx desktop; do
+for item in nxc-self nx nx-native nx-pkg nx-imports ir-object tools std libc LICENSE NOTICE KIT.md NUI.md STDLIB.md LANGUAGE.md kit-demo.nx desktop; do
   if [ -e "$src/$item" ]; then cp -R "$src/$item" "$dest/"; fi
 done
 cat > "$dest/nox" <<'SH'

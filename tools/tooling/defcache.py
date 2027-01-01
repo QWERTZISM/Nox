@@ -430,7 +430,7 @@ def _normalize(text):
 
 
 def _units(mod, live_defs, live_globals):
-    """[(unit_name, ir_text)] for reachable defines + globals."""
+    """Stream normalized IR in deterministic definition and bucket order."""
     declares = {name: _define_declare(body)
                 for name, body in mod.defines.items()}
     symbols_line = mod.globals.get("nix.panic.symbols")
@@ -471,7 +471,6 @@ def _units(mod, live_defs, live_globals):
                 + [mod.types[name] for name in sorted(wanted)]
                 + decls)
 
-    units = []
     for name in sorted(live_defs):
         body = list(mod.defines[name])
         head = body[0]
@@ -484,12 +483,10 @@ def _units(mod, live_defs, live_globals):
             body = [re.sub(rf"icmp slt i64 %j, {old_count}\b",
                            f"icmp slt i64 %j, {len(symbol_entries)}",
                            line) for line in body]
-        refs = mod.refs("\n".join(body))
-        units.append((f"def:{name}",
-                      _normalize("\n".join(
-                          header(refs, skip=name,
-                                 text="\n".join(body)) + body)
-                          + "\n")))
+        text = "\n".join(body)
+        refs = mod.refs(text)
+        lines = header(refs, skip=name, text=text)
+        yield f"def:{name}", _normalize("\n".join([*lines, text]) + "\n")
     buckets = {}
     for name in sorted(live_globals):
         if " = external " in mod.globals[name]:
@@ -522,12 +519,9 @@ def _units(mod, live_defs, live_globals):
                 f".{kind}.nixdef.", name)
             definitions.append(line)
             refs |= mod.refs(line)
-        units.append((f"globals:{bucket}",
-                      _normalize("\n".join(
-                          header(refs - set(names),
-                                 text="\n".join(definitions))
-                          + definitions) + "\n")))
-    return units
+        text = "\n".join(definitions)
+        lines = header(refs - set(names), text=text)
+        yield f"globals:{bucket}", _normalize("\n".join([*lines, text]) + "\n")
 
 
 def _link(objects, out, root, work, undefined):
@@ -595,10 +589,16 @@ def _build(driver, ir_object, source, out, cache_dir, backend,
     if result.returncode != 0 or result.stderr:
         return None
     mod = _Module(result.stdout)
+    del result  # release the driver stdout before generating unit IR
     live_defs, live_globals = _reachable(mod)
     units = _units(mod, live_defs, live_globals)
-    if len(units) < 40:
-        return None  # small program: driver build is faster
+    # Preserve the exact cutoff without materializing the whole IR.
+    if len(live_defs) < 40:
+        from itertools import chain, islice
+        prefix = list(islice(units, 40))
+        units = chain(prefix, units)
+        if len(prefix) < 40:
+            return None  # small program: driver build is faster
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from tooling.incremental import Store
     store = Store(Path(cache_dir) / "defcache")
@@ -620,6 +620,8 @@ def _build(driver, ir_object, source, out, cache_dir, backend,
             ll.write_text(text)
             misses.append((ll, obj, inputs))
         objects.append(obj)
+    defines_total = len(mod.defines)
+    del mod.defines, mod.globals, mod.types
     if misses:
         manifest = work / "batch.txt"
         manifest.write_text("".join(f"{ll}\t{obj}\n"
@@ -638,7 +640,7 @@ def _build(driver, ir_object, source, out, cache_dir, backend,
                  {name for name, line in mod.declares.items()
                   if "extern_weak" not in line}):
         return None
-    return {"units": len(units), "compiled": len(misses),
-            "cached": len(units) - len(misses),
+    return {"units": len(objects), "compiled": len(misses),
+            "cached": len(objects) - len(misses),
             "defines": len(live_defs),
-            "defines_total": len(mod.defines)}
+            "defines_total": defines_total}

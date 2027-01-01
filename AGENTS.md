@@ -56,4 +56,4 @@ make selfhost-check           # stage2/stage3 byte-identical
 python3 tests/structure.py    # layout guards
 ```
 
-Full gate is `make test` (169 suites); report exact counts.
+Full gate is `make test` (171 suites, 172 invocations); report exact counts.
