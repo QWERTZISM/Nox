@@ -1,4 +1,4 @@
-# Building Nox Bootstrap 0.122.0 from source
+# Building Nox Bootstrap 0.122.1 from source
 
 The release zip is **source only**: it contains no prebuilt
 `nixc`, `nxc-self` or `app.nx`. You build the compiler from the
@@ -51,7 +51,7 @@ Expected version line (the LLVM version may read 17 or 20.1 on
 your machine):
 
 ```text
-Nox driver 0.122.0 (LLVM 19.1.1)
+Nox driver 0.122.1 (LLVM 19.1.1)
 ```
 
 Plain `make` here builds nxc-self. Put the extracted nox-c-seed directory

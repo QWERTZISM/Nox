@@ -9,6 +9,10 @@ MAINTENANCE.md). Everything under "Unreleased (0.122.0-dev)" is
 local only: nothing published, pushed, signed, or version-bumped,
 and 0.122.0-dev is not Stable.
 
+## 0.122.1 — development prerelease
+
+Faster byte search, edge comparisons and vector fills, plus compiler and linker optimizations. See [release notes](RELEASE-NOTES-0.122.1.md).
+
 ## 0.122.0 — licence and documentation update (30 Dec 2026)
 
 Licence changed to **MIT** (copyright Qwert / zeroexlive) by owner

@@ -145,7 +145,7 @@ def main():
         check("pkg floating+unlocked",
               "A2103" in got and "A2105" in got, str(got))
         write(tmp, "proj/nix.lock", json.dumps(
-            {"root": "other", "locked_by": "0.122.0",
+            {"root": "other", "locked_by": "0.122.1",
              "packages": {}}))
         got = codes(audit.check_pkg([str(proj)]))
         check("pkg stale lock", "A2107" in got and "A2109" in got,
