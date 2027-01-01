@@ -327,7 +327,7 @@ class LspServer:
                                    "tokenModifiers": SEMANTIC_MODIFIERS},
                         "full": True, "range": True},
                 },
-                "serverInfo": {"name": "nix-lsp", "version": "0.122.1"},
+                "serverInfo": {"name": "nix-lsp", "version": "0.122.2"},
             })
         elif method in ("initialized", "workspace/didChangeConfiguration",
                         "workspace/didChangeWatchedFiles", "$/cancelRequest",

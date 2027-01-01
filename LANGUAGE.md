@@ -1,6 +1,6 @@
-# Nox language reference — 0.122.1
+# Nox language reference — 0.122.2
 
-Versioned reference for the language as implemented by the 0.122.1
+Versioned reference for the language as implemented by the 0.122.2
 compiler. This document describes the surface language; the normative
 rules are in [SEMANTICS.md](SEMANTICS.md) (S0–S9), and where the two
 disagree SEMANTICS.md and the test suites win. Every `Nox` code block

@@ -1,4 +1,4 @@
-# Nox documentation (0.122.1)
+# Nox documentation (0.122.2)
 
 Nox is a statically typed, ahead-of-time compiled systems language.
 The self-hosted compiler uses LLVM. Top-level statements run in order
@@ -6,7 +6,7 @@ and programs do not require a `main` function.
 
 This development prerelease is **not stable/1.0**. Safety is not Rust-class
 overall. GitHub Actions smoke-tests Linux, Windows and macOS kits.
-See the [0.122.1 release notes](../RELEASE-NOTES-0.122.1.md) and
+See the [0.122.2 release notes](../RELEASE-NOTES-0.122.2.md) and
 [performance results](PERFORMANCE.md). Earlier verification reports
 describe the versions they tested.
 
