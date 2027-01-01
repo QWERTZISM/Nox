@@ -7,7 +7,8 @@ x86_64-w64-mingw32-strip dist-windows/nxc-self.exe
 make -o nxc-self std/host.o std/nx_host.o nx-tools
 for target in linux-x86_64 windows-x86_64 macos-arm64 macos-x86_64; do
   dir="nox-$target"
-  mkdir -p "$dir/std"
+  mkdir -p "$dir/std" "$dir/tools/tooling"
+  cp tools/tooling/{__init__,buildtags,compile_cache,defcache,incremental,units}.py "$dir/tools/tooling/"
   cp LICENSE NOTICE NUI.md STDLIB.md LANGUAGE.md nx KIT.md "$dir/"
   cp tests/fixtures/libc/nui_app.nx "$dir/kit-demo.nx"
   cp -R tools/desktop "$dir/"

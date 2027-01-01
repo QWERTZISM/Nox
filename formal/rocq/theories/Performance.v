@@ -160,3 +160,69 @@ Theorem relocate_groups : forall (a b : list Z) base,
   map (Z.add base) (a ++ b) =
   (map (Z.add base) a ++ map (Z.add base) b)%list.
 Proof. intros. apply map_app. Qed.
+
+(* frontend_division.nx lower_checked_scale. Unsigned shift limit is
+   the all-ones word shifted right by k. The source value is already
+   evaluated, so both paths preserve operand effects. *)
+Theorem checked_scale : forall x w k : Z,
+  0 <= k < w -> 0 <= x < 2^w ->
+  (x <= Z.shiftr (2^w-1) k <-> x * 2^k < 2^w) /\
+  (x <= Z.shiftr (2^w-1) k ->
+    Z.shiftl x k = x * 2^k /\ 0 <= Z.shiftl x k < 2^w).
+Proof.
+  intros x w k H X.
+  rewrite Z.shiftr_div_pow2, Z.shiftl_mul_pow2 by lia.
+  assert (P : 0 < 2^k) by (apply Z.pow_pos_nonneg; lia).
+  assert (E : x <= (2^w-1)/2^k <-> x * 2^k < 2^w).
+  { split.
+    - intro Hle. pose proof (Z.mul_div_le (2^w-1) (2^k) P).
+      pose proof (Z.mul_le_mono_nonneg_l _ _ (2^k) ltac:(lia) Hle).
+      rewrite Z.mul_comm. lia.
+    - intro. apply Z.div_le_lower_bound; [lia|]. rewrite Z.mul_comm. lia. }
+  split; [exact E|]. intro A. apply E in A.
+  split; [reflexivity|]. split; [apply Z.mul_nonneg_nonneg|]; lia.
+Qed.
+
+(* An exact (template, ordered arguments) hit after type checking
+   returns the registered name, without creating another owner. *)
+Definition instance_eq (a b : Z * list Z) : {a=b}+{a<>b}.
+Proof. decide equality; [apply list_eq_dec|]; apply Z.eq_dec. Defined.
+Definition recent_lookup (names : Z * list Z -> Z)
+    (cached request : Z * list Z) (value : Z) :=
+  if instance_eq cached request
+  then value else names request.
+Theorem reuse_instance : forall names cached request value,
+  names cached = value ->
+  recent_lookup names cached request value = names request.
+Proof.
+  intros. unfold recent_lookup.
+  destruct (instance_eq cached request);
+    congruence.
+Qed.
+
+(* The jobs see frozen stubs and results are consumed in index order.
+   This also models streaming normalized IR into object generation. *)
+Theorem ordered_codegen : forall (scan : Z -> list Z) (emit : list Z -> Z)
+    (first rest : list Z),
+  map emit (map scan (first ++ rest)) =
+  (map (fun n => emit (scan n)) first ++
+   map (fun n => emit (scan n)) rest)%list.
+Proof. intros. rewrite map_map, map_app. reflexivity. Qed.
+
+(* Unit inputs before hashing. Only an unchanged public stub (including
+   generic bodies) and an unchanged client can reuse the same query. *)
+Definition client_key (client stub : list Z) := (client,stub).
+Theorem client_invalidation : forall a b s t,
+  client_key a s = client_key b t <-> a=b /\ s=t.
+Proof. unfold client_key. intros. split; [intro H; inversion H|intros [-> ->]]; auto. Qed.
+
+(* Assume authenticated records, complete tracked inputs and exact
+   digest identity. Permissions are a separate delivery precondition. *)
+Definition link_hit (objects deps current libraries : list Z)
+    (valid executable : bool) :=
+  objects = current /\ deps = libraries /\ valid = true /\ executable = true.
+Theorem verified_relink : forall (link : list Z -> list Z -> Z)
+    a b c d valid executable,
+  link_hit a b c d valid executable ->
+  link a b = link c d /\ valid = true /\ executable = true.
+Proof. intros link a b c d valid executable [-> [-> H]]. auto. Qed.

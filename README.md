@@ -111,6 +111,8 @@ fragments remain trusted, and the trusted base is enumerated in
 The [performance work log](docs/PERFORMANCE.md) includes reproducible workloads,
 local measurements and proof limits. These changes preserve existing Nox syntax.
 
+- [Incremental builds](docs/PERFORMANCE.md#13-incremental-builds-and-checked-specialization) reuse authenticated module interfaces and unchanged link results. Set `NIX_DEF_JOBS=1` for serial `nx build --separate`.
+- Repeated generic calls reuse the last validated specialization. Unsigned multiplication by a small power of two uses a checked shift and preserves the overflow panic.
 - Simple constant byte pushes into reserved vectors can use a bulk fill. Insufficient capacity retains the checked growth loop.
 - The backend borrows the IR buffer and registers each LLVM target family once per process. Native Linux direct links use `posix_spawnp`.
 - Modern Linux x86-64 deployments can opt into packed relocations with `NOX_PACK_RELOCS=1`. See [loader requirements](docs/PERFORMANCE.md#12-optional-packed-relative-relocations).
