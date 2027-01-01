@@ -128,3 +128,21 @@ Theorem fill_spare : forall (len cap n : Z),
   0 <= len <= cap -> cap <= 67108864 -> 0 <= n <= cap-len ->
   len <= len+n <= cap /\ (forall j, 0 <= j < n -> len+j < cap).
 Proof. intros. split; [lia|]. intros. lia. Qed.
+
+(* Unsigned powers of two and typed integer identities. Negative
+   one still requires the existing signed minimum guard. *)
+Theorem unsigned_pow2_ops : forall x k : Z, 0 <= k ->
+  Z.shiftr x k = x / 2^k /\ Z.land x (2^k-1) = x mod 2^k.
+Proof.
+  intros. split. now apply Z.shiftr_div_pow2.
+  replace (2^k-1) with (Z.ones k) by (rewrite Z.ones_equiv; lia).
+  now apply Z.land_ones.
+Qed.
+Theorem signed_unit_ops : forall x : Z,
+  Z.quot x 1 = x /\ Z.rem x 1 = 0 /\
+  Z.quot x (-1) = -x /\ Z.rem x (-1) = 0.
+Proof.
+  intro x. replace (-1) with (Z.opp 1) by reflexivity.
+  rewrite (Z.quot_opp_r x 1), (Z.rem_opp_r x 1) by lia.
+  rewrite Z.quot_1_r, Z.rem_1_r. auto.
+Qed.

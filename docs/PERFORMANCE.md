@@ -210,3 +210,20 @@ with Python, including growth, negative bounds and observable effects.
 On the EPYC VM an 8-million-byte prime sieve that pushes a literal
 1 into a reserved vector fell from 11.5 to 9.7 ms across 12 paired
 runs, including initialization and counting.
+
+## 11. Constant integer division and remainder
+
+`bootstrap/frontend_division.nx` handles divisors 1 and signed -1,
+and positive powers of two recognized by the existing small-literal
+decoder for unsigned integers. Operands are already evaluated and
+checked by `lower_binary`. It keeps the minimum / -1 and minimum % -1
+overflow traps. Signed division by other powers of two retains truncation
+towards zero. The `unsigned_pow2_ops` and `signed_unit_ops` lemmas prove
+the integer identities. Width validation and LLVM lowering are trusted.
+
+Run `python3 tests/perf_constants.py` for 250 64-bit cases, four narrow results per optimization
+level, IR checks, and both signed overflow cases. In a 12-million-step
+loop summing i / -1, 16 alternating EPYC runs at -O0 went from 22.2
+to 17.5 ms. At -O2 LLVM already produced identical executables. A
+second loop summing unsigned i % 64 and i / 256 produced byte-identical
+executables at both levels. No general release-mode speedup is claimed.
