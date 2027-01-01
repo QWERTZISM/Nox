@@ -112,7 +112,7 @@ The [performance work log](docs/PERFORMANCE.md) includes reproducible workloads,
 local measurements and proof limits. These changes preserve existing Nox syntax.
 
 - The compiler skips an impossible overflow check for small signed 64-bit numerators. Division by zero still traps.
-- Prefix and suffix checks borrow legacy strings without copying the input.
+- Legacy `str_startswith` and `str_endswith` compare 16 bytes at a time on x86-64 without copying the input.
 - `Bytes.is_ascii_digit` checks eight bytes at a time on long inputs.
 - `nx compile` verifies the staged cache result before replacing the output.
 - `find_text` filters candidate positions with SSE2 or runtime-detected AVX2 on x86-64, with a scalar fallback.
