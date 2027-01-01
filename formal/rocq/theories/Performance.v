@@ -64,3 +64,21 @@ Proof.
     destruct (Z.eq_dec j (m-1)) as [->|Hne]. exact Hlast.
     apply Hprefix. lia.
 Qed.
+
+(* The two mask loads cover valid endpoints. Every full match survives. *)
+Theorem endpoint_lanes : forall (s p : Z -> Z) n m i w k,
+  0 < m -> 0 <= i -> i+w <= n-(m-1) -> 0 <= k < w ->
+  0 <= i+k < n /\ 0 <= i+k+(m-1) < n /\
+  ((forall j, 0 <= j < m -> s (i+k+j) = p j) <->
+   (s (i+k) = p 0 /\ s (i+k+(m-1)) = p (m-1) /\
+    forall j, 0 < j < m-1 -> s (i+k+j) = p j)).
+Proof.
+  intros s p n m i w k Hm Hi Hw Hk.
+  split; [lia|]. split; [lia|]. split.
+  - intro H. split. rewrite <- (Z.add_0_r (i+k)). apply H. lia.
+    split. apply H. lia. intros. apply H. lia.
+  - intros [A [B C]] j Hj.
+    destruct (Z.eq_dec j 0) as [->|D]. now rewrite Z.add_0_r.
+    destruct (Z.eq_dec j (m-1)) as [->|E]. exact B.
+    apply C. lia.
+Qed.

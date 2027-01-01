@@ -134,3 +134,23 @@ locations, side effects and emitted code with the reference implementation.
 The Coq results concern the stated local models. Run
 `bash formal/rocq/assurance.sh` with the pinned toolchain to check them.
 No historical benchmark or public release number is updated by this work.
+
+## 7. Vectorized substring candidates
+
+The legacy byte search in `std/strings.nx` compares both endpoints of
+16 or 32 windows at once. Each set bit is verified in order before
+returning a byte offset. On non-x86-64 targets and for the tail, the
+same endpoint test runs one position at a time. AVX2 requires the
+existing CPU and OS feature probe. One new unsafe block borrows the
+string address for unaligned, read-only loads. The `endpoint_lanes`
+lemma proves the window bounds and endpoint decomposition. Assembly,
+CPU detection and the mapping from mask bits to lanes remain trusted.
+
+Run `python3 tests/perf_search.py` for byte-offset checks at both
+optimization levels, including restricted SSE2 and scalar dispatch.
+On a Linux x86-64 EPYC 9V45 VM, 12 alternating runs of 60,000 late
+matches in about 4 KiB dropped from 95.1 to 11.4 ms on repeated text
+and 207.8 to 13.0 ms on mixed ASCII. Each pair of queries used
+`aaaaab` and `aaaab` on 4096 a's followed by b, or `market` and
+`puzzle` at the end of seeded lowercase text. These are local medians
+including startup, with the previous main as baseline.

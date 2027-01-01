@@ -115,7 +115,7 @@ local measurements and proof limits. These changes preserve existing Nox syntax.
 - Prefix and suffix checks borrow legacy strings without copying the input.
 - `Bytes.is_ascii_digit` checks eight bytes at a time on long inputs.
 - `nx compile` verifies the staged cache result before replacing the output.
-- `find_text` can reject a repeated prefix by checking the last byte first.
+- `find_text` filters candidate positions with SSE2 or runtime-detected AVX2 on x86-64, with a scalar fallback.
 
 Historical measurements follow. The original benchmark log was unavailable.
 Lower is faster; Nox runs with checked arithmetic and bounds **on**.
