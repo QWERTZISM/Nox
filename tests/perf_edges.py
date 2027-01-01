@@ -28,3 +28,28 @@ with tempfile.TemporaryDirectory() as tmp:
         body = ir.split("define i1 @mini_" + op + "(", 1)[1].split("\n}", 1)[0]
         assert "String$$from" not in body, op
     print(len(expected), "edge checks and allocation IR passed")
+
+# Hit every lane in the first and second blocks, including unaligned
+# suffixes, high bytes, and mismatches immediately after a full block.
+with tempfile.TemporaryDirectory() as tmp:
+    folder = Path(tmp)
+    (folder / "std").symlink_to(root / "std")
+    lines = ['import "std/string_ops.nx";']
+    want = []
+    for m in (15,16,17,31,32,33,48,65):
+        edge = "π" + "a" * (m-2)
+        for k in range(-1,m):
+            changed = edge if k == -1 else edge[:k]+"z"+edge[k+1:]
+            for op, t, match in [
+                ("str_startswith",changed+"abcd",str.startswith),
+                ("str_endswith","abc"+changed,str.endswith),
+            ]:
+                lines.append(f'print({op}("{t}","{edge}"));')
+                want.append(str(match(t,edge)).lower())
+    src = folder / "wide.nx"
+    src.write_text("\n".join(lines))
+    for opt in ("-O0","-O2"):
+        exe = folder / ("test"+opt)
+        subprocess.run([driver,"build",src,opt,"-o",exe],check=True)
+        assert subprocess.check_output([exe],text=True).splitlines()==want
+        print(opt,len(want),"wide edge cases passed")

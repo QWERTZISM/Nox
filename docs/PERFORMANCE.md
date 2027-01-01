@@ -154,3 +154,20 @@ and 207.8 to 13.0 ms on mixed ASCII. Each pair of queries used
 `aaaaab` and `aaaab` on 4096 a's followed by b, or `market` and
 `puzzle` at the end of seeded lowercase text. These are local medians
 including startup, with the previous main as baseline.
+
+## 8. Compare whole prefix and suffix blocks
+
+`str_startswith` and `str_endswith` use `text_edge_matches`. It computes
+both lengths and the offset internally. A first-byte mismatch avoids
+the wide comparison. The one new unsafe block reads two complete
+16-byte blocks with unaligned SSE2 loads on x86-64. Other targets
+and tails use the checked scalar path. The `edge_chunk` lemma covers
+the bounds and the split into a block and remainder. Instruction
+semantics and live string addresses are trusted.
+
+`python3 tests/perf_edges.py` checks byte boundaries and mismatches.
+On the same EPYC VM, 500,000 pairs of matching 32-byte edges over
+2,048 a's took 24.6 ms before and 13.6 ms after. With a leading b
+in each pattern the medians were 11.1 and 11.2 ms. These local
+12-run medians include process startup. Short matches still use
+scalar comparisons.

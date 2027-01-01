@@ -82,3 +82,18 @@ Proof.
     destruct (Z.eq_dec j (m-1)) as [->|E]. exact B.
     apply C. lia.
 Qed.
+
+(* text_edge_matches splits the outstanding suffix into a complete
+   vector and the remaining bytes, at either legal edge offset. *)
+Theorem edge_chunk : forall (s p : Z -> Z) n m off i,
+  0 <= m <= n -> (off=0 \/ off=n-m) -> 0 <= i <= m-16 ->
+  0 <= off+i /\ off+i+15 < n /\
+  ((forall j, i <= j < m -> s (off+j) = p j) <->
+   ((forall j, i <= j < i+16 -> s (off+j) = p j) /\
+    (forall j, i+16 <= j < m -> s (off+j) = p j))).
+Proof.
+  intros s p n m off i H E I. split; [lia|]. split; [lia|].
+  split. intro A. split; intros; apply A; lia.
+  intros [B C] j J. destruct (Z_lt_ge_dec j (i+16)).
+  apply B; lia. apply C; lia.
+Qed.
