@@ -226,3 +226,31 @@ Theorem verified_relink : forall (link : list Z -> list Z -> Z)
   link_hit a b c d valid executable ->
   link a b = link c d /\ valid = true /\ executable = true.
 Proof. intros link a b c d valid executable [-> [-> H]]. auto. Qed.
+
+(* frontend_fill.nx. Elements are either the range index or a constant.
+   The loop has one push with no observers or other effects. *)
+Fixpoint append_each (f : nat -> Z) (a : list Z) (i n : nat) : list Z :=
+  match n with
+  | O => a
+  | S k => append_each f (a ++ (f i :: nil))%list (S i) k
+  end.
+
+Theorem range_append : forall n f a i,
+  append_each f a i n = (a ++ map f (seq i n))%list.
+Proof.
+  induction n; intros; simpl.
+  - now rewrite app_nil_r.
+  - rewrite IHn, <- app_assoc. reflexivity.
+Qed.
+
+(* For four- and eight-byte elements the byte count fits even on
+   32-bit targets. The prefix is retained and the end is exclusive. *)
+Theorem range_fill_bytes : forall len cap n width,
+  0 <= len <= cap -> cap <= 67108864 -> 0 <= n <= cap-len ->
+  (width = 4 \/ width = 8) ->
+  0 <= len * width /\ 0 <= n * width /\
+  len * width + n * width <= cap * width /\ cap * width < 2147483648.
+Proof. intros len cap n width H K L [-> | ->]; lia. Qed.
+
+Print Assumptions range_append.
+Print Assumptions range_fill_bytes.

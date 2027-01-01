@@ -211,8 +211,8 @@ def main():
     import test_select
     invocations = test_select.invocations()
     check("selector invocation count",
-          len(invocations) == 172, str(len(invocations)))
-    for suite in ("perf_specialize", "perf_units"):
+          len(invocations) == 173, str(len(invocations)))
+    for suite in ("perf_specialize", "perf_range_fill", "perf_units"):
         check(f"selector includes {suite} once",
               invocations.count([f"tests/{suite}.py"]) == 1)
     selected, _ = test_select.select(

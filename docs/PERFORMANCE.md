@@ -358,3 +358,51 @@ and 1,005,886 after. The normalized IR streams had the same SHA-256.
 This measurement excludes parsing, LLVM and the rest of the process.
 The timings are specific to this example and host. Application runtime
 and cross-platform speedups were not measured.
+
+## 14. Guarded integer range fills
+
+The compiler recognizes an existing zero-based range whose entire body
+is one primitive vector push. A signed 64-bit vector can receive the
+loop index or a small nonnegative decimal literal. Signed 32-bit vectors
+qualify for zero. The earlier unsigned-byte literal optimization remains.
+The approach follows the counted-fill idea in Zev's
+[optimizer](https://github.com/zev-lang/zev/blob/1daf65bbb7987d5d5697f78ed9d409f3d10ad064/src/ir_opt/bce/fill.rs).
+Nox also handles a nonempty prefix and checks spare space at runtime.
+
+The guard compares the trip count as unsigned against capacity minus
+length. A negative signed upper bound fails that guard. On success, the
+compiler emits a zero fill or sequential stores and updates the length
+once. The original loop remains for growth and is always type checked.
+Effects, casts of the induction variable, early exits and arithmetic
+expressions stay on the original path. Debug, race, tiny-target and
+freestanding modes skip this optimization. There is no reassociation
+of reductions or change to checked arithmetic.
+
+The implementation is in [frontend_fill.nx](../bootstrap/frontend_fill.nx).
+In [Performance.v](../formal/rocq/theories/Performance.v), range_append
+relates repeated appends to the ordered sequence following the prefix.
+fill_spare bounds each write and the final length. range_fill_bytes
+bounds the byte count for four- and eight-byte elements. These proofs
+assume a valid descriptor and a correctly recognized, side-effect-free
+body. They do not verify parsing, IR emission or LLVM.
+
+Run the differential tests with `python3 tests/perf_range_fill.py`.
+To compare drivers, run
+`python3 tests/bench_range_fill.py /path/to/old/nxc-self ./nxc-self`.
+Two runs on shared Linux x86-64 with LLVM 19.1.7 compared the locally
+built 0.122.2 baseline with this change. Each number is the median of
+eight alternating executions after one warmup, in milliseconds. Each
+program appends a million items to a one-element vector and sums the
+result, thirty times. The harness independently checks every checksum.
+
+| Item | Before, runs 1 / 2 | After, runs 1 / 2 |
+|---|---:|---:|
+| Index | 22.51 / 29.21 | 17.30 / 18.66 |
+| Zero | 28.07 / 36.23 | 15.82 / 18.19 |
+| 12345 | 42.43 / 38.61 | 19.40 / 22.19 |
+| Mixed arithmetic control | 93.76 / 54.13 | 95.07 / 60.66 |
+
+The control retained its original lowering. Concurrent verification
+caused timing noise. All eight original Zev comparison ports produced
+unchanged frontend IR, including the arithmetic vector workload. The
+speedups apply only to the simpler recognized loops.

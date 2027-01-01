@@ -257,6 +257,8 @@ remains scoped to emulators or software renderers. See
   differential campaigns, and clean gates on two LLVM versions ship
   in the repository, not just in release marketing.
 - **Self-hosted.** The compiler compiles itself byte-identically.
+- **Integer vector fills.** Current source can check spare capacity once
+  for simple range appends. See [eligibility and measurements](docs/PERFORMANCE.md#14-guarded-integer-range-fills).
 
 ## Cons and limitations
 
