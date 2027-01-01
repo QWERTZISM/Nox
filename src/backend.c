@@ -68,8 +68,8 @@ static void fatal(const char *msg){fprintf(stderr,"LLVM: %s\n",msg?msg:"failure"
     LLVM_INIT_API(X,ARM) LLVM_INIT_API(X,RISCV) \
     LLVM_INIT_API(X,WebAssembly) \
     X(LLVMContextCreate,Ref,(void)) \
-    X(LLVMCreateMemoryBufferWithMemoryRangeCopy,Ref, \
-        (const char*,size_t,const char*)) \
+    X(LLVMCreateMemoryBufferWithMemoryRange,Ref, \
+        (const char*,size_t,const char*,int)) \
     X(LLVMParseIRInContext,int,(Ref,Ref,Ref*,char**)) \
     X(LLVMVerifyModule,int,(Ref,int,char**)) \
     X(LLVMGetTargetFromTriple,int,(const char*,Ref*,char**)) \
@@ -134,7 +134,15 @@ static void fatal(const char *msg){fprintf(stderr,"LLVM: %s\n",msg?msg:"failure"
 #define LLVM_DECLARE(name,ret,args) static ret (*name)args;
 LLVM_API(LLVM_DECLARE)
 #undef LLVM_DECLARE
-#define INIT(A) LLVMInitialize##A##TargetInfo(); LLVMInitialize##A##Target(); LLVMInitialize##A##TargetMC(); LLVMInitialize##A##AsmPrinter(); LLVMInitialize##A##AsmParser()
+/* All calls hold load_lock. A static flag per target family also
+   covers mixed-family and unknown-triple requests in one process. */
+#define INIT(A) do { if(!registered_##A){ \
+    LLVMInitialize##A##TargetInfo(); LLVMInitialize##A##Target(); \
+    LLVMInitialize##A##TargetMC(); LLVMInitialize##A##AsmPrinter(); \
+    LLVMInitialize##A##AsmParser(); registered_##A=1; \
+} } while(0)
+static int registered_X86,registered_AArch64,registered_ARM;
+static int registered_RISCV,registered_WebAssembly;
 
 #ifndef NIX_LLVM_SONAME
 #define NIX_LLVM_SONAME ""
@@ -696,7 +704,10 @@ void generate(const char *ir,const char *triple,char *file,int mode,int opt,int 
     load_lock_release();
     Ref ctx=LLVMContextCreate(),mod,target;
     char *err=NULL;
-    if(LLVMParseIRInContext(ctx,LLVMCreateMemoryBufferWithMemoryRangeCopy(ir,strlen(ir),"Nox"),&mod,&err)) fatal(err);
+    /* Each caller retains its NUL-terminated IR until generate returns.
+       The parser consumes the wrapper, not the borrowed storage. */
+    Ref input=LLVMCreateMemoryBufferWithMemoryRange(ir,strlen(ir),"Nox",1);
+    if(LLVMParseIRInContext(ctx,input,&mod,&err)) fatal(err);
     if(flags)runtime_policy(ctx,mod,flags);
     if(LLVMVerifyModule(mod,2,&err)) fatal(err);
     if(err) LLVMDisposeMessage(err);
