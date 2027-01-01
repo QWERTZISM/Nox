@@ -146,3 +146,17 @@ Proof.
   rewrite (Z.quot_opp_r x 1), (Z.rem_opp_r x 1) by lia.
   rewrite Z.quot_1_r, Z.rem_1_r. auto.
 Qed.
+
+(* Packed-relative-relocation and default outputs must not alias in
+   the whole-build cache. This models the extra field before hashing. *)
+Definition relocation_key (inputs : list Z) (packed : bool) := (inputs,packed).
+Theorem separate_relocation_modes : forall a b,
+  relocation_key a true <> relocation_key b false.
+Proof. unfold relocation_key. intros. discriminate. Qed.
+
+(* Adding a common load bias to grouped offsets is pointwise. This
+   assumes the linker and loader agree on the decoded offsets. *)
+Theorem relocate_groups : forall (a b : list Z) base,
+  map (Z.add base) (a ++ b) =
+  (map (Z.add base) a ++ map (Z.add base) b)%list.
+Proof. intros. apply map_app. Qed.

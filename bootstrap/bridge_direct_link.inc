@@ -209,7 +209,7 @@ static int archive_defines_any(const char *object,
 }
 /* Returns 0 when the direct link produced the output. */
 static int direct_link(const char *object, const char *output,
-                       int need_math) {
+                       int need_math, int pack_relative) {
     const char *choice = getenv("NIX_LINKER");
     if (choice && !strcmp(choice, "cc")) return 1;
     char crt[PATH_MAX], gcc[PATH_MAX], gcc_s[PATH_MAX];
@@ -269,7 +269,7 @@ static int direct_link(const char *object, const char *output,
                         "libc_nonshared.a") &&
                 archive_defines_any(object, libgcc) == 0 &&
                 archive_defines_any(object, nonshared) == 0) {
-            char *margs[32] = {(char *)"ld.bfd"};
+            char *margs[36] = {(char *)"ld.bfd"};
             int j = 1;
             margs[j++] = "--eh-frame-hdr";
             margs[j++] = "-m"; margs[j++] = "elf_x86_64";
@@ -290,6 +290,9 @@ static int direct_link(const char *object, const char *output,
             margs[j++] = "--build-id=none";
             margs[j++] = "-z";
             margs[j++] = "noseparate-code";
+            if (pack_relative) {
+                margs[j++] = "-z"; margs[j++] = "pack-relative-relocs";
+            }
             if (need_math) margs[j++] = libm6;
             margs[j++] = libc6;
             margs[j++] = crtend; margs[j++] = crtn;
@@ -301,7 +304,7 @@ static int direct_link(const char *object, const char *output,
     /* The exact ld line the cc driver produced (see the
        size-trim comment in bridge_finish for -s,
        --build-id=none and -z noseparate-code). */
-    char *args[40] = {(char *)"ld.bfd"};
+    char *args[44] = {(char *)"ld.bfd"};
     int i = 1;
     args[i++] = "--eh-frame-hdr";
     args[i++] = "-m"; args[i++] = "elf_x86_64";
@@ -320,6 +323,9 @@ static int direct_link(const char *object, const char *output,
     args[i++] = "--gc-sections";
     args[i++] = "--build-id=none";
     args[i++] = "-z"; args[i++] = "noseparate-code";
+    if (pack_relative) {
+        args[i++] = "-z"; args[i++] = "pack-relative-relocs";
+    }
     if (need_math) args[i++] = libm;
     args[i++] = libgcc;
     args[i++] = "--push-state"; args[i++] = "--as-needed";
