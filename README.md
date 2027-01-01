@@ -113,12 +113,15 @@ local measurements and proof limits. These changes preserve existing Nox syntax.
 
 - Simple constant byte pushes into reserved vectors can use a bulk fill. Insufficient capacity retains the checked growth loop.
 - The backend borrows the IR buffer and registers each LLVM target family once per process. Native Linux direct links use `posix_spawnp`.
+- Modern Linux x86-64 deployments can opt into packed relocations with `NOX_PACK_RELOCS=1`. See [loader requirements](docs/PERFORMANCE.md#12-optional-packed-relative-relocations).
 - The compiler skips an impossible overflow check for small signed 64-bit numerators. Division by zero still traps.
 - Constant unit divisors and unsigned powers of two use simple integer instructions after safety checks.
 - Legacy `str_startswith` and `str_endswith` compare 16 bytes at a time on x86-64 without copying the input.
 - `Bytes.is_ascii_digit` checks eight bytes at a time on long inputs.
 - `nx compile` verifies the staged cache result before replacing the output.
 - `find_text` filters candidate positions with SSE2 or runtime-detected AVX2 on x86-64, with a scalar fallback.
+
+[Before and after measurements](docs/PERFORMANCE.md#end-to-end-comparison) include search runtime, build latency and executable size.
 
 Historical measurements follow. The original benchmark log was unavailable.
 Lower is faster; Nox runs with checked arithmetic and bounds **on**.

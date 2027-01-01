@@ -733,12 +733,20 @@ int bridge_finish(const char *path,const char *triple,int kind,int opt,int threa
         int object_lib_mask=(!windows && !darwin && !race)
             ? elf_lib_mask(object) : LIB_ALL;
 #if !defined(_WIN32) && !defined(__APPLE__)
+        /* Opt in only on the native Linux system-link path. DT_RELR
+           requires a modern linker and a compatible deployment loader. */
+        int pack_relative=0;
+#if defined(__linux__) && defined(__x86_64__) && defined(__GLIBC__)
+        const char *relr=getenv("NOX_PACK_RELOCS");
+        pack_relative=linux_x86 && !strstr(triple,"musl") && !race &&
+                      !debug && relr && !strcmp(relr,"1");
+#endif
         /* Direct ld fast path (see direct_link); any
            failure falls through to the cc link below. */
         if(linux_x86 && !race && !debug && !threads &&
                 !tracked && !host && !nx_host &&
                 !direct_link(object,temporary,
-                    (object_lib_mask & LIB_MATH) != 0))
+                    (object_lib_mask & LIB_MATH) != 0, pack_relative))
             goto linked;
 #endif
         char *args[44]={(char *)cc};
@@ -847,6 +855,9 @@ int bridge_finish(const char *path,const char *triple,int kind,int opt,int threa
                 args[i++]="-s";
                 args[i++]="-Wl,--build-id=none";
                 args[i++]="-Wl,-z,noseparate-code";
+#if !defined(_WIN32) && !defined(__APPLE__)
+                if(pack_relative)args[i++]="-Wl,-z,pack-relative-relocs";
+#endif
             }
         }
         /* Generated-code section (formal campaign B2): the

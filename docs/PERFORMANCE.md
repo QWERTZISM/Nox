@@ -227,3 +227,55 @@ loop summing i / -1, 16 alternating EPYC runs at -O0 went from 22.2
 to 17.5 ms. At -O2 LLVM already produced identical executables. A
 second loop summing unsigned i % 64 and i / 256 produced byte-identical
 executables at both levels. No general release-mode speedup is claimed.
+
+## 12. Optional packed relative relocations
+
+On Linux x86-64 with a recent glibc deployment target, try
+`NOX_PACK_RELOCS=1 ./nxc-self build app.nx -o app -O2`.
+The native glibc system link asks for DT_RELR. Use GNU ld 2.38+
+and glibc 2.36+ on the machine running the executable. Check
+`readelf -d app` for RELR because older linkers can ignore the request.
+Leave it unset for older or unknown deployment targets. The default
+layout, bundled libc, debug, race and non-Linux links are unchanged.
+Section headers remain available to preemption and inspection tools.
+
+`nx compile` includes the mode in the whole-build cache key and bypasses
+the per-definition linker while enabled. The `separate_relocation_modes`
+lemma models the distinction before hashing. `relocate_groups` proves
+that applying the load bias in groups preserves the decoded list.
+ELF encoding, decoding, cache implementation and loader compatibility
+remain trusted.
+
+On the EPYC VM with GNU ld 2.44, `python3 tests/perf_relocations.py`
+tested normal output, a located panic, RELRO, both link paths and cache
+separation. Its 128 checked arithmetic statements produced 30,760 bytes
+normally and 18,544 bytes packed on the direct path. A print-only
+executable grew from 6,104 to 6,176 bytes. Median wall time for launching
+the larger program on its successful branch was 0.492 vs 0.483 ms over
+300 paired runs. The difference is small relative to startup jitter.
+
+## End-to-end comparison
+
+This separate comparison alternated three self-hosted drivers on the
+same Linux x86-64 EPYC 9V45 VM. The baseline was Nox a46c8f5. Nox used
+`-O2` with default linking, Sweat 1.3.0 (3a7aed3) used
+`--release --no-cache --strip`. Times are medians in milliseconds
+including process startup after three warmups and twelve runs on one
+pinned virtual CPU. Each output matched an independent reference.
+
+| Workload | Nox before | Nox after | Sweat |
+|---|---:|---:|---:|
+| 60,000 searches, repeated text | 87.44 | 10.39 | 2.03 |
+| 60,000 searches, mixed text | 187.99 | 11.69 | 5.01 |
+| 500,000 matching edge pairs | 24.32 | 13.33 | 7.27 |
+| 500,000 mismatching edge pairs | 11.55 | 11.62 | 6.48 |
+| Prime sieve below 8 million | 12.00 | 9.97 | 8.61 |
+| Compile the search program | 53.77 | 73.54 | 4.05 |
+
+The search program now includes CPU dispatch and vector code. Its
+default executable grew from 10,280 to 14,384 bytes. Its build got
+slower even though the median across nine small program build medians
+fell from 46.07 to 44.36 ms. The nine programs were print, modular
+recurrence, Fibonacci, GCD, sieve, dot product, edge tests, library
+search and manual search. These workloads do not predict general
+application performance or builds of larger projects.
