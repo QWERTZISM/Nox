@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // UTF-8 byte operations. Search returns a byte offset or -1.
 import "text.nx";
+import "cpu.nx";
 function ends_with(text:string, suffix:string):bool {
     let n=(long long)len(text);
     let size=(long long)len(suffix);
@@ -15,30 +16,53 @@ function find_text(text:string, needle:string):long long {
     let size=(long long)len(needle);
     if size==0 {return 0;}
     if size>n {return -1;}
-    // Check the last byte first for needles with a repeated leading byte.
-    // Otherwise keep the forward scan, which can reject on the first byte.
     let last=size-1;
-    let anchor=text_byte(needle,last,size);
+    let stop=n-last;
     let first=text_byte(needle,0,size);
-    let repeated=size>1 && first==text_byte(needle,1,size) && first!=anchor;
-    if !repeated && size>1 {
-        for i in range(0,n-size+1) {
-            let j=0;
-            while j<size && text_byte(text,i+j,n)==text_byte(needle,j,size) {
-                j=j+1;
+    let anchor=text_byte(needle,last,size);
+    let pos=0;
+    // A lane is a candidate start. Both endpoint loads are entirely
+    // inside the live string because pos+width <= n-last.
+    if target_is_x86_64() && stop>=16 {
+        let wide=stop>=32 && cpu_has_avx2();
+        let width=16;
+        if wide {width=32;}
+        let start_word=(long long)first*16843009;
+        let end_word=(long long)anchor*16843009;
+        while pos<=stop-width {
+            let mask=0;
+            unsafe {
+                let base=(long long)string_addr(text);
+                let endpos=pos+last;
+                if wide {
+                    mask=asm_i64_x86("movd %ecx,%xmm0;movd %edx,%xmm1;vpbroadcastb %xmm0,%ymm0;vpbroadcastb %xmm1,%ymm1;vpcmpeqb ($1,$2),%ymm0,%ymm0;vpcmpeqb ($1,$3),%ymm1,%ymm1;vpand %ymm1,%ymm0,%ymm0;vpmovmskb %ymm0,%eax;vzeroupper;mov %rax,$0",
+                        "=&r,r,r,r,{rcx},{rdx}","rax,xmm0,xmm1,ymm0,ymm1,memory",
+                        base,pos,endpos,start_word,end_word);
+                }else {
+                    mask=asm_i64_x86("movd %ecx,%xmm0;movd %edx,%xmm1;pshufd $$0,%xmm0,%xmm0;pshufd $$0,%xmm1,%xmm1;movdqu ($1,$2),%xmm2;movdqu ($1,$3),%xmm3;pcmpeqb %xmm2,%xmm0;pcmpeqb %xmm3,%xmm1;pand %xmm1,%xmm0;pmovmskb %xmm0,%eax;mov %rax,$0",
+                        "=&r,r,r,r,{rcx},{rdx}","rax,xmm0,xmm1,xmm2,xmm3,memory",
+                        base,pos,endpos,start_word,end_word);
+                }
             }
-            if j==size {return i;}
+            // Verify candidates in increasing order, including overlaps.
+            let lane=0;
+            while mask!=0 {
+                if (mask&1)!=0 {
+                    let at=pos+lane;
+                    let j=1;
+                    while j<last && text_byte(text,at+j,n)==text_byte(needle,j,size) {j=j+1;}
+                    if j>=last {return at;}
+                }
+                lane=lane+1;mask=mask>>1;
+            }
+            pos=pos+width;
         }
-        return -1;
     }
-    // i <= n-size, so i+last and every earlier offset stay inside text.
-    for i in range(0,n-size+1) {
-        if text_byte(text,i+last,n)==anchor {
-            let j=0;
-            while j<last && text_byte(text,i+j,n)==text_byte(needle,j,size) {
-                j=j+1;
-            }
-            if j==last {return i;}
+    for i in range(pos,stop) {
+        if text_byte(text,i+last,n)==anchor && text_byte(text,i,n)==first {
+            let j=1;
+            while j<last && text_byte(text,i+j,n)==text_byte(needle,j,size) {j=j+1;}
+            if j>=last {return i;}
         }
     }
     return -1;

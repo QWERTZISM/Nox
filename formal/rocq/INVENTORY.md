@@ -6,10 +6,10 @@ from `theories/*.v`; assumptions status from coqc
 headlines). Regenerate: `python3 tools/inventory.py`.
 
 - Toolchain: The Coq Proof Assistant, version 8.18.0
-- Totals: 589 theorems + 261 lemmas + 135 examples + 4 corollaries = 989
-- Assumptions closed: 989/989
+- Totals: 590 theorems + 261 lemmas + 135 examples + 4 corollaries = 990
+- Assumptions closed: 990/990
 - Admitted/Axiom/Parameter/Hypothesis hits: 0
-- File lines: Core.v 780, Soundness.v 1567, Correspondence.v 235, TranslationValidation.v 1048, Concurrency.v 312, RealIR.v 3493, F2.v 2628, Checker.v 1121, Cache.v 1171, Codegen.v 1406, Targets.v 912, StdTools.v 1718, Expansion28.v 2575, Performance.v 66 (total 19407)
+- File lines: Core.v 780, Soundness.v 1567, Correspondence.v 235, TranslationValidation.v 1048, Concurrency.v 312, RealIR.v 3493, F2.v 2628, Checker.v 1121, Cache.v 1171, Codegen.v 1406, Targets.v 912, StdTools.v 1718, Expansion28.v 2575, Performance.v 84 (total 19425)
 
 ## theories/Core.v (36 declarations)
 
@@ -1029,7 +1029,7 @@ headlines). Regenerate: `python3 tools/inventory.py`.
 | Theorem | `proved_ir_parser_rejects_mutant` | 2542 | closed | forall i, is_mutant i = true -> parse_ir_text (print_ir_text [i]) = None. |
 | Theorem | `expansion28_headline` | 2557 | closed | (forall te e x t, env_ty2 e te -> has_type2 te x t -> good2 (eval2 e x) t) /\ (forall ds emitted, dedup_decls ds = Some emitted -> NoDup (map (fun ... |
 
-## theories/Performance.v (6 declarations)
+## theories/Performance.v (7 declarations)
 
 | Kind | Name | Line | Assumptions | Statement |
 |---|---|---|---|---|
@@ -1039,3 +1039,4 @@ headlines). Regenerate: `python3 tools/inventory.py`.
 | Theorem | `decimal_no_carry` | 32 | closed | forall b : Z, b / 16 = 3 -> 0 <= b + 6 < 256. |
 | Theorem | `delivery_publish` | 44 | closed | forall d expected chunks prior staged, delivery d expected chunks prior staged <> prior -> d (List.concat chunks) = expected /\ d staged = expected... |
 | Theorem | `anchored_match` | 56 | closed | forall (s p : Z -> Z) i m, 0 < m -> ((forall j, 0 <= j < m -> s (i+j) = p j) <-> (s (i+(m-1)) = p (m-1) /\ forall j, 0 <= j < m-1 -> s (i+j) = p j)). |
+| Theorem | `endpoint_lanes` | 69 | closed | forall (s p : Z -> Z) n m i w k, 0 < m -> 0 <= i -> i+w <= n-(m-1) -> 0 <= k < w -> 0 <= i+k < n /\ 0 <= i+k+(m-1) < n /\ ((forall j, 0 <= j < m ->... |
