@@ -97,3 +97,16 @@ Proof.
   intros [B C] j J. destruct (Z_lt_ge_dec j (i+16)).
   apply B; lia. apply C; lia.
 Qed.
+
+(* src/backend.c holds load_lock when deciding whether to initialize a
+   family. Registering the selected family twice leaves the same set. *)
+Definition register_family (seen : Z -> bool) (target : Z) :=
+  fun k => if Z.eqb k target then true else seen k.
+Theorem register_once : forall seen t k,
+  register_family (register_family seen t) t k = register_family seen t k /\
+  (k <> t -> register_family seen t k = seen k).
+Proof.
+  intros. unfold register_family. destruct (Z.eqb k t) eqn:E.
+  - apply Z.eqb_eq in E. split; congruence.
+  - split; reflexivity.
+Qed.

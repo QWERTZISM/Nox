@@ -171,3 +171,23 @@ On the same EPYC VM, 500,000 pairs of matching 32-byte edges over
 in each pattern the medians were 11.1 and 11.2 ms. These local
 12-run medians include process startup. Short matches still use
 scalar comparisons.
+
+## 9. Backend initialization and native linking
+
+The backend registers each LLVM target family once under the existing
+load lock. The `register_once` model proves idempotence and preservation
+of other families. It assumes the registration calls succeed and are
+serialized. LLVM consumes the wrapper around live NUL-terminated IR.
+All callers retain that buffer through code generation. The direct
+Linux link starts ld.bfd with `posix_spawnp`, preserving the wait and
+cc fallback. Buffer lifetimes, OS and LLVM behavior are trusted.
+
+Run `make ir-object && python3 tests/perf_link.py` with the matching
+driver. It compares single and batched compilations and exercises the
+fallback by making the direct linker fail. On this Debian host, direct
+and cc links already had different ELF layouts. Each path reproduced
+its own earlier bytes. With identical frontend objects and 24 paired
+optimized builds, Linux EPYC median times in ms changed from 22.08 to
+21.94 for print, 41.06 to 40.23 for integer arithmetic, 72.22 to
+69.75 for byte search and 120.09 to 118.26 for edges. The differences
+are small relative to host variation. A fresh process still loads LLVM.

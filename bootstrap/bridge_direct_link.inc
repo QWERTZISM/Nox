@@ -94,18 +94,19 @@ static int find_gcc_dir(char *out, size_t cap) {
         return 0;
     return 1;
 }
+#include <spawn.h>
+extern char **environ;
 static int run_linker_quiet(const char *tool, char *const args[]) {
-    pid_t pid = fork();
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, 2);
-            close(devnull);
-        }
-        execvp(tool, args);
-        _exit(127);
-    }
-    if (pid < 0) return 1;
+    /* Avoid copying the LLVM process page tables to launch ld.bfd.
+       Any setup or spawn failure leaves the normal cc fallback intact. */
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions)) return 1;
+    pid_t pid;
+    int rc = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO,
+                                              "/dev/null", O_WRONLY, 0);
+    if (!rc) rc = posix_spawnp(&pid, tool, &actions, NULL, args, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (rc) return 1;
     int status;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) return 1;

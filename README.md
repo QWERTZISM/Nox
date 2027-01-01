@@ -111,6 +111,7 @@ fragments remain trusted, and the trusted base is enumerated in
 The [performance work log](docs/PERFORMANCE.md) includes reproducible workloads,
 local measurements and proof limits. These changes preserve existing Nox syntax.
 
+- The backend borrows the IR buffer and registers each LLVM target family once per process. Native Linux direct links use `posix_spawnp`.
 - The compiler skips an impossible overflow check for small signed 64-bit numerators. Division by zero still traps.
 - Legacy `str_startswith` and `str_endswith` compare 16 bytes at a time on x86-64 without copying the input.
 - `Bytes.is_ascii_digit` checks eight bytes at a time on long inputs.
