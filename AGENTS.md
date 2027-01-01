@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # AGENTS.md — instructions for AI agents working on Nox
 
-You are working on **Nox 0.122.0**, a typed compiled systems language.
+You are working on **Nox 0.122.1**, a typed compiled systems language.
 The CLI is `nx`, source files are `.nx`, imports are `std:nx` / paths
 like `import "std/vector.nx";`. Do not rename these. The language was
 developed under the name NIX; only branding changed.
@@ -50,7 +50,7 @@ developed under the name NIX; only branding changed.
 ## Verify before claiming
 
 ```sh
-./nxc-self --version          # Nox driver 0.122.0 (LLVM 19.1.1)
+./nxc-self --version          # Nox driver 0.122.1 (LLVM 19.1.1)
 ./nxc-self build hello.nx -o hello && ./hello
 make selfhost-check           # stage2/stage3 byte-identical
 python3 tests/structure.py    # layout guards

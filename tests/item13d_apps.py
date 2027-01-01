@@ -587,7 +587,7 @@ def dev_tests(exe, tmp):
         'kind = "app"\ncompiler = "^0.122.0"\n')
     (proj / "nix.lock").write_text(
         '{\n  "direct": {},\n  "format": 2,\n'
-        '  "locked_by": "0.122.0",\n  "packages": {},\n'
+        '  "locked_by": "0.122.1",\n  "packages": {},\n'
         '  "root": "devproj"\n}\n')
     (proj / "main.nx").write_text(
         'print("hello from devproj");\n')

@@ -75,7 +75,7 @@ for page in DOCS.rglob("*.md"):
 
 # Honest-numbers cross-check on docs index
 idx = (DOCS / "index.md").read_text()
-for needle in ["0.122.0", "not stable/1.0", "not Rust-class"]:
+for needle in ["0.122.1", "not stable/1.0", "not Rust-class"]:
     check(needle in idx, f"docs index missing {needle}")
 
 # Extract and run examples

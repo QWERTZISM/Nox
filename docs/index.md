@@ -1,20 +1,14 @@
-# Nox documentation (0.122.0)
+# Nox documentation (0.122.1)
 
-Nox is a statically typed, ahead-of-time compiled systems language:
-C's machine model and layout, checked arithmetic, lexical ownership
-with deterministic cleanup, no garbage collector, and no mandatory
-object runtime. The compiler is written in Nox, bootstrapped from a
-C17 seed, and uses an LLVM backend. Top-level statements run in
-order; there is no required `main` function.
+Nox is a statically typed, ahead-of-time compiled systems language.
+The self-hosted compiler uses LLVM. Top-level statements run in order
+and programs do not require a `main` function.
 
-This is the official documentation set for the local
-0.122.0 tree. It is **not stable/1.0** and not a Stable
-release: the version is `0.122.0`, safety is not Rust-class
-overall, native Windows and macOS execution are still owed, there
-are zero external users, and there is no third-party module
-ecosystem or public registry yet. The publish destination and the
-security-reporting channel are github.com/QWERTZISM/Nox placeholders; no URL
-or contact is invented in these pages.
+This development prerelease is **not stable/1.0**. Safety is not Rust-class
+overall. GitHub Actions smoke-tests Linux, Windows and macOS kits.
+See the [0.122.1 release notes](../RELEASE-NOTES-0.122.1.md) and
+[performance results](PERFORMANCE.md). Earlier verification reports
+describe the versions they tested.
 
 ## Official pages
 
