@@ -287,7 +287,7 @@ tokenizer: nixc bootstrap/tokenizer.nx std/io.nx std/result.nx std/text.nx
 expression: nixc bootstrap/expression.nx std/text.nx
 	./nixc build bootstrap/expression.nx -o expression
 
-mini: nixc bootstrap/mini.nx bootstrap/frontend.nx bootstrap/frontend_core.nx bootstrap/frontend_types.nx bootstrap/frontend_sendsync.nx bootstrap/frontend_records.nx bootstrap/frontend_ownership.nx bootstrap/frontend_expr.nx bootstrap/frontend_cinterop.nx bootstrap/frontend_literal.nx bootstrap/frontend_closure.nx bootstrap/frontend_print.nx bootstrap/frontend_vector.nx bootstrap/frontend_bounds.nx bootstrap/frontend_stmt.nx bootstrap/frontend_pattern.nx bootstrap/frontend_program.nx bootstrap/diag.nx bootstrap/tables.nx bootstrap/tables_b.nx std/text.nx std/result.nx bootstrap/rules.nx bootstrap/parser.nx bootstrap/lexer.nx bootstrap/runtime.nx
+mini: nixc bootstrap/mini.nx bootstrap/frontend.nx bootstrap/frontend_core.nx bootstrap/frontend_division.nx bootstrap/frontend_types.nx bootstrap/frontend_sendsync.nx bootstrap/frontend_records.nx bootstrap/frontend_ownership.nx bootstrap/frontend_expr.nx bootstrap/frontend_cinterop.nx bootstrap/frontend_literal.nx bootstrap/frontend_closure.nx bootstrap/frontend_print.nx bootstrap/frontend_vector.nx bootstrap/frontend_bounds.nx bootstrap/frontend_stmt.nx bootstrap/frontend_pattern.nx bootstrap/frontend_program.nx bootstrap/diag.nx bootstrap/tables.nx bootstrap/tables_b.nx std/text.nx std/result.nx bootstrap/rules.nx bootstrap/parser.nx bootstrap/lexer.nx bootstrap/runtime.nx
 	./nixc build bootstrap/mini.nx -o mini
 
 ir-object: bootstrap/bridge.c bootstrap/bridge_direct_link.inc bootstrap/tiny_backend.inc bootstrap/libc_link.c bootstrap/libc_link.h src/backend.c src/backend.h
@@ -300,7 +300,7 @@ baremetal/kernel.elf: nixc baremetal/kernel.nx baremetal/start.S baremetal/image
 	$(CC) -m64 -c baremetal/start.S -o baremetal/start.o
 	$(LD) -T baremetal/image.ld -o $@ baremetal/start.o baremetal/kernel.o
 
-bootstrap/driver.o: nixc bootstrap/driver.nx bootstrap/frontend.nx bootstrap/frontend_core.nx bootstrap/frontend_types.nx bootstrap/frontend_sendsync.nx bootstrap/frontend_records.nx bootstrap/frontend_ownership.nx bootstrap/frontend_expr.nx bootstrap/frontend_cinterop.nx bootstrap/frontend_literal.nx bootstrap/frontend_closure.nx bootstrap/frontend_print.nx bootstrap/frontend_vector.nx bootstrap/frontend_bounds.nx bootstrap/frontend_stmt.nx bootstrap/frontend_pattern.nx bootstrap/frontend_program.nx bootstrap/diag.nx bootstrap/tables.nx bootstrap/tables_b.nx std/text.nx std/result.nx bootstrap/rules.nx bootstrap/commands.nx bootstrap/parser.nx bootstrap/lexer.nx bootstrap/runtime.nx
+bootstrap/driver.o: nixc bootstrap/driver.nx bootstrap/frontend.nx bootstrap/frontend_core.nx bootstrap/frontend_division.nx bootstrap/frontend_types.nx bootstrap/frontend_sendsync.nx bootstrap/frontend_records.nx bootstrap/frontend_ownership.nx bootstrap/frontend_expr.nx bootstrap/frontend_cinterop.nx bootstrap/frontend_literal.nx bootstrap/frontend_closure.nx bootstrap/frontend_print.nx bootstrap/frontend_vector.nx bootstrap/frontend_bounds.nx bootstrap/frontend_stmt.nx bootstrap/frontend_pattern.nx bootstrap/frontend_program.nx bootstrap/diag.nx bootstrap/tables.nx bootstrap/tables_b.nx std/text.nx std/result.nx bootstrap/rules.nx bootstrap/commands.nx bootstrap/parser.nx bootstrap/lexer.nx bootstrap/runtime.nx
 	./nixc obj bootstrap/driver.nx -o $@
 nxc: bootstrap/driver.o bootstrap/bridge.c bootstrap/bridge_direct_link.inc bootstrap/tiny_backend.inc bootstrap/libc_link.c bootstrap/libc_link.h src/backend.h src/backend.c
 	$(CC) $(CFLAGS) bootstrap/driver.o bootstrap/bridge.c bootstrap/libc_link.c src/backend.c $(LLVM_LINK) -o $@
@@ -309,7 +309,7 @@ bootstrap/rules.o: nxc bootstrap/rules.nx
 	rm -f $@
 	./nxc lib bootstrap/rules.nx -o $@
 
-bootstrap/hybrid.o: nixc bootstrap/hybrid.nx bootstrap/rules_bridge.nx bootstrap/frontend.nx bootstrap/frontend_core.nx bootstrap/frontend_types.nx bootstrap/frontend_sendsync.nx bootstrap/frontend_records.nx bootstrap/frontend_ownership.nx bootstrap/frontend_expr.nx bootstrap/frontend_cinterop.nx bootstrap/frontend_literal.nx bootstrap/frontend_closure.nx bootstrap/frontend_print.nx bootstrap/frontend_vector.nx bootstrap/frontend_bounds.nx bootstrap/frontend_stmt.nx bootstrap/frontend_pattern.nx bootstrap/frontend_program.nx bootstrap/diag.nx bootstrap/tables.nx bootstrap/tables_b.nx bootstrap/commands.nx std/text.nx std/result.nx bootstrap/parser_bridge.nx bootstrap/lexer_bridge.nx bootstrap/runtime.nx
+bootstrap/hybrid.o: nixc bootstrap/hybrid.nx bootstrap/rules_bridge.nx bootstrap/frontend.nx bootstrap/frontend_core.nx bootstrap/frontend_division.nx bootstrap/frontend_types.nx bootstrap/frontend_sendsync.nx bootstrap/frontend_records.nx bootstrap/frontend_ownership.nx bootstrap/frontend_expr.nx bootstrap/frontend_cinterop.nx bootstrap/frontend_literal.nx bootstrap/frontend_closure.nx bootstrap/frontend_print.nx bootstrap/frontend_vector.nx bootstrap/frontend_bounds.nx bootstrap/frontend_stmt.nx bootstrap/frontend_pattern.nx bootstrap/frontend_program.nx bootstrap/diag.nx bootstrap/tables.nx bootstrap/tables_b.nx bootstrap/commands.nx std/text.nx std/result.nx bootstrap/parser_bridge.nx bootstrap/lexer_bridge.nx bootstrap/runtime.nx
 	./nixc obj bootstrap/hybrid.nx -o $@
 
 nxc-hybrid: bootstrap/hybrid.o bootstrap/rules.o bootstrap/parser.o bootstrap/lexer.o bootstrap/bridge.c bootstrap/bridge_direct_link.inc bootstrap/tiny_backend.inc bootstrap/libc_link.c bootstrap/libc_link.h src/backend.h src/backend.c
@@ -333,7 +333,7 @@ bootstrap/parser.o: nxc bootstrap/parser.nx
 	rm -f $@
 	./nxc lib bootstrap/parser.nx -o $@
 
-bootstrap/stage2.o: nxc-hybrid compiler.nx bootstrap/frontend.nx bootstrap/frontend_core.nx bootstrap/frontend_types.nx bootstrap/frontend_sendsync.nx bootstrap/frontend_records.nx bootstrap/frontend_ownership.nx bootstrap/frontend_expr.nx bootstrap/frontend_cinterop.nx bootstrap/frontend_literal.nx bootstrap/frontend_closure.nx bootstrap/frontend_print.nx bootstrap/frontend_vector.nx bootstrap/frontend_bounds.nx bootstrap/frontend_stmt.nx bootstrap/frontend_pattern.nx bootstrap/frontend_program.nx bootstrap/diag.nx bootstrap/tables.nx bootstrap/tables_b.nx bootstrap/commands.nx bootstrap/parser.nx bootstrap/lexer.nx bootstrap/rules.nx bootstrap/runtime.nx std/text.nx std/result.nx
+bootstrap/stage2.o: nxc-hybrid compiler.nx bootstrap/frontend.nx bootstrap/frontend_core.nx bootstrap/frontend_division.nx bootstrap/frontend_types.nx bootstrap/frontend_sendsync.nx bootstrap/frontend_records.nx bootstrap/frontend_ownership.nx bootstrap/frontend_expr.nx bootstrap/frontend_cinterop.nx bootstrap/frontend_literal.nx bootstrap/frontend_closure.nx bootstrap/frontend_print.nx bootstrap/frontend_vector.nx bootstrap/frontend_bounds.nx bootstrap/frontend_stmt.nx bootstrap/frontend_pattern.nx bootstrap/frontend_program.nx bootstrap/diag.nx bootstrap/tables.nx bootstrap/tables_b.nx bootstrap/commands.nx bootstrap/parser.nx bootstrap/lexer.nx bootstrap/rules.nx bootstrap/runtime.nx std/text.nx std/result.nx
 	rm -f $@
 	./nxc-hybrid obj compiler.nx -o $@
 
