@@ -161,7 +161,7 @@ with tempfile.TemporaryDirectory() as td:
     # IR producer version in tool output (N20)
     r = run([DRIVER, "ir", ok])
     check(r.stdout.startswith(
-        "; Nox IR producer: nxc 0.122.1"), r.stdout[:120])
+        "; Nox IR producer: nxc 0.122.2"), r.stdout[:120])
 
 # lint/vet locations + versioned findings JSON
 with tempfile.TemporaryDirectory() as td:
@@ -246,7 +246,7 @@ with tempfile.TemporaryDirectory() as td:
     by_id = {r.get("id"): r for r in resp if "id" in r}
     check(rc == 0, f"lsp rc {rc}")
     check(by_id[1]["result"]["serverInfo"]["version"]
-          == "0.122.1", by_id[1])
+          == "0.122.2", by_id[1])
     diags = [r for r in resp
              if r.get("method")
              == "textDocument/publishDiagnostics"]
