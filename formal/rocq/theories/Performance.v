@@ -110,3 +110,21 @@ Proof.
   - apply Z.eqb_eq in E. split; congruence.
   - split; reflexivity.
 Qed.
+
+(* The guarded body is exactly repeated byte appends into spare capacity. *)
+Fixpoint byte_pushes (a : list Z) (b : Z) (k : nat) : list Z :=
+  match k with
+  | O => a
+  | S j => byte_pushes (a ++ (b :: nil))%list b j
+  end.
+Theorem fill_pushes : forall k a b,
+  byte_pushes a b k = (a ++ repeat b k)%list.
+Proof.
+  induction k; intros; simpl.
+  - now rewrite app_nil_r.
+  - rewrite IHk, <- app_assoc. reflexivity.
+Qed.
+Theorem fill_spare : forall (len cap n : Z),
+  0 <= len <= cap -> cap <= 67108864 -> 0 <= n <= cap-len ->
+  len <= len+n <= cap /\ (forall j, 0 <= j < n -> len+j < cap).
+Proof. intros. split; [lia|]. intros. lia. Qed.

@@ -6,10 +6,10 @@ from `theories/*.v`; assumptions status from coqc
 headlines). Regenerate: `python3 tools/inventory.py`.
 
 - Toolchain: The Coq Proof Assistant, version 8.18.0
-- Totals: 592 theorems + 261 lemmas + 135 examples + 4 corollaries = 992
-- Assumptions closed: 992/992
+- Totals: 594 theorems + 261 lemmas + 135 examples + 4 corollaries = 994
+- Assumptions closed: 994/994
 - Admitted/Axiom/Parameter/Hypothesis hits: 0
-- File lines: Core.v 780, Soundness.v 1567, Correspondence.v 235, TranslationValidation.v 1048, Concurrency.v 312, RealIR.v 3493, F2.v 2628, Checker.v 1121, Cache.v 1171, Codegen.v 1406, Targets.v 912, StdTools.v 1718, Expansion28.v 2575, Performance.v 112 (total 19453)
+- File lines: Core.v 780, Soundness.v 1567, Correspondence.v 235, TranslationValidation.v 1048, Concurrency.v 312, RealIR.v 3493, F2.v 2628, Checker.v 1121, Cache.v 1171, Codegen.v 1406, Targets.v 912, StdTools.v 1718, Expansion28.v 2575, Performance.v 130 (total 19471)
 
 ## theories/Core.v (36 declarations)
 
@@ -1029,7 +1029,7 @@ headlines). Regenerate: `python3 tools/inventory.py`.
 | Theorem | `proved_ir_parser_rejects_mutant` | 2542 | closed | forall i, is_mutant i = true -> parse_ir_text (print_ir_text [i]) = None. |
 | Theorem | `expansion28_headline` | 2557 | closed | (forall te e x t, env_ty2 e te -> has_type2 te x t -> good2 (eval2 e x) t) /\ (forall ds emitted, dedup_decls ds = Some emitted -> NoDup (map (fun ... |
 
-## theories/Performance.v (9 declarations)
+## theories/Performance.v (11 declarations)
 
 | Kind | Name | Line | Assumptions | Statement |
 |---|---|---|---|---|
@@ -1042,3 +1042,5 @@ headlines). Regenerate: `python3 tools/inventory.py`.
 | Theorem | `endpoint_lanes` | 69 | closed | forall (s p : Z -> Z) n m i w k, 0 < m -> 0 <= i -> i+w <= n-(m-1) -> 0 <= k < w -> 0 <= i+k < n /\ 0 <= i+k+(m-1) < n /\ ((forall j, 0 <= j < m ->... |
 | Theorem | `edge_chunk` | 88 | closed | forall (s p : Z -> Z) n m off i, 0 <= m <= n -> (off=0 \/ off=n-m) -> 0 <= i <= m-16 -> 0 <= off+i /\ off+i+15 < n /\ ((forall j, i <= j < m -> s (... |
 | Theorem | `register_once` | 105 | closed | forall seen t k, register_family (register_family seen t) t k = register_family seen t k /\ (k <> t -> register_family seen t k = seen k). |
+| Theorem | `fill_pushes` | 120 | closed | forall k a b, byte_pushes a b k = (a ++ repeat b k)%list. |
+| Theorem | `fill_spare` | 127 | closed | forall (len cap n : Z), 0 <= len <= cap -> cap <= 67108864 -> 0 <= n <= cap-len -> len <= len+n <= cap /\ (forall j, 0 <= j < n -> len+j < cap). |

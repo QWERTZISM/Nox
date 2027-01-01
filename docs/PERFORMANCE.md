@@ -191,3 +191,22 @@ optimized builds, Linux EPYC median times in ms changed from 22.08 to
 21.94 for print, 41.06 to 40.23 for integer arithmetic, 72.22 to
 69.75 for byte search and 120.09 to 118.26 for edges. The differences
 are small relative to host variation. A fresh process still loads LLVM.
+
+## 10. Bulk byte vector initialization
+
+The compiler recognizes a zero-based range whose entire body appends
+one constant unsigned byte to a primitive vector. For a nonnegative
+count that fits the remaining capacity, one LLVM memset fills the
+spare bytes and the length changes once. The original growth loop
+remains available and is always typechecked. Debug, race, tiny and
+freestanding modes retain the loop. Expressions with side effects,
+nonzero starts and out-of-range casts are excluded.
+
+The `fill_pushes` and `fill_spare` lemmas connect repeated appends to
+list repetition and bound each write. The lowering trusts the existing
+vector descriptor invariant, the token recognizer and LLVM memset.
+Run `python3 tests/perf_fill.py` to compare length and byte contents
+with Python, including growth, negative bounds and observable effects.
+On the EPYC VM an 8-million-byte prime sieve that pushes a literal
+1 into a reserved vector fell from 11.5 to 9.7 ms across 12 paired
+runs, including initialization and counting.
