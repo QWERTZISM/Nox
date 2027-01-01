@@ -211,7 +211,10 @@ def main():
     import test_select
     invocations = test_select.invocations()
     check("selector invocation count",
-          len(invocations) == 170, str(len(invocations)))  # item28-B +6, item28-C +1, item28-D +1, item28-E +1, item28-F +1, item28-G +1, item29 +6
+          len(invocations) == 172, str(len(invocations)))
+    for suite in ("perf_specialize", "perf_units"):
+        check(f"selector includes {suite} once",
+              invocations.count([f"tests/{suite}.py"]) == 1)
     selected, _ = test_select.select(
         invocations, ["bootstrap/frontend.nx"])
     check("toolchain change selects all",
