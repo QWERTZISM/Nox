@@ -9,6 +9,10 @@ MAINTENANCE.md). Everything under "Unreleased (0.122.0-dev)" is
 local only: nothing published, pushed, signed, or version-bumped,
 and 0.122.0-dev is not Stable.
 
+## 0.122.3 — development prerelease
+
+Linux ARM compiler kits, fixed array debug info, editor safety and performance gates. See [release notes](RELEASE-NOTES-0.122.3.md).
+
 ## 0.122.2 — development prerelease
 
 Parallel module builds, verified cache reuse and checked power-of-two multiplication. See [release notes](RELEASE-NOTES-0.122.2.md).

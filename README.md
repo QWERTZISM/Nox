@@ -13,7 +13,7 @@ Nox aims to make code easy to review, whether a person or an AI agent
 wrote it. Explicit types show what a function expects. Ownership checks
 catch invalid uses of data. Checked arithmetic makes overflow visible.
 
-[Download the 0.122.2 development kit](https://github.com/QWERTZISM/Nox/releases/tag/v0.122.2) · [Quickstart](#quickstart) · [Nox Zen](#nox-zen) · [Contribute](CONTRIBUTING.md)
+[Download the 0.122.3 development kit](https://github.com/QWERTZISM/Nox/releases/tag/v0.122.3) · [Quickstart](#quickstart) · [Nox Zen](#nox-zen) · [Contribute](CONTRIBUTING.md)
 
 Choose the platform archive beginning with **nox-** for the compiler,
 306 standard library modules including Nui, and the installer.
@@ -321,7 +321,7 @@ Read these before adopting Nox for production work:
 - [LANGUAGE.md](LANGUAGE.md) — language surface reference
 - [SEMANTICS.md](SEMANTICS.md) — normative semantics (S0–S9)
 - [CHANGELOG.md](CHANGELOG.md) — per-version history
-- [RELEASE-NOTES-0.122.2.md](RELEASE-NOTES-0.122.2.md) — this release
+- [RELEASE-NOTES-0.122.3.md](RELEASE-NOTES-0.122.3.md) — this release
 - [MIGRATION-NOX.md](MIGRATION-NOX.md) — NIX → Nox rename notes
 
 See [CHANGELOG.md](CHANGELOG.md) and `docs/developer/history-*.md` for design history.

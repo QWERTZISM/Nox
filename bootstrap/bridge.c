@@ -64,7 +64,7 @@ int bridge_backend(void){
 }
 /* Host target code for the frontend default (item 24):
    0 x86_64 Linux, 1 macOS x86_64, 2 macOS arm64,
-   3 Windows x86_64, 4 aarch64 Linux. */
+   3 Windows x86_64, 4 aarch64 Linux, 5 ARMv7 Linux. */
 int bridge_host_target(void){
 #if defined(__APPLE__) && defined(__arm64__)
     return 2;
@@ -74,6 +74,8 @@ int bridge_host_target(void){
     return 3;
 #elif defined(__aarch64__)
     return 4;
+#elif defined(__linux__) && defined(__arm__) && defined(__ARM_PCS_VFP)
+    return 5;
 #else
     return 0;
 #endif
@@ -664,7 +666,10 @@ int bridge_finish(const char *path,const char *triple,int kind,int opt,int threa
         else if(libc && !strcmp(libc,"system"))bundled=0;
         else if(windows_target && getenv("NIX_WINDOWS_CC"))bundled=0;
         else if(darwin_target && getenv("NIX_MACOS_CC"))bundled=0;
-        else if(linux_x86 && !strstr(triple,"musl"))bundled=0;
+        else if(!strstr(triple,"musl") &&
+                ((linux_x86 && bridge_host_target()==0) ||
+                 (bridge_host_target()==4 && strstr(triple,"aarch64-") == triple) ||
+                 (bridge_host_target()==5 && strstr(triple,"armv7-") == triple)))bundled=0;
         else bundled=1;
         if(bundled && race){
             fprintf(stderr,"--race requires the native/system link (bundled libc link has no TSan runtime)\n");
