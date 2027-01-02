@@ -7,7 +7,7 @@ x86_64-w64-mingw32-strip dist-windows/nxc-self.exe
 make -o nxc-self std/host.o std/nx_host.o nx-tools
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-for target in linux-x86_64 windows-x86_64 macos-arm64 macos-x86_64; do
+for target in linux-x86_64 windows-x86_64 macos-arm64 macos-x86_64 linux-arm64 linux-armv7; do
   dir="$stage/nox-$target"
   ext=tar.gz
   mkdir -p "$dir/std" "$dir/tools/tooling"
@@ -19,7 +19,15 @@ for target in linux-x86_64 windows-x86_64 macos-arm64 macos-x86_64; do
   git archive HEAD libc | tar -x -C "$dir"
   git archive HEAD std | tar -x -C "$dir"
   if [[ $target == windows-* ]]; then cp tools/install-kit.ps1 "$dir/install.ps1"; else cp tools/install-kit.sh "$dir/install.sh"; chmod +x "$dir/install.sh"; fi
-  if [[ $target == linux-* ]]; then
+  if [[ $target == linux-arm* ]]; then
+    arch=aarch64
+    platform=linux/arm64
+    if [[ $target == linux-armv7 ]]; then arch=armv7; platform=linux/arm/v7; fi
+    ./nxc-self obj compiler.nx --target "$arch" -o "$stage/compiler-arm.o"
+    docker run --rm --platform "$platform" -v "$PWD:/src:ro" -w /src \
+      -v "$stage/compiler-arm.o:/tmp/compiler-arm.o:ro" -v "$dir:/kit" \
+      debian:trixie-slim bash tools/arm-kit.sh /kit
+  elif [[ $target == linux-* ]]; then
     cp dist/nxc-linux-x86_64 "$dir/nxc-self"
     cp nx-native nx-imports nx-pkg ir-object "$dir/"
     strip --strip-debug "$dir/ir-object" "$dir/nx-native"
