@@ -50,6 +50,28 @@ is impossible: that zip dropped `nxir.nx`, restored in 0.56.)
   set are rejected in library mode; widening the set is compatible,
   narrowing it is a break.
 
+## C ABI regression gate
+
+The 0.122.x baseline for supported S7.1a/S7.1b exports is the target C
+calling convention, including symbol names, field offsets, signedness,
+alignment, argument passing and return values. Within a patch line, an
+existing C caller must work against a replacement library built from the
+same source for the same target and ABI flags. Keep the corresponding C
+callers and expected results in [tests/abi.py](tests/abi.py).
+
+Run `python3 tests/abi.py --self-hosted` after rebuilding the driver.
+CI executes C and Nox calls in both directions on Linux x86-64, including
+aggregate arguments, callbacks, negative declarations and optimized builds.
+Record cross-target object checks separately from execution. The default
+`python3 tests/abi.py` also exercises the historical external frontend.
+
+For an incompatible change, retain the previous entry point through the
+patch line. Document the replacement signature and migration in
+`MIGRATION.md` before a minor release. Rebuild consumers and libraries
+together when changing compiler internals or targets. Roll back using the
+previous kit and matching objects. Internal Nox layouts, compiler caches
+and intermediate objects have no cross-version stability guarantee.
+
 ## Reserved names
 
 Defining any of these is rejected by both compilers:

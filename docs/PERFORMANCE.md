@@ -406,3 +406,54 @@ The control retained its original lowering. Concurrent verification
 caused timing noise. All eight original Zev comparison ports produced
 unchanged frontend IR, including the arithmetic vector workload. The
 speedups apply only to the simpler recognized loops.
+
+## 15. Consolidation checks
+
+Use a clean Linux build with LLVM 19.1, a C compiler and binutils. After
+`bash tools/bootstrap-ci.sh /path/to/nxc-linux-x86_64` and
+`make -o nxc-self std/host.o std/nx_host.o nx-tools`, run
+
+```sh
+python3 tests/abi.py --self-hosted
+python3 tests/consolidation.py --rounds 100
+bash tools/performance_ci.sh /path/to/nxc-linux-x86_64
+```
+
+The timing gate checks the seed against `bootstrap.sha256`. It compiles
+the division and vector workloads three times at -O2 and uses 11 paired
+executions per workload. Output and exit status must match. A slowdown
+over 15% fails when it clears both 1 ms and three combined median absolute
+deviations. Binary growth over 10% fails independently. Compile medians
+are advisory. A new bootstrap pin changes the reference, so retain the
+previous comparison when reviewing a pin update.
+
+The consolidation test also computes each answer independently, compares
+two fresh builds byte for byte and checks 256 vector allocations with a
+1 MiB peak live heap budget and zero remaining blocks. Four workers share
+one compilation cache and deliver to distinct paths. Increase `--rounds`
+for a longer run. CI uses eight requests and a final warm replay. These
+checks cover selected workloads on one machine. They do not measure
+whole-process RSS or guarantee race freedom.
+
+`nx check` keys successful frontend verdicts on the driver digest, tracked
+inputs and flags. Test verdicts still include the execution backend.
+On a shared Linux x86-64 machine with LLVM 19.1.7, 16 alternating pairs
+of checks in a new `nx init` project, each with a fresh cache, measured
+232 ms median on the previous launcher and 201 ms on the new launcher.
+Both used the same compiler. Warm hits and large projects may differ.
+
+The release script stages kits in a fresh directory, strips debug sections
+from copies of the Linux helpers and normalizes archive order, timestamps,
+ownership and executable permissions. On the local build the two helpers
+together shrank from 481,816 to 300,544 bytes before compression. User
+programs retain their requested debug information. Archive identity assumes
+identical input bytes, executable flags and compression tooling. Compiler,
+SDK and linker differences can still change kit contents.
+
+The [local proofs](../formal/rocq/theories/Performance.v) cover frontend
+verdict reuse under complete deterministic inputs and reversibility of a
+fresh lexical rename under complete tokenization. The language server
+checks declaration ambiguity and collisions within the open document.
+Cross-file resolution and nested scope equivalence remain outside that
+model. Array debug tests inspect DWARF lengths and run both optimization
+levels. They do not promise every optimized variable remains visible.

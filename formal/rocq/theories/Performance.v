@@ -254,3 +254,33 @@ Proof. intros len cap n width H K L [-> | ->]; lia. Qed.
 
 Print Assumptions range_append.
 Print Assumptions range_fill_bytes.
+
+(* Identifiers encoded injectively as integers. Given complete tokenization
+   and a fresh destination, the original stream can be recovered exactly.
+   This does not establish scoping or the correctness of LSP text ranges. *)
+Definition rename_ident (src dst x : Z) :=
+  if Z.eq_dec x src then dst else x.
+Theorem rename_fresh_inverse : forall ids src dst,
+  ~ In dst ids ->
+  map (rename_ident dst src) (map (rename_ident src dst) ids) = ids.
+Proof.
+  induction ids as [|x xs IH]; intros src dst H; simpl in *.
+  - reflexivity.
+  - rewrite IH by intuition.
+    unfold rename_ident. destruct (Z.eq_dec x src) as [-> | Hne].
+    + destruct (Z.eq_dec dst dst); congruence.
+    + destruct (Z.eq_dec x dst); intuition congruence.
+Qed.
+
+(* Assuming check is a deterministic function of the tracked frontend
+   inputs, projecting away the backend preserves a successful verdict. *)
+Definition verdict_key (frontend : list Z) (backend : Z) (check : bool) :=
+  (frontend, if check then None else Some backend).
+Theorem verdict_reuse : forall (analyze : list Z -> bool) a b u v kind,
+  verdict_key a u true = verdict_key b v kind ->
+  analyze a = true -> kind = true /\ analyze b = true.
+Proof.
+  intros analyze a b u v kind H A. destruct kind; inversion H; subst; auto.
+Qed.
+Print Assumptions rename_fresh_inverse.
+Print Assumptions verdict_reuse.

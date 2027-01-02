@@ -12,6 +12,7 @@ attributes are checked, and float argument registers are verified
 in disassembly; if llvm-objdump is absent those checks are skipped
 and reported.
 """
+import argparse
 import os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -501,6 +502,9 @@ def test_aggregate_executed(d):
             continue
         check_output(f"aggregate executed {opt}",
                      run([f"{d}/aggprog{opt}"]).stdout, AGG_EXPECTED)
+
+
+def test_seed_aggregate(d):
     # Seed frontend parity on the core shapes (nx_ prefix).
     Path(d, "aggseed.nx").write_text(AGG_NIX_CORE)
     Path(d, "aggseedmain.c").write_text(
@@ -514,6 +518,9 @@ def test_aggregate_executed(d):
     if not r.returncode:
         check_output("aggregate seed executed",
                      run([f"{d}/aggseedprog"]).stdout, AGG_EXPECTED_CORE)
+
+
+def test_extern_aggregate(d):
     # Extern aggregate from an executable-mode program object.
     Path(d, "aggprog.nx").write_text(
         "struct II { a:int; b:int; }\n"
@@ -686,7 +693,7 @@ AGGREGATE_NEGATIVE = [
      "function f(s:S):int { return s.i; }", []),
 ]
 
-def test_negative(d):
+def test_negative(d, include_seed=True):
     for name, src, extra in AGGREGATE_NEGATIVE:
         Path(d, "neg.nx").write_text(src + "\n")
         out = f"{d}/neg-agg.o"
@@ -700,6 +707,8 @@ def test_negative(d):
         Path(d, "neg.nx").write_text(src + "\n")
         for comp, args in (("frontend", [FRONTEND, "lib"]),
                            ("seed", [SEED, "obj"])):
+            if comp == "seed" and not include_seed:
+                continue
             out = f"{d}/neg-{comp}.o"
             if os.path.exists(out):
                 os.remove(out)
@@ -869,13 +878,20 @@ def test_cross(d):
             skipped.append(f"cross {target}: no llvm-objdump")
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--self-hosted", action="store_true",
+                        help="run the ABI contract without the external C seed")
+    include_seed = not parser.parse_args().self_hosted
     with tempfile.TemporaryDirectory() as d:
         test_layout_x86(d)
         test_executed(d)
-        test_seed_executed(d)
+        if include_seed:
+            test_seed_executed(d)
+            test_seed_aggregate(d)
         test_aggregate_executed(d)
+        test_extern_aggregate(d)
         test_aggregate_cross(d)
-        test_negative(d)
+        test_negative(d, include_seed)
         test_cross(d)
     for s in skipped:
         print("SKIP", s)

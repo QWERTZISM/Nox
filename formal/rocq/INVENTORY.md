@@ -6,10 +6,10 @@ from `theories/*.v`; assumptions status from coqc
 headlines). Regenerate: `python3 tools/inventory.py`.
 
 - Toolchain: The Coq Proof Assistant, version 8.18.0
-- Totals: 605 theorems + 261 lemmas + 135 examples + 4 corollaries = 1005
-- Assumptions closed: 1005/1005
+- Totals: 607 theorems + 261 lemmas + 135 examples + 4 corollaries = 1007
+- Assumptions closed: 1007/1007
 - Admitted/Axiom/Parameter/Hypothesis hits: 0
-- File lines: Core.v 780, Soundness.v 1567, Correspondence.v 235, TranslationValidation.v 1048, Concurrency.v 312, RealIR.v 3493, F2.v 2628, Checker.v 1121, Cache.v 1171, Codegen.v 1406, Targets.v 912, StdTools.v 1718, Expansion28.v 2575, Performance.v 256 (total 19597)
+- File lines: Core.v 780, Soundness.v 1567, Correspondence.v 235, TranslationValidation.v 1048, Concurrency.v 312, RealIR.v 3493, F2.v 2628, Checker.v 1121, Cache.v 1171, Codegen.v 1406, Targets.v 912, StdTools.v 1718, Expansion28.v 2575, Performance.v 286 (total 19627)
 
 ## theories/Core.v (36 declarations)
 
@@ -1029,7 +1029,7 @@ headlines). Regenerate: `python3 tools/inventory.py`.
 | Theorem | `proved_ir_parser_rejects_mutant` | 2542 | closed | forall i, is_mutant i = true -> parse_ir_text (print_ir_text [i]) = None. |
 | Theorem | `expansion28_headline` | 2557 | closed | (forall te e x t, env_ty2 e te -> has_type2 te x t -> good2 (eval2 e x) t) /\ (forall ds emitted, dedup_decls ds = Some emitted -> NoDup (map (fun ... |
 
-## theories/Performance.v (22 declarations)
+## theories/Performance.v (24 declarations)
 
 | Kind | Name | Line | Assumptions | Statement |
 |---|---|---|---|---|
@@ -1055,3 +1055,5 @@ headlines). Regenerate: `python3 tools/inventory.py`.
 | Theorem | `verified_relink` | 224 | closed | forall (link : list Z -> list Z -> Z) a b c d valid executable, link_hit a b c d valid executable -> link a b = link c d /\ valid = true /\ executa... |
 | Theorem | `range_append` | 238 | closed | forall n f a i, append_each f a i n = (a ++ map f (seq i n))%list. |
 | Theorem | `range_fill_bytes` | 248 | closed | forall len cap n width, 0 <= len <= cap -> cap <= 67108864 -> 0 <= n <= cap-len -> (width = 4 \/ width = 8) -> 0 <= len * width /\ 0 <= n * width /... |
+| Theorem | `rename_fresh_inverse` | 263 | closed | forall ids src dst, ~ In dst ids -> map (rename_ident dst src) (map (rename_ident src dst) ids) = ids. |
+| Theorem | `verdict_reuse` | 279 | closed | forall (analyze : list Z -> bool) a b u v kind, verdict_key a u true = verdict_key b v kind -> analyze a = true -> kind = true /\ analyze b = true. |
