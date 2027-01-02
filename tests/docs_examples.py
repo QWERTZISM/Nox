@@ -128,7 +128,7 @@ with tempfile.TemporaryDirectory(dir=ROOT) as td:
     for needle in ["not stable/1.0", "Go parity queue",
                    "Python-client ceiling", "contended",
                    "RSS", "zero external users",
-                   "Windows/macOS smoke owed",
+                   "Native Windows and macOS smoke tests", "Linux ARM tests use QEMU",
                    "no third-party module ecosystem"]:
         check(needle in site, f"website missing honest claim {needle!r}")
     tut = (ROOT / "website/tutorial.html").read_text()
