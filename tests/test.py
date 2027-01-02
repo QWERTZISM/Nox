@@ -918,9 +918,25 @@ with tempfile.TemporaryDirectory() as d:
     total+=1
     library=Path(d)/'strings'
     library.mkdir()
-    for module_name in ['text.nx','strings.nx']:
+    # The historical C seed predates inline CPU assembly. Compile the
+    # scalar 0.122.0 oracle separately and exercise the real SIMD module
+    # with all three current drivers against both independent answers.
+    for module_name in ['text.nx','strings.nx','cpu.nx']:
         (library/module_name).write_bytes((Path('std')/module_name).read_bytes())
-    compare(r'''import "strings/strings.nx";let s=trim_ascii("\t  hello  \n");print(starts_with(s,"he"));print(ends_with(s,"lo"));print(find_text(s,"ll"));print(find_text(s,"x"));print(find_text(s,""));print(trim_ascii("  ")=="");''','-O2')
+    scalar=Path(d)/'scalar'
+    scalar.mkdir()
+    (scalar/'text.nx').write_bytes(Path('std/text.nx').read_bytes())
+    (scalar/'strings.nx').write_bytes(Path('tests/fixtures/legacy/strings.nx').read_bytes())
+    sample=r'''import "strings/strings.nx";let s=trim_ascii("\t  hello  \n");print(starts_with(s,"he"));print(ends_with(s,"lo"));print(find_text(s,"ll"));print(find_text(s,"x"));print(find_text(s,""));print(trim_ascii("  ")=="");'''
+    src.write_text(sample.replace('strings/strings.nx','scalar/strings.nx'))
+    run('./nixc','build',src,'-O2','-o',reference)
+    expected=run(reference).stdout
+    assert expected.splitlines()==['true','true','2','-1','0','true']
+    src.write_text(sample)
+    for compiler in [driver,hybrid,'./nxc-self']:
+        built.unlink(missing_ok=True)
+        run(compiler,'build',src,'-O2','-o',built)
+        assert run(built).stdout==expected
     total+=1
     inp=Path(d)/'in file'
     dest=Path(d)/'out file'

@@ -106,6 +106,19 @@ fragments remain trusted, and the trusted base is enumerated in
 [formal/rocq/TRUSTED_BASE.md](formal/rocq/TRUSTED_BASE.md) and
 [FORMAL.md](FORMAL.md).
 
+## Development checks on main
+
+A fresh `nx check` cache now identifies the compiler directly and avoids an
+extra LLVM version probe. Fixed-size arrays carry debugger-visible bounds in
+`-g` builds. The source-tree language server uses private temporary files for
+unsaved text and rejects ambiguous renames and name collisions.
+
+[CI checks](docs/PERFORMANCE.md#15-consolidation-checks) cover executable
+size, paired runtime measurements, deterministic kit packaging, concurrent
+builds and the [C ABI contract](COMPATIBILITY.md#c-abi-regression-gate).
+The [proof inventory](formal/rocq/INVENTORY.md) tracks the current branch.
+These changes will reach downloaded kits with a future release.
+
 ## Benchmarks
 
 The [performance work log](docs/PERFORMANCE.md) includes reproducible workloads,

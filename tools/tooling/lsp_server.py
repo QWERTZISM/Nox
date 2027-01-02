@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from .format import _space_between, format_text
@@ -118,19 +119,25 @@ class LspServer:
         nx = Path(__file__).resolve().parent.parent.parent / "nx"
         cmd = cwd = None
         tmp = None
-        if (path.parent / "nix.toml").is_file() and path.is_file() \
-                and path.read_text() == text and nx.is_file():
-            cmd, cwd = [sys.executable, str(nx), "check"], str(path.parent)
-        elif self.driver and Path(self.driver).is_file() \
-                and path.parent.is_dir():
-            tmp = path.parent / (".nix-lsp-" + path.name)
-            cmd = [str(self.driver), "check", tmp.name,
-                   "--diag-json"]
-            cwd = str(path.parent)
-        if cmd:
+        try:
+            saved = (nx.is_file() and (path.parent / "nix.toml").is_file()
+                     and path.is_file() and path.read_text(encoding="utf-8") == text)
+        except (OSError, UnicodeError):
+            saved = False
+        if saved or (self.driver and path.parent.is_dir()):
             try:
-                if tmp is not None:
-                    tmp.write_text(text)
+                cwd = str(path.parent)
+                if saved:
+                    cmd = [sys.executable, str(nx), "check"]
+                else:
+                    # Keep relative imports working. Never reuse a user path,
+                    # and close the handle before launching on Windows.
+                    with tempfile.NamedTemporaryFile(
+                            mode="w", encoding="utf-8", dir=cwd,
+                            prefix=".nix-lsp-", suffix=".nx", delete=False) as f:
+                        tmp = Path(f.name)
+                        f.write(text)
+                    cmd = [str(self.driver), "check", tmp.name, "--diag-json"]
                 proc = subprocess.run(cmd, cwd=cwd, capture_output=True,
                                       text=True, timeout=60)
                 for line in (proc.stdout + proc.stderr).splitlines():
@@ -150,16 +157,20 @@ class LspServer:
                                 1 if m.group(3) == "error" else 3,
                                 "nxc-self", m.group(4))
                         continue
-                    if tmp is not None and not str(
-                            obj.get("file", "")).endswith(
-                                tmp.name):
+                    if not isinstance(obj, dict) or not {
+                            "line", "col", "severity", "message"} <= obj.keys():
+                        continue
+                    if tmp is not None and Path(str(obj.get("file", ""))).name != tmp.name:
                         continue
                     add(obj["line"],
                         obj.get("char_col", obj["col"]),
                         1 if obj["severity"] == "error" else 3,
                         "nxc-self", obj["message"])
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+                if proc.returncode and not diags:
+                    add(1, 1, 2, "nxc-self",
+                        f"Check failed (exit {proc.returncode}). See compiler output.")
+            except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+                add(1, 1, 2, "nxc-self", f"Check unavailable ({type(exc).__name__})")
             finally:
                 if tmp is not None:
                     try:
@@ -436,6 +447,14 @@ class LspServer:
                                  f"cannot rename {word!r}")
                 return True
             text, analysis = self.text_of(uri), self.analysis(uri)
+            occurrences = self.occurrences(uri, word)
+            # Lexical edits are safe to offer only for a known, unambiguous
+            # declaration and an actual identifier under the cursor.
+            if (not any(t.offset == start for t in occurrences)
+                    or len(self.declaration_offsets(uri, word)) != 1):
+                self.reply_error(req_id, -32602,
+                                 f"unresolved or ambiguous name {word!r}")
+                return True
             if method.endswith("prepareRename"):
                 self.reply(req_id, {
                     "range": _span_range(text, analysis["starts"],
@@ -445,13 +464,14 @@ class LspServer:
                 new_name = params.get("newName", "")
                 if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", new_name) \
                         or new_name in LSP_KEYWORDS \
-                        or new_name in RESERVED:
+                        or new_name in RESERVED \
+                        or (new_name != word and self.occurrences(uri, new_name)):
                     self.reply_error(req_id, -32602,
                                      f"invalid new name {new_name!r}")
                     return True
                 edits = [{"range": _tok_range(text, analysis["starts"], t),
                           "newText": new_name}
-                         for t in self.occurrences(uri, word)]
+                         for t in occurrences]
                 self.reply(req_id, {"changes": {uri: edits}})
         elif method == "textDocument/completion":
             self._completion(req_id, params)

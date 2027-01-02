@@ -458,7 +458,7 @@ MINGW_CC ?= x86_64-w64-mingw32-gcc
 windows-driver: nxc-self
 	mkdir -p dist-windows/std
 	./nxc-self obj compiler.nx --target windows -o dist-windows/stage2-windows.o
-	$(MINGW_CC) $(CFLAGS) -static -DNIX_LLVM_SONAME='""' dist-windows/stage2-windows.o bootstrap/bridge.c bootstrap/libc_link.c src/backend.c -o dist-windows/nxc-self.exe
+	$(MINGW_CC) $(CFLAGS) -static -Wl,--no-insert-timestamp -DNIX_LLVM_SONAME='""' dist-windows/stage2-windows.o bootstrap/bridge.c bootstrap/libc_link.c src/backend.c -o dist-windows/nxc-self.exe
 	$(MINGW_CC) -O2 -std=c17 -Wall -Wextra -Wpedantic -ffunction-sections -fdata-sections -c std/threads.c -o dist-windows/std/threads.o
 	$(MINGW_CC) -O2 -std=c17 -Wall -Wextra -Wpedantic -ffunction-sections -fdata-sections -c std/audit.c -o dist-windows/std/audit.o
 	$(MINGW_CC) -O2 -std=c17 -Wall -Wextra -Wpedantic -ffunction-sections -fdata-sections -c std/host.c -o dist-windows/std/host.o
