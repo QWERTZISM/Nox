@@ -23,9 +23,9 @@ for target in linux-x86_64 windows-x86_64 macos-arm64 macos-x86_64 linux-arm64 l
     arch=aarch64
     platform=linux/arm64
     if [[ $target == linux-armv7 ]]; then arch=armv7; platform=linux/arm/v7; fi
-    ./nxc-self obj compiler.nx --target "$arch" -o "$stage/compiler-arm.o"
+    ./nxc-self obj compiler.nx --target "$arch" -o "$stage/compiler-$arch.o"
     docker run --rm --platform "$platform" -v "$PWD:/src:ro" -w /src \
-      -v "$stage/compiler-arm.o:/tmp/compiler-arm.o:ro" -v "$dir:/kit" \
+      -v "$stage/compiler-$arch.o:/tmp/compiler-arm.o:ro" -v "$dir:/kit" \
       debian:trixie-slim bash tools/arm-kit.sh /kit
   elif [[ $target == linux-* ]]; then
     cp dist/nxc-linux-x86_64 "$dir/nxc-self"

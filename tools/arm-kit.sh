@@ -12,11 +12,12 @@ for file in threads audit host nx_host; do
   cc -O1 -std=c17 -ffunction-sections -fdata-sections -c "std/$file.c" -o "$dir/std/$file.o"
 done
 cd "$dir"
+set -x
 ./nxc-self --version
 printf 'let xs:long long[]=vector(32); for i in range(0,32){push(xs,i);} print(xs[31]+11);\n' >/tmp/check.nx
 ./nxc-self check /tmp/check.nx
 ./nxc-self build /tmp/check.nx -o /tmp/check
 test "$(/tmp/check)" = 42
-./nxc-self build kit-demo.nx -o /tmp/demo
+./nxc-self build kit-demo.nx -O0 -o /tmp/demo
 /tmp/demo >/tmp/pixels
 printf "true\ntrue\nnui-ok\n" | cmp - /tmp/pixels
